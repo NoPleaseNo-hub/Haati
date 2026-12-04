@@ -25,6 +25,8 @@ import cad_csg_editor "haati:packages/cad_csg/editor"
 // Main dockspace
 
 _dock_layout_reset: bool
+@(private = "file")
+_dock_focus_defaults_pending: bool
 
 // Host window under the main toolbar holding the central dockspace. Builds the
 // default layout when the dockspace node has no saved state (fresh imgui.ini)
@@ -34,6 +36,8 @@ draw_dockspace :: proc() {
 	toolbar_h := toolbar_height()
 	pos := im.Vec2{vp.WorkPos.x, vp.WorkPos.y + toolbar_h}
 	size := im.Vec2{vp.WorkSize.x, vp.WorkSize.y - toolbar_h}
+	wnd.main_dockspace_pos = pos
+	wnd.main_dockspace_size = size
 	im.SetNextWindowPos(pos, {}, {0, 0})
 	im.SetNextWindowSize(size, {})
 	flags := im.WindowFlags{.NoTitleBar, .NoResize, .NoMove, .NoScrollbar, .NoCollapse, .NoBringToFrontOnFocus, .NoNavFocus, .NoDocking}
@@ -41,26 +45,58 @@ draw_dockspace :: proc() {
 	if im.Begin("##DockSpaceHost", nil, flags) {
 		dockspace_id = im.GetID("DockSpace")
 		wnd.main_dockspace_id = dockspace_id
-		if central := im.DockBuilderGetCentralNode(dockspace_id); central != nil {
-			wnd.main_central_dock_id = central.ID_
-		}
 		if im.DockBuilderGetNode(dockspace_id) == nil || _dock_layout_reset {
 			_dock_layout_reset = false
+			for i in 0 ..< 4 {
+				_dock_drawers[i].initialized = false
+				_dock_drawers[i].animating   = false
+			}
 			_dock_build_default_layout(dockspace_id, size)
+			_dock_focus_defaults_pending = true
+		}
+		if central := im.DockBuilderGetCentralNode(dockspace_id); central != nil {
+			wnd.main_central_dock_id = central.ID_
 		}
 		im.DockSpace(dockspace_id, im.Vec2{0, 0}, {}, nil)
 	}
 	im.End()
-	// Draw tab context menu chrome after closing ##DockSpaceHost so _tab_menu_node
-	// never re-enters an open ##DockSpaceHost window mid-Begin.
+	if _dock_focus_defaults_pending {
+		_dock_focus_defaults_pending = false
+		wnd.request_focus_by_title(icons.TITLE_SCENE)
+		wnd.open("file_explorer")
+	}
+	// Draw tab context menu chrome and animated 2-size dock drawer handles after closing ##DockSpaceHost.
 	if dockspace_id != 0 {
 		tab_menu_draw_all(im.DockBuilderGetNode(dockspace_id))
+		_dock_draw_drawer_handles(dockspace_id, size)
 	}
+}
+
+Dock_Drawer_Edge          :: wnd.Dock_Drawer_Edge
+Dock_Drawer_Anim_State    :: wnd.Dock_Drawer_Anim_State
+DOCK_DRAWER_MIN_COMPACT_X :: wnd.DOCK_DRAWER_MIN_COMPACT_X
+DOCK_DRAWER_MIN_COMPACT_Y :: wnd.DOCK_DRAWER_MIN_COMPACT_Y
+dock_drawer_step_state    :: wnd.dock_drawer_step_state
+
+@(private = "file")
+_dock_drawers: [4]Dock_Drawer_Anim_State
+
+dock_apply_drawer_settings :: proc(settings: [4]Dock_Drawer_Edge_Setting) {
+	wnd.dock_drawer_apply_settings(&_dock_drawers, settings)
+}
+
+dock_capture_drawer_settings :: proc() -> [4]Dock_Drawer_Edge_Setting {
+	return wnd.dock_drawer_capture_settings(&_dock_drawers)
+}
+
+@(private = "file")
+_dock_draw_drawer_handles :: proc(dockspace_id: im.ID, dock_size: im.Vec2) {
+	wnd.dock_draw_drawer_handles(dockspace_id, dock_size, &_dock_drawers, "main_dock")
 }
 
 // ImGuiDockNodeFlagsPrivate_DockSpace — the DockBuilder docs require it on the
 // root node; it's a private flag, not in the bindings' public DockNodeFlag enum.
-_DOCK_NODE_FLAG_DOCKSPACE :: 1 << 10
+_DOCK_NODE_FLAG_DOCKSPACE :: wnd.DOCK_NODE_FLAG_DOCKSPACE
 
 // Unity default layout: Hierarchy left, Scene/Game tabs center, Inspector
 // right, Project/Console/Output/History tabs bottom.
@@ -93,15 +129,16 @@ _dock_build_default_layout :: proc(dockspace_id: im.ID, size: im.Vec2) {
 // docks, so a reset never produces empty nodes.
 @(menu_item={path="Window/Reset Layout", order=20, shortcut=""})
 view_reset_layout_menu :: proc() {
+	wnd.reset_all_floating_states()
 	_dock_layout_reset = true
 	menu.show_scene = true
 	menu.show_scene_2d = true
 	menu.show_game = true
 	menu.show_console = true
 	menu.show_output = true
-	menu.show_history = true
-	menu.show_animation = true
-	menu.show_playable_graph = true
+	menu.show_history = false
+	menu.show_animation = false
+	menu.show_playable_graph = false
 	wnd.open("hierarchy")
 	wnd.open("inspector")
 	wnd.open("file_explorer")
@@ -297,27 +334,128 @@ overlay_bar_insets :: proc() -> (left, right, top, bottom: f32) {
 	       _bar_thickness[.Bar_Top], _bar_thickness[.Bar_Bottom]
 }
 
+// Measured vertical height occupied by Top_Left + Left and Top_Right + Right
+// scene overlays on the last frame so docked CAD rails/drawers sit cleanly
+// below all wrapped top-bar rows and side overlays without ever overlapping.
+@(private = "file")
+_last_side_zone_top: [2]f32
+
+overlays_side_top_offsets :: proc() -> (left_top_h, right_top_h: f32) {
+	return _last_side_zone_top[0], _last_side_zone_top[1]
+}
+
+Overlay_Flow_Cursor :: struct {
+	row_x:   f32,
+	row_y:   f32,
+	row_h:   f32,
+	total_h: f32,
+}
+
+// Pure row-flow step for horizontal overlay bars. When adding `item_w` past
+// `max_row_w` on a non-empty row, wraps down onto a new row cleanly instead
+// of clipping past the viewport edge.
+overlay_flow_next :: proc(
+	cur: ^Overlay_Flow_Cursor,
+	item_w, item_h: f32,
+	max_row_w: f32,
+	spacing: f32 = OVERLAY_SPACING,
+) -> (placed_x, placed_y: f32) {
+	if cur.row_x > 0 && max_row_w > 0 && cur.row_x + item_w > max_row_w {
+		cur.row_x = 0
+		cur.row_y += cur.row_h + spacing
+		cur.row_h = 0
+	}
+	placed_x = cur.row_x
+	placed_y = cur.row_y
+	cur.row_x += item_w + spacing
+	cur.row_h = max(cur.row_h, item_h)
+	cur.total_h = max(cur.total_h, cur.row_y + cur.row_h)
+	return
+}
+
+// Row-flow step that ALSO indents or wraps around an active floating panel
+// obstruction `[obs_min, obs_max]` in screen space so wrapped Scene3D pills
+// never tuck underneath a floating CAD rail or drawer.
+overlay_flow_next_avoiding_rect :: proc(
+	cur: ^Overlay_Flow_Cursor,
+	item_w, item_h: f32,
+	origin_x, origin_y: f32,
+	max_row_w: f32,
+	obs_min, obs_max: im.Vec2,
+	obs_active: bool,
+	bottom_up: bool = false,
+	spacing: f32 = OVERLAY_SPACING,
+) -> (placed_x, placed_y: f32) {
+	if !obs_active {
+		return overlay_flow_next(cur, item_w, item_h, max_row_w, spacing)
+	}
+
+	for _ in 0 ..< 6 {
+		if cur.row_x > 0 && max_row_w > 0 && cur.row_x + item_w > max_row_w {
+			cur.row_x = 0
+			cur.row_y += max(cur.row_h, item_h) + spacing
+			cur.row_h = 0
+		}
+		row_h_est := max(cur.row_h, item_h)
+		y0 := bottom_up ? (origin_y - item_h - cur.row_y) : (origin_y + cur.row_y)
+		y1 := y0 + row_h_est
+		x0 := origin_x + cur.row_x
+		x1 := x0 + item_w
+
+		overlaps_y := y1 > obs_min.y - 4.0 && y0 < obs_max.y + 4.0
+		overlaps_x := x1 > obs_min.x - 4.0 && x0 < obs_max.x + 4.0
+		if !overlaps_y || !overlaps_x {
+			break
+		}
+
+		// Shift past the right edge of the floating obstruction if room remains on this row;
+		// otherwise step onto the row past the obstruction.
+		shifted_row_x := (obs_max.x + spacing) - origin_x
+		if max_row_w <= 0 || shifted_row_x + item_w <= max_row_w {
+			cur.row_x = max(cur.row_x, shifted_row_x)
+			break
+		}
+		cur.row_x = 0
+		cur.row_y += max(row_h_est, 24.0) + spacing
+		cur.row_h = 0
+	}
+
+	placed_x = cur.row_x
+	placed_y = cur.row_y
+	cur.row_x += item_w + spacing
+	cur.row_h = max(cur.row_h, item_h)
+	cur.total_h = max(cur.total_h, cur.row_y + cur.row_h)
+	return
+}
+
 // Measure the strips for this frame from last frame's overlay sizes. Call
 // BEFORE the view sizes its image; overlays_draw refreshes the sizes after.
 // A strip is only as thick as the items themselves plus BAR_PAD, so it hugs
 // the buttons instead of reserving a full overlay panel's worth of chrome.
-overlays_measure_bars :: proc() {
+overlays_measure_bars :: proc(avail_w: f32 = 0) {
 	_bar_thickness = {}
+	top_flow, bot_flow: Overlay_Flow_Cursor
+	max_row_w := avail_w > 0 ? max(avail_w - BAR_PAD * 2, 1.0) : 0
 	for &ov in _overlays {
 		if !overlay_anchor_is_bar(ov.anchor) do continue
 		// A dragged overlay is following the mouse, so it must not keep
 		// reserving space in the strip it came from.
 		if ov.dragging || ov.items_size.x < 0.5 do continue
-		// The grip spans the items across the strip and is only
-		// OVERLAY_GRIP_THICK deep, so it never drives the thickness — but a
-		// horizontal strip puts it BESIDE the items, where it must at least
-		// fit its own depth.
 		// Across a vertical strip the grip spans the items, so the items set
-		// the width. Across a horizontal strip the grip sits beside them and
-		// is at most a button tall, so the items set the height there too.
-		across := _bar_is_vertical(ov.anchor) ? ov.items_size.x : ov.items_size.y
-		_bar_thickness[ov.anchor] = max(_bar_thickness[ov.anchor], across + BAR_PAD * 2)
+		// the width. Across a horizontal strip we flow-wrap when `avail_w` is
+		// given so overflowing items push onto a new row instead of clipping.
+		if _bar_is_vertical(ov.anchor) {
+			_bar_thickness[ov.anchor] = max(_bar_thickness[ov.anchor], ov.items_size.x + BAR_PAD * 2)
+		} else if max_row_w > 0 {
+			bar_run := ov.items_size.x + OVERLAY_GRIP_THICK + 3
+			flow := &top_flow if ov.anchor == .Bar_Top else &bot_flow
+			_, _ = overlay_flow_next(flow, bar_run, ov.items_size.y, max_row_w, OVERLAY_SPACING)
+		} else {
+			_bar_thickness[ov.anchor] = max(_bar_thickness[ov.anchor], ov.items_size.y + BAR_PAD * 2)
+		}
 	}
+	if top_flow.total_h > 0 do _bar_thickness[.Bar_Top] = top_flow.total_h + BAR_PAD * 2
+	if bot_flow.total_h > 0 do _bar_thickness[.Bar_Bottom] = bot_flow.total_h + BAR_PAD * 2
 }
 
 // Draw all overlays inside the current window over the view image rect
@@ -330,37 +468,65 @@ overlays_draw :: proc(view_min, view_max: im.Vec2, bar_min := im.Vec2{}, bar_max
 
 	mp := im.GetMousePos()
 
-	// Zone stacking cursors: each docked overlay advances its zone's cursor
-	// along the edge; corners on the right/bottom grow leftward/stay aligned.
+	// Zone stacking cursors: vertical edges stack sequentially; horizontal
+	// corner/bar zones flow-wrap onto new rows when overflowing view/bar width.
 	zone_cursor: [Overlay_Anchor]f32
-
-	// Side zones start BELOW the top-corner overlays (last-frame sizes) so a
-	// Left/Right overlay never overlaps a Top_Left/Top_Right one.
-	top_left_h, top_right_h: f32
-	for &ov in _overlays {
-		if ov.dragging || ov.size.y <= 0 do continue
-		full_y := ov.size.y + OVERLAY_PAD * 2
-		#partial switch ov.anchor {
-		case .Top_Left:  top_left_h = max(top_left_h, full_y)
-		case .Top_Right: top_right_h = max(top_right_h, full_y)
-		}
-	}
-	if top_left_h > 0 do zone_cursor[.Left] = top_left_h + OVERLAY_SPACING
-	if top_right_h > 0 do zone_cursor[.Right] = top_right_h + OVERLAY_SPACING
 
 	// Toolbar strips: the band between the full content rect and the image.
 	// Drawn before the overlays so their buttons sit on top of the strip.
 	bmin := bar_min.x == 0 && bar_min.y == 0 ? view_min : bar_min
 	bmax := bar_max.x == 0 && bar_max.y == 0 ? view_max : bar_max
+
+	view_w := max(view_max.x - view_min.x - OVERLAY_MARGIN * 2, 1.0)
+	bar_w := max(bmax.x - bmin.x - BAR_PAD * 2, 1.0)
+
+	// Measure right-corner zones so left-corner horizontal flow wraps before
+	// colliding with the Top_Right Orientation gizmo or Bottom_Right panels.
+	top_right_w, top_right_h: f32
+	bot_right_w, bot_right_h: f32
+	for &ov in _overlays {
+		if ov.dragging || ov.items_size.x < 0.5 || ov.size.y <= 0 do continue
+		full := ov.size + {OVERLAY_PAD * 2, OVERLAY_PAD * 2}
+		#partial switch ov.anchor {
+		case .Top_Right:
+			top_right_w += full.x + OVERLAY_SPACING
+			top_right_h = max(top_right_h, full.y)
+		case .Bottom_Right:
+			bot_right_w += full.x + OVERLAY_SPACING
+			bot_right_h = max(bot_right_h, full.y)
+		}
+	}
+
+	// Side zones start BELOW all wrapped top-corner rows (last-frame sizes)
+	// so a Left/Right overlay never overlaps a multi-row Top_Left/Top_Right bar.
+	cad_obs_min, cad_obs_max, cad_obs_on := cad_csg_editor.get_cad_floating_obstruction_rect()
+	tl_pre_flow: Overlay_Flow_Cursor
+	for &ov in _overlays {
+		if ov.dragging || ov.items_size.x < 0.5 || ov.size.y <= 0 do continue
+		if ov.anchor != .Top_Left do continue
+		full := ov.size + {OVERLAY_PAD * 2, OVERLAY_PAD * 2}
+		row_max := (top_right_w > 0 && tl_pre_flow.row_y < top_right_h + OVERLAY_SPACING) ? max(view_w - top_right_w, 120.0) : view_w
+		_, _ = overlay_flow_next_avoiding_rect(
+			&tl_pre_flow, full.x, full.y,
+			view_min.x + OVERLAY_MARGIN, view_min.y + OVERLAY_MARGIN,
+			row_max, cad_obs_min, cad_obs_max, cad_obs_on, false, OVERLAY_SPACING,
+		)
+	}
+	if tl_pre_flow.total_h > 0 do zone_cursor[.Left] = tl_pre_flow.total_h + OVERLAY_SPACING
+	if top_right_h > 0 do zone_cursor[.Right] = top_right_h + OVERLAY_SPACING
+
 	// Top and bottom strips win the corners: they span the full width, and the
 	// side strips run only between them.
 	sides_min_y := bmin.y + _bar_thickness[.Bar_Top]
 	_overlay_draw_bars(bmin, bmax, view_min, view_max)
 
+	top_left_flow, bot_left_flow, bar_top_flow, bar_bot_flow: Overlay_Flow_Cursor
+
 	dragging_any := false
 	for &ov in _overlays {
 		vertical := ov.anchor == .Left || ov.anchor == .Right || _bar_is_vertical(ov.anchor)
 		full := ov.size + {OVERLAY_PAD * 2, OVERLAY_PAD * 2}
+		is_empty := ov.items_size.x < 0.5
 
 		// How much room this overlay takes ALONG a strip: the items plus the
 		// grip that precedes them (grip depth + the 3px item spacing).
@@ -379,23 +545,41 @@ overlays_draw :: proc(view_min, view_max: im.Vec2, bar_min := im.Vec2{}, bar_max
 		} else {
 			switch ov.anchor {
 			case .Top_Left:
-				pos = {view_min.x + OVERLAY_MARGIN + zone_cursor[.Top_Left], view_min.y + OVERLAY_MARGIN}
-				zone_cursor[.Top_Left] += full.x + OVERLAY_SPACING
+				if is_empty {
+					pos = {view_min.x + OVERLAY_MARGIN + top_left_flow.row_x, view_min.y + OVERLAY_MARGIN + top_left_flow.row_y}
+				} else {
+					row_max := (top_right_w > 0 && top_left_flow.row_y < top_right_h + OVERLAY_SPACING) ? max(view_w - top_right_w, 120.0) : view_w
+					px, py := overlay_flow_next_avoiding_rect(
+						&top_left_flow, full.x, full.y,
+						view_min.x + OVERLAY_MARGIN, view_min.y + OVERLAY_MARGIN,
+						row_max, cad_obs_min, cad_obs_max, cad_obs_on, false, OVERLAY_SPACING,
+					)
+					pos = {view_min.x + OVERLAY_MARGIN + px, view_min.y + OVERLAY_MARGIN + py}
+				}
 			case .Top_Right:
 				pos = {view_max.x - OVERLAY_MARGIN - full.x - zone_cursor[.Top_Right], view_min.y + OVERLAY_MARGIN}
-				zone_cursor[.Top_Right] += full.x + OVERLAY_SPACING
+				if !is_empty do zone_cursor[.Top_Right] += full.x + OVERLAY_SPACING
 			case .Bottom_Left:
-				pos = {view_min.x + OVERLAY_MARGIN + zone_cursor[.Bottom_Left], view_max.y - OVERLAY_MARGIN - full.y}
-				zone_cursor[.Bottom_Left] += full.x + OVERLAY_SPACING
+				if is_empty {
+					pos = {view_min.x + OVERLAY_MARGIN + bot_left_flow.row_x, view_max.y - OVERLAY_MARGIN - full.y - bot_left_flow.row_y}
+				} else {
+					row_max := (bot_right_w > 0 && bot_left_flow.row_y < bot_right_h + OVERLAY_SPACING) ? max(view_w - bot_right_w, 120.0) : view_w
+					px, py := overlay_flow_next_avoiding_rect(
+						&bot_left_flow, full.x, full.y,
+						view_min.x + OVERLAY_MARGIN, view_max.y - OVERLAY_MARGIN,
+						row_max, cad_obs_min, cad_obs_max, cad_obs_on, true, OVERLAY_SPACING,
+					)
+					pos = {view_min.x + OVERLAY_MARGIN + px, view_max.y - OVERLAY_MARGIN - full.y - py}
+				}
 			case .Bottom_Right:
 				pos = {view_max.x - OVERLAY_MARGIN - full.x - zone_cursor[.Bottom_Right], view_max.y - OVERLAY_MARGIN - full.y}
-				zone_cursor[.Bottom_Right] += full.x + OVERLAY_SPACING
+				if !is_empty do zone_cursor[.Bottom_Right] += full.x + OVERLAY_SPACING
 			case .Left:
 				pos = {view_min.x + OVERLAY_MARGIN, view_min.y + OVERLAY_MARGIN + zone_cursor[.Left]}
-				zone_cursor[.Left] += full.y + OVERLAY_SPACING
+				if !is_empty do zone_cursor[.Left] += full.y + OVERLAY_SPACING
 			case .Right:
 				pos = {view_max.x - OVERLAY_MARGIN - full.x, view_min.y + OVERLAY_MARGIN + zone_cursor[.Right]}
-				zone_cursor[.Right] += full.y + OVERLAY_SPACING
+				if !is_empty do zone_cursor[.Right] += full.y + OVERLAY_SPACING
 			// Strips position the ITEMS directly (no panel padding, no
 			// margin) so the strip stays as thin as its buttons. Side strips
 			// run between the top and bottom ones, which span the full width.
@@ -403,16 +587,24 @@ overlays_draw :: proc(view_min, view_max: im.Vec2, bar_min := im.Vec2{}, bar_max
 			// length plus the item spacing counts toward the next overlay.
 			case .Bar_Left:
 				pos = {bmin.x + BAR_PAD, sides_min_y + BAR_PAD + zone_cursor[.Bar_Left]}
-				zone_cursor[.Bar_Left] += bar_run + OVERLAY_SPACING
+				if !is_empty do zone_cursor[.Bar_Left] += bar_run + OVERLAY_SPACING
 			case .Bar_Right:
 				pos = {bmax.x - BAR_PAD - ov.items_size.x, sides_min_y + BAR_PAD + zone_cursor[.Bar_Right]}
-				zone_cursor[.Bar_Right] += bar_run + OVERLAY_SPACING
+				if !is_empty do zone_cursor[.Bar_Right] += bar_run + OVERLAY_SPACING
 			case .Bar_Top:
-				pos = {bmin.x + BAR_PAD + zone_cursor[.Bar_Top], bmin.y + BAR_PAD}
-				zone_cursor[.Bar_Top] += bar_run + OVERLAY_SPACING
+				if is_empty {
+					pos = {bmin.x + BAR_PAD + bar_top_flow.row_x, bmin.y + BAR_PAD + bar_top_flow.row_y}
+				} else {
+					px, py := overlay_flow_next(&bar_top_flow, bar_run, ov.items_size.y, bar_w, OVERLAY_SPACING)
+					pos = {bmin.x + BAR_PAD + px, bmin.y + BAR_PAD + py}
+				}
 			case .Bar_Bottom:
-				pos = {bmin.x + BAR_PAD + zone_cursor[.Bar_Bottom], bmax.y - BAR_PAD - ov.items_size.y}
-				zone_cursor[.Bar_Bottom] += bar_run + OVERLAY_SPACING
+				if is_empty {
+					pos = {bmin.x + BAR_PAD + bar_bot_flow.row_x, bmax.y - BAR_PAD - ov.items_size.y - bar_bot_flow.row_y}
+				} else {
+					px, py := overlay_flow_next(&bar_bot_flow, bar_run, ov.items_size.y, bar_w, OVERLAY_SPACING)
+					pos = {bmin.x + BAR_PAD + px, bmax.y - BAR_PAD - ov.items_size.y - py}
+				}
 			case .Float:
 				span := view_max - view_min - full
 				pos = view_min + {ov.float_pos.x * max(span.x, 0), ov.float_pos.y * max(span.y, 0)}
@@ -469,6 +661,8 @@ overlays_draw :: proc(view_min, view_max: im.Vec2, bar_min := im.Vec2{}, bar_max
 			_overlay_mouse_over = true
 		}
 	}
+
+	_last_side_zone_top = {zone_cursor[.Left], zone_cursor[.Right]}
 
 	if dragging_any {
 		_overlay_mouse_over = true
@@ -691,13 +885,9 @@ OVERLAY_SPLIT_WIDTH :: OVERLAY_BUTTON_SIZE + OVERLAY_SPLIT_GAP + OVERLAY_ARROW_W
 // (icon + word buttons); the default matches a split button's full width so
 // single-icon buttons line up with them.
 overlay_tool_button :: proc(icon: cstring, tooltip: cstring, active: bool, width: f32 = OVERLAY_SPLIT_WIDTH, loc := #caller_location) -> bool {
-	if active {
-		im.PushStyleColorImVec4(.Button, im.GetStyleColorVec4(.ButtonActive)^)
-	}
+	nc, nv := widgets.push_toggle_button_style(active)
 	clicked := im.Button(icon, im.Vec2{width, OVERLAY_BUTTON_SIZE})
-	if active {
-		im.PopStyleColor()
-	}
+	widgets.pop_toggle_button_style(nc, nv)
 	// widgets.tooltip hit-tests the button it follows and, with debug tooltips on, adds
 	// the attribute that registered this overlay item (and supports Right-Click -> Jump to Code).
 	widgets.tooltip(_overlay_item_tooltip(tooltip), loc = loc)
@@ -721,9 +911,7 @@ overlay_split_button :: proc(id, icon, tooltip: cstring, active: bool, loc := #c
 	im.PushStyleVarImVec2(.FramePadding, im.Vec2{0, 0})
 	defer im.PopStyleVar(2)
 
-	if active {
-		im.PushStyleColorImVec4(.Button, im.GetStyleColorVec4(.ButtonActive)^)
-	}
+	nc, nv := widgets.push_toggle_button_style(active)
 	toggled = im.Button(icon, im.Vec2{OVERLAY_BUTTON_SIZE, OVERLAY_BUTTON_SIZE})
 	widgets.tooltip(_overlay_item_tooltip(tooltip), loc = loc)
 	im.SameLine()
@@ -732,9 +920,7 @@ overlay_split_button :: proc(id, icon, tooltip: cstring, active: bool, loc := #c
 	// box). Draw the glyph ourselves, centered on the button rect.
 	arrow = im.Button("##arrow", im.Vec2{OVERLAY_ARROW_WIDTH, OVERLAY_BUTTON_SIZE})
 	widgets.icon_draw_centered(icons.ICON_MD_EXPAND_MORE, im.GetItemRectMin(), im.GetItemRectMax())
-	if active {
-		im.PopStyleColor()
-	}
+	widgets.pop_toggle_button_style(nc, nv)
 	widgets.tooltip(_overlay_item_tooltip("Settings"), loc = loc)
 	return
 }

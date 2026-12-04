@@ -87,14 +87,16 @@ shader_load :: proc(guid: Asset_GUID) -> (^Shader_Runtime, bool) {
 		header, spv, msl, properties, textures, parse_ok = _shader_artifact_parse(blob, alloc)
 	}
 	if !parse_ok {
-		// Artifact missing (fresh clone, cleaned library/) or stale (format
+		// Artifact missing (fresh clone, cleaned library/, lazy package) or stale (format
 		// bump): import from source and retry once (needs the toolchain).
 		source_path, path_ok := asset_db_get_path(uuid.Identifier(guid))
 		if !path_ok do return nil, false
-		if !asset_pipeline_request_import(source_path, force = true) {
+		if !asset_pipeline_request_import(source_path, force = artifact != "") {
 			_shader_failed[guid] = true
 			return nil, false
 		}
+		delete(artifact)
+		artifact = _artifact_path(uuid.Identifier(guid))
 		blob, read_err = vfs_read_entire_file(artifact, context.temp_allocator)
 		if read_err != nil {
 			_shader_failed[guid] = true

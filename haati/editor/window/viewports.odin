@@ -18,22 +18,65 @@ package window
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import sdl "vendor:sdl3"
 import im "haati:external/odin-imgui"
 
+main_dockspace_pos:  im.Vec2
+main_dockspace_size: im.Vec2
+
 @(private = "file")
 _Max_State :: struct {
-	maximized:     bool,
-	settle_frames: int,
-	target_pos:    im.Vec2,
-	target_size:   im.Vec2,
-	restore_pos:   im.Vec2,
-	restore_size:  im.Vec2,
+	maximized:        bool,
+	wait_mouse_up:    bool,
+	was_own_viewport: bool,
+	settle_frames:    int,
+	target_pos:       im.Vec2,
+	target_size:      im.Vec2,
+	restore_pos:      im.Vec2,
+	restore_size:     im.Vec2,
 }
 
 @(private = "file")
 _max_states: map[string]_Max_State
+
+@(private = "file")
+_pending_focus_keys: map[string]int
+
+request_focus_by_title :: proc(title: cstring) {
+	if title == nil do return
+	k := _key(title)
+	if len(k) == 0 do return
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+	if _pending_focus_keys == nil do _pending_focus_keys = make(map[string]int)
+	if k not_in _pending_focus_keys {
+		_pending_focus_keys[strings.clone(k)] = 2
+	} else {
+		_pending_focus_keys[k] = 2
+	}
+}
+
+reset_all_floating_states :: proc() {
+	if _pops != nil {
+		for _, &p in _pops {
+			p.popped = false
+			p.request_out = false
+			p.request_back = false
+			p.own_viewport = false
+		}
+	}
+	if _max_states != nil {
+		for _, &m in _max_states {
+			m = {}
+		}
+	}
+	if _pending_dock_ops != nil {
+		clear(&_pending_dock_ops)
+	}
+}
 
 @(private = "file")
 _frame_floating_dock_ids: [dynamic]im.ID
@@ -88,9 +131,28 @@ apply_pending_dock_ops :: proc() {
 		resize(&_pending_dock_ops, write_idx)
 	}
 
+	// Keep floating DockNodes alive with NoAutoMerge while maximized or settling so ImGui
+	// never auto-merges & destroys their OS window mid-click, while allowing dragging onto dock targets.
+	if _max_states != nil && len(_frame_floating_dock_ids) > 0 {
+		for dock_id in _frame_floating_dock_ids {
+			node := im.DockBuilderGetNode(dock_id)
+			if node == nil do continue
+			root := node
+			for root.ParentNode != nil do root = root.ParentNode
+			dk := fmt.tprintf("__docknode_%d", root.ID_)
+			if m, ok := &_max_states[dk]; ok {
+				if !im.IsMouseDown(.Left) do m.wait_mouse_up = false
+				if m.was_own_viewport && (m.maximized || m.settle_frames > 0) {
+					root.WindowClass.DockingAllowUnclassed = true
+					root.WindowClass.ViewportFlagsOverrideSet += {.NoAutoMerge}
+				}
+			}
+		}
+	}
+
 	// Detect titlebar drag-out of maximized floating DockNode OS windows and restore `m.restore_size`.
 	g := im.GetCurrentContext()
-	if _max_states != nil && len(_frame_floating_dock_ids) > 0 && g != nil && g.MovingWindow != nil && g.MovingWindow.RootWindow != nil {
+	if _max_states != nil && len(_frame_floating_dock_ids) > 0 && g != nil && g.MovingWindow != nil {
 		io := im.GetIO()
 		for dock_id in _frame_floating_dock_ids {
 			node := im.DockBuilderGetNode(dock_id)
@@ -98,19 +160,22 @@ apply_pending_dock_ops :: proc() {
 			root := node
 			for root.ParentNode != nil do root = root.ParentNode
 			if root.HostWindow == nil do continue
-			if g.MovingWindow != root.HostWindow && g.MovingWindow.RootWindow != root.HostWindow do continue
+			if g.MovingWindow != root.HostWindow && (g.MovingWindow.ViewportId == 0 || g.MovingWindow.ViewportId != root.HostWindow.ViewportId) do continue
 			dk := fmt.tprintf("__docknode_%d", root.ID_)
-			if m, ok := &_max_states[dk]; ok && m.maximized && m.settle_frames == 0 {
-				rsz := m.restore_size
-				if rsz.x < 160 || rsz.y < 100 {
-					rsz = {max(min(root.Size.x * 0.72, 980), 320), max(min(root.Size.y * 0.72, 640), 240)}
+			if m, ok := &_max_states[dk]; ok {
+				if !im.IsMouseDown(.Left) do m.wait_mouse_up = false
+				if m.maximized && m.settle_frames == 0 && !m.wait_mouse_up && im.IsMouseDragging(.Left, 8.0) {
+					rsz := m.restore_size
+					if rsz.x < 160 || rsz.y < 100 {
+						rsz = {max(min(root.Size.x * 0.72, 980), 320), max(min(root.Size.y * 0.72, 640), 240)}
+					}
+					ratio := clamp((io.MousePos.x - root.Pos.x) / max(root.Size.x, 1.0), 0.15, 0.85)
+					m.maximized     = false
+					m.target_pos    = {io.MousePos.x - ratio * rsz.x, io.MousePos.y - 14.0}
+					m.target_size   = rsz
+					m.settle_frames = 2
+					_ = _queue_pending_dock_op(root.ID_, m.target_pos, m.target_size)
 				}
-				ratio := clamp((io.MousePos.x - root.Pos.x) / max(root.Size.x, 1.0), 0.15, 0.85)
-				m.maximized     = false
-				m.target_pos    = {io.MousePos.x - ratio * rsz.x, io.MousePos.y - 14.0}
-				m.target_size   = rsz
-				m.settle_frames = 2
-				_ = _queue_pending_dock_op(root.ID_, m.target_pos, m.target_size)
 			}
 		}
 	}
@@ -156,6 +221,11 @@ viewports_shutdown :: proc() {
 		for k in _max_states do delete(k)
 		delete(_max_states)
 		_max_states = nil
+	}
+	if _pending_focus_keys != nil {
+		for k in _pending_focus_keys do delete(k)
+		delete(_pending_focus_keys)
+		_pending_focus_keys = nil
 	}
 	if _frame_floating_dock_ids != nil {
 		delete(_frame_floating_dock_ids)
@@ -307,10 +377,17 @@ monitor_work_rect_at :: proc(center: im.Vec2, outside_main: bool) -> (pos: im.Ve
 	fb_pos  := mvp != nil ? mvp.WorkPos  : im.Vec2{0, 0}
 	fb_size := mvp != nil ? mvp.WorkSize : im.Vec2{1280, 720}
 	if !outside_main {
+		if main_dockspace_size.x > 64 && main_dockspace_size.y > 64 {
+			return main_dockspace_pos, main_dockspace_size
+		}
 		return fb_pos, fb_size
 	}
 	mons := _collect_platform_monitors(context.temp_allocator)
 	return resolve_monitor_work_rect(center, mons, fb_pos, fb_size)
+}
+
+viewport_has_live_platform_window :: proc(vp: ^im.Viewport) -> bool {
+	return vp != nil && vp.PlatformWindowCreated && vp.PlatformUserData != nil
 }
 
 @(private = "file")
@@ -378,9 +455,11 @@ is_window_maximized :: proc(title: cstring) -> bool {
 toggle_maximize_window :: proc(title: cstring, cur_pos, cur_size: im.Vec2, outside_main: bool) {
 	k := _key(title)
 	m := _get_max_state(k)
+	m.wait_mouse_up = true
 	vp := im.GetWindowViewport()
 	sdl_w := outside_main ? _viewport_sdl_win(vp) : nil
 	if !m.maximized {
+		m.was_own_viewport = outside_main
 		eff_pos := cur_pos
 		eff_size := cur_size
 		if sdl_w != nil {
@@ -442,11 +521,13 @@ toggle_maximize_dock_node :: proc(node: ^im.DockNode) {
 	for root.ParentNode != nil do root = root.ParentNode
 	dk := fmt.tprintf("__docknode_%d", root.ID_)
 	m := _get_max_state(dk)
+	m.wait_mouse_up = true
 	vp := root.HostWindow != nil ? im.FindViewportByID(root.HostWindow.ViewportId) : nil
 	main_vp := im.GetMainViewport()
 	outside := vp != nil && (main_vp == nil || vp.ID_ != main_vp.ID_)
 	sdl_w := outside ? _viewport_sdl_win(vp) : nil
 	if !m.maximized {
+		m.was_own_viewport = outside
 		eff_pos := root.Pos
 		eff_size := root.Size
 		if sdl_w != nil {
@@ -509,7 +590,7 @@ _Pop :: struct {
 @(private = "file")
 _pops: map[string]_Pop
 
-@(private = "file")
+@(private = "package")
 _key :: proc(title: cstring) -> string {
 	s := string(title)
 	if idx := strings.last_index(s, "###"); idx >= 0 do return s[idx + 3:]
@@ -637,23 +718,45 @@ begin :: proc(title: cstring, p_open: ^bool = nil, flags: im.WindowFlags = {}) -
 		}
 	}
 
+	k := _key(title)
+	want_os_raise := false
+	pending_focus_retries := 0
+	if _pending_focus_keys != nil {
+		if rem := _pending_focus_keys[k]; rem > 0 {
+			_pending_focus_keys[k] = 0
+			want_os_raise = true
+			pending_focus_retries = rem
+			im.SetNextWindowFocus()
+		}
+	}
+
 	settle_active := false
+	max_keep_own_vp := false
 	if _max_states != nil {
-		if m, ok := &_max_states[_key(title)]; ok && m.settle_frames > 0 {
-			settle_active = true
-			m.settle_frames -= 1
-			im.SetNextWindowPos(m.target_pos, .Always)
-			im.SetNextWindowSize(m.target_size, .Always)
+		if m, ok := &_max_states[k]; ok {
+			if !im.IsMouseDown(.Left) do m.wait_mouse_up = false
+			if m.settle_frames > 0 {
+				settle_active = true
+				m.settle_frames -= 1
+				im.SetNextWindowPos(m.target_pos, .Always)
+				im.SetNextWindowSize(m.target_size, .Always)
+			} else if m.maximized {
+				im.SetNextWindowPos(m.target_pos, .Always)
+				im.SetNextWindowSize(m.target_size, .Always)
+			}
+			max_keep_own_vp = m.was_own_viewport && (m.maximized || m.settle_frames > 0)
 		}
 	}
 
 	actual_flags := flags
+	if im.GetIO().KeyCtrl && !uses_independent_pane_zoom(k) {
+		actual_flags += {.NoScrollWithMouse}
+	}
 	g_pre := im.GetCurrentContext()
-	if p.popped || (p.own_viewport && g_pre != nil && g_pre.MovingWindow != nil) {
-		// Keep a popped or actively dragged external OS window & swapchain alive while passing
-		// back over the main window (avoiding mid-drag Vulkan swapchain destroy/recreate stalls),
-		// while keeping full DockSpace drop-target docking enabled (and allowing auto-merge when
-		// dropped back inside the main window).
+	if p.popped || max_keep_own_vp || (p.own_viewport && !p.docked) || (p.own_viewport && g_pre != nil && g_pre.MovingWindow != nil) {
+		// Keep a popped, maximized, or standalone floating OS window & swapchain alive across
+		// Maximize/Restore/focus transitions so ImGui never auto-merges & destroys its SDL_Window
+		// behind the user's back, while DockingAllowUnclassed = true still allows docking on drag.
 		wc := im.WindowClass{
 			ParentViewportId         = 0,
 			DockingAllowUnclassed    = true,
@@ -665,7 +768,10 @@ begin :: proc(title: cstring, p_open: ^bool = nil, flags: im.WindowFlags = {}) -
 	// A borderless OS window shows rounded imgui corners as black notches.
 	square := p.own_viewport && !p.docked
 	if square do im.PushStyleVar(.WindowRounding, 0)
-	open := im.Begin(title, p_open, actual_flags)
+	// When floating (!p.docked), decorate_floating_window renders [□] and [X]; passing nil for p_open
+	// prevents ImGui's built-in circular `#CLOSE` button from overlapping and colliding.
+	begin_open_ptr := p.docked ? p_open : nil
+	open := im.Begin(title, begin_open_ptr, actual_flags)
 	if square do im.PopStyleVar()
 
 	// Always record dock state inside Begin (even when `open == false` for
@@ -675,8 +781,38 @@ begin :: proc(title: cstring, p_open: ^bool = nil, flags: im.WindowFlags = {}) -
 	if p.docked do p.dock_id = im.GetWindowDockID()
 	vp := im.GetWindowViewport()
 	p.own_viewport = vp != nil && vp.ID_ != im.GetMainViewport().ID_
+	if p.docked && !p.own_viewport && _max_states != nil {
+		if m, ok := &_max_states[k]; ok do m.was_own_viewport = false
+	}
 	if p.docked && p.own_viewport && p.dock_id != 0 {
 		_record_floating_dock_id(p.dock_id)
+	}
+	if want_os_raise {
+		cur_w := im.GetCurrentWindow()
+		if cur_w != nil {
+			dock_id := im.GetWindowDockID()
+			if dock_id != 0 {
+				if dn := im.DockBuilderGetNode(dock_id); dn != nil && dn.TabBar != nil {
+					if tab := im.TabBarFindTabByID(dn.TabBar, cur_w.ID_); tab != nil {
+						im.TabBarQueueFocus(dn.TabBar, tab)
+					}
+				}
+			}
+			im.BringWindowToFocusFront(cur_w)
+			im.BringWindowToDisplayFront(cur_w)
+		}
+		if viewport_has_live_platform_window(vp) {
+			if sdl_w := _viewport_sdl_win(vp); sdl_w != nil {
+				wflags := sdl.GetWindowFlags(sdl_w)
+				if .MINIMIZED in wflags do _ = sdl.RestoreWindow(sdl_w)
+				_ = sdl.RaiseWindow(sdl_w)
+			}
+			if pio := im.GetPlatformIO(); pio != nil && pio.Platform_SetWindowFocus != nil {
+				pio.Platform_SetWindowFocus(vp)
+			}
+		} else if pending_focus_retries > 1 && _pending_focus_keys != nil {
+			_pending_focus_keys[k] = pending_focus_retries - 1
+		}
 	}
 	if open {
 		p.pos = im.GetWindowPos()
@@ -694,8 +830,8 @@ begin :: proc(title: cstring, p_open: ^bool = nil, flags: im.WindowFlags = {}) -
 			}
 		}
 		cur_win := im.GetCurrentWindow()
-		if _max_states != nil && g != nil && cur_win != nil && g.MovingWindow == cur_win {
-			if m, ok := &_max_states[_key(title)]; ok && m.maximized && m.settle_frames == 0 {
+		if _max_states != nil && !settle_active && g != nil && cur_win != nil && g.MovingWindow == cur_win {
+			if m, ok := &_max_states[k]; ok && m.maximized && m.settle_frames == 0 && !m.wait_mouse_up && im.IsMouseDragging(.Left, 8.0) {
 				io := im.GetIO()
 				rsz := m.restore_size
 				if rsz.x < 160 || rsz.y < 100 {
@@ -730,4 +866,53 @@ _track_current :: proc(title: cstring) {
 	}
 	// Docked by dragging into the main window: it is reunited.
 	if p.popped && p.docked && !p.own_viewport do p.popped = false
+}
+
+// Pure environment classifier for single-window / global-positionless compositors
+// (SteamOS Gaming Mode Gamescope — including XWayland where `video_driver == "x11"` —
+// and native Wayland sessions where `SDL_SetWindowPosition` is unsupported).
+// Note: SteamOS Desktop Mode (KDE Plasma on X11) sets `SteamDeck=1` AND `XDG_CURRENT_DESKTOP=KDE`,
+// which DOES support multi-OS viewports when `video_driver != "wayland"`.
+is_single_window_compositor_env :: proc(
+	steam_deck, steamos, tenfoot, gamescope_wl, xdg_desktop, video_driver: string,
+) -> bool {
+	if video_driver == "wayland" do return true
+	if gamescope_wl != "" || tenfoot == "1" do return true
+	desk_lo := strings.to_lower(strings.trim_space(xdg_desktop), context.temp_allocator)
+	if strings.contains(desk_lo, "gamescope") do return true
+	if steam_deck == "1" || steamos == "1" {
+		is_desktop_wm := strings.contains(desk_lo, "kde") ||
+		                 strings.contains(desk_lo, "plasma") ||
+		                 strings.contains(desk_lo, "gnome") ||
+		                 strings.contains(desk_lo, "xfce") ||
+		                 strings.contains(desk_lo, "sway") ||
+		                 strings.contains(desk_lo, "hyprland")
+		if !is_desktop_wm do return true
+	}
+	return false
+}
+
+// Returns whether the host windowing system cleanly supports multi-OS ImGui pop-out
+// viewports (global screen-space window placement & focus). SteamOS Gamescope / native
+// Wayland disables OS pop-outs cleanly unless overridden via `HAATI_FORCE_VIEWPORTS=1`.
+platform_supports_multi_viewport :: proc() -> bool {
+	if v, ok := os.lookup_env("HAATI_FORCE_VIEWPORTS", context.temp_allocator); ok && v == "1" {
+		return true
+	}
+	if v, ok := os.lookup_env("HAATI_DISABLE_VIEWPORTS", context.temp_allocator); ok && v == "1" {
+		return false
+	}
+	when ODIN_OS == .Linux {
+		sd, _  := os.lookup_env("SteamDeck", context.temp_allocator)
+		so, _  := os.lookup_env("SteamOS", context.temp_allocator)
+		tf, _  := os.lookup_env("SteamTenfoot", context.temp_allocator)
+		gs, _  := os.lookup_env("GAMESCOPE_WAYLAND_DISPLAY", context.temp_allocator)
+		xdg, _ := os.lookup_env("XDG_CURRENT_DESKTOP", context.temp_allocator)
+		drv_c  := sdl.GetCurrentVideoDriver()
+		drv    := drv_c != nil ? string(drv_c) : ""
+		if is_single_window_compositor_env(sd, so, tf, gs, xdg, drv) {
+			return false
+		}
+	}
+	return true
 }

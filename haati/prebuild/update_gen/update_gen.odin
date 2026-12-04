@@ -158,7 +158,9 @@ _generate_host :: proc(w: ^db.World, host: gen_facts.Runnable_Pkg, frame_rows, f
 	strings.write_string(&b, "\t__vs_eng.visual_script_runners_tick(dt)\n")
 	for e in frame_rows {
 		if !gen_facts.is_included_for_host(runnables, host.name, e.pkg) do continue
-		fmt.sbprintf(&b, "\t%s(dt)\n", gen_facts.qualified_ident(host.name, e.pkg, e.name))
+		mod_label := e.pkg != "" ? e.pkg : host.name
+		call_name := gen_facts.qualified_ident(host.name, e.pkg, e.name)
+		fmt.sbprintf(&b, "\t__vs_eng.subsystem_run_guarded(%q, %q, dt, %s)\n", mod_label, e.name, call_name)
 	}
 	strings.write_string(&b, "}\n\n")
 

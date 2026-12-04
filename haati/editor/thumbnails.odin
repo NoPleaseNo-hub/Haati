@@ -271,10 +271,6 @@ _thumb_disk_path :: proc(key: _Thumb_Key) -> string {
 
 @(private = "file")
 _thumb_disk_write :: proc(key: _Thumb_Key, mtime: i64, pixels: []u8) {
-	os.make_directory("library")
-	os.make_directory(_THUMB_CACHE_DIR)
-	id := uuid.to_string(uuid.Identifier(key.guid), context.temp_allocator)
-	os.make_directory(fmt.tprintf("%s/%s", _THUMB_CACHE_DIR, id[:2]))
 	path := _thumb_disk_path(key)
 
 	header := _Thumb_File_Header{
@@ -287,7 +283,7 @@ _thumb_disk_write :: proc(key: _Thumb_Key, mtime: i64, pixels: []u8) {
 	blob := make([]u8, size_of(_Thumb_File_Header) + len(pixels), context.temp_allocator)
 	mem.copy(raw_data(blob), &header, size_of(_Thumb_File_Header))
 	copy(blob[size_of(_Thumb_File_Header):], pixels)
-	_ = os.write_entire_file(path, blob)
+	_ = engine.async_io_write_file(path, blob, ensure_dir = true, atomic = true)
 }
 
 // A valid disk entry with a matching stamp uploads straight to a texture.

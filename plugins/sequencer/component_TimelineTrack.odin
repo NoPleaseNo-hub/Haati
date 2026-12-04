@@ -23,7 +23,7 @@ import "haati:engine"
 @(component={menu="Playables/TimelineTrack"})
 @(typ_guid={guid = "9666aed8-e855-4a36-90fa-4adbbd5db3c0"})
 TimelineTrack :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	muted: bool,
 }
@@ -33,7 +33,7 @@ TimelineTrack :: struct {
 @(component={menu="Playables/TimelineClip"})
 @(typ_guid={guid = "2f5aa77a-01a4-4265-80cd-1c5f136b9efd"})
 TimelineClip :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	start:    f32,
 	duration: f32,

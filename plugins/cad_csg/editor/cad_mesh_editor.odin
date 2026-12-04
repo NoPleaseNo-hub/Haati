@@ -19,11 +19,31 @@ import "haati:engine/gizmos"
 import input "haati:engine/input"
 import "haati:editor/handles"
 import "haati:editor/icons"
+import thm "haati:editor/theme"
+import "haati:editor/undo"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
 import cad_csg "haati:packages/cad_csg"
 import control_rig "haati:packages/control_rig"
 import control_rig_ed "haati:packages/control_rig/editor"
+
+// Docking & floating placement mode for the CAD Rail + Popover Drawer inside Scene3D
+CAD_Dock_Side :: enum u8 {
+	Left     = 0,
+	Right    = 1,
+	Floating = 2,
+}
+
+// Computed screen-space geometry for the CAD Icon Rail + Popover Drawer
+CAD_Drawer_Layout :: struct {
+	rail_min:          im.Vec2,
+	rail_max:          im.Vec2,
+	drawer_min:        im.Vec2,
+	drawer_max:        im.Vec2,
+	drawer_opens_left: bool,
+	obstruct_min:      im.Vec2,
+	obstruct_max:      im.Vec2,
+}
 
 // Which sub-editor tab is active inside CAD / Modeling Mode
 CAD_Workspace_Tab :: enum u8 {
@@ -103,11 +123,12 @@ CAD_CSG_Drawer :: enum u8 {
 	Mat_Deform    = 4, // Procedural Texture Studio, Physical Material DataTable & Soft Deformer Math
 }
 
-// Full copy of a CSGVolume's authored brushes, runtime hulls & blasts for CAD Session Undo / Redo
+// Full copy of a CSGVolume's authored brushes, runtime hulls, analytic SDF primitives & blasts for CAD Session Undo / Redo
 CSG_Volume_Snapshot :: struct {
 	owner:           engine.Transform_Handle,
 	brushes:         [dynamic]cad_csg.CSG_Brush,
 	runtime_hulls:   [dynamic]cad_csg.CSG_Convex,
+	analytic_prims:  [dynamic]cad_csg.CSG_Analytic_Prim,
 	recorded_blasts: [dynamic]cad_csg.CSG_Recorded_Blast,
 	obj_pos:         [3]f32,
 }
@@ -117,11 +138,19 @@ _mesh_ed: struct {
 	initialized:        bool,
 	workspace_tab:      CAD_Workspace_Tab,
 
-	// Left-Side Slim 42px Icon Dock + Optional Pin-able Popover Drawer in Scene3D
+	// Slim 44px Icon Dock + Movable / Dockable / Resizable Popover Drawer in Scene3D
 	drawer_open:        bool,
 	drawer_pinned:      bool,
-	drawer_anim_t:      f32, // 0.0 = collapsed 42px icon dock only, 1.0 = active popover drawer slid out
+	drawer_anim_t:      f32, // 0.0 = collapsed icon dock only, 1.0 = active popover drawer slid out
 	drawer_hovered:     bool,
+	dragging_rail:      bool,
+	drag_grab_off:      im.Vec2,
+	resizing_drawer:    bool,
+	resize_start_x:     f32,
+	resize_start_w:     f32,
+	obstruct_min:       im.Vec2,
+	obstruct_max:       im.Vec2,
+	obstruct_active:    bool,
 	active_mesh_drawer: CAD_Mesh_Drawer,
 	active_csg_drawer:  CAD_CSG_Drawer,
 
@@ -253,7 +282,29 @@ _mesh_ed: struct {
 
 	// Why the mesh could not be loaded into the editor (shown in the drawer & viewport)
 	load_error:         string,
+
+	// Simplified 1-click `.fmesh` option: when checked, converted `.fmesh` spawns as a Dynamic Rigidbody
+	fmesh_make_dynamic: bool,
 }
+
+@(private = "package")
+_CSG_Bool_Preview_Session :: struct {
+	active:                bool,
+	mode:                  int, // 0 = Union (A + B), 1 = Subtract (A - B), 2 = Intersect (A & B)
+	consume_tools:         bool,
+	target_a:              engine.Transform_Handle,
+	tools_b:               [dynamic]engine.Transform_Handle,
+	snap_a:                CSG_Volume_Snapshot,
+	has_snap_a:            bool,
+	snap_b0:               CSG_Volume_Snapshot,
+	has_snap_b0:           bool,
+	b_was_active:          [dynamic]bool,
+	scene_ptr:             rawptr,
+	consumed_escape_frame: u64,
+}
+
+@(private = "package")
+_csg_bool_preview: _CSG_Bool_Preview_Session
 
 Mesh_Xform_Mode :: enum u8 {
 	Move   = 0,
@@ -289,7 +340,7 @@ _ensure_mesh_ed_init :: proc() {
 	_mesh_ed.initialized        = true
 	_mesh_ed.workspace_tab      = .CSG_Editor
 	_mesh_ed.drawer_open        = false
-	_mesh_ed.drawer_pinned      = false
+	_mesh_ed.drawer_pinned      = cad_csg.csg_settings.cad_drawer_pinned
 	_mesh_ed.drawer_anim_t      = 0.0
 	_mesh_ed.active_mesh_drawer = .Poly_Edit
 	_mesh_ed.active_csg_drawer  = .Draw_Brushes
@@ -466,6 +517,7 @@ cad_mode_memory_cache_stats :: proc() -> (active: bool, mesh_undo_count, mesh_re
 	csg_snap_bytes :: proc(s: CSG_Volume_Snapshot) -> int {
 		b := cap(s.brushes) * size_of(cad_csg.CSG_Brush) +
 		     cap(s.runtime_hulls) * size_of(cad_csg.CSG_Convex) +
+		     cap(s.analytic_prims) * size_of(cad_csg.CSG_Analytic_Prim) +
 		     cap(s.recorded_blasts) * size_of(cad_csg.CSG_Recorded_Blast) +
 		     size_of(CSG_Volume_Snapshot)
 		for h in s.runtime_hulls {
@@ -636,6 +688,10 @@ _csg_snapshot_take :: proc(vol: ^cad_csg.CSGVolume) -> CSG_Volume_Snapshot {
 		s.recorded_blasts = make([dynamic]cad_csg.CSG_Recorded_Blast, len(vol.recorded_blasts), alloc)
 		copy(s.recorded_blasts[:], vol.recorded_blasts[:])
 	}
+	if len(vol.analytic_prims) > 0 {
+		s.analytic_prims = make([dynamic]cad_csg.CSG_Analytic_Prim, len(vol.analytic_prims), alloc)
+		copy(s.analytic_prims[:], vol.analytic_prims[:])
+	}
 	if w := engine.ctx_world(); w != nil && s.owner != {} {
 		if t := engine.pool_get(&w.transforms, engine.Handle(s.owner)); t != nil {
 			s.obj_pos = t.position
@@ -657,6 +713,7 @@ _csg_snapshot_free :: proc(s: ^CSG_Volume_Snapshot) {
 	delete(s.brushes)
 	for &h in s.runtime_hulls do cad_csg.convex_destroy(&h)
 	delete(s.runtime_hulls)
+	delete(s.analytic_prims)
 	delete(s.recorded_blasts)
 	s^ = {}
 }
@@ -694,6 +751,15 @@ _csg_snapshot_restore :: proc(s: CSG_Volume_Snapshot) {
 	}
 	for h in s.runtime_hulls {
 		append(&vol.runtime_hulls, cad_csg.convex_clone(h, vol_alloc))
+	}
+
+	if vol.analytic_prims != nil {
+		clear(&vol.analytic_prims)
+	} else if len(s.analytic_prims) > 0 {
+		vol.analytic_prims = make([dynamic]cad_csg.CSG_Analytic_Prim, 0, len(s.analytic_prims), vol_alloc)
+	}
+	for ap in s.analytic_prims {
+		append(&vol.analytic_prims, ap)
 	}
 
 	clear(&vol.recorded_blasts)
@@ -906,7 +972,7 @@ tool_impl_location :: proc(tool: CAD_Sub_Tool) -> runtime.Source_Code_Location {
 	case .Geo_Mod_Blast:      return #location(_update_and_draw_blast_tool)
 	case .Clip_Brush_Plane:   return #location(_update_and_draw_clip_plane_tool)
 	case .Soft_Deform_Brush:  return #location(_update_and_draw_soft_deform_brush_tool)
-	case .Draw_Glass_Poly:    return #location(_update_and_draw_glass_poly_tool)
+	case .Draw_Glass_Poly:    return #location(_update_and_draw_spline_sketch_tool)
 	}
 	return #location(_update_and_draw_spline_sketch_tool)
 }
@@ -1074,16 +1140,6 @@ _mesh_geometry_world_bounds :: proc() -> (lo, hi, center: [3]f32, ok: bool) {
 	return lo, hi, (lo + hi) * 0.5, true
 }
 
-@(private = "package")
-_mesh_selection_world_center :: proc() -> (c: [3]f32, ok: bool) {
-	m, _ := _mesh_model()
-	ids := make([dynamic]u32, 0, 16, context.temp_allocator)
-	_collect_active_verts(&ids)
-	if len(ids) == 0 do return
-	for vi in ids do c += _xf_point(m, _mesh_ed.verts[vi])
-	return c / f32(len(ids)), true
-}
-
 // Unique vertex indices affected by the current sub-object selection
 @(private = "package")
 _collect_active_verts :: proc(out: ^[dynamic]u32) {
@@ -1114,10 +1170,113 @@ _collect_active_verts :: proc(out: ^[dynamic]u32) {
 	}
 }
 
-// Returns true when the mouse is over the Left-Side Slide-Out Drawer in Scene3D
+// Returns true when the mouse is over or dragging/resizing the CAD Rail / Drawer in Scene3D
 // so viewport click-to-pick does not click through the drawer UI.
 left_drawer_wants_mouse :: proc() -> bool {
-	return _mesh_ed.drawer_hovered
+	return _mesh_ed.drawer_hovered || _mesh_ed.dragging_rail || _mesh_ed.resizing_drawer
+}
+
+// Returns the active floating CAD Rail + Drawer screen rectangle so `dock.odin` can
+// indent or wrap `.Top_Left` / `.Bottom_Left` Scene3D overlay rows cleanly around it.
+get_cad_floating_obstruction_rect :: proc() -> (rmin, rmax: im.Vec2, active: bool) {
+	if !_mesh_ed.obstruct_active || control_rig_ed.scene_viewport_mode != .CAD_Blockout {
+		return {}, {}, false
+	}
+	side := CAD_Dock_Side(clamp(cad_csg.csg_settings.cad_dock_side, 0, 2))
+	if side != .Floating && !_mesh_ed.dragging_rail {
+		return {}, {}, false
+	}
+	return _mesh_ed.obstruct_min, _mesh_ed.obstruct_max, true
+}
+
+// Pure, headless-testable layout solver for the CAD Icon Rail + Popover Drawer:
+//   - `.Left`: docks below all wrapped `.Top_Left` / `.Left` Scene3D overlays; drawer opens rightward.
+//   - `.Right`: docks below `.Top_Right` / `.Right` overlays; drawer flips cleanly leftward.
+//   - `.Floating`: clamps normalized `[0..1]` coordinates inside `Scene3D` and auto-flips the
+//     drawer leftward when near the right viewport border so it never clips off-screen.
+compute_cad_drawer_layout :: proc(
+	img_min, img_max: im.Vec2,
+	left_top_offset, right_top_offset: f32,
+	dock_side: CAD_Dock_Side,
+	float_norm: [2]f32,
+	rail_w, rail_h: f32,
+	cur_drawer_w, desired_drawer_h: f32,
+) -> (res: CAD_Drawer_Layout) {
+	margin    :: f32(6.0)
+	gap       :: f32(6.0)
+	bot_hud_h :: f32(38.0)
+
+	bot_limit := max(img_max.y - bot_hud_h, img_min.y + 120.0)
+
+	switch dock_side {
+	case .Left:
+		top_y := math.round(img_min.y + max(42.0, left_top_offset + 12.0))
+		avail_h := max(bot_limit - top_y, 120.0)
+		rh := min(rail_h, avail_h)
+		dh := min(desired_drawer_h, avail_h)
+
+		res.rail_min = {math.round(img_min.x + margin), top_y}
+		res.rail_max = {res.rail_min.x + rail_w, top_y + rh}
+		res.drawer_opens_left = false
+
+		d_x0 := res.rail_max.x + gap
+		d_x1 := min(d_x0 + cur_drawer_w, max(img_max.x - margin, d_x0))
+		res.drawer_min = {d_x0, top_y}
+		res.drawer_max = {d_x1, top_y + dh}
+
+	case .Right:
+		top_y := math.round(img_min.y + max(42.0, right_top_offset + 12.0))
+		avail_h := max(bot_limit - top_y, 120.0)
+		rh := min(rail_h, avail_h)
+		dh := min(desired_drawer_h, avail_h)
+
+		r_x1 := math.round(max(img_max.x - margin, img_min.x + margin + rail_w))
+		res.rail_min = {r_x1 - rail_w, top_y}
+		res.rail_max = {r_x1, top_y + rh}
+		res.drawer_opens_left = true
+
+		d_x1 := res.rail_min.x - gap
+		d_x0 := max(d_x1 - cur_drawer_w, min(img_min.x + margin, d_x1))
+		res.drawer_min = {d_x0, top_y}
+		res.drawer_max = {d_x1, top_y + dh}
+
+	case .Floating:
+		max_avail_h := max(bot_limit - (img_min.y + margin), 120.0)
+		rh := min(rail_h, max_avail_h)
+		span_x := max((img_max.x - margin) - (img_min.x + margin) - rail_w, 0.0)
+		span_y := max(bot_limit - (img_min.y + margin) - rh, 0.0)
+
+		rx := math.round(img_min.x + margin + clamp(float_norm.x, 0.0, 1.0) * span_x)
+		ry := math.round(img_min.y + margin + clamp(float_norm.y, 0.0, 1.0) * span_y)
+		res.rail_min = {rx, ry}
+		res.rail_max = {rx + rail_w, ry + rh}
+
+		dh := min(desired_drawer_h, max(bot_limit - ry, 120.0))
+		room_right := (img_max.x - margin) - (res.rail_max.x + gap)
+		room_left  := (res.rail_min.x - gap) - (img_min.x + margin)
+		if cur_drawer_w > 0 && room_right < cur_drawer_w && room_left > room_right {
+			res.drawer_opens_left = true
+			d_x1 := res.rail_min.x - gap
+			d_x0 := max(d_x1 - cur_drawer_w, min(img_min.x + margin, d_x1))
+			res.drawer_min = {d_x0, ry}
+			res.drawer_max = {d_x1, ry + dh}
+		} else {
+			res.drawer_opens_left = false
+			d_x0 := res.rail_max.x + gap
+			d_x1 := min(d_x0 + cur_drawer_w, max(img_max.x - margin, d_x0))
+			res.drawer_min = {d_x0, ry}
+			res.drawer_max = {d_x1, ry + dh}
+		}
+	}
+
+	if cur_drawer_w >= 8.0 {
+		res.obstruct_min = {min(res.rail_min.x, res.drawer_min.x), min(res.rail_min.y, res.drawer_min.y)}
+		res.obstruct_max = {max(res.rail_max.x, res.drawer_max.x), max(res.rail_max.y, res.drawer_max.y)}
+	} else {
+		res.obstruct_min = res.rail_min
+		res.obstruct_max = res.rail_max
+	}
+	return res
 }
 
 // Returns true when Scene3D is currently in `CAD_Blockout` viewport mode.
@@ -1996,8 +2155,8 @@ convert_active_csg_to_editable_mesh :: proc() -> engine.Transform_Handle {
 	unified_hulls := make([dynamic]cad_csg.CSG_Convex, 0, 32, context.temp_allocator)
 	for _, ch in vol.chunks {
 		if ch == nil do continue
-		if ch.voxel_grid != nil && len(ch.voxel_grid.base_shell_hulls) > 0 {
-			for h in ch.voxel_grid.base_shell_hulls {
+		if ch.voxel_grid64 != nil && len(ch.voxel_grid64.base_shell_hulls) > 0 {
+			for h in ch.voxel_grid64.base_shell_hulls {
 				if len(h.planes) >= 4 do append(&unified_hulls, cad_csg.convex_clone(h, context.temp_allocator))
 			}
 			for h in ch.indestructible_hulls {
@@ -2133,8 +2292,8 @@ _sync_mesh_editor_with_selection :: proc() {
 		_add_poly_face({i0, i1, i2}, uvs = uvs_tri[:])
 	}
 
-	// Merge coplanar adjacent triangles into clean convex N-gon / Quad faces and dissolve pointless collinear vertices!
-	if len(_mesh_ed.faces) <= 3000 {
+	// Merge coplanar adjacent triangles into clean convex N-gon / Quad faces only on low-poly CAD shapes!
+	if len(_mesh_ed.faces) <= 512 {
 		_merge_coplanar_triangles()
 		_compact_unused_vertices()
 	}
@@ -2261,20 +2420,49 @@ _compact_unused_vertices :: proc() -> (removed_verts: int) {
 // Stitches T-junctions between coplanar faces and dissolves pointless miter-seam vertices on straight outer edges.
 @(private = "package")
 _stitch_and_miter_clean_coplanar_faces :: proc() {
+	if len(_mesh_ed.faces) > 1200 do return
+
 	prev := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev
 
+	fn := len(_mesh_ed.faces)
+	if fn < 2 do return
+
+	norms := make([][3]f32, fn, context.temp_allocator)
+	cents := make([][3]f32, fn, context.temp_allocator)
+	bmins := make([][3]f32, fn, context.temp_allocator)
+	bmaxs := make([][3]f32, fn, context.temp_allocator)
+	for i in 0 ..< fn {
+		f := _mesh_ed.faces[i]
+		if len(f.verts) < 3 do continue
+		norms[i], cents[i] = _face_normal_and_center(f)
+		lo := _mesh_ed.verts[f.verts[0]]
+		hi := lo
+		for vi in f.verts[1:] {
+			v := _mesh_ed.verts[vi]
+			lo = linalg.min(lo, v)
+			hi = linalg.max(hi, v)
+		}
+		bmins[i] = lo - [3]f32{0.01, 0.01, 0.01}
+		bmaxs[i] = hi + [3]f32{0.01, 0.01, 0.01}
+	}
+
 	// 1. Stitch T-junctions on coplanar faces
-	for i in 0 ..< len(_mesh_ed.faces) {
+	for i in 0 ..< fn {
 		fa := &_mesh_ed.faces[i]
 		if len(fa.verts) < 3 do continue
-		na, ca := _face_normal_and_center(fa^)
-		for j in 0 ..< len(_mesh_ed.faces) {
+		na, ca := norms[i], cents[i]
+		amin, amax := bmins[i], bmaxs[i]
+		for j in 0 ..< fn {
 			if i == j do continue
 			fb := _mesh_ed.faces[j]
 			if len(fb.verts) < 3 do continue
-			nb, cb := _face_normal_and_center(fb)
+			bmin, bmax := bmins[j], bmaxs[j]
+			if amax.x < bmin.x || amin.x > bmax.x || amax.y < bmin.y || amin.y > bmax.y || amax.z < bmin.z || amin.z > bmax.z {
+				continue
+			}
+			nb, cb := norms[j], cents[j]
 			if linalg.dot(na, nb) < 0.9995 || abs(linalg.dot(na, cb - ca)) > 0.003 do continue
 
 			for vk_idx in fb.verts {
@@ -2302,11 +2490,37 @@ _stitch_and_miter_clean_coplanar_faces :: proc() {
 	}
 
 	// 2. Dissolve 2-face coplanar miter seam vertices (pivots vertical T-seams into corner-to-corner miters!)
+	vn := len(_mesh_ed.verts)
+	v_refs := make([]int, vn, context.temp_allocator)
+	v_f0 := make([]i32, vn, context.temp_allocator)
+	v_f1 := make([]i32, vn, context.temp_allocator)
+	v_k1 := make([]i32, vn, context.temp_allocator)
+
 	changed := true
 	guard := 64
 	for changed && guard > 0 {
 		changed = false
 		guard -= 1
+		for vi in 0 ..< vn {
+			v_refs[vi] = 0
+			v_f0[vi] = -1
+			v_f1[vi] = -1
+			v_k1[vi] = -1
+		}
+		for fj_idx in 0 ..< fn {
+			for vj, kj in _mesh_ed.faces[fj_idx].verts {
+				if int(vj) >= vn do continue
+				rc := v_refs[vj]
+				if rc == 0 {
+					v_f0[vj] = i32(fj_idx)
+				} else if rc == 1 {
+					v_f1[vj] = i32(fj_idx)
+					v_k1[vj] = i32(kj)
+				}
+				v_refs[vj] = rc + 1
+			}
+		}
+
 		outer_m: for f1_idx in 0 ..< len(_mesh_ed.faces) {
 			f1 := &_mesh_ed.faces[f1_idx]
 			n1 := len(f1.verts)
@@ -2315,24 +2529,18 @@ _stitch_and_miter_clean_coplanar_faces :: proc() {
 
 			for k1 in 0 ..< n1 {
 				vi := f1.verts[k1]
-				ref_count := 0
-				f2_idx := -1
+				if int(vi) >= vn || v_refs[vi] != 2 do continue
+				f2_idx := int(v_f1[vi]) if int(v_f0[vi]) == f1_idx else int(v_f0[vi])
+				if f2_idx < 0 || f2_idx == f1_idx do continue
 				k2_found := -1
-				for fj_idx in 0 ..< len(_mesh_ed.faces) {
-					fj := _mesh_ed.faces[fj_idx]
-					for vj, kj in fj.verts {
-						if vj == vi {
-							ref_count += 1
-							if fj_idx != f1_idx {
-								f2_idx = fj_idx
-								k2_found = kj
-							}
-							break
-						}
+				if int(v_f0[vi]) == f1_idx {
+					k2_found = int(v_k1[vi])
+				} else {
+					for vj, kj in _mesh_ed.faces[f2_idx].verts {
+						if vj == vi { k2_found = kj; break }
 					}
-					if ref_count > 2 do break
 				}
-				if ref_count != 2 || f2_idx < 0 do continue
+				if k2_found < 0 do continue
 
 				f2 := &_mesh_ed.faces[f2_idx]
 				n2 := len(f2.verts)
@@ -3255,13 +3463,25 @@ mesh_op_close_open_holes :: proc() {
 		u, v: u32,
 		used: bool,
 	}
-	boundary := make([dynamic]Half_Edge, 0, len(_mesh_ed.report.open_edge_pairs), context.temp_allocator)
+	bn := len(_mesh_ed.report.open_edge_pairs)
+	boundary := make([dynamic]Half_Edge, 0, bn, context.temp_allocator)
 	for pair in _mesh_ed.report.open_edge_pairs {
 		// `pair` was recorded as `(u, v)` from the existing face; the cap needs `(v -> u)`
 		append(&boundary, Half_Edge{u = pair[1], v = pair[0], used = false})
 	}
 
-	for i in 0 ..< len(boundary) {
+	head_by_u := make(map[u32]int, bn, context.temp_allocator)
+	next_same_u := make([]int, bn, context.temp_allocator)
+	for &he, i in boundary {
+		if prev_h, ok := head_by_u[he.u]; ok {
+			next_same_u[i] = prev_h
+		} else {
+			next_same_u[i] = -1
+		}
+		head_by_u[he.u] = i
+	}
+
+	for i in 0 ..< bn {
 		if boundary[i].used do continue
 		boundary[i].used = true
 		loop := make([dynamic]u32, 0, 8, context.temp_allocator)
@@ -3269,23 +3489,26 @@ mesh_op_close_open_holes :: proc() {
 		curr := boundary[i].v
 		start := boundary[i].u
 
-		guard := len(boundary) + 2
+		guard := min(bn + 2, 260)
 		for curr != start && guard > 0 {
 			guard -= 1
 			append(&loop, curr)
 			found_next := false
-			for j in 0 ..< len(boundary) {
-				if !boundary[j].used && boundary[j].u == curr {
-					boundary[j].used = true
-					curr = boundary[j].v
-					found_next = true
-					break
+			if j, ok := head_by_u[curr]; ok {
+				for j >= 0 {
+					if !boundary[j].used {
+						boundary[j].used = true
+						curr = boundary[j].v
+						found_next = true
+						break
+					}
+					j = next_same_u[j]
 				}
 			}
 			if !found_next do break
 		}
 
-		if len(loop) >= 3 {
+		if curr == start && len(loop) >= 3 && len(loop) <= 256 {
 			_add_poly_face(loop[:])
 		}
 	}
@@ -3344,152 +3567,153 @@ _is_face_normal_pointing_outward :: proc(fi: int, fn, fc, c: [3]f32) -> bool {
 	return linalg.dot(fn, fc - c) >= -1e-4
 }
 
-// Ensures every face normal points outward away from the solid interior (supports Torus & concave meshes!)
+// Ensures every face normal points outward away from the solid interior in O(F) time
+// via Edge-Adjacency BFS winding propagation + Per-Component Signed-Volume orientation!
 mesh_op_recalculate_outward_normals :: proc() {
 	_ensure_mesh_ed_init()
-	c := _mesh_centroid()
-	for &f, fi in _mesh_ed.faces {
-		fn, fc := _face_normal_and_center(f)
-		if !_is_face_normal_pointing_outward(fi, fn, fc, c) {
-			n := len(f.verts)
+	fn := len(_mesh_ed.faces)
+	vn := len(_mesh_ed.verts)
+	if fn == 0 || vn == 0 {
+		_rebuild_editable_mesh_gpu()
+		return
+	}
+
+	Edge_Side :: struct {
+		fi:  i32,
+		fwd: bool,
+	}
+	Edge_Inc :: struct {
+		sides: [2]Edge_Side,
+		cnt:   u8,
+	}
+	edge_map := make(map[u64]Edge_Inc, fn * 3, context.temp_allocator)
+	for f, fi in _mesh_ed.faces {
+		m := len(f.verts)
+		if m < 3 do continue
+		for i in 0 ..< m {
+			a := f.verts[i]
+			b := f.verts[(i + 1) % m]
+			if a == b || int(a) >= vn || int(b) >= vn do continue
+			u := min(a, b)
+			v := max(a, b)
+			key := (u64(u) << 32) | u64(v)
+			inc := edge_map[key]
+			if inc.cnt < 2 {
+				inc.sides[inc.cnt] = Edge_Side{fi = i32(fi), fwd = (a == u)}
+			}
+			if inc.cnt < 255 do inc.cnt += 1
+			edge_map[key] = inc
+		}
+	}
+
+	visited := make([]bool, fn, context.temp_allocator)
+	flip := make([]bool, fn, context.temp_allocator)
+	bfs := make([dynamic]int, 0, min(fn, 256), context.temp_allocator)
+	comp := make([dynamic]int, 0, min(fn, 256), context.temp_allocator)
+
+	for seed in 0 ..< fn {
+		if visited[seed] || len(_mesh_ed.faces[seed].verts) < 3 do continue
+		clear(&bfs)
+		clear(&comp)
+		visited[seed] = true
+		append(&bfs, seed)
+		append(&comp, seed)
+
+		head := 0
+		for head < len(bfs) {
+			uf := bfs[head]
+			head += 1
+			f := _mesh_ed.faces[uf]
+			m := len(f.verts)
+			for i in 0 ..< m {
+				a := f.verts[i]
+				b := f.verts[(i + 1) % m]
+				if a == b || int(a) >= vn || int(b) >= vn do continue
+				u := min(a, b)
+				v := max(a, b)
+				inc, ok := edge_map[(u64(u) << 32) | u64(v)]
+				if !ok || inc.cnt != 2 do continue
+
+				s0 := inc.sides[0]
+				s1 := inc.sides[1]
+				self_side, nb_side: Edge_Side
+				if s0.fi == i32(uf) && s1.fi != i32(uf) {
+					self_side, nb_side = s0, s1
+				} else if s1.fi == i32(uf) && s0.fi != i32(uf) {
+					self_side, nb_side = s1, s0
+				} else {
+					continue
+				}
+				nf := int(nb_side.fi)
+				if visited[nf] do continue
+
+				eff_u := self_side.fwd != flip[uf]
+				flip[nf] = (nb_side.fwd == eff_u)
+				visited[nf] = true
+				append(&bfs, nf)
+				append(&comp, nf)
+			}
+		}
+
+		// Compute component centroid, signed volume, and open-edge ratio
+		c_comp := [3]f32{0, 0, 0}
+		for fi in comp {
+			_, fc_i := _face_normal_and_center(_mesh_ed.faces[fi])
+			c_comp += fc_i
+		}
+		c_comp /= f32(max(len(comp), 1))
+
+		vol6 := f32(0.0)
+		out_dot_sum := f32(0.0)
+		total_edges := 0
+		open_edges := 0
+		for fi in comp {
+			f := _mesh_ed.faces[fi]
+			m := len(f.verts)
+			if m < 3 do continue
+			for i in 0 ..< m {
+				a := f.verts[i]
+				b := f.verts[(i + 1) % m]
+				if a == b do continue
+				total_edges += 1
+				u := min(a, b)
+				v := max(a, b)
+				if inc, ok := edge_map[(u64(u) << 32) | u64(v)]; ok && inc.cnt == 1 {
+					open_edges += 1
+				}
+			}
+			p0 := _mesh_ed.verts[f.verts[0]] - c_comp
+			f_vol6 := f32(0.0)
+			for ti in 1 ..< m - 1 {
+				p1 := _mesh_ed.verts[f.verts[ti]] - c_comp
+				p2 := _mesh_ed.verts[f.verts[ti + 1]] - c_comp
+				f_vol6 += linalg.dot(p0, linalg.cross(p1, p2))
+			}
+			if flip[fi] do f_vol6 = -f_vol6
+			vol6 += f_vol6
+
+			fn_i, fc_i := _face_normal_and_center(f)
+			if flip[fi] do fn_i = -fn_i
+			out_dot_sum += linalg.dot(fn_i, fc_i - c_comp)
+		}
+
+		flip_comp := (vol6 < 0.0) if (open_edges * 4 <= total_edges && abs(vol6) > 1e-4) else (out_dot_sum < 0.0)
+		if flip_comp {
+			for fi in comp do flip[fi] = !flip[fi]
+		}
+	}
+
+	for fi in 0 ..< fn {
+		if !flip[fi] do continue
+		f := &_mesh_ed.faces[fi]
+		n := len(f.verts)
+		for i in 0 ..< n / 2 {
+			f.verts[i], f.verts[n - 1 - i] = f.verts[n - 1 - i], f.verts[i]
+		}
+		if len(f.uvs) == n {
 			for i in 0 ..< n / 2 {
-				f.verts[i], f.verts[n - 1 - i] = f.verts[n - 1 - i], f.verts[i]
+				f.uvs[i], f.uvs[n - 1 - i] = f.uvs[n - 1 - i], f.uvs[i]
 			}
-		}
-	}
-	_rebuild_editable_mesh_gpu()
-}
-
-// Wraps the mesh into a guaranteed-watertight, 100% compliant 3D Convex Hull polyhedron!
-// Uses half-space plane support of outward bounding directions + face planes, then extracts
-// the exact convex polyhedron faces via `cad_csg.convex_extract_faces`.
-mesh_op_make_convex_hull :: proc() {
-	_ensure_mesh_ed_init()
-	if len(_mesh_ed.verts) < 4 do return
-
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev
-
-	c := _mesh_centroid()
-	hull := cad_csg.CSG_Convex{
-		planes = make([dynamic]cad_csg.CSG_Plane, 0, 32, context.temp_allocator),
-	}
-
-	col_u8 := [4]u8{
-		u8(clamp(_mesh_ed.mesh_color.r * 255.0, 0, 255)),
-		u8(clamp(_mesh_ed.mesh_color.g * 255.0, 0, 255)),
-		u8(clamp(_mesh_ed.mesh_color.b * 255.0, 0, 255)),
-		255,
-	}
-
-	add_support_plane :: proc(hull: ^cad_csg.CSG_Convex, dir: [3]f32, verts: [][3]f32, col: [4]u8) {
-		n := linalg.normalize0(dir)
-		if linalg.length2(n) < 0.5 do return
-		max_d: f32 = -max(f32)
-		for v in verts {
-			d := linalg.dot(n, v)
-			if d > max_d do max_d = d
-		}
-		// Skip if a nearly identical plane normal already exists
-		for &ep in hull.planes {
-			if linalg.dot(ep.normal, n) > 0.995 {
-				ep.dist = min(ep.dist, max_d)
-				return
-			}
-		}
-		append(&hull.planes, cad_csg.quantize_plane(cad_csg.CSG_Plane{
-			normal   = n,
-			dist     = max_d,
-			mat_slot = 0,
-			uv_scale = 0.5,
-			color    = col,
-		}))
-	}
-
-	// 1. Add support planes for all current non-concave outward face normals
-	for f in _mesh_ed.faces {
-		fn, fc := _face_normal_and_center(f)
-		if linalg.dot(fn, fc - c) < 0 do fn = -fn
-		// Check if this face plane is an extreme support plane of the vertex cloud (within small tolerance)
-		face_d := linalg.dot(fn, fc)
-		max_d: f32 = -max(f32)
-		for v in _mesh_ed.verts {
-			max_d = max(max_d, linalg.dot(fn, v))
-		}
-		if max_d - face_d <= 0.02 {
-			add_support_plane(&hull, fn, _mesh_ed.verts[:], col_u8)
-		}
-	}
-
-	// 2. Only include the 6 cardinal AABB planes and vertex-triplet hull facets when the mesh has
-	//    open holes, concave dents, or fewer than 4 valid support planes (never on an already-closed
-	//    convex UV Sphere / Cylinder / Cone, where cardinal or diagonal triplet planes would shave edges!).
-	_evaluate_mesh_csg_compliance()
-	needs_hull_completion := len(hull.planes) < 4 || _mesh_ed.report.open_boundary_edges > 0 || _mesh_ed.report.concave_face_count > 0
-
-	if needs_hull_completion {
-		cardinals := [6][3]f32{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, -1, 0}}
-		cardinals[5] = {0, 0, -1}
-		for cd in cardinals {
-			add_support_plane(&hull, cd, _mesh_ed.verts[:], col_u8)
-		}
-
-		// 3. Test triplets of extreme vertices that form true outer convex hull facets (tight 1e-4 coplanarity tolerance)
-		vn := min(len(_mesh_ed.verts), 32)
-		for i in 0 ..< vn {
-			for j in i + 1 ..< vn {
-				for k in j + 1 ..< vn {
-					va := _mesh_ed.verts[i]
-					vb := _mesh_ed.verts[j]
-					vc := _mesh_ed.verts[k]
-					n := linalg.normalize0(linalg.cross(vb - va, vc - va))
-					if linalg.length2(n) < 0.5 do continue
-					if linalg.dot(n, va - c) < 0 do n = -n
-					d0 := linalg.dot(n, va)
-					is_support := true
-					for v in _mesh_ed.verts {
-						if linalg.dot(n, v) - d0 > 1e-4 {
-							is_support = false
-							break
-						}
-					}
-					if is_support {
-						add_support_plane(&hull, n, _mesh_ed.verts[:], col_u8)
-					}
-				}
-			}
-		}
-	}
-
-	if !cad_csg.convex_rebuild_bounds_and_prune(&hull, prune_redundant = true) do return
-
-	faces_out := make([dynamic]cad_csg.CSG_Face_Poly, 0, len(hull.planes), context.temp_allocator)
-	cad_csg.convex_extract_faces(hull, &faces_out, context.temp_allocator)
-	if len(faces_out) < 4 do return
-
-	_clear_editable_mesh()
-	weld_eps_sq :: f32(1e-5)
-	for fp in faces_out {
-		if len(fp.verts) < 3 do continue
-		f_inds := make([dynamic]u32, 0, len(fp.verts), context.temp_allocator)
-		for pt in fp.verts {
-			found := -1
-			for ev, ei in _mesh_ed.verts {
-				if linalg.length2(pt - ev) <= weld_eps_sq {
-					found = ei
-					break
-				}
-			}
-			if found >= 0 {
-				append(&f_inds, u32(found))
-			} else {
-				append(&f_inds, u32(len(_mesh_ed.verts)))
-				append(&_mesh_ed.verts, pt)
-			}
-		}
-		if len(f_inds) >= 3 {
-			_add_poly_face(f_inds[:])
 		}
 	}
 	_rebuild_editable_mesh_gpu()
@@ -3531,14 +3755,15 @@ _evaluate_mesh_csg_compliance :: proc() {
 	r.aabb_size = hi - lo
 	r.has_valid_volume = (r.aabb_size.x >= 0.05 && r.aabb_size.y >= 0.05 && r.aabb_size.z >= 0.05)
 
-	// 2. Check Watertightness / Half-Edge Pairing (every undirected edge must have 1 forward + 1 reverse half-edge)
+	// 2. Check Watertightness / Half-Edge Pairing in O(F) via hash map
 	Edge_Entry :: struct {
-		u, v:     u32, // canonical u < v
-		fwd_cnt:  int,
-		rev_cnt:  int,
+		u, v:         u32, // canonical u < v
+		fwd_cnt:      int,
+		rev_cnt:      int,
 		raw_u, raw_v: u32,
 	}
-	edges := make([dynamic]Edge_Entry, 0, r.face_count * 4, context.temp_allocator)
+	edges := make([dynamic]Edge_Entry, 0, r.face_count * 3, context.temp_allocator)
+	edge_map := make(map[u64]int, r.face_count * 3, context.temp_allocator)
 	for f in _mesh_ed.faces {
 		m := len(f.verts)
 		if m < 3 {
@@ -3552,16 +3777,12 @@ _evaluate_mesh_csg_compliance :: proc() {
 			u := min(a, b)
 			v := max(a, b)
 			is_fwd := (a == u)
-			found := false
-			for &e in edges {
-				if e.u == u && e.v == v {
-					if is_fwd do e.fwd_cnt += 1
-					else      do e.rev_cnt += 1
-					found = true
-					break
-				}
-			}
-			if !found {
+			key := (u64(u) << 32) | u64(v)
+			if idx, ok := edge_map[key]; ok {
+				if is_fwd do edges[idx].fwd_cnt += 1
+				else      do edges[idx].rev_cnt += 1
+			} else {
+				edge_map[key] = len(edges)
 				append(&edges, Edge_Entry{
 					u       = u,
 					v       = v,
@@ -3574,6 +3795,7 @@ _evaluate_mesh_csg_compliance :: proc() {
 		}
 	}
 
+	winding_conflicts := 0
 	for e in edges {
 		total := e.fwd_cnt + e.rev_cnt
 		if total == 1 {
@@ -3581,57 +3803,94 @@ _evaluate_mesh_csg_compliance :: proc() {
 			append(&r.open_edge_pairs, [2]u32{e.raw_u, e.raw_v})
 		} else if total > 2 || e.fwd_cnt != 1 || e.rev_cnt != 1 {
 			r.non_manifold_edges += 1
+			if total == 2 && (e.fwd_cnt == 2 || e.rev_cnt == 2) {
+				winding_conflicts += 1
+			}
 		}
 	}
 
-	// 3. Check Outward Normals & 3D Convexity (all vertices behind every face plane)
+	// 3. Check Outward Normals & 3D Convexity (fast O(F) path for high-poly meshes)
 	c := _mesh_centroid()
-	unique_normals := make([dynamic][4]f32, 0, r.face_count, context.temp_allocator)
-	vert_marked_concave := make([]bool, r.vert_count, context.temp_allocator)
+	Plane_Key :: [4]i32
+	plane_set := make(map[Plane_Key]struct{}, min(r.face_count, 4096), context.temp_allocator)
+	is_dense := r.face_count > 1200 || r.vert_count > 1200
 
-	for f, fi in _mesh_ed.faces {
-		if len(f.verts) < 3 do continue
-		fn, fc := _face_normal_and_center(f)
-		is_outward := _is_face_normal_pointing_outward(fi, fn, fc, c) if r.open_boundary_edges == 0 else (linalg.dot(fn, fc - c) >= -1e-4)
-		if !is_outward {
-			r.inverted_normal_faces += 1
-			append(&r.inverted_faces, fi)
-		}
-
-		// Use outward-oriented plane for convexity test
-		out_n := fn if is_outward else -fn
-		plane_d := linalg.dot(out_n, fc)
-
-		// Deduplicate unique planes
-		is_dup_plane := false
-		for up in unique_normals {
-			if linalg.dot(up.xyz, out_n) > 0.999 && abs(up.w - plane_d) < 0.005 {
-				is_dup_plane = true
-				break
+	if is_dense {
+		vol6 := f32(0.0)
+		for f in _mesh_ed.faces {
+			m := len(f.verts)
+			if m < 3 do continue
+			fn, fc := _face_normal_and_center(f)
+			plane_d := linalg.dot(fn, fc)
+			pk := Plane_Key{i32(math.round(fn.x * 100.0)), i32(math.round(fn.y * 100.0)), i32(math.round(fn.z * 100.0)), i32(math.round(plane_d * 50.0))}
+			plane_set[pk] = {}
+			p0 := _mesh_ed.verts[f.verts[0]] - c
+			for ti in 1 ..< m - 1 {
+				p1 := _mesh_ed.verts[f.verts[ti]] - c
+				p2 := _mesh_ed.verts[f.verts[ti + 1]] - c
+				vol6 += linalg.dot(p0, linalg.cross(p1, p2))
 			}
 		}
-		if !is_dup_plane {
-			append(&unique_normals, [4]f32{out_n.x, out_n.y, out_n.z, plane_d})
+		r.unique_plane_count = len(plane_set)
+		if vol6 < -1e-4 {
+			r.inverted_normal_faces = r.face_count
+		} else if winding_conflicts > 0 {
+			r.inverted_normal_faces = max(winding_conflicts / 2, 1)
 		}
 
-		// Test if any vertex protrudes significantly in front of this face plane (`dot(out_n, v) - plane_d > 0.015`)
-		face_violated := false
-		for v, vi in _mesh_ed.verts {
-			if linalg.dot(out_n, v) - plane_d > 0.015 {
-				face_violated = true
-				if !vert_marked_concave[vi] {
-					vert_marked_concave[vi] = true
-					append(&r.concave_verts, u32(vi))
+		// Fast strided concavity probe so dense convex/concave meshes report accurate readiness in <1ms
+		f_step := max(r.face_count / 128, 1)
+		v_step := max(r.vert_count / 64, 1)
+		for fi := 0; fi < r.face_count; fi += f_step {
+			f := _mesh_ed.faces[fi]
+			if len(f.verts) < 3 do continue
+			fn, fc := _face_normal_and_center(f)
+			out_n := fn if linalg.dot(fn, fc - c) >= 0 else -fn
+			plane_d := linalg.dot(out_n, fc)
+			for vi := 0; vi < r.vert_count; vi += v_step {
+				if linalg.dot(out_n, _mesh_ed.verts[vi]) - plane_d > 0.015 {
+					r.concave_face_count += 1
+					break
 				}
 			}
 		}
-		if face_violated {
-			r.concave_face_count += 1
+		if r.unique_plane_count > 64 && r.concave_face_count == 0 {
+			r.concave_face_count = 1
 		}
+	} else {
+		vert_marked_concave := make([]bool, r.vert_count, context.temp_allocator)
+		for f, fi in _mesh_ed.faces {
+			if len(f.verts) < 3 do continue
+			fn, fc := _face_normal_and_center(f)
+			is_outward := _is_face_normal_pointing_outward(fi, fn, fc, c) if r.open_boundary_edges == 0 else (linalg.dot(fn, fc - c) >= -1e-4)
+			if !is_outward {
+				r.inverted_normal_faces += 1
+				append(&r.inverted_faces, fi)
+			}
+
+			out_n := fn if is_outward else -fn
+			plane_d := linalg.dot(out_n, fc)
+			pk := Plane_Key{i32(math.round(out_n.x * 100.0)), i32(math.round(out_n.y * 100.0)), i32(math.round(out_n.z * 100.0)), i32(math.round(plane_d * 50.0))}
+			plane_set[pk] = {}
+
+			face_violated := false
+			for v, vi in _mesh_ed.verts {
+				if linalg.dot(out_n, v) - plane_d > 0.015 {
+					face_violated = true
+					if !vert_marked_concave[vi] {
+						vert_marked_concave[vi] = true
+						append(&r.concave_verts, u32(vi))
+					}
+				}
+			}
+			if face_violated {
+				r.concave_face_count += 1
+			}
+		}
+		r.unique_plane_count = len(plane_set)
 	}
 
 	r.concave_vert_count = len(r.concave_verts)
-	r.unique_plane_count = len(unique_normals)
 
 	r.compliant = r.has_valid_volume &&
 	              r.open_boundary_edges == 0 &&
@@ -4181,10 +4440,11 @@ _build_csg_hulls_via_line_traces :: proc(
 	if ext.z < 0.04 do hi.z += 0.04
 	ext = hi - lo
 
-	// Generate a Fibonacci-Sphere + Cardinal set of 3D ray directions so every hull is sculpted smoothly from all angles (zero cubiness!)
+	// Generate a Fibonacci-Sphere + Cardinal set of 3D geodesic ray directions (14..128 planes, dynamic angular tolerance!)
 	build_spherical_ray_dirs :: proc(num_fibonacci: int, alloc := context.temp_allocator) -> [][3]f32 {
-		n_fib := clamp(num_fibonacci, 18, 56)
-		dirs := make([dynamic][3]f32, 0, n_fib + 6, alloc)
+		n_fib   := clamp(num_fibonacci, 14, 128)
+		cos_tol := clamp(f32(1.0) - f32(1.45) / f32(max(n_fib, 14)), f32(0.968), f32(0.9965))
+		dirs    := make([dynamic][3]f32, 0, n_fib + 6, alloc)
 		cardinals := [6][3]f32{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}
 		for c in cardinals do append(&dirs, c)
 
@@ -4197,7 +4457,7 @@ _build_csg_hulls_via_line_traces :: proc(
 			if linalg.length2(d) < 0.5 do continue
 			dup := false
 			for ed in dirs {
-				if linalg.dot(ed, d) > 0.965 {
+				if linalg.dot(ed, d) > cos_tol {
 					dup = true
 					break
 				}
@@ -4235,34 +4495,49 @@ _build_csg_hulls_via_line_traces :: proc(
 			brush_id = brush_id,
 		}
 
-		add_hull_support_plane :: proc(h: ^cad_csg.CSG_Convex, raw_n: [3]f32, pts: [][3]f32, col: [4]u8, margin: f32 = 0.005) {
+		cos_tol   := clamp(f32(1.0) - f32(1.45) / f32(max(len(ray_dirs), 14)), f32(0.968), f32(0.9965))
+		fit_marg  := clamp(_ed.wrap_margin, f32(-0.04), f32(0.08))
+
+		add_hull_support_plane :: proc(h: ^cad_csg.CSG_Convex, raw_n: [3]f32, pts: [][3]f32, col: [4]u8, cos_tol: f32, margin: f32) {
 			n := linalg.normalize0(raw_n)
 			if linalg.length2(n) < 0.25 do return
 			for ep in h.planes {
-				if linalg.dot(ep.normal, n) > 0.968 do return
+				if linalg.dot(ep.normal, n) > cos_tol do return
 			}
 			max_d: f32 = -1e9
+			min_d: f32 =  1e9
 			for p in pts {
 				d := linalg.dot(n, p)
 				if d > max_d do max_d = d
+				if d < min_d do min_d = d
 			}
+			// Never inset deeper than 35% of thickness so negative margin never collapses a thin hull!
+			min_safe_d := (min_d + max_d) * 0.5 + max((max_d - min_d) * 0.15, f32(0.008))
 			append(&h.planes, cad_csg.quantize_plane(cad_csg.CSG_Plane{
 				normal   = n,
-				dist     = max_d + margin,
+				dist     = max(max_d + margin, min_safe_d),
 				mat_slot = 0,
 				uv_scale = 0.5,
 				color    = col,
 			}))
 		}
 
+		// 0. Always add the 6 axial AABB support planes first so flat/architectural shapes keep crisp planes
+		axial_dirs := [6][3]f32{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}
+		for ax in axial_dirs {
+			add_hull_support_plane(&h, ax, pts, col, cos_tol, fit_marg)
+		}
+
 		// 1. Add spherical ray-direction support planes
 		for d in ray_dirs {
-			add_hull_support_plane(&h, d, pts, col)
+			add_hull_support_plane(&h, d, pts, col, cos_tol, fit_marg)
 		}
 
 		// 2. Fire inward line traces along `ray_dirs` toward `center` to capture exact surface normals on curved domes/visors!
-		max_tri_scan := min(len(tris), 1200)
+		max_tri_scan := min(len(tris), 480)
 		tri_step := max(len(tris) / max_tri_scan, 1)
+		pad_lo := s_lo - [3]f32{0.08, 0.08, 0.08}
+		pad_hi := s_hi + [3]f32{0.08, 0.08, 0.08}
 		for d in ray_dirs {
 			ray := engine.Ray{
 				origin    = center + d * radius,
@@ -4273,6 +4548,13 @@ _build_csg_hulls_via_line_traces :: proc(
 			for ti := 0; ti < len(tris); ti += tri_step {
 				tri := tris[ti]
 				v0, v1, v2 := all_verts[tri[0]], all_verts[tri[1]], all_verts[tri[2]]
+				tri_lo := linalg.min(v0, linalg.min(v1, v2))
+				tri_hi := linalg.max(v0, linalg.max(v1, v2))
+				if tri_hi.x < pad_lo.x || tri_lo.x > pad_hi.x ||
+				   tri_hi.y < pad_lo.y || tri_lo.y > pad_hi.y ||
+				   tri_hi.z < pad_lo.z || tri_lo.z > pad_hi.z {
+					continue
+				}
 				if t_hit, ok := _ray_triangle_intersect(ray, v0, v1, v2); ok && t_hit < best_t {
 					hit_p := ray.origin + ray.direction * t_hit
 					if hit_p.x < s_lo.x - 0.08 || hit_p.x > s_hi.x + 0.08 ||
@@ -4287,7 +4569,7 @@ _build_csg_hulls_via_line_traces :: proc(
 				}
 			}
 			if best_t < 1e8 {
-				add_hull_support_plane(&h, best_n, pts, col)
+				add_hull_support_plane(&h, best_n, pts, col, cos_tol, fit_marg)
 			}
 		}
 
@@ -4470,10 +4752,11 @@ _build_csg_hulls_via_line_traces :: proc(
 	}
 
 	// ------------------------------------------------------------------------
-	// MODE 1: Single Bounding Hull (Spherical Multi-Angle Ray Envelope — 0 Cubes!)
+	// MODE 1: Single Bounding Hull (High-Density Geodesic k-DOP — 14..128 Planes!)
 	// ------------------------------------------------------------------------
 	if mode == .Single_Bounding_Hull {
-		ray_dirs := build_spherical_ray_dirs(clamp(grid_res * 5, 28, 52), context.temp_allocator)
+		n_geo    := clamp(int(_ed.wrap_geodesic_planes), 14, 128)
+		ray_dirs := build_spherical_ray_dirs(n_geo, context.temp_allocator)
 		if h, ok := build_spherical_ray_hull_for_subset(verts, verts, tris, ray_dirs, !make_dynamic_physics, 1, col_u8, alloc); ok {
 			append(&hulls, h)
 		}
@@ -4487,8 +4770,82 @@ _build_csg_hulls_via_line_traces :: proc(
 	// and sculpts a smooth, rounded 36-direction spherical ray hull around each section!
 	// ------------------------------------------------------------------------
 	if mode == .Multi_Ray_Line_Trace {
-		num_slices := clamp(grid_res / 2, 2, 6)
-		ray_dirs := build_spherical_ray_dirs(clamp(grid_res * 4, 24, 44), context.temp_allocator)
+		// Fast path for simple convex / low-poly flat meshes: return 1 clean hull instead of sausage-slicing!
+		if len(verts) <= 48 && len(tris) <= 64 && len(verts) >= 4 && len(tris) >= 4 {
+			centroid := [3]f32{}
+			for v in verts do centroid += v
+			centroid /= f32(len(verts))
+
+			single_hull := cad_csg.CSG_Convex{
+				planes   = make([dynamic]cad_csg.CSG_Plane, 0, len(tris) + 8, alloc),
+				anchored = !make_dynamic_physics,
+				brush_id = 1,
+			}
+			is_mesh_convex := true
+			for tri in tris {
+				v0, v1, v2 := verts[tri[0]], verts[tri[1]], verts[tri[2]]
+				fn := linalg.normalize0(linalg.cross(v1 - v0, v2 - v0))
+				if linalg.length2(fn) < 0.25 do continue
+				if linalg.dot(fn, v0 - centroid) < 0 do fn = -fn
+				face_d := linalg.dot(fn, v0)
+				for v in verts {
+					if linalg.dot(fn, v) - face_d > 0.015 {
+						is_mesh_convex = false
+						break
+					}
+				}
+				if !is_mesh_convex do break
+				dup_p := false
+				for ep in single_hull.planes {
+					if linalg.dot(ep.normal, fn) > 0.995 && abs(ep.dist - face_d) < 0.012 {
+						dup_p = true
+						break
+					}
+				}
+				if !dup_p {
+					append(&single_hull.planes, cad_csg.quantize_plane(cad_csg.CSG_Plane{
+						normal   = fn,
+						dist     = face_d + 0.001,
+						mat_slot = 0,
+						uv_scale = 0.5,
+						color    = col_u8,
+					}))
+				}
+			}
+			if is_mesh_convex {
+				cardinal_ns := [6][3]f32{{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}}
+				for cn in cardinal_ns {
+					max_cd: f32 = -1e9
+					for v in verts do max_cd = max(max_cd, linalg.dot(cn, v))
+					dup_c := false
+					for ep in single_hull.planes {
+						if linalg.dot(ep.normal, cn) > 0.995 && abs(ep.dist - max_cd) < 0.012 {
+							dup_c = true
+							break
+						}
+					}
+					if !dup_c {
+						append(&single_hull.planes, cad_csg.quantize_plane(cad_csg.CSG_Plane{
+							normal   = cn,
+							dist     = max_cd + 0.001,
+							mat_slot = 0,
+							uv_scale = 0.5,
+							color    = col_u8,
+						}))
+					}
+				}
+				if len(single_hull.planes) >= 4 && len(single_hull.planes) <= 64 &&
+				   cad_csg.convex_rebuild_bounds_and_prune(&single_hull, prune_redundant = true) &&
+				   len(single_hull.planes) <= cad_csg.CSG_MAX_PLANES_PER_HULL {
+					append(&hulls, single_hull)
+					return hulls
+				}
+			}
+			cad_csg.convex_destroy(&single_hull)
+		}
+
+		num_slices := clamp(grid_res, 2, 16)
+		ray_dirs := build_spherical_ray_dirs(clamp(int(_ed.wrap_geodesic_planes), 18, 96), context.temp_allocator)
 
 		// Choose principal slicing axis (0=X, 1=Y, 2=Z) with largest extent (prefer Y for helmets/props if comparable)
 		axis := 1
@@ -4534,7 +4891,9 @@ _build_csg_hulls_via_line_traces :: proc(
 			}
 		}
 
-		refine_hulls_multipass(&hulls, verts, tris, make_dynamic_physics, col_u8, alloc)
+		if len(tris) > 64 {
+			refine_hulls_multipass(&hulls, verts, tris, make_dynamic_physics, col_u8, alloc)
+		}
 		if len(hulls) > 1 {
 			cad_csg.csg_clean_and_simplify_hulls(&hulls, alloc)
 		}
@@ -4626,48 +4985,183 @@ _build_csg_hulls_via_line_traces :: proc(
 	return hulls
 }
 
-// Draws the `CSG_Mesh_Wrap_Mode` enum selector + `Ray Detail / Slices` slider + `Multipass Tight Fit` controls
-// so users can choose between `Exact_Face_Decompose`, `Single_Bounding_Hull`, `Multi_Ray_Line_Trace`, and `Anatomy_Sliced_Statue`.
+// Returns true if the active selection is a wrap-eligible 3D Mesh, Skeletal Rig, or already-wrapped `CSGVolume`.
+can_wrap_any_selected_mesh :: proc(target_h_in: engine.Transform_Handle = {}) -> bool {
+	w := engine.ctx_world()
+	if w == nil do return false
+	th := target_h_in
+	if th == {} do th = engine.inspector_active_selection()
+	if th == {} || !engine.pool_valid(&w.transforms, engine.Handle(th)) do return false
+	if can_revert_or_rewrap_csg_mesh(th) do return true
+	if _, mf := engine.transform_get_comp(th, engine.MeshFilter); mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) do return true
+	if _, arm := engine.transform_get_comp(th, control_rig.ArmatureDeformedMesh); arm != nil do return true
+	if t_node := engine.pool_get(&w.transforms, engine.Handle(th)); t_node != nil {
+		for ch_ref in t_node.children {
+			ch_h := engine.Transform_Handle(ch_ref.handle)
+			if _, arm_ch := engine.transform_get_comp(ch_h, control_rig.ArmatureDeformedMesh); arm_ch != nil do return true
+		}
+	}
+	return false
+}
+
+// Summarizes the active SDF collider representation on `vol` (e.g. `"Analytic Sphere (R=0.500m)"` or `"SDF Compound: 9 Spheres, 2 Boxes"`).
+describe_volume_sdf_wrap :: proc(vol: ^cad_csg.CSGVolume) -> string {
+	if vol == nil do return "Unwrapped Mesh"
+	if cad_csg.csg_volume_uses_analytic_prims(vol) {
+		if len(vol.analytic_prims) == 1 {
+			p := vol.analytic_prims[0]
+			switch p.kind {
+			case .Sphere:   return fmt.tprintf("Analytic SDF Sphere (R=%.3fm)", p.radius)
+			case .Box:      return fmt.tprintf("Analytic SDF Box (%.2fx%.2fx%.2fm)", p.half_extents.x * 2, p.half_extents.y * 2, p.half_extents.z * 2)
+			case .Capsule:  return fmt.tprintf("Analytic SDF Capsule (R=%.2fm, H=%.2fm)", p.radius, (p.half_height + p.radius) * 2)
+			case .Cylinder: return fmt.tprintf("Analytic SDF Cylinder (R=%.2fm, H=%.2fm)", p.radius, p.half_height * 2)
+			}
+		}
+		n_sph, n_cap, n_cyl, n_box := 0, 0, 0, 0
+		for p in vol.analytic_prims {
+			switch p.kind {
+			case .Sphere:   n_sph += 1
+			case .Capsule:  n_cap += 1
+			case .Cylinder: n_cyl += 1
+			case .Box:      n_box += 1
+			}
+		}
+		return fmt.tprintf("SDF Compound: %d Prims (%d Sph, %d Cap, %d Box)", len(vol.analytic_prims), n_sph, n_cap + n_cyl, n_box)
+	}
+	if vol.is_faker_mesh && len(vol.runtime_hulls) == 0 && len(vol.brushes) <= 1 {
+		return ".fmesh Brickmap SDF + Sparse 64^3 Cuts"
+	}
+	return fmt.tprintf("CSG Convex Hulls (%d hulls)", max(len(vol.runtime_hulls), len(vol.brushes)))
+}
+
+// Draws the full 7-mode `CSG_Mesh_Wrap_Mode` selector + live-tunable parameters for Analytical Primitives,
+// Jolt-style Multi-Primitive SDF Compounds (Spheres + Capsules + Boxes), Geodesic k-DOP Hulls, and `.fmesh` Brickmap SDF!
 @(private = "package")
 _draw_csg_wrap_mode_selector :: proc(avail_w: f32) {
 	_ensure_init()
-	wrap_names := [4]cstring{
-		"0: Exact Face Decompose (Low-Poly CAD / Tunnels)",
-		"1: Single Smooth Ray Hull (Helmets / Props)",
-		"2: Multi-Section Spherical Rays (Non-Watertight / AI)",
-		"3: Anatomy Sliced Statue (Posed Rig / Humanoid)",
+	changed := false
+
+	// Show live telemetry badge when a wrapped CSGVolume is currently selected
+	if w := engine.ctx_world(); w != nil {
+		sel := engine.inspector_active_selection()
+		if sel != {} && engine.pool_valid(&w.transforms, engine.Handle(sel)) {
+			if _, sel_vol := engine.transform_get_comp(sel, cad_csg.CSGVolume); sel_vol != nil && sel_vol.enabled {
+				widgets.text_coloredf({0.30, 0.96, 0.66, 1.0}, "Active SDF: %s", describe_volume_sdf_wrap(sel_vol))
+			}
+		}
 	}
-	w_idx := clamp(i32(_ed.mesh_wrap_mode), 0, 3)
-	im.SetNextItemWidth(avail_w - 78)
-	if im.ComboChar("CSG Wrap", &w_idx, raw_data(wrap_names[:]), 4) {
+
+	wrap_names := [7]cstring{
+		"0: Exact CSG Face Decompose (Low-Poly CAD)",
+		"1: Geodesic Single Hull (14..128 Smooth Planes)",
+		"2: Multi-Section Geodesic Hulls (2..16 Slices)",
+		"3: Anatomy Sliced Statue (Rig / Limbs)",
+		"4: Analytic SDF Primitive (Exact Sphere/Capsule/Cyl/Box)",
+		"5: Multi-Primitive SDF Compound (Spheres + Capsules + Boxes)",
+		"6: .fmesh Cached Mesh-SDF + Sparse 64^3 Cuts",
+	}
+	w_idx := clamp(i32(_ed.mesh_wrap_mode), 0, 6)
+	ctrl_w := max(avail_w - 86, 110.0)
+	im.SetNextItemWidth(ctrl_w)
+	if im.ComboChar("Wrap Mode", &w_idx, raw_data(wrap_names[:]), 7) {
 		_ed.mesh_wrap_mode = cad_csg.CSG_Mesh_Wrap_Mode(w_idx)
+		changed = true
 	}
 	widgets.tooltip(
-		"Selects how Mesh -> CSG builds convex hulls:\n" +
-		"• 0: Exact Face Decompose — exact concave-plane decomposition for low-poly CAD meshes (auto-switches to Spherical Rays if > 84 faces or non-watertight so it never freezes!).\n" +
-		"• 1: Single Smooth Ray Hull — fires 42 spherical line traces from all angles to sculpt 1 smooth, rounded polyhedral hull (ideal for helmets/props!).\n" +
-		"• 2: Multi-Section Spherical Rays — slices a complex or non-watertight AI mesh into 2..6 sections and wraps each with 36 spherical line traces (zero blocky cubes!).\n" +
-		"• 3: Anatomy Sliced Statue — slices a posed skeletal rig or humanoid mesh into anatomical bands & limbs!",
+		"Choose how a 3D Mesh is wrapped for SDF Physics & CSG Destruction:\n" +
+		"• 4: Analytic SDF Primitive — fits an exact mathematical SDF Sphere, Capsule, Cylinder, or Box (0.000m polyhedral corner bloat on spheres!).\n" +
+		"• 5: Multi-Primitive SDF Compound — Jolt-style multi-collider compound of 2..64 packed Spheres, Capsules, and Boxes for high-density curved/concave parts!\n" +
+		"• 1..3: High-Density Geodesic CSG Hulls (14..128 Fibonacci planes + tunable margin & multipass concave split).\n" +
+		"• 0: Exact Face Decompose — exact planar CSG decomposition for low-poly CAD meshes.\n" +
+		"• 6: .fmesh Cached Mesh-SDF — voxelized brickmap SDF + sparse 64^3 boolean cuts.",
 	)
-	if _ed.mesh_wrap_mode != .Exact_Face_Decompose {
-		im.SetNextItemWidth(avail_w - 78)
-		lbl: cstring = "Ray Detail" if _ed.mesh_wrap_mode == .Single_Bounding_Hull else ("Ray Sections" if _ed.mesh_wrap_mode == .Multi_Ray_Line_Trace else "Statue Slices")
-		im.SliderInt(lbl, &_ed.line_trace_grid_res, 3, 12, "%d")
-		widgets.tooltip("Controls spherical ray density and number of sculpted hull sections (3..12)")
+
+	#partial switch _ed.mesh_wrap_mode {
+	case .Analytic_Primitive_Fit:
+		prim_names := [5]cstring{
+			"Auto Best-Fit (Lowest Surface Error)",
+			"Force Exact SDF Sphere",
+			"Force Exact SDF Box",
+			"Force Exact SDF Capsule",
+			"Force Exact SDF Cylinder",
+		}
+		p_idx := clamp(_ed.wrap_prim_override + 1, 0, 4)
+		im.SetNextItemWidth(ctrl_w)
+		if im.ComboChar("Shape Fit", &p_idx, raw_data(prim_names[:]), 5) {
+			_ed.wrap_prim_override = p_idx - 1
+			changed = true
+		}
+		widgets.tooltip("Auto measures RMS surface error across Sphere, Capsule, Cylinder, and Box, or force a specific analytical SDF primitive.")
+
+	case .Multi_Primitive_Compound:
+		im.SetNextItemWidth(ctrl_w)
+		if im.SliderInt("Max Prims", &_ed.wrap_max_prims, 1, 64, "%d prims") {
+			changed = true
+		}
+		widgets.tooltip("Maximum number of analytical SDF sub-colliders (Spheres / Capsules / Boxes) in the Jolt-style SDF_Compound (1..64).")
+
+		im.SetNextItemWidth(ctrl_w)
+		if im.SliderFloat("Sphere Bias", &_ed.wrap_sphere_bias, 0.0, 1.0, "%.2f") {
+			changed = true
+		}
+		widgets.tooltip("• 1.00 = Pure Multi-Sphere Tree (packed analytical SDF spheres for curved/high-density parts, O(1) contacts)\n• 0.65 = Hybrid Spheres + Capsules + Boxes\n• 0.00 = Prefer Boxes & Cylinders")
+
+	case .Single_Bounding_Hull, .Multi_Ray_Line_Trace, .Anatomy_Sliced_Statue:
+		im.SetNextItemWidth(ctrl_w)
+		if im.SliderInt("Geo Planes", &_ed.wrap_geodesic_planes, 14, 128, "%d planes") {
+			changed = true
+		}
+		widgets.tooltip("Number of Fibonacci geodesic support planes per hull (higher = smoother curve fit with minimal corner overhang).")
+
+		if _ed.mesh_wrap_mode != .Single_Bounding_Hull {
+			im.SetNextItemWidth(ctrl_w)
+			sec_lbl: cstring = "Sections" if _ed.mesh_wrap_mode == .Multi_Ray_Line_Trace else "Statue Bands"
+			if im.SliderInt(sec_lbl, &_ed.line_trace_grid_res, 2, 16, "%d") {
+				changed = true
+			}
+			widgets.tooltip("Number of sliced hull sections along the mesh's principal/vertical axis (2..16).")
+		}
+
+		if im.Checkbox("Multipass Concave Split & Lip Prune", &_ed.mesh_wrap_multipass) {
+			changed = true
+		}
+		if _ed.mesh_wrap_multipass {
+			im.SetNextItemWidth((avail_w - 92) * 0.44)
+			if im.SliderInt("Passes", &_ed.mesh_wrap_passes, 2, 4, "%d") do changed = true
+			im.SameLine(0, 6)
+			im.SetNextItemWidth((avail_w - 92) * 0.54)
+			if im.SliderFloat("Tightness", &_ed.mesh_wrap_tightness, 0.10, 1.00, "%.2f") do changed = true
+		}
 	}
-	im.Checkbox("Multipass Tight Fit & Lip Prune", &_ed.mesh_wrap_multipass)
-	widgets.tooltip(
-		"When enabled, runs 2..4 iterative refinement passes after the base wrap:\n" +
-		"• Splits hulls with concave tapers/steps (e.g. helmet rim vs dome),\n" +
-		"• Fires secondary local grazing rays to bevel and tighten every plane flush to the mesh,\n" +
-		"• Slices off empty CSG lips that have no mesh inside them!",
-	)
-	if _ed.mesh_wrap_multipass {
-		im.SetNextItemWidth((avail_w - 90) * 0.45)
-		im.SliderInt("Passes", &_ed.mesh_wrap_passes, 2, 4, "%d")
-		im.SameLine(0, 8)
-		im.SetNextItemWidth((avail_w - 90) * 0.55)
-		im.SliderFloat("Tightness", &_ed.mesh_wrap_tightness, 0.10, 1.00, "%.2f")
+
+	im.SetNextItemWidth(ctrl_w)
+	if im.SliderFloat("Fit Margin", &_ed.wrap_margin, -0.040, 0.080, "%+.3f m") {
+		changed = true
+	}
+	widgets.tooltip("Surface fit offset in meters (0.000m = exact surface fit, negative = slightly inset, positive = outer padding).")
+
+	if _ed.mesh_wrap_mode <= .Anatomy_Sliced_Statue {
+		if im.Checkbox("Keep Crisp Visual Mesh (Faker Shell)", &_ed.wrap_keep_visual_mesh) {
+			changed = true
+		}
+		widgets.tooltip("Keeps the original high-poly visual mesh inside the CSG/SDF collider until sliced or blasted.")
+	}
+
+	im.Checkbox("Live Update on Slider Change", &_ed.wrap_live_update)
+	widgets.tooltip("Immediately re-wraps and updates the green Scene3D SDF Collider wireframe while dragging any parameter above!")
+
+	if changed && _ed.wrap_live_update && can_revert_or_rewrap_csg_mesh() {
+		_ed.show_sdf_colliders = true
+		dyn := _mesh_ed.fmesh_make_dynamic
+		if w := engine.ctx_world(); w != nil {
+			sel := engine.inspector_active_selection()
+			if sel != {} && engine.pool_valid(&w.transforms, engine.Handle(sel)) {
+				if _, sv := engine.transform_get_comp(sel, cad_csg.CSGVolume); sv != nil {
+					dyn = sv.is_dynamic_rigidbody
+				}
+			}
+		}
+		_ = convert_editable_mesh_to_csg(make_dynamic_physics = dyn, append_to_active_volume = false)
 	}
 }
 
@@ -4680,6 +5174,11 @@ _draw_csg_wrap_mode_selector :: proc(avail_w: f32) {
 convert_editable_mesh_to_csg :: proc(make_dynamic_physics := false, append_to_active_volume := false) -> engine.Transform_Handle {
 	_ensure_init()
 	_ensure_mesh_ed_init()
+
+	// Mode 6 (`.FMesh_Brickmap_SDF`) delegates directly to the cached Mesh-SDF + Sparse 64^3 Cut converter
+	if !append_to_active_volume && _ed.mesh_wrap_mode == .FMesh_Brickmap_SDF {
+		return convert_selected_mesh_to_instant_fmesh(make_dynamic_physics = make_dynamic_physics)
+	}
 
 	prev := context.allocator
 	alloc := runtime.default_allocator()
@@ -4744,6 +5243,81 @@ convert_editable_mesh_to_csg :: proc(make_dynamic_physics := false, append_to_ac
 			existing_csg_vol.enabled = prev_csg_en
 		} else {
 			_sync_mesh_editor_with_selection()
+		}
+	}
+
+	// Mode 4 (`Analytic_Primitive_Fit`) & Mode 5 (`Multi_Primitive_Compound`):
+	// Also auto-engage when wrapping a non-editable high-poly `MeshFilter` (e.g. UV Sphere / Imported Prop in Scene3D)
+	// while `_ed.mesh_wrap_mode` is still on `.Exact_Face_Decompose`!
+	effective_wrap_mode := _ed.mesh_wrap_mode
+	if !append_to_active_volume && effective_wrap_mode == .Exact_Face_Decompose {
+		is_active_editable_mesh := len(_mesh_ed.verts) >= 4 && len(_mesh_ed.faces) >= 4 && (_mesh_ed.target_owner == target_h || target_h == {})
+		if !is_active_editable_mesh && target_h != {} && engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
+			if _, mf_chk := engine.transform_get_comp(target_h, engine.MeshFilter); mf_chk != nil && !engine.asset_guid_is_empty(mf_chk.mesh.guid) {
+				if cv_chk, _, ok_chk := engine.mesh_read_cpu_geometry(mf_chk, context.temp_allocator); ok_chk && len(cv_chk) > 64 {
+					effective_wrap_mode = .Multi_Primitive_Compound
+				}
+			}
+		}
+	}
+	is_analytic_mode := !append_to_active_volume && (effective_wrap_mode == .Analytic_Primitive_Fit || effective_wrap_mode == .Multi_Primitive_Compound)
+	fitted_analytic  := make([dynamic]cad_csg.CSG_Analytic_Prim, 0, 16, context.temp_allocator)
+	if is_analytic_mode {
+		// First ensure target_h is set up as a clean `.fmesh` visual shell so high-res shading + future slice/blast cuts work seamlessly!
+		fm_h := convert_selected_mesh_to_instant_fmesh(make_dynamic_physics = make_dynamic_physics)
+		if fm_h != {} {
+			target_h = fm_h
+			_, af_vol := engine.transform_get_comp(target_h, cad_csg.CSGVolume)
+			if af_vol != nil {
+				pts_fit  := make([dynamic][3]f32, 0, 512, context.temp_allocator)
+				tris_fit := make([dynamic][3]u32, 0, 512, context.temp_allocator)
+				src_guid := af_vol.faker_mesh_guid
+				if engine.asset_guid_is_empty(src_guid) do src_guid = af_vol.orig_source_mesh_guid
+				if !engine.asset_guid_is_empty(src_guid) {
+					tmp_mf := engine.MeshFilter{mesh = engine.PPtr{guid = src_guid, local_id = af_vol.faker_mesh_local_id}}
+					if cv, ci, ok_m := engine.mesh_read_cpu_geometry(&tmp_mf, context.temp_allocator); ok_m && len(cv) >= 3 {
+						for v in cv do append(&pts_fit, v.position)
+						tc := len(ci) / 3
+						for ti in 0 ..< tc {
+							append(&tris_fit, [3]u32{ci[ti * 3 + 0], ci[ti * 3 + 1], ci[ti * 3 + 2]})
+						}
+					}
+				}
+				if len(pts_fit) < 3 {
+					if bm := cad_csg.csg_get_or_bake_faker_mesh_sdf(src_guid, af_vol.faker_mesh_local_id); bm != nil {
+						for sv in bm.surface_verts do append(&pts_fit, sv)
+						for st in bm.surface_tris  do append(&tris_fit, st)
+					}
+				}
+				if len(pts_fit) >= 3 {
+					if effective_wrap_mode == .Analytic_Primitive_Fit {
+						if pr, _, ok_p := cad_csg.csg_fit_analytic_primitive(pts_fit[:], int(_ed.wrap_prim_override), _ed.wrap_margin); ok_p {
+							append(&fitted_analytic, pr)
+						}
+					} else {
+						_ = cad_csg.csg_fit_multi_primitive_compound(
+							pts_fit[:],
+							tris_fit[:],
+							int(_ed.wrap_max_prims),
+							_ed.wrap_sphere_bias,
+							_ed.wrap_margin,
+							&fitted_analytic,
+						)
+					}
+				}
+				if af_vol.analytic_prims == nil {
+					af_vol.analytic_prims = make([dynamic]cad_csg.CSG_Analytic_Prim, 0, len(fitted_analytic), alloc)
+				} else {
+					clear(&af_vol.analytic_prims)
+				}
+				for fp in fitted_analytic {
+					append(&af_vol.analytic_prims, fp)
+				}
+				af_vol.wrap_mode_used = effective_wrap_mode
+				cad_csg.csg_volume_sync_colliders_only(af_vol)
+				scene.dirty = true
+				return target_h
+			}
 		}
 	}
 
@@ -4900,6 +5474,10 @@ convert_editable_mesh_to_csg :: proc(make_dynamic_physics := false, append_to_ac
 		if vol.recorded_blasts != nil {
 			clear(&vol.recorded_blasts)
 		}
+		if vol.analytic_prims != nil {
+			clear(&vol.analytic_prims)
+		}
+		vol.wrap_mode_used = _ed.mesh_wrap_mode
 		if vol.runtime_hulls != nil {
 			for &old_h in vol.runtime_hulls do cad_csg.convex_destroy(&old_h)
 			clear(&vol.runtime_hulls)
@@ -4926,9 +5504,169 @@ convert_editable_mesh_to_csg :: proc(make_dynamic_physics := false, append_to_ac
 			}
 			vol.faker_mesh_guid = _mesh_ed.mesh_guid
 		}
+		has_inner_mesh := !engine.asset_guid_is_empty(vol.faker_mesh_guid)
+		vol.is_faker_mesh             = (_ed.mesh_wrap_mode != .Exact_Face_Decompose) && _ed.wrap_keep_visual_mesh && has_inner_mesh
+		vol.faker_hide_outer_shell    = vol.is_faker_mesh
+		vol.faker_render_cut_interior = true
+		vol.faker_transfer_dents      = true
+		vol.faker_split_on_slice      = true
 		cad_csg.csg_volume_rebuild(vol)
 		cad_csg.csg_volume_sync_colliders_only(vol)
 	}
+	scene.dirty = true
+	_mesh_ed.target_owner = target_h
+	_mesh_ed.workspace_tab = .CSG_Editor
+	engine.inspector_set_active_selection(target_h)
+	engine.inspector_request_select(target_h)
+	return target_h
+}
+
+// 1-Click Zero-Lag Mesh -> `.fmesh` Converter:
+// Wraps any selected `MeshFilter`, Editable Poly Mesh, posed `ArmatureDeformedMesh`, or existing `CSGVolume`
+// as a destructible `.fmesh` backed by `Mesh_SDF - Sparse 64^3 Cut_SDF` with an instant 6-plane box envelope
+// (avoiding slow high-poly / spherical hull decomposition!).
+convert_selected_mesh_to_instant_fmesh :: proc(make_dynamic_physics := false) -> engine.Transform_Handle {
+	_ensure_init()
+	_ensure_mesh_ed_init()
+
+	prev := context.allocator
+	alloc := runtime.default_allocator()
+	context.allocator = alloc
+	defer context.allocator = prev
+
+	w := engine.ctx_world()
+	scene := engine.sm_scene_get_active()
+	if w == nil || scene == nil do return {}
+
+	sel_h := engine.inspector_active_selection()
+	target_h := _mesh_ed.target_owner
+	if sel_h != {} && engine.pool_valid(&w.transforms, engine.Handle(sel_h)) {
+		target_h = sel_h
+	}
+	if target_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
+		return {}
+	}
+
+	_, existing_vol := engine.transform_get_comp(target_h, cad_csg.CSGVolume)
+
+	// Handle Posed Skeletal Rig if present
+	mesh_guid: engine.Asset_GUID = {}
+	mesh_local_id: engine.Local_ID = 0
+	mat_guid:  engine.Asset_GUID = {}
+	posed_arm: ^control_rig.ArmatureDeformedMesh = nil
+	posed_owner: engine.Transform_Handle = {}
+	if _, arm_c := engine.transform_get_comp(target_h, control_rig.ArmatureDeformedMesh); arm_c != nil && (arm_c.enabled || existing_vol != nil) {
+		posed_arm = arm_c
+		posed_owner = target_h
+	} else if t_node := engine.pool_get(&w.transforms, engine.Handle(target_h)); t_node != nil {
+		for ch_ref in t_node.children {
+			ch_h := engine.Transform_Handle(ch_ref.handle)
+			if _, arm_ch := engine.transform_get_comp(ch_h, control_rig.ArmatureDeformedMesh); arm_ch != nil && (arm_ch.enabled || existing_vol != nil) {
+				posed_arm = arm_ch
+				posed_owner = ch_h
+				target_h = ch_h
+				_, existing_vol = engine.transform_get_comp(target_h, cad_csg.CSGVolume)
+				break
+			}
+		}
+	}
+
+	if posed_arm != nil {
+		prev_arm_en := posed_arm.enabled
+		posed_arm.enabled = true
+		if p_verts, p_inds, _, p_ok := control_rig.armature_extract_posed_local_geometry(posed_owner, context.temp_allocator); p_ok && len(p_verts) >= 3 && len(p_inds) >= 3 {
+			mesh_guid = cad_csg.make_procedural_guid(posed_owner, 0x5354_4154) // 'STAT'
+			mesh_local_id = 0
+			engine.mesh_upsert_procedural(mesh_guid, p_verts, p_inds)
+			posed_arm.enabled = false
+		} else {
+			posed_arm.enabled = prev_arm_en
+		}
+	}
+
+	if _, mr := engine.transform_get_comp(target_h, engine.MeshRenderer); mr != nil {
+		if len(mr.materials) > 0 {
+			mat_guid = mr.materials[0]
+		}
+		mr.enabled = false
+	}
+	if engine.asset_guid_is_empty(mesh_guid) {
+		if _, mf := engine.transform_get_comp(target_h, engine.MeshFilter); mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
+			mesh_guid = mf.mesh.guid
+			mesh_local_id = mf.mesh.local_id
+		}
+	}
+	if engine.asset_guid_is_empty(mesh_guid) && existing_vol != nil {
+		mesh_guid = existing_vol.faker_mesh_guid
+		mesh_local_id = existing_vol.faker_mesh_local_id
+		if engine.asset_guid_is_empty(mesh_guid) do mesh_guid = existing_vol.orig_source_mesh_guid
+		if engine.asset_guid_is_empty(mat_guid) do mat_guid = existing_vol.orig_source_mat_guid
+		if engine.asset_guid_is_empty(mat_guid) do mat_guid = existing_vol.faker_material_guid
+	}
+	if engine.asset_guid_is_empty(mesh_guid) && _mesh_ed.target_owner == target_h {
+		mesh_guid = _mesh_ed.mesh_guid
+		mesh_local_id = 0
+	}
+	if engine.asset_guid_is_empty(mesh_guid) {
+		return {}
+	}
+
+	_, vol := engine.transform_get_comp(target_h, cad_csg.CSGVolume)
+	if vol == nil {
+		_, ptr := engine.transform_add_comp(target_h, .CSGVolume)
+		vol = cast(^cad_csg.CSGVolume)ptr
+		if vol != nil do cad_csg.reset_CSGVolume(vol)
+	}
+	if vol == nil do return {}
+
+	// Clear any heavy legacy hulls/brushes so `.fmesh` uses a fast 6-plane box envelope + Mesh_SDF physics!
+	cad_csg.csg_volume_free_runtime(vol, true)
+	if vol.brushes != nil {
+		for &b in vol.brushes {
+			if len(b.name) > 0 do delete(b.name)
+			if b.profile_points != nil do delete(b.profile_points)
+		}
+		clear(&vol.brushes)
+	}
+	if vol.runtime_hulls != nil {
+		for &h in vol.runtime_hulls do cad_csg.convex_destroy(&h)
+		clear(&vol.runtime_hulls)
+	}
+	if vol.analytic_prims != nil {
+		clear(&vol.analytic_prims)
+	}
+	vol.wrap_mode_used = .FMesh_Brickmap_SDF
+
+	vol.enabled                   = true
+	vol.converted_from_mesh       = true
+	vol.is_faker_mesh             = true
+	vol.destruction_backend       = .Lazy_Voxel_SDF
+	vol.faker_mesh_guid           = mesh_guid
+	vol.faker_mesh_local_id       = mesh_local_id
+	if engine.asset_guid_is_empty(vol.orig_source_mesh_guid) {
+		vol.orig_source_mesh_guid = mesh_guid
+	}
+	if !engine.asset_guid_is_empty(mat_guid) {
+		if engine.asset_guid_is_empty(vol.orig_source_mat_guid) do vol.orig_source_mat_guid = mat_guid
+		vol.custom_material_guid = mat_guid
+		vol.faker_material_guid  = mat_guid
+	}
+	vol.faker_mesh_offset         = {0, 0, 0}
+	vol.faker_mesh_rot_deg        = {0, 0, 0}
+	vol.faker_mesh_scale          = {1, 1, 1}
+	vol.faker_margin              = clamp(vol.faker_margin if vol.faker_margin > 0.005 else f32(0.03), f32(0.005), f32(0.25))
+	vol.faker_shape_kind          = .Oriented_Box
+	vol.faker_hide_outer_shell    = true
+	vol.faker_render_cut_interior = true
+	vol.faker_transfer_dents      = true
+	vol.faker_split_on_slice      = true
+	vol.is_dynamic_rigidbody      = make_dynamic_physics
+	vol.spawn_debris              = true
+
+	cad_csg.csg_update_faker_mesh_envelope(vol)
+	_ = cad_csg.csg_get_or_bake_faker_mesh_sdf(vol.faker_mesh_guid, vol.faker_mesh_local_id)
+	cad_csg.csg_volume_sync_colliders_only(vol)
+
 	scene.dirty = true
 	_mesh_ed.target_owner = target_h
 	_mesh_ed.workspace_tab = .CSG_Editor
@@ -4963,7 +5701,7 @@ reset_ghoul_wounds_if_any :: proc(target_h_in: engine.Transform_Handle = {}) {
 }
 
 // Reverts a converted `CSGVolume` back to its original `MeshFilter + MeshRenderer` (or `ArmatureDeformedMesh` skeletal rig),
-// freeing all CSG chunks and Jolt colliders so the user can undo a Mesh->CSG conversion in 1 click!
+// freeing all CSG chunks and physics colliders so the user can undo a Mesh->CSG conversion in 1 click!
 revert_csg_to_original_mesh :: proc(target_h_in: engine.Transform_Handle = {}) -> bool {
 	_ensure_init()
 	_ensure_mesh_ed_init()
@@ -4985,14 +5723,21 @@ revert_csg_to_original_mesh :: proc(target_h_in: engine.Transform_Handle = {}) -
 	orig_mat_guid := vol.orig_source_mat_guid
 	if engine.asset_guid_is_empty(orig_mat_guid) do orig_mat_guid = vol.custom_material_guid
 
-	// Free all CSG runtime chunks, GPU procedural chunk meshes, and Jolt static/dynamic physics bodies!
+	// Free all CSG runtime chunks, GPU procedural chunk meshes, and static/dynamic physics bodies!
 	cad_csg.csg_volume_free_runtime(vol)
 	if vol.runtime_hulls != nil {
 		for &h in vol.runtime_hulls do cad_csg.convex_destroy(&h)
 		clear(&vol.runtime_hulls)
 	}
+	if vol.analytic_prims != nil {
+		clear(&vol.analytic_prims)
+	}
+	vol.wrap_mode_used = .FMesh_Brickmap_SDF
 	if vol.recorded_blasts != nil {
 		clear(&vol.recorded_blasts)
+	}
+	if vol.analytic_prims != nil {
+		clear(&vol.analytic_prims)
 	}
 	vol.is_faker_mesh = false
 	vol.enabled       = false
@@ -5295,105 +6040,6 @@ mesh_op_skin_wireframe_to_faces :: proc() {
 					_add_poly_face(quad[:])
 				}
 			}
-		}
-	}
-	mesh_op_recalculate_outward_normals()
-}
-
-// Converts the 3D Wireframe Cage (or current polygon edges) into a 3D Tubular Strut / Rollcage Mesh!
-mesh_op_wireframe_to_tubes :: proc(tube_r: f32) {
-	_ensure_mesh_ed_init()
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev
-
-	r := clamp(tube_r, 0.02, 0.50)
-	edges := make([dynamic][2][3]f32, 0, 64, context.temp_allocator)
-	if len(_mesh_ed.wire_edges) > 0 {
-		for e in _mesh_ed.wire_edges {
-			if int(e[0]) < len(_mesh_ed.verts) && int(e[1]) < len(_mesh_ed.verts) {
-				append(&edges, [2][3]f32{_mesh_ed.verts[e[0]], _mesh_ed.verts[e[1]]})
-			}
-		}
-	} else {
-		for f in _mesh_ed.faces {
-			m := len(f.verts)
-			for i in 0 ..< m {
-				u := f.verts[i]
-				v := f.verts[(i + 1) % m]
-				if u < v && int(u) < len(_mesh_ed.verts) && int(v) < len(_mesh_ed.verts) {
-					append(&edges, [2][3]f32{_mesh_ed.verts[u], _mesh_ed.verts[v]})
-				}
-			}
-		}
-	}
-	if len(edges) == 0 do return
-
-	_clear_editable_mesh()
-	for seg in edges {
-		p0, p1 := seg[0], seg[1]
-		dir := p1 - p0
-		if linalg.length(dir) < 0.02 do continue
-		n_dir := linalg.normalize(dir)
-		u_ax, v_ax := cad_csg.plane_tangent_basis(n_dir)
-		b := u32(len(_mesh_ed.verts))
-		corners := [4][3]f32{
-			(-u_ax - v_ax) * r, (u_ax - v_ax) * r, (u_ax + v_ax) * r, (-u_ax + v_ax) * r,
-		}
-		for c in corners do append(&_mesh_ed.verts, p0 + c)
-		for c in corners do append(&_mesh_ed.verts, p1 + c)
-		for k in 0 ..< 4 {
-			nk := u32((k + 1) % 4)
-			k0 := u32(k)
-			_add_poly_face({b + k0, b + nk, b + 4 + nk, b + 4 + k0})
-		}
-		_add_poly_face({b + 0, b + 3, b + 2, b + 1})
-		_add_poly_face({b + 4, b + 5, b + 6, b + 7})
-	}
-	_rebuild_editable_mesh_gpu()
-}
-
-// Unreal `PathRev`: Revolves / Lathes the current vertex profile 360 degrees around the Y axis (for wheels, tires, pillars, domes)!
-mesh_op_lathe_revolve :: proc(segments: int) {
-	_ensure_mesh_ed_init()
-	if len(_mesh_ed.verts) < 2 do return
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev
-
-	segs := clamp(segments, 6, 24)
-	// Extract profile points `(radius_xz, y)` from unique heights/radii
-	prof := make([dynamic][2]f32, 0, 16, context.temp_allocator)
-	for v in _mesh_ed.verts {
-		r_xz := max(math.sqrt(v.x * v.x + v.z * v.z), 0.15)
-		dup := false
-		for p in prof {
-			if abs(p.x - r_xz) < 0.05 && abs(p.y - v.y) < 0.05 { dup = true; break }
-		}
-		if !dup && len(prof) < 12 {
-			append(&prof, [2]f32{r_xz, v.y})
-		}
-	}
-	if len(prof) < 2 do return
-
-	_clear_editable_mesh()
-	pn := len(prof)
-	for s in 0 ..< segs {
-		ang := f32(s) * (2.0 * math.PI / f32(segs))
-		ca, sa := math.cos(ang), math.sin(ang)
-		for p in prof {
-			append(&_mesh_ed.verts, [3]f32{ca * p.x, p.y, sa * p.x})
-		}
-	}
-	for s in 0 ..< segs {
-		ns := (s + 1) % segs
-		for i in 0 ..< pn {
-			ni := (i + 1) % pn
-			v00 := u32(s * pn + i)
-			v10 := u32(ns * pn + i)
-			v11 := u32(ns * pn + ni)
-			v01 := u32(s * pn + ni)
-			_add_poly_face({v00, v10, v11, v01})
 		}
 	}
 	mesh_op_recalculate_outward_normals()
@@ -5756,7 +6402,9 @@ mesh_op_boolean_multi :: proc(target_h: engine.Transform_Handle, tool_handles: [
 		for tool_h in tool_handles {
 			if tool_h == {} || tool_h == target_h do continue
 			if engine.pool_valid(&w.transforms, engine.Handle(tool_h)) {
+				del_cmd, del_ok := undo.record_delete_pre(tool_h)
 				engine.transform_destroy(tool_h)
+				if del_ok do undo.record_commit(&del_cmd)
 			}
 		}
 		_mesh_ed.bool_target_b = {}
@@ -5796,6 +6444,7 @@ spawn_separate_csg_primitive_volume :: proc(prim: cad_csg.Brush_Primitive = .Box
 		cad_csg.csg_volume_rebuild(vol)
 		csg_history_reset(vol)
 	}
+	undo.record_create(new_h, root_h)
 	deactivate_cad_tool()
 	scene.dirty = true
 	engine.inspector_request_select(new_h)
@@ -6027,6 +6676,9 @@ csg_op_boolean_with_other :: proc(target_h, other_h: engine.Transform_Handle, mo
 	}
 	_ed.selected_brush_idx = -1
 	cad_csg.csg_volume_rebuild(vol_a)
+	if mode == 0 {
+		_ = cad_csg.csg_volume_recenter_pivot(vol_a)
+	}
 	cad_csg.csg_volume_sync_colliders_only(vol_a)
 	if commit_undo {
 		csg_history_commit(vol_a)
@@ -6085,7 +6737,9 @@ csg_op_boolean_multi :: proc(target_h: engine.Transform_Handle, tool_handles: []
 				for tool_h in tool_handles {
 					if tool_h == {} || tool_h == char_root do continue
 					if engine.pool_valid(&w.transforms, engine.Handle(tool_h)) {
+						del_cmd, del_ok := undo.record_delete_pre(tool_h)
 						engine.transform_destroy(tool_h)
+						if del_ok do undo.record_commit(&del_cmd)
 					}
 				}
 				_mesh_ed.bool_target_b = {}
@@ -6113,7 +6767,9 @@ csg_op_boolean_multi :: proc(target_h: engine.Transform_Handle, tool_handles: []
 			for tool_h in tool_handles {
 				if tool_h == {} || tool_h == target_h do continue
 				if engine.pool_valid(&w.transforms, engine.Handle(tool_h)) {
+					del_cmd, del_ok := undo.record_delete_pre(tool_h)
 					engine.transform_destroy(tool_h)
+					if del_ok do undo.record_commit(&del_cmd)
 				}
 			}
 			_mesh_ed.bool_target_b = {}
@@ -6334,6 +6990,39 @@ raycast_editable_poly_mesh_world :: proc(ray: engine.Ray) -> (hit_pos, hit_norm:
 	}
 
 	model, _ := _mesh_model()
+	if len(_mesh_ed.verts) > 0 {
+		w_first := _xf_point(model, _mesh_ed.verts[0])
+		w_min := w_first
+		w_max := w_first
+		for vi in 1 ..< len(_mesh_ed.verts) {
+			wp := _xf_point(model, _mesh_ed.verts[vi])
+			w_min = linalg.min(w_min, wp)
+			w_max = linalg.max(w_max, wp)
+		}
+		w_min -= {0.02, 0.02, 0.02}
+		w_max += {0.02, 0.02, 0.02}
+		t_min := f32(0.0)
+		t_max := max(f32)
+		for axis in 0 ..< 3 {
+			d := ray.direction[axis]
+			if abs(d) < 1e-8 {
+				if ray.origin[axis] < w_min[axis] || ray.origin[axis] > w_max[axis] {
+					return {}, {}, max(f32), false
+				}
+			} else {
+				inv_d := 1.0 / d
+				t1 := (w_min[axis] - ray.origin[axis]) * inv_d
+				t2 := (w_max[axis] - ray.origin[axis]) * inv_d
+				if t1 > t2 do t1, t2 = t2, t1
+				t_min = max(t_min, t1)
+				t_max = min(t_max, t2)
+				if t_min > t_max {
+					return {}, {}, max(f32), false
+				}
+			}
+		}
+	}
+
 	best_t := max(f32)
 	best_n := [3]f32{0, 1, 0}
 
@@ -7439,18 +8128,22 @@ _handle_wire_draw_mode :: proc(f: handles.Frame, model, inv: matrix[4, 4]f32, wv
 }
 
 // ============================================================================
-// SLIM 42PX ICON DOCK + FLOATING PIN-ABLE POPOVER DRAWER IN `Scene3D`
-// (CAD REDUX: Reclaims ~370 px of Viewport Real Estate by Default!)
+// MOVABLE, DOCKABLE (LEFT / RIGHT / FLOAT) & RESIZABLE CAD RAIL + DRAWER
 // ============================================================================
 
-draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2) {
+draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2, left_top_offset: f32 = 0, right_top_offset: f32 = 0) {
 	_ensure_mesh_ed_init()
 	_sync_viewport_mode()
 	_mesh_ed.drawer_hovered = false
 
+	_draw_csg_bool_preview_bar(img_min, img_max)
+
 	in_cad_mode := (control_rig_ed.scene_viewport_mode == .CAD_Blockout)
 	if !in_cad_mode {
-		_mesh_ed.drawer_anim_t = 0.0
+		_mesh_ed.drawer_anim_t   = 0.0
+		_mesh_ed.obstruct_active = false
+		_mesh_ed.dragging_rail   = false
+		_mesh_ed.resizing_drawer = false
 		return
 	}
 
@@ -7465,68 +8158,152 @@ draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2) {
 		_mesh_ed.drawer_anim_t = target_t
 	}
 
-	rail_w        :: f32(42.0)
-	drawer_full_w :: f32(288.0)
-	cur_w         := drawer_full_w * _mesh_ed.drawer_anim_t
-	top_y         := img_min.y + 42.0
-	max_h         := max(img_max.y - top_y - 36.0, 220.0)
-
+	p      := thm.palette()
+	mp     := im.GetIO().MousePos
+	rail_w :: f32(44.0)
 	is_csg := (_mesh_ed.workspace_tab == .CSG_Editor)
+	rail_h := f32(328.0) if !is_csg else f32(292.0)
+
+	if cad_csg.csg_settings.cad_drawer_width < 268.0 {
+		cad_csg.csg_settings.cad_drawer_width = 336.0
+	}
+	max_allowed_w := clamp(img_max.x - img_min.x - rail_w - 24.0, 268.0, 540.0)
+	drawer_full_w := clamp(cad_csg.csg_settings.cad_drawer_width, 268.0, max_allowed_w)
+	cur_w         := drawer_full_w * _mesh_ed.drawer_anim_t
+
+	dock_side := CAD_Dock_Side(clamp(cad_csg.csg_settings.cad_dock_side, 0, 2))
+	snap_zone_px :: f32(36.0)
+
+	// Update active rail/header drag before computing frame geometry
+	effective_side := dock_side
+	if _mesh_ed.dragging_rail {
+		_mesh_ed.drawer_hovered = true
+		im.SetMouseCursor(.ResizeAll)
+		margin    :: f32(6.0)
+		bot_limit := max(img_max.y - 38.0, img_min.y + 120.0)
+		rh        := min(rail_h, max(bot_limit - (img_min.y + margin), 120.0))
+		span_x    := max((img_max.x - margin) - (img_min.x + margin) - rail_w, 1.0)
+		span_y    := max(bot_limit - (img_min.y + margin) - rh, 1.0)
+		target_p  := mp - _mesh_ed.drag_grab_off
+		cad_csg.csg_settings.cad_float_x = clamp((target_p.x - (img_min.x + margin)) / span_x, 0.0, 1.0)
+		cad_csg.csg_settings.cad_float_y = clamp((target_p.y - (img_min.y + margin)) / span_y, 0.0, 1.0)
+		effective_side = .Floating
+
+		if !im.IsMouseDown(.Left) {
+			_mesh_ed.dragging_rail = false
+			if mp.x <= img_min.x + snap_zone_px {
+				cad_csg.csg_settings.cad_dock_side = u8(CAD_Dock_Side.Left)
+				effective_side = .Left
+			} else if mp.x >= img_max.x - snap_zone_px {
+				cad_csg.csg_settings.cad_dock_side = u8(CAD_Dock_Side.Right)
+				effective_side = .Right
+			} else {
+				cad_csg.csg_settings.cad_dock_side = u8(CAD_Dock_Side.Floating)
+				effective_side = .Floating
+			}
+		} else {
+			// Draw crisp Left / Right snap-dock preview bands on Scene3D while dragging
+			scene_dl := im.GetWindowDrawList()
+			hot_l := mp.x <= img_min.x + snap_zone_px
+			hot_r := mp.x >= img_max.x - snap_zone_px
+			l_min := im.Vec2{img_min.x + 4.0, img_min.y + max(42.0, left_top_offset + 12.0)}
+			l_max := im.Vec2{img_min.x + 4.0 + rail_w, max(img_max.y - 38.0, l_min.y + 80.0)}
+			r_min := im.Vec2{img_max.x - 4.0 - rail_w, img_min.y + max(42.0, right_top_offset + 12.0)}
+			r_max := im.Vec2{img_max.x - 4.0, max(img_max.y - 38.0, r_min.y + 80.0)}
+			im.DrawList_AddRectFilled(scene_dl, l_min, l_max, im.GetColorU32ImVec4(thm.with_alpha(p.accent, hot_l ? 0.36 : 0.10)), 6.0)
+			im.DrawList_AddRect(scene_dl, l_min, l_max, im.GetColorU32ImVec4(thm.with_alpha(p.accent, hot_l ? 0.90 : 0.35)), 6.0, hot_l ? 2.0 : 1.0)
+			im.DrawList_AddRectFilled(scene_dl, r_min, r_max, im.GetColorU32ImVec4(thm.with_alpha(p.accent, hot_r ? 0.36 : 0.10)), 6.0)
+			im.DrawList_AddRect(scene_dl, r_min, r_max, im.GetColorU32ImVec4(thm.with_alpha(p.accent, hot_r ? 0.90 : 0.35)), 6.0, hot_r ? 2.0 : 1.0)
+		}
+	}
+
+	layout := compute_cad_drawer_layout(
+		img_min, img_max,
+		left_top_offset, right_top_offset,
+		effective_side,
+		{cad_csg.csg_settings.cad_float_x, cad_csg.csg_settings.cad_float_y},
+		rail_w, rail_h,
+		cur_w, 580.0,
+	)
+	_mesh_ed.obstruct_min    = layout.obstruct_min
+	_mesh_ed.obstruct_max    = layout.obstruct_max
+	_mesh_ed.obstruct_active = true
+
+	rail_bg := thm.with_alpha(p.bg_panel, p.is_light ? f32(0.95) : f32(0.94))
+	card_bg := thm.with_alpha(p.bg_elevated, p.is_light ? f32(0.97) : f32(0.96))
+	bdr_col := thm.with_alpha(p.accent, p.is_light ? f32(0.50) : f32(0.68))
 
 	// ------------------------------------------------------------------------
-	// 1. SLIM 42PX LEFT ICON DOCK (Always visible in CAD Mode; collapsed by default)
-	//    Clicking an icon pops out its focused card; clicking again collapses it!
+	// 1. SLIM 44PX ICON RAIL (Movable via top grip; snap-docks Left or Right!)
 	// ------------------------------------------------------------------------
-	rail_h := f32(304.0) if !is_csg else f32(268.0)
-	im.SetCursorScreenPos({img_min.x + 4.0, top_y})
-	im.PushStyleColorImVec4(.ChildBg, {0.08, 0.10, 0.13, 0.94})
-	im.PushStyleColorImVec4(.Border, {0.26, 0.46, 0.68, 0.72})
+	rail_sz := layout.rail_max - layout.rail_min
+	im.SetCursorScreenPos(layout.rail_min)
+	im.PushStyleColorImVec4(.ChildBg, rail_bg)
+	im.PushStyleColorImVec4(.Border, bdr_col)
 	im.PushStyleVar(.ChildRounding, 7.0)
 	im.PushStyleVar(.ChildBorderSize, 1.0)
-	im.PushStyleVarImVec2(.WindowPadding, {4, 5})
+	im.PushStyleVarImVec2(.WindowPadding, {5, 4})
 
-	if im.BeginChild("##cad_multi_drawer_rail", {rail_w, min(rail_h, max_h)}, {.Borders}, {.NoScrollbar, .NoScrollWithMouse}) {
+	if im.BeginChild("##cad_multi_drawer_rail", {rail_sz.x, max(rail_sz.y, 1.0)}, {.Borders}, {.NoScrollbar, .NoScrollWithMouse}) {
 		if im.IsWindowHovered(im.HoveredFlags_AllowWhenBlockedByActiveItem | im.HoveredFlags_ChildWindows) {
 			_mesh_ed.drawer_hovered = true
 		}
 
-		btn_w := rail_w - 8.0
+		btn_w := rail_w - 10.0
 
-		// Workspace Mode Switcher Icon at top of 42px dock: toggles CSG <-> Mesh!
-		im.PushStyleColorImVec4(.Button, {0.18, 0.54, 0.78, 0.98} if is_csg else {0.82, 0.48, 0.16, 0.98})
-		ws_icon := fmt.ctprintf("%s##cad_dock_ws", icons.ICON_MD_VIEW_IN_AR if is_csg else icons.ICON_MD_HEXAGON)
-		if im.Button(ws_icon, {btn_w, 28}) {
+		// Dedicated 6-dot Drag Grip at top of rail (drag to float or snap Left/Right; double-click flips side!)
+		grip_min := im.GetCursorScreenPos()
+		grip_sz  := im.Vec2{btn_w, 15.0}
+		im.InvisibleButton("##cad_rail_drag_grip", grip_sz)
+		grip_hov := im.IsItemHovered({})
+		if grip_hov {
+			im.SetMouseCursor(.ResizeAll)
+			if im.IsMouseDoubleClicked(.Left) {
+				next_s: CAD_Dock_Side = .Right if dock_side == .Left else .Left
+				cad_csg.csg_settings.cad_dock_side = u8(next_s)
+			}
+		}
+		if im.IsItemActive() && im.IsMouseDragging(.Left, 2.0) && !_mesh_ed.dragging_rail {
+			_mesh_ed.dragging_rail = true
+			_mesh_ed.drag_grab_off = mp - layout.rail_min
+		}
+		grip_col := im.GetColorU32(grip_hov || _mesh_ed.dragging_rail ? .Text : .TextDisabled)
+		widgets.icon_draw_centered(icons.ICON_MD_DRAG_HANDLE, grip_min, grip_min + grip_sz, grip_col)
+		widgets.tooltip("Drag to move CAD toolbar anywhere in Scene3D (drag to Left/Right edge to dock, double-click to flip side)")
+
+		// Workspace Mode Switcher Icon (`CSG` vs `Mesh` crisp isometric vector symbol)
+		ws_col := im.Vec4{0.18, 0.54, 0.78, 0.98} if is_csg else im.Vec4{0.82, 0.48, 0.16, 0.98}
+		ws_tip: cstring = "Active Workspace: CSG Blockout Mode (click to switch to Polygon Mesh Mode)" if is_csg else "Active Workspace: Polygon Mesh Mode (click to switch to CSG Blockout Mode)"
+		if widgets.cad_symbol_button(.CSG_Mode if is_csg else .Mesh_Mode, "##cad_dock_ws", {btn_w, 28}, ws_tip, true, ws_col) {
 			set_workspace_tab(.Mesh_Editor if is_csg else .CSG_Editor)
 		}
-		im.PopStyleColor(1)
-		widgets.tooltip(
-			"Active Workspace: CSG Blockout Mode (click to switch to Polygon Mesh Mode)" if is_csg else
-			"Active Workspace: Polygon Mesh Mode (click to switch to CSG Blockout Mode)",
-		)
 
 		im.Separator()
 
 		if is_csg {
 			csg_drawers := [5]struct {
-				id:   CAD_CSG_Drawer,
-				lbl:  cstring,
-				tip:  cstring,
-				col:  im.Vec4,
+				id:       CAD_CSG_Drawer,
+				use_vec:  bool,
+				vec_sym:  widgets.CAD_Vector_Symbol,
+				glyph:    cstring,
+				btn_id:   cstring,
+				tip:      cstring,
+				col:      im.Vec4,
 			}{
-				{.Draw_Brushes,  icons.ICON_MD_DRAW + "##csg_d1",      "1. CSG Draw & Brushes Popover: Spline (1), Box/Shape (2), Extrude (3), Geo-Mod Blast (4), Clip Plane (5), Soft Deform (6). Click icon to open/close!", {0.18, 0.54, 0.80, 0.98}},
-				{.Booleans,      icons.ICON_MD_JOIN_FULL + "##csg_d2", "2. CSG Booleans Popover: Ctrl+Click 2+ CSG Volumes in Scene3D for A + B (Union), A - B (Subtract), A & B (Intersect)!",                                  {0.82, 0.36, 0.22, 0.98}},
-				{.Kitbash_Glass, icons.ICON_MD_PENTAGON + "##csg_d3",  "3. Faker CSG & 3D Glass Popover: Drag-and-Drop 3D Meshes into CSGVolume colliders or draw 3D Shatterable Glass Loops (7)!",                              {0.16, 0.68, 0.52, 0.98}},
-				{.Bake_Convert,  icons.ICON_MD_SAVE + "##csg_d4",      "4. CSG Bake & Convert Popover: Bake & Save CSG, Convert CSG -> Editable Mesh, Static Mesh Copy, Smart Clean.",                                           {0.20, 0.62, 0.40, 0.98}},
-				{.Mat_Deform,    icons.ICON_MD_PALETTE + "##csg_d5",   "5. Material DataTable, Procedural Texture Studio & Soft Deformer Body Brush Popover!",                                                                   {0.78, 0.28, 0.72, 0.98}},
+				{.Draw_Brushes,  false, .Spline,   icons.ICON_MD_DRAW,          "##csg_d1", "1. CSG Draw & Brushes: Spline (1), Box/Shape (2), Extrude (3), Geo-Mod Blast (4), Clip Plane (5), Soft Deform (6).", {0.18, 0.54, 0.80, 0.98}},
+				{.Booleans,      true,  .Subtract, "",                          "##csg_d2", "2. CSG Booleans: Ctrl+Click 2+ CSG Volumes in Scene3D for A + B (Union), A - B (Subtract), A & B (Intersect).",      {0.82, 0.36, 0.22, 0.98}},
+				{.Kitbash_Glass, false, .Box_Shape,icons.ICON_MD_BRICK,         "##csg_d3", "3. Parametric Architectural Prefabs, Faker CSG & Shatterable Glass.",                                                {0.16, 0.68, 0.52, 0.98}},
+				{.Bake_Convert,  false, .CSG_Mode, icons.ICON_MD_STACK_HEXAGON, "##csg_d4", "4. CSG Bake & Convert: Bake & Save CSG, Convert CSG -> Editable Mesh, SDF Wrap Switcher & Smart Clean.",            {0.20, 0.62, 0.40, 0.98}},
+				{.Mat_Deform,    false, .Soft_Deform, icons.ICON_MD_PALETTE,    "##csg_d5", "5. Physical Material DataTable, Procedural Texture Studio & Soft Deformer Brush.",                                   {0.78, 0.28, 0.72, 0.98}},
 			}
 			for item in csg_drawers {
 				is_sel := (_mesh_ed.active_csg_drawer == item.id)
-				if is_sel {
-					col := item.col
-					if !_mesh_ed.drawer_open do col.w = 0.58
-					im.PushStyleColorImVec4(.Button, col)
-				}
-				if im.Button(item.lbl, {btn_w, 32}) {
+				col := item.col
+				if is_sel && !_mesh_ed.drawer_open do col.w = 0.55
+				clicked := item.use_vec \
+					? widgets.cad_symbol_button(item.vec_sym, item.btn_id, {btn_w, 32}, item.tip, is_sel, col) \
+					: widgets.rect_icon_button(item.glyph, item.btn_id, {btn_w, 32}, item.tip, is_sel, col)
+				if clicked {
 					if _mesh_ed.active_csg_drawer == item.id {
 						_mesh_ed.drawer_open = !_mesh_ed.drawer_open
 					} else {
@@ -7537,31 +8314,39 @@ draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2) {
 						}
 					}
 				}
-				if is_sel do im.PopStyleColor(1)
-				widgets.tooltip(item.tip)
 			}
 		} else {
+			poly_sym: widgets.CAD_Vector_Symbol = .Face_Mode
+			switch _mesh_ed.select_mode {
+			case .Vertex: poly_sym = .Vertex_Mode
+			case .Edge:   poly_sym = .Edge_Mode
+			case .Face:   poly_sym = .Face_Mode
+			case .Object: poly_sym = .Object_Mode
+			}
 			mesh_drawers := [6]struct {
-				id:   CAD_Mesh_Drawer,
-				lbl:  cstring,
-				tip:  cstring,
-				col:  im.Vec4,
+				id:       CAD_Mesh_Drawer,
+				use_vec:  bool,
+				vec_sym:  widgets.CAD_Vector_Symbol,
+				glyph:    cstring,
+				btn_id:   cstring,
+				tip:      cstring,
+				col:      im.Vec4,
 			}{
-				{.Shapes,     icons.ICON_MD_CATEGORY + "##msh_d1",  "1. Shapes & Wireframe Popover: Spawn Box, Cyl, Sphere, Cone, Torus, Wedge, Stairs, Car Wireframe & 3D Sketch.",              {0.18, 0.58, 0.46, 0.98}},
-				{.Poly_Edit,  icons.ICON_MD_POLYLINE + "##msh_d2",  "2. Poly Edit Popover: [1] Vert, [2] Edge, [3] Face, [4] Object modes + Extrude/Tunnel, Inset, Bevel, Loop Cut, Weld.",        {0.20, 0.56, 0.82, 0.98}},
-				{.Booleans,   icons.ICON_MD_JOIN_FULL + "##msh_d3", "3. Mesh Booleans Popover: Ctrl+Click 2+ Meshes in Scene3D for A + B (Union), A - B (Subtract), A & B (Intersect) + Plane Cut!", {0.82, 0.36, 0.22, 0.98}},
-				{.UV_Suite,   icons.ICON_MD_GRID_4X4 + "##msh_d4",  "4. UV Suite Popover: Open 2D UV Editor Window + Box/Planar/Cylinder/Sphere/Auto-Islands Unwrap & Pack!",                      {0.22, 0.64, 0.78, 0.98}},
-				{.Convert,    icons.ICON_MD_SAVE + "##msh_d5",      "5. Save & Convert Popover: Save Mesh to Disk (.glb + .obj), Multi-Pass Auto-Fix & Convert Mesh <-> Multi-Hull CSG!",          {0.78, 0.52, 0.18, 0.98}},
-				{.Mat_Deform, icons.ICON_MD_PALETTE + "##msh_d6",   "6. Material DataTable, Procedural Texture Studio & Soft Deformer Renderer Math Debug Popover!",                               {0.78, 0.28, 0.72, 0.98}},
+				{.Shapes,     false, .Box_Shape, icons.ICON_MD_SHAPES,        "##msh_d1", "1. Shapes & Wireframe: Spawn Box, Cyl, Sphere, Cone, Torus, Wedge, Stairs, Car Wireframe & 3D Sketch.",        {0.18, 0.58, 0.46, 0.98}},
+				{.Poly_Edit,  true,  poly_sym,   "",                          "##msh_d2", "2. Poly Edit: [1] Vert, [2] Edge, [3] Face, [4] Object modes + Extrude, Inset, Bevel, Loop Cut, Weld.",        {0.20, 0.56, 0.82, 0.98}},
+				{.Booleans,   true,  .Union,     "",                          "##msh_d3", "3. Mesh Booleans: Ctrl+Click 2+ Meshes in Scene3D for A + B (Union), A - B (Subtract), A & B (Intersect).",    {0.82, 0.36, 0.22, 0.98}},
+				{.UV_Suite,   false, .Face_Mode, icons.ICON_MD_GRID_4X4,      "##msh_d4", "4. UV Suite: Open 2D UV Editor Window + Box/Planar/Cylinder/Sphere/Auto-Islands Unwrap & Pack.",               {0.22, 0.64, 0.78, 0.98}},
+				{.Convert,    false, .CSG_Mode,  icons.ICON_MD_STACK_HEXAGON, "##msh_d5", "5. Save & Convert: Save Mesh (.glb + .obj), Multi-Pass Auto-Fix & SDF / CSG Wrapper.",                         {0.78, 0.52, 0.18, 0.98}},
+				{.Mat_Deform, false, .Soft_Deform, icons.ICON_MD_PALETTE,     "##msh_d6", "6. Physical Material DataTable, Procedural Texture Studio & Soft Deformer Debug.",                             {0.78, 0.28, 0.72, 0.98}},
 			}
 			for item in mesh_drawers {
 				is_sel := (_mesh_ed.active_mesh_drawer == item.id)
-				if is_sel {
-					col := item.col
-					if !_mesh_ed.drawer_open do col.w = 0.58
-					im.PushStyleColorImVec4(.Button, col)
-				}
-				if im.Button(item.lbl, {btn_w, 32}) {
+				col := item.col
+				if is_sel && !_mesh_ed.drawer_open do col.w = 0.55
+				clicked := item.use_vec \
+					? widgets.cad_symbol_button(item.vec_sym, item.btn_id, {btn_w, 32}, item.tip, is_sel, col) \
+					: widgets.rect_icon_button(item.glyph, item.btn_id, {btn_w, 32}, item.tip, is_sel, col)
+				if clicked {
 					if _mesh_ed.active_mesh_drawer == item.id {
 						_mesh_ed.drawer_open = !_mesh_ed.drawer_open
 					} else {
@@ -7574,52 +8359,62 @@ draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2) {
 						}
 					}
 				}
-				if is_sel do im.PopStyleColor(1)
-				widgets.tooltip(item.tip)
 			}
 		}
 
 		im.Separator()
-		tog_lbl := fmt.ctprintf("%s##cad_dock_tog", icons.ICON_MD_CHEVRON_LEFT if _mesh_ed.drawer_open else icons.ICON_MD_CHEVRON_RIGHT)
-		if im.Button(tog_lbl, {btn_w, 24}) {
+		exp_glyph: cstring
+		if layout.drawer_opens_left {
+			exp_glyph = icons.ICON_MD_CHEVRON_RIGHT if _mesh_ed.drawer_open else icons.ICON_MD_CHEVRON_LEFT
+		} else {
+			exp_glyph = icons.ICON_MD_CHEVRON_LEFT if _mesh_ed.drawer_open else icons.ICON_MD_CHEVRON_RIGHT
+		}
+		if widgets.rect_icon_button(
+			exp_glyph,
+			"##cad_dock_tog",
+			{btn_w, 22},
+			"Open or collapse the tool drawer (your selected tool remains active when collapsed)",
+		) {
 			_mesh_ed.drawer_open = !_mesh_ed.drawer_open
 		}
-		widgets.tooltip("Open or collapse the floating tool popover card (your selected tool remains active when collapsed!)")
 	}
 	im.EndChild()
 	im.PopStyleVar(3)
 	im.PopStyleColor(2)
 
-	if cur_w < 8.0 do return
+	if cur_w < 8.0 {
+		_mesh_ed.resizing_drawer = false
+		return
+	}
 
 	// ------------------------------------------------------------------------
-	// 2. FLOATING PIN-ABLE POPOVER CARD (Auto-collapses on 3D click unless pinned!)
+	// 2. PIN-ABLE, MOVABLE & HORIZONTALLY RESIZABLE POPOVER DRAWER CARD
 	// ------------------------------------------------------------------------
-	im.SetCursorScreenPos({img_min.x + rail_w + 8.0, top_y})
-	im.PushStyleColorImVec4(.ChildBg, {0.10, 0.12, 0.16, 0.96})
-	im.PushStyleColorImVec4(.Border, {0.28, 0.48, 0.68, 0.74})
+	drawer_sz := layout.drawer_max - layout.drawer_min
+	im.SetCursorScreenPos(layout.drawer_min)
+	im.PushStyleColorImVec4(.ChildBg, card_bg)
+	im.PushStyleColorImVec4(.Border, bdr_col)
 	im.PushStyleVar(.ChildRounding, 7.0)
 	im.PushStyleVar(.ChildBorderSize, 1.0)
-	im.PushStyleVarImVec2(.WindowPadding, {8, 8})
+	im.PushStyleVarImVec2(.WindowPadding, {9, 8})
 
-	drawer_h := min(max_h, 560.0)
-	if im.BeginChild("##cad_scene3d_left_drawer", {max(cur_w, 1.0), max(drawer_h, 1.0)}, {.Borders}, {}) {
+	if im.BeginChild("##cad_scene3d_left_drawer", {max(drawer_sz.x, 1.0), max(drawer_sz.y, 1.0)}, {.Borders}, {}) {
 		if im.IsWindowHovered(im.HoveredFlags_AllowWhenBlockedByActiveItem | im.HoveredFlags_ChildWindows) {
 			_mesh_ed.drawer_hovered = true
 		}
 
-		avail_w  := max(im.GetContentRegionAvail().x, 120.0)
+		avail_w  := max(im.GetContentRegionAvail().x, 140.0)
 		half_w   := (avail_w - 4.0) * 0.5
 		third_w  := (avail_w - 8.0) / 3.0
 		fourth_w := (avail_w - 12.0) * 0.25
 
-		// Compact Popover Header with Pin toggle (`Lock` vs `Unlock`) and `[x]` Close button
+		// Compact Draggable Header + Centered Dock/Pin/Close Icon Buttons
 		card_title: cstring = "CAD Popover"
 		if is_csg {
 			switch _mesh_ed.active_csg_drawer {
 			case .Draw_Brushes:  card_title = "1. CSG Draw & Brushes"
 			case .Booleans:      card_title = "2. CSG Booleans"
-			case .Kitbash_Glass: card_title = "3. Faker CSG & Glass"
+			case .Kitbash_Glass: card_title = "3. Prefabs & Faker CSG"
 			case .Bake_Convert:  card_title = "4. Bake & Convert"
 			case .Mat_Deform:    card_title = "5. Materials & Deform"
 			}
@@ -7633,24 +8428,61 @@ draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2) {
 			case .Mat_Deform: card_title = "6. Materials & Deform"
 			}
 		}
-		im.TextColoredUnformatted({0.58, 0.88, 1.0, 1.0}, card_title)
-		im.SameLine(max(avail_w - 52.0, 80.0))
-		was_pinned := _mesh_ed.drawer_pinned
-		if was_pinned do im.PushStyleColorImVec4(.Button, {0.22, 0.58, 0.84, 0.98})
-		pin_lbl := fmt.ctprintf("%s##cad_pin_drawer", icons.ICON_MD_LOCK if was_pinned else icons.ICON_MD_LOCK_OPEN)
-		if im.Button(pin_lbl, {24, 20}) {
-			_mesh_ed.drawer_pinned = !was_pinned
+
+		hdr_start := im.GetCursorScreenPos()
+		hdr_btns_w :: f32(22.0 * 3.0 + 3.0 * 2.0)
+		title_zone_w := max(avail_w - hdr_btns_w - 6.0, 60.0)
+		im.InvisibleButton("##cad_hdr_drag", {title_zone_w, 20.0})
+		if im.IsItemHovered({}) {
+			im.SetMouseCursor(.ResizeAll)
 		}
-		if was_pinned do im.PopStyleColor(1)
-		widgets.tooltip(
-			"Pinned Open: card stays open while clicking in the 3D viewport (click to unpin)" if _mesh_ed.drawer_pinned else
-			"Unpinned Popover: card auto-collapses out of your way as soon as you click in Scene3D (click to pin open)",
+		if im.IsItemActive() && im.IsMouseDragging(.Left, 2.0) && !_mesh_ed.dragging_rail {
+			_mesh_ed.dragging_rail = true
+			_mesh_ed.drag_grab_off = mp - layout.rail_min
+		}
+		widgets.tooltip("Drag title bar to move CAD drawer anywhere in Scene3D (drag to Left/Right edge to snap-dock)")
+
+		hdr_dl := im.GetWindowDrawList()
+		im.DrawList_PushClipRect(hdr_dl, hdr_start, {hdr_start.x + title_zone_w, hdr_start.y + 20.0}, true)
+		im.DrawList_AddText(
+			hdr_dl,
+			{hdr_start.x, math.round(hdr_start.y + (20.0 - im.GetFontSize()) * 0.5)},
+			im.GetColorU32ImVec4(p.accent),
+			card_title,
 		)
-		im.SameLine(0, 4)
-		if im.Button(fmt.ctprintf("%s##cad_close_drawer", icons.ICON_MD_CLOSE), {24, 20}) {
+		im.DrawList_PopClipRect(hdr_dl)
+
+		im.SameLine(0, 6.0)
+		dock_sym: widgets.CAD_Vector_Symbol = .Dock_Left
+		dock_tip: cstring = "Docked Left (click to dock Right, or drag header/rail to float)"
+		switch dock_side {
+		case .Left:
+			dock_sym = .Dock_Left
+			dock_tip = "Docked Left (click to dock Right, or drag rail/header to float anywhere)"
+		case .Right:
+			dock_sym = .Dock_Right
+			dock_tip = "Docked Right (click to Float, or drag rail/header to move)"
+		case .Floating:
+			dock_sym = .Dock_Float
+			dock_tip = "Floating Panel (click to snap-dock Left)"
+		}
+		if widgets.cad_symbol_button(dock_sym, "##cad_dock_cycle", {22, 20}, dock_tip, dock_side == .Floating) {
+			next_side := CAD_Dock_Side((u8(dock_side) + 1) % 3)
+			cad_csg.csg_settings.cad_dock_side = u8(next_side)
+		}
+
+		im.SameLine(0, 3.0)
+		was_pinned := _mesh_ed.drawer_pinned
+		pin_tip: cstring = "Pinned Open: drawer stays open while clicking in Scene3D (click to unpin)" if was_pinned else "Auto-Collapse Popover: collapses when clicking in Scene3D (click push-pin to keep open)"
+		if widgets.cad_symbol_button(.Pin_Locked if was_pinned else .Pin_Unlocked, "##cad_pin_drawer", {22, 20}, pin_tip, was_pinned, {0.22, 0.58, 0.84, 0.98}) {
+			_mesh_ed.drawer_pinned = !was_pinned
+			cad_csg.csg_settings.cad_drawer_pinned = _mesh_ed.drawer_pinned
+		}
+
+		im.SameLine(0, 3.0)
+		if widgets.rect_icon_button(icons.ICON_MD_CLOSE, "##cad_close_drawer", {22, 20}, "Collapse drawer back into the icon dock") {
 			_mesh_ed.drawer_open = false
 		}
-		widgets.tooltip("Collapse popover card back into the 42px icon dock")
 
 		// Shared Header: CAD Session Memory Cache + Undo/Redo + Axis Lock
 		_draw_cad_session_cache_and_axis_header(avail_w, half_w, third_w, fourth_w, is_csg)
@@ -7676,14 +8508,53 @@ draw_cad_left_drawer :: proc(img_min, img_max: im.Vec2) {
 		}
 	}
 	im.EndChild()
-
 	im.PopStyleVar(3)
 	im.PopStyleColor(2)
 
-	// Auto-collapse unpinned popover card when clicking directly into the 3D viewport!
+	// Interactive Horizontal Width Resize Edge along the outer border of the open drawer (`268..540 px`)
+	if _mesh_ed.drawer_open && _mesh_ed.drawer_anim_t > 0.92 {
+		edge_x := layout.drawer_min.x if layout.drawer_opens_left else layout.drawer_max.x
+		rz_min := im.Vec2{edge_x - 4.0, layout.drawer_min.y + 4.0}
+		rz_sz  := im.Vec2{8.0, max(drawer_sz.y - 8.0, 24.0)}
+		im.SetCursorScreenPos(rz_min)
+		im.InvisibleButton("##cad_drawer_resize", rz_sz)
+		rz_hov := im.IsItemHovered({})
+		if rz_hov || _mesh_ed.resizing_drawer {
+			_mesh_ed.drawer_hovered = true
+			im.SetMouseCursor(.ResizeEW)
+		}
+		if rz_hov && im.IsMouseDoubleClicked(.Left) {
+			cad_csg.csg_settings.cad_drawer_width = 336.0
+		}
+		if im.IsItemActivated() {
+			_mesh_ed.resizing_drawer = true
+			_mesh_ed.resize_start_x  = mp.x
+			_mesh_ed.resize_start_w  = cad_csg.csg_settings.cad_drawer_width
+		}
+		if _mesh_ed.resizing_drawer {
+			if im.IsMouseDown(.Left) {
+				dx := ( _mesh_ed.resize_start_x - mp.x ) if layout.drawer_opens_left else ( mp.x - _mesh_ed.resize_start_x )
+				cad_csg.csg_settings.cad_drawer_width = clamp(_mesh_ed.resize_start_w + dx, 268.0, max_allowed_w)
+			} else {
+				_mesh_ed.resizing_drawer = false
+			}
+		}
+		scene_dl := im.GetWindowDrawList()
+		mid_y := (layout.drawer_min.y + layout.drawer_max.y) * 0.5
+		if rz_hov || _mesh_ed.resizing_drawer {
+			im.DrawList_AddLine(scene_dl, {edge_x, layout.drawer_min.y + 6.0}, {edge_x, layout.drawer_max.y - 6.0}, im.GetColorU32ImVec4(p.accent), 2.2)
+		}
+		im.DrawList_AddLine(scene_dl, {edge_x, mid_y - 12.0}, {edge_x, mid_y + 12.0}, im.GetColorU32ImVec4(rz_hov || _mesh_ed.resizing_drawer ? p.accent_hover : thm.with_alpha(p.text_muted, 0.55)), 2.4)
+		widgets.tooltip("Drag to resize CAD drawer width (double-click to reset to 336 px)")
+	} else {
+		_mesh_ed.resizing_drawer = false
+	}
+
+	// Auto-collapse unpinned popover card when clicking directly into the unobstructed 3D viewport!
 	if _mesh_ed.drawer_open && !_mesh_ed.drawer_pinned && !_mesh_ed.drawer_hovered && !im.IsAnyItemHovered() && !im.IsPopupOpen(nil, im.PopupFlags_AnyPopupId) && im.IsMouseClicked(.Left) {
-		mp := im.GetIO().MousePos
-		if mp.x >= img_min.x + rail_w + cur_w + 10.0 && mp.x <= img_max.x && mp.y >= top_y && mp.y <= img_max.y {
+		in_viewport := mp.x >= img_min.x && mp.x <= img_max.x && mp.y >= img_min.y && mp.y <= img_max.y
+		in_cad_rect := mp.x >= layout.obstruct_min.x - 4.0 && mp.x <= layout.obstruct_max.x + 4.0 && mp.y >= layout.obstruct_min.y - 4.0 && mp.y <= layout.obstruct_max.y + 4.0
+		if in_viewport && !in_cad_rect {
 			_mesh_ed.drawer_open = false
 		}
 	}
@@ -7817,71 +8688,50 @@ _draw_csg_drawer_draw :: proc(avail_w, half_w: f32) {
 	im.TextColored({0.45, 0.88, 1.0, 1.0}, "Drawer 1: CSG Blockout & Brushes")
 
 	// Quick toggle back to Q/E/R Transform / Picker in Scene3D
-	qer_act := !_ed.tool_active
-	if qer_act do im.PushStyleColorImVec4(.Button, {0.22, 0.62, 0.44, 0.98})
-	if im.Button("Select / Move / Rotate / Scale (Q/E/R)", {avail_w, 24}) {
+	if widgets.toggle_button("Select / Move / Rotate / Scale (Q/E/R)", !_ed.tool_active, {avail_w, 24}, {0.22, 0.62, 0.44, 0.98}) {
 		deactivate_cad_tool()
 	}
-	if qer_act do im.PopStyleColor(1)
 	widgets.tooltip("Use standard Scene3D Q (Move), E (Rotate), R (Scale) and Ctrl+Click selection")
 
-	// 2x2 Grid of CSG Sub-Tools with Right-Click Settings Popups
+	// 2x3 Grid of CSG Sub-Tools with Bespoke Vector Symbols & Right-Click Settings Popups
 	s1_act := _ed.tool_active && _ed.sub_tool == .Spline_Poly_Sketch
-	if s1_act do im.PushStyleColorImVec4(.Button, {0.20, 0.56, 0.80, 0.98})
 	widgets.ui_tool_script_loc(tool_impl_location(.Spline_Poly_Sketch), "CAD 2D Spline Sketcher", draw_spline_tool_right_click_settings)
-	if im.Button(fmt.ctprintf("%s Spline (1)", icons.ICON_MD_POLYLINE), {half_w, 26}) {
+	if widgets.cad_symbol_label_button(.Spline, "Spline (1)", "##cad_sub_spline", {half_w, 26}, "Spline Sketch (1): click points on the WorkPlane, Enter closes the loop and pulls it into a 3D solid. Right-Click for settings", s1_act, {0.20, 0.56, 0.80, 0.98}) {
 		toggle_cad_tool(.Spline_Poly_Sketch)
 	}
-	widgets.tooltip("Spline Sketch (1): click points on the WorkPlane, Enter closes the loop and pulls it into a 3D solid. Right-Click for settings")
-	if s1_act do im.PopStyleColor(1)
 	im.SameLine(0, 4)
 
 	s2_act := _ed.tool_active && _ed.sub_tool == .Box_Primitive
-	if s2_act do im.PushStyleColorImVec4(.Button, {0.20, 0.56, 0.80, 0.98})
 	widgets.ui_tool_script_loc(tool_impl_location(.Box_Primitive), "CAD 3D Box / Primitive Builder", draw_box_tool_right_click_settings)
-	if im.Button(fmt.ctprintf("%s Box/Shape (2)", icons.ICON_MD_VIEW_IN_AR), {half_w, 26}) {
+	if widgets.cad_symbol_label_button(.Box_Shape, "Box/Shape (2)", "##cad_sub_box", {half_w, 26}, "Box / Shape (2): drag a footprint, then pull the height. Right-Click for shape and boolean settings", s2_act, {0.20, 0.56, 0.80, 0.98}) {
 		toggle_cad_tool(.Box_Primitive)
 	}
-	widgets.tooltip("Box / Shape (2): drag a footprint, then pull the height. Right-Click for shape and boolean settings")
-	if s2_act do im.PopStyleColor(1)
 
 	s3_act := _ed.tool_active && _ed.sub_tool == .Face_Push_Pull
-	if s3_act do im.PushStyleColorImVec4(.Button, {0.20, 0.56, 0.80, 0.98})
 	widgets.ui_tool_script_loc(tool_impl_location(.Face_Push_Pull), "Blender-Style Face Extrude / Intrude Tool", draw_extrude_tool_right_click_settings)
-	if im.Button(fmt.ctprintf("%s Extrude (3)", icons.ICON_MD_ARCHITECTURE), {half_w, 26}) {
+	if widgets.cad_symbol_label_button(.Extrude, "Extrude (3)", "##cad_sub_extrude", {half_w, 26}, "Extrude / Intrude (3): drag any CSG or mesh face outward or inward. Right-Click for axis and mode", s3_act, {0.20, 0.56, 0.80, 0.98}) {
 		toggle_cad_tool(.Face_Push_Pull)
 	}
-	widgets.tooltip("Extrude / Intrude (3): drag any CSG or mesh face outward or inward. Right-Click for axis and mode")
-	if s3_act do im.PopStyleColor(1)
 	im.SameLine(0, 4)
 
 	s4_act := _ed.tool_active && _ed.sub_tool == .Geo_Mod_Blast
-	if s4_act do im.PushStyleColorImVec4(.Button, {0.86, 0.28, 0.16, 0.98})
 	widgets.ui_tool_script_loc(tool_impl_location(.Geo_Mod_Blast), "Red Faction Geo-Mod Blast Tool", draw_blast_tool_right_click_settings)
-	if im.Button(fmt.ctprintf("%s Blast (4/B)", icons.ICON_MD_ADS_CLICK), {half_w, 26}) {
+	if widgets.cad_symbol_label_button(.Blast, "Blast (4/B)", "##cad_sub_blast", {half_w, 26}, "Geo-Mod Blast (4 / B): click a destructible CSG surface to blast a crater. Right-Click for radius / impulse", s4_act, {0.86, 0.28, 0.16, 0.98}) {
 		toggle_cad_tool(.Geo_Mod_Blast)
 	}
-	widgets.tooltip("Geo-Mod Blast (4 / B): click a destructible CSG surface to blast a crater. Right-Click for radius / impulse")
-	if s4_act do im.PopStyleColor(1)
 
 	s5_act := _ed.tool_active && _ed.sub_tool == .Clip_Brush_Plane
-	if s5_act do im.PushStyleColorImVec4(.Button, {0.20, 0.64, 0.76, 0.98})
 	widgets.ui_tool_script_loc(tool_impl_location(.Clip_Brush_Plane), "SabreCSG / RealtimeCSG 2-Point Clip Plane Slicer", draw_clip_plane_tool_right_click_settings)
-	if im.Button(fmt.ctprintf("%s Clip Plane (5)", icons.ICON_MD_CROP_FREE), {half_w, 25}) {
+	if widgets.cad_symbol_label_button(.Clip_Plane, "Clip Plane (5)", "##cad_sub_clip", {half_w, 26}, "Clip Plane Slicer (5): click Point A and Point B in Scene3D to slice or bevel any CSG volume along an arbitrary plane (Tab cycles Split Both / Keep Back / Keep Front)", s5_act, {0.20, 0.64, 0.76, 0.98}) {
 		toggle_cad_tool(.Clip_Brush_Plane)
 	}
-	widgets.tooltip("Clip Plane Slicer (5): click Point A and Point B in Scene3D to slice or bevel any CSG volume along an arbitrary plane (Tab cycles Split Both / Keep Back / Keep Front)")
-	if s5_act do im.PopStyleColor(1)
 	im.SameLine(0, 4)
 
 	s6_act := _ed.tool_active && _ed.sub_tool == .Soft_Deform_Brush
-	if s6_act do im.PushStyleColorImVec4(.Button, {0.78, 0.28, 0.86, 0.98})
 	widgets.ui_tool_script_loc(tool_impl_location(.Soft_Deform_Brush), "Soft Deformer Coordinate-Offset Brush", draw_soft_deform_tool_right_click_settings)
-	if im.Button(fmt.ctprintf("%s Soft Deform (6)", icons.ICON_MD_TUNE), {half_w, 25}) {
+	if widgets.cad_symbol_label_button(.Soft_Deform, "Soft Deform (6)", "##cad_sub_deform", {half_w, 26}, "Soft Deformer Brush (6): click any CSG surface to dent, bulge, ripple, or twist visual mesh coordinates while SDF CSG collision stays 100% untouched!", s6_act, {0.78, 0.28, 0.86, 0.98}) {
 		toggle_cad_tool(.Soft_Deform_Brush)
 	}
-	widgets.tooltip("Soft Deformer Brush (6): click any CSG surface to dent, bulge, ripple, or twist visual mesh coordinates while Jolt CSG collision stays 100% untouched!")
-	if s6_act do im.PopStyleColor(1)
 
 	is_add := (_ed.brush_op == .Add)
 	im.PushStyleColorImVec4(.Button, {0.16, 0.62, 0.34, 0.95} if is_add else {0.82, 0.22, 0.20, 0.95})
@@ -7918,8 +8768,13 @@ _draw_csg_drawer_draw :: proc(avail_w, half_w: f32) {
 		if im.SliderFloat("UV Rot", &sb.uv_rot_deg, -180.0, 180.0, "%.0f deg") do tex_dirty = true
 		if tex_dirty {
 			csg_history_ensure_baseline(vol_tex)
-			half_r := max(sb.size.x, max(sb.size.y, sb.size.z)) * 0.75 + 0.5
-			_ = cad_csg.csg_volume_rebuild_dirty_aabb(vol_tex, sb.center - [3]f32{half_r, half_r, half_r}, sb.center + [3]f32{half_r, half_r, half_r})
+			half_r := max(sb.size.x, max(sb.size.y, sb.size.z)) * 0.867 + 0.6
+			if _ed.selected_brush_idx >= 0 && _ed.selected_brush_idx < len(vol_tex.brush_aabbs) {
+				ba := vol_tex.brush_aabbs[_ed.selected_brush_idx]
+				_ = cad_csg.csg_volume_rebuild_dirty_aabb(vol_tex, ba[0], ba[1])
+			} else {
+				_ = cad_csg.csg_volume_rebuild_dirty_aabb(vol_tex, sb.center - [3]f32{half_r, half_r, half_r}, sb.center + [3]f32{half_r, half_r, half_r})
+			}
 			csg_history_commit(vol_tex)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
@@ -8053,9 +8908,17 @@ _draw_csg_drawer_booleans :: proc(avail_w, half_w, third_w: f32) {
 		append(&all_tools, ..extra_tools[:])
 		if _, vol_a := engine.transform_get_comp(target_h, cad_csg.CSGVolume); vol_a != nil {
 			csg_history_ensure_baseline(vol_a)
-			if cad_csg.csg_merge_volumes_non_destructive(target_h, all_tools[:], false, _mesh_ed.bool_consume_tools) {
+			if cad_csg.csg_merge_volumes_non_destructive(target_h, all_tools[:], false, false) {
+				_ = cad_csg.csg_volume_recenter_pivot(vol_a)
 				csg_history_commit(vol_a)
 				if _mesh_ed.bool_consume_tools {
+					for th_d in all_tools {
+						if th_d != {} && th_d != target_h && w_b != nil && engine.pool_valid(&w_b.transforms, engine.Handle(th_d)) {
+							del_cmd, del_ok := undo.record_delete_pre(th_d)
+							engine.transform_destroy(th_d)
+							if del_ok do undo.record_commit(&del_cmd)
+						}
+					}
 					_mesh_ed.bool_target_b = {}
 					_mesh_ed.csg_bool_target_b = {}
 				}
@@ -8065,37 +8928,28 @@ _draw_csg_drawer_booleans :: proc(avail_w, half_w, third_w: f32) {
 	im.PopStyleColor(1)
 	widgets.tooltip("Non-destructively transfers all parametric brushes from Tool CSG B into Target CSG A's Brush Stack in world space!")
 
-	im.PushStyleColorImVec4(.Button, {0.18, 0.62, 0.38, 0.98})
-	if im.Button("A + B (Union)##csg", {third_w, 26}) {
+	if widgets.cad_symbol_label_button(.Union, "A+B Union", "##csg_bool_union", {third_w, 26}, "CSG Boolean Union (A + B): Combines Target CSG A and Tool B in world space!", true, {0.18, 0.62, 0.38, 0.98}) {
 		all_tools := make([dynamic]engine.Transform_Handle, 0, len(extra_tools) + 1, context.temp_allocator)
 		append(&all_tools, tool_h)
 		append(&all_tools, ..extra_tools[:])
-		csg_op_boolean_multi(target_h, all_tools[:], 0, _mesh_ed.bool_consume_tools)
+		csg_bool_preview_begin(target_h, all_tools[:], 0, _mesh_ed.bool_consume_tools)
 	}
-	im.PopStyleColor(1)
-	widgets.tooltip("CSG Boolean Union (A + B): Combines Target CSG A and Tool B in world space!")
 
 	im.SameLine(0, 4)
-	im.PushStyleColorImVec4(.Button, {0.84, 0.32, 0.22, 0.98})
-	if im.Button("A - B (Subtract)##csg", {third_w, 26}) {
+	if widgets.cad_symbol_label_button(.Subtract, "A-B Cut", "##csg_bool_sub", {third_w, 26}, "CSG Boolean Subtract (A - B): Carves Tool B out of Target CSG A in world space!", true, {0.84, 0.32, 0.22, 0.98}) {
 		all_tools := make([dynamic]engine.Transform_Handle, 0, len(extra_tools) + 1, context.temp_allocator)
 		append(&all_tools, tool_h)
 		append(&all_tools, ..extra_tools[:])
-		csg_op_boolean_multi(target_h, all_tools[:], 1, _mesh_ed.bool_consume_tools)
+		csg_bool_preview_begin(target_h, all_tools[:], 1, _mesh_ed.bool_consume_tools)
 	}
-	im.PopStyleColor(1)
-	widgets.tooltip("CSG Boolean Subtract (A - B): Carves Tool B out of Target CSG A in world space!")
 
 	im.SameLine(0, 4)
-	im.PushStyleColorImVec4(.Button, {0.35, 0.52, 0.88, 0.98})
-	if im.Button("A & B (Intersect)##csg", {third_w, 26}) {
+	if widgets.cad_symbol_label_button(.Intersect, "A&B Inter", "##csg_bool_int", {third_w, 26}, "CSG Boolean Intersection (A & B): Keeps only the overlapping volume shared by Target CSG A and Tool B!", true, {0.35, 0.52, 0.88, 0.98}) {
 		all_tools := make([dynamic]engine.Transform_Handle, 0, len(extra_tools) + 1, context.temp_allocator)
 		append(&all_tools, tool_h)
 		append(&all_tools, ..extra_tools[:])
-		csg_op_boolean_multi(target_h, all_tools[:], 2, _mesh_ed.bool_consume_tools)
+		csg_bool_preview_begin(target_h, all_tools[:], 2, _mesh_ed.bool_consume_tools)
 	}
-	im.PopStyleColor(1)
-	widgets.tooltip("CSG Boolean Intersection (A & B): Keeps only the overlapping volume shared by Target CSG A and Tool B!")
 	if !has_both do im.EndDisabled()
 
 	im.TextDisabled("Tip: Right-click in Scene3D with 2+ CSG/Mesh objects selected for quick Booleans!")
@@ -8135,7 +8989,7 @@ spawn_parametric_csg_prefab :: proc(kind: int) {
 	_ed.last_prefab_glass_id = 0
 
 	switch kind {
-	case 0: // Wall + Window Cutout + See-Through Glass Pane
+	case 0: // Wall + Window Cutout
 		wall_center := [3]f32{0, w_sz.y * 0.5, 0}
 		w_idx := cad_csg.csg_volume_add_brush(vol, "Prefab_Wall", .Add, .Box, wall_center, w_sz, 0, col_u8, true, true)
 		if w_idx >= 0 && w_idx < len(vol.brushes) {
@@ -8143,17 +8997,15 @@ spawn_parametric_csg_prefab :: proc(kind: int) {
 			_ed.selected_brush_idx  = w_idx
 		}
 		win_center := [3]f32{0, sill_h + op_sz.y * 0.5, 0}
-		cut_idx, gp_idx := cad_csg.csg_volume_add_window_cutout_with_glass(
-			vol, "Window", win_center, op_sz, {0, 0, 1}, w_sz.z,
-			_ed.glass_cells_x, _ed.glass_cells_y, _ed.glass_material,
+		cut_idx := cad_csg.csg_volume_add_brush(
+			vol, "Window_Cutout", .Subtract, .Box,
+			win_center, {op_sz.x, op_sz.y, w_sz.z + 0.28}, 0,
+			mat_row.scorch_color, true, false,
 		)
 		if cut_idx >= 0 && cut_idx < len(vol.brushes) {
 			_ed.last_prefab_cut_id = vol.brushes[cut_idx].id
 		}
-		if gp_idx >= 0 && gp_idx < len(vol.glass_panes) {
-			_ed.last_prefab_glass_id = vol.glass_panes[gp_idx].id
-			_ed.selected_glass_idx   = gp_idx
-		}
+		cad_csg.csg_volume_rebuild(vol)
 
 	case 1: // Wall + Doorway Cutout
 		wall_center := [3]f32{0, w_sz.y * 0.5, 0}
@@ -8174,7 +9026,7 @@ spawn_parametric_csg_prefab :: proc(kind: int) {
 		}
 		cad_csg.csg_volume_rebuild(vol)
 
-	case 2: // Bunker Room (Floor + Roof + 4 Walls + Front Doorway + Window with See-Through Glass!)
+	case 2: // Bunker Room (Floor + Roof + 4 Walls + Front Doorway + Window Cutout)
 		rx := max(w_sz.x, 5.0)
 		ry := max(w_sz.y, 3.2)
 		rz := max(w_sz.x * 0.85, 4.5)
@@ -8185,13 +9037,10 @@ spawn_parametric_csg_prefab :: proc(kind: int) {
 		_ = cad_csg.csg_volume_add_brush(vol, "Bunker_South", .Add, .Box, {0, ry * 0.5,  rz * 0.5 - t * 0.5}, {rx, ry, t}, 0, col_u8, true, true)
 		_ = cad_csg.csg_volume_add_brush(vol, "Bunker_East",  .Add, .Box, { rx * 0.5 - t * 0.5, ry * 0.5, 0}, {t, ry, rz - t * 2.0}, 0, col_u8, true, true)
 		_ = cad_csg.csg_volume_add_brush(vol, "Bunker_West",  .Add, .Box, {-rx * 0.5 + t * 0.5, ry * 0.5, 0}, {t, ry, rz - t * 2.0}, 0, col_u8, true, true)
-		// Front doorway on South wall (-X side) + Window with See-Through Glass on South wall (+X side)
+		// Front doorway on South wall (-X side) + Open Window Cutout on South wall (+X side)
 		_ = cad_csg.csg_volume_add_brush(vol, "Bunker_Door_Cut", .Subtract, .Box, {-rx * 0.22, 1.05, rz * 0.5 - t * 0.5}, {1.35, 2.15, t + 0.30}, 0, mat_row.scorch_color, true, false)
-		_, gp_idx := cad_csg.csg_volume_add_window_cutout_with_glass(
-			vol, "Bunker_Window", {rx * 0.20, sill_h + op_sz.y * 0.5, rz * 0.5 - t * 0.5},
-			op_sz, {0, 0, 1}, t, _ed.glass_cells_x, _ed.glass_cells_y, _ed.glass_material,
-		)
-		_ed.selected_glass_idx = gp_idx
+		_ = cad_csg.csg_volume_add_brush(vol, "Bunker_Window_Cut", .Subtract, .Box, {rx * 0.20, sill_h + op_sz.y * 0.5, rz * 0.5 - t * 0.5}, {op_sz.x, op_sz.y, t + 0.28}, 0, mat_row.scorch_color, true, false)
+		cad_csg.csg_volume_rebuild(vol)
 
 	case 3: // Stepped CSG Staircase (6 steps)
 		steps := 6
@@ -8216,63 +9065,10 @@ spawn_parametric_csg_prefab :: proc(kind: int) {
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 }
 
-// Live-updates the last-spawned Wall + Window/Door Prefab when the user drags the Prefab sliders!
-@(private = "file")
-_sync_last_spawned_prefab :: proc(vol: ^cad_csg.CSGVolume) {
-	if vol == nil || _ed.last_prefab_vol != engine.Transform_Handle(vol.owner) do return
-	changed := false
-	w_sz := [3]f32{
-		max(_ed.prefab_wall_size.x, 1.5),
-		max(_ed.prefab_wall_size.y, 1.5),
-		max(_ed.prefab_wall_size.z, 0.20),
-	}
-	op_sz := [2]f32{
-		clamp(_ed.prefab_opening_size.x, 0.5, w_sz.x - 0.4),
-		clamp(_ed.prefab_opening_size.y, 0.5, w_sz.y - 0.3),
-	}
-	sill_h := clamp(_ed.prefab_sill_height, 0.0, max(w_sz.y - op_sz.y - 0.1, 0.0))
-
-	if _ed.last_prefab_wall_id != 0 {
-		for &b in vol.brushes {
-			if b.id == _ed.last_prefab_wall_id {
-				b.size   = w_sz
-				b.center.y = w_sz.y * 0.5
-				changed = true
-				break
-			}
-		}
-	}
-	if _ed.last_prefab_glass_id != 0 {
-		for &gp in vol.glass_panes {
-			if gp.id == _ed.last_prefab_glass_id {
-				gp.size_2d  = op_sz
-				gp.center.y = sill_h + op_sz.y * 0.5
-				gp.material_preset = _ed.glass_material
-				_ = cad_csg.csg_sync_glass_pane_paired_cutout(vol, &gp)
-				changed = true
-				break
-			}
-		}
-	} else if _ed.last_prefab_cut_id != 0 {
-		for &b in vol.brushes {
-			if b.id == _ed.last_prefab_cut_id {
-				b.size   = {op_sz.x, op_sz.y + 0.04, w_sz.z + 0.28}
-				b.center.y = op_sz.y * 0.5 - 0.02
-				changed = true
-				break
-			}
-		}
-	}
-	if changed {
-		cad_csg.csg_volume_rebuild(vol)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	}
-}
-
 @(private = "file")
 _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
-	im.TextColored({0.25, 0.96, 0.65, 1.0}, "Drawer 3: Faker CSG (CSG Collider + Mesh Instance)")
-	im.TextDisabled("Workflow: 1. Turn Mesh -> CSG  2. Attach Mesh Instance  3. Fit Scale/Rot/Pos")
+	im.TextColored({0.25, 0.96, 0.65, 1.0}, "Drawer 3: .fmesh Destructible Mesh (Mesh SDF − 64^3 Cuts)")
+	im.TextDisabled("1-click conversion: renders sharp mesh, collides with Mesh SDF − 64^3 crater cuts")
 
 	w := engine.ctx_world()
 	sel_h := engine.inspector_active_selection()
@@ -8314,72 +9110,83 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 
 	if is_poly_mesh_selected {
 		im.Spacing()
-		im.PushStyleColorImVec4(.Text, {1.0, 0.68, 0.25, 1.0})
+		im.PushStyleColorImVec4(.Text, {0.35, 0.95, 0.65, 1.0})
 		if is_rig_selected {
-			im.TextWrapped("Selected object is a [SKELETAL RIG]. Freeze its current pose into a static/dynamic CSG Statue using Line Traces!")
+			im.TextWrapped("Skeletal Rig selected: freeze current pose into an instant destructible .fmesh!")
 		} else {
-			im.TextWrapped("Selected object is a [POLY MESH]. Faker CSG only operates on a [CSG VOLUME]!")
+			im.TextWrapped("3D Mesh selected: convert it to an instant SDF-backed .fmesh in 1 click!")
 		}
 		im.PopStyleColor(1)
+
+		im.SeparatorText("Mesh -> SDF / CSG Wrapper & Live Tuner")
 		_draw_csg_wrap_mode_selector(avail_w)
-		im.PushStyleColorImVec4(.Button, {0.84, 0.48, 0.14, 0.98})
-		btn_lbl: cstring = "Step 1: Freeze Posed Rig -> CSG Statue Volume" if is_rig_selected else "Step 1: Convert Selected Mesh -> Multi-Hull CSG Volume"
-		if im.Button(btn_lbl, {avail_w, 28}) {
-			if !is_rig_selected {
+		im.Checkbox("Dynamic Physics (Falls / Collides)", &_mesh_ed.fmesh_make_dynamic)
+		widgets.tooltip("When checked, the wrapped object simulates as a falling/colliding dynamic SDF rigidbody.")
+
+		if widgets.button_colored(
+			"Apply Selected SDF / CSG Wrap" if !is_rig_selected else "Freeze Pose & Apply SDF / CSG Wrap",
+			{0.14, 0.68, 0.42, 0.98},
+			{avail_w, 28},
+		) {
+			if !is_rig_selected && _ed.mesh_wrap_mode == .Exact_Face_Decompose {
 				_sync_mesh_editor_with_selection()
 			}
-			conv_h := convert_editable_mesh_to_csg(make_dynamic_physics = false, append_to_active_volume = false)
+			_ed.show_sdf_colliders = true
+			conv_h := convert_editable_mesh_to_csg(make_dynamic_physics = _mesh_ed.fmesh_make_dynamic, append_to_active_volume = false)
 			if conv_h != {} {
 				_mesh_ed.active_csg_drawer = .Kitbash_Glass
 				engine.inspector_request_select(conv_h)
 			}
 		}
-		im.PopStyleColor(1)
-		widgets.tooltip("Uses the selected CSG Wrap Mode (Exact Face Decompose or Multi-Angle Line Traces) to turn your Mesh or Posed Skeletal Rig into a destructible CSGVolume + Faker CSG!")
+		widgets.tooltip("Wraps the selected mesh using the chosen SDF/CSG strategy above (Analytic Sphere/Capsule/Box, Multi-Prim SDF Compound, Geodesic Hulls, or .fmesh Brickmap)!")
 		im.Separator()
 	}
 
 	if vol == nil {
-		im.TextColored({1.0, 0.75, 0.35, 1.0}, "Select or create a [CSG VOLUME] in Scene3D to convert it into a Faker CSG.")
+		im.TextColored({1.0, 0.75, 0.35, 1.0}, "Select any 3D Mesh or CSGVolume in the scene to turn it into a .fmesh.")
 		return
 	}
 
-	// If this CSGVolume was converted from a Mesh or Posed Skeletal Rig, let the user test all 4 Wrap Modes back-to-back or Undo in 1 click!
-	if can_revert_or_rewrap_csg_mesh(owner_h) {
-		im.SeparatorText("Compare CSG Wrap Methods / Undo to Mesh")
-		_draw_csg_wrap_mode_selector(avail_w)
-		if widgets.button_colored("Re-Wrap CSG with Selected Method", {0.18, 0.56, 0.82, 0.98}, {half_w, 25}) {
-			_ = convert_editable_mesh_to_csg(make_dynamic_physics = vol.is_dynamic_rigidbody, append_to_active_volume = false)
+	source_guid := vol.faker_mesh_guid
+	if engine.asset_guid_is_empty(source_guid) do source_guid = vol.orig_source_mesh_guid
+	if engine.asset_guid_is_empty(source_guid) && owner_h != {} {
+		if _, mf_s := engine.transform_get_comp(owner_h, engine.MeshFilter); mf_s != nil {
+			source_guid = mf_s.mesh.guid
 		}
-		widgets.tooltip("Re-runs Mesh -> CSG conversion in-place on the original source mesh using the newly selected CSG Wrap Mode so you can compare all 4 methods!")
-		im.SameLine(0, 4)
-		if widgets.button_colored("Undo: Revert to Mesh", {0.82, 0.36, 0.16, 0.98}, {half_w, 25}) {
-			if revert_csg_to_original_mesh(owner_h) {
-				return
-			}
+	}
+
+	if vol.is_faker_mesh {
+		im.TextColored({0.35, 0.96, 0.65, 1.0}, "[ACTIVE .fmesh] Mesh SDF - 64^3 Cut Collider")
+		if im.Checkbox("Dynamic Physics (Rigidbody)", &vol.is_dynamic_rigidbody) {
+			cad_csg.csg_volume_sync_colliders_only(vol)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
-		widgets.tooltip("Undoes the Mesh -> CSG conversion and restores the original MeshFilter + MeshRenderer (or Posed Skeletal Rig)!")
+		widgets.tooltip("Toggle between Static world geometry and a Dynamic rigidbody for this .fmesh.")
+	} else if !engine.asset_guid_is_empty(source_guid) {
+		if widgets.button_colored("Make Destructible .fmesh", {0.14, 0.68, 0.44, 0.98}, {avail_w, 28}) {
+			csg_history_ensure_baseline(vol)
+			_ = convert_selected_mesh_to_instant_fmesh(make_dynamic_physics = vol.is_dynamic_rigidbody)
+			csg_history_commit(vol)
+		}
+		widgets.tooltip("Replaces heavy CSG hulls with cached Mesh SDF collision and sparse 64^3 cuts!")
 	}
 
 	// ------------------------------------------------------------------------
-	// STEP A: ATTACH / SELECT OR DRAG-AND-DROP MESH INSTANCE INTO THIS CSG VOLUME
+	// ATTACH / REPLACE MESH INSTANCE (DRAG-AND-DROP OR DROPDOWN)
 	// ------------------------------------------------------------------------
-	im.SeparatorText("1. Attach Mesh Instance into CSG Volume")
-
-	// Drag-and-Drop Target Slot (accepts `.glb`, `.gltf`, `.obj`, `.fmesh` from File Explorer!)
-	drop_lbl: cstring = "[ Drop Mesh (.glb / .obj / .fmesh) from File Explorer Here ]"
+	drop_lbl: cstring = "[ Drop Mesh (.glb / .obj / .fmesh) Here ]"
 	if vol.is_faker_mesh && !engine.asset_guid_is_empty(vol.faker_mesh_guid) {
 		if m_path, pok := engine.asset_db_get_path(auto_cast vol.faker_mesh_guid); pok && len(m_path) > 0 {
-			drop_lbl = fmt.ctprintf("Instance: %s (Drop to Replace)", m_path)
+			drop_lbl = fmt.ctprintf("Mesh: %s (Drop to Replace)", m_path)
 		} else {
-			drop_lbl = fmt.ctprintf("Instance: Mesh GUID 0x%X (Drop to Replace)", vol.faker_mesh_guid)
+			drop_lbl = fmt.ctprintf("Mesh: 0x%X (Drop to Replace)", vol.faker_mesh_guid)
 		}
 	}
 	im.PushStyleColorImVec4(.Button, {0.14, 0.48, 0.38, 0.95} if vol.is_faker_mesh else {0.18, 0.30, 0.42, 0.95})
 	im.PushStyleColorImVec4(.ButtonHovered, {0.20, 0.62, 0.48, 1.00})
-	_ = im.Button(drop_lbl, {avail_w, 30})
+	_ = im.Button(drop_lbl, {avail_w, 28})
 	im.PopStyleColor(2)
-	widgets.tooltip("Drag any .glb, .gltf, .obj, or .fmesh asset card from the File Explorer and drop it here to attach it as the GPU Mesh Instance inside this CSGVolume!")
+	widgets.tooltip("Drag any .glb, .gltf, .obj, or .fmesh file from File Explorer and drop it here!")
 
 	if im.BeginDragDropTarget() {
 		if payload := im.AcceptDragDropPayload("ASSET_PATH"); payload != nil && payload.Data != nil && payload.DataSize > 0 {
@@ -8402,6 +9209,7 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 				if disk_id, g_ok := engine.asset_db_get_guid(rel_p); g_ok {
 					csg_history_ensure_baseline(vol)
 					_ = cad_csg.csg_attach_mesh_instance_to_csg(vol, engine.Asset_GUID(disk_id), {}, auto_fit = true)
+					_ = cad_csg.csg_get_or_bake_faker_mesh_sdf(engine.Asset_GUID(disk_id))
 					csg_history_commit(vol)
 				}
 			}
@@ -8409,8 +9217,7 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 		im.EndDragDropTarget()
 	}
 
-	// Dropdown Picker to select any Mesh from `assets/meshes/` or any Scene `MeshFilter`
-	picker_preview: cstring = "Select Mesh Asset or Scene Mesh..."
+	picker_preview: cstring = "Pick Scene Mesh or Asset..."
 	if !engine.asset_guid_is_empty(vol.faker_mesh_guid) {
 		if p_str, pok := engine.asset_db_get_path(auto_cast vol.faker_mesh_guid); pok && len(p_str) > 0 {
 			picker_preview = strings.clone_to_cstring(p_str, context.temp_allocator)
@@ -8420,18 +9227,17 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 	}
 	im.SetNextItemWidth(avail_w)
 	if im.BeginCombo("##faker_mesh_picker", picker_preview) {
-		// 1. Source mesh on this entity (if converted from Mesh -> CSG)
 		if owner_h != {} {
 			if _, mf_self := engine.transform_get_comp(owner_h, engine.MeshFilter); mf_self != nil && !engine.asset_guid_is_empty(mf_self.mesh.guid) {
 				is_cur := (vol.faker_mesh_guid == mf_self.mesh.guid && vol.is_faker_mesh)
 				if im.Selectable("[This Object's Original Source Mesh]", is_cur) {
 					csg_history_ensure_baseline(vol)
 					_ = cad_csg.csg_attach_mesh_instance_to_csg(vol, mf_self.mesh.guid, {}, auto_fit = false)
+					_ = cad_csg.csg_get_or_bake_faker_mesh_sdf(mf_self.mesh.guid)
 					csg_history_commit(vol)
 				}
 			}
 		}
-		// 2. Any other MeshFilter object in the active scene
 		if w != nil {
 			mf_it := engine.pool_iterator(engine.mesh_filters(w))
 			for mf_other, _ in engine.pool_next(&mf_it) {
@@ -8449,11 +9255,11 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 					}
 					csg_history_ensure_baseline(vol)
 					_ = cad_csg.csg_attach_mesh_instance_to_csg(vol, mf_other.mesh.guid, mat_g, auto_fit = true)
+					_ = cad_csg.csg_get_or_bake_faker_mesh_sdf(mf_other.mesh.guid)
 					csg_history_commit(vol)
 				}
 			}
 		}
-		// 3. Disk mesh files in `assets/meshes/`
 		if dir_fd, d_err := os.open("assets/meshes"); d_err == nil {
 			defer os.close(dir_fd)
 			if fis, r_err := os.read_dir(dir_fd, -1, context.temp_allocator); r_err == nil {
@@ -8469,6 +9275,7 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 						if im.Selectable(fmt.ctprintf("Asset: %s", fi.name), vol.faker_mesh_guid == m_guid && vol.is_faker_mesh) {
 							csg_history_ensure_baseline(vol)
 							_ = cad_csg.csg_attach_mesh_instance_to_csg(vol, m_guid, {}, auto_fit = true)
+							_ = cad_csg.csg_get_or_bake_faker_mesh_sdf(m_guid)
 							csg_history_commit(vol)
 						}
 					}
@@ -8478,118 +9285,21 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 		im.EndCombo()
 	}
 
-	// Quick 1-click button if this CSGVolume already has a stored `faker_mesh_guid` or `MeshFilter` on the same entity
-	source_guid := vol.faker_mesh_guid
-	if engine.asset_guid_is_empty(source_guid) && owner_h != {} {
-		if _, mf_s := engine.transform_get_comp(owner_h, engine.MeshFilter); mf_s != nil {
-			source_guid = mf_s.mesh.guid
-		}
-	}
-	if !vol.is_faker_mesh && !engine.asset_guid_is_empty(source_guid) {
-		im.PushStyleColorImVec4(.Button, {0.14, 0.68, 0.44, 0.98})
-		if im.Button("Convert This CSG -> Faker CSG (Attach Source Mesh Instance)", {avail_w, 26}) {
-			csg_history_ensure_baseline(vol)
-			_ = cad_csg.csg_attach_mesh_instance_to_csg(vol, source_guid, {}, auto_fit = false)
-			csg_history_commit(vol)
-		}
-		im.PopStyleColor(1)
-		widgets.tooltip("Attaches the source 3D Mesh as a GPU Instance inside this CSGVolume and converts the volume into a [FAKER CSG]!")
-	}
-
-	// ------------------------------------------------------------------------
-	// STEP B: FIT & TRANSFORM INNER MESH INSTANCE INSIDE CSG COLLIDER
-	// ------------------------------------------------------------------------
 	if vol.is_faker_mesh {
-		im.SeparatorText("2. Fit Inner Mesh Instance Inside CSG")
-
-		// 3D Viewport Gizmo toggle for moving/rotating/scaling the inner Mesh Instance inside the stationary CSG collider!
-		giz_act := _ed.faker_edit_inner_instance_gizmo
-		if giz_act do im.PushStyleColorImVec4(.Button, {0.88, 0.64, 0.12, 0.98})
-		if im.Button(
-			"3D Gizmo: Editing INNER MESH INSTANCE (W/E/R) [ON]" if giz_act else "Edit Inner Mesh Instance with 3D Gizmo (W/E/R)",
-			{avail_w, 25},
-		) {
-			_ed.faker_edit_inner_instance_gizmo = !_ed.faker_edit_inner_instance_gizmo
-			if _ed.faker_edit_inner_instance_gizmo {
-				deactivate_cad_tool()
-			}
-		}
-		if giz_act do im.PopStyleColor(1)
-		widgets.tooltip("When enabled, Scene3D W (Move), E (Rotate), and R (Scale) gizmos transform ONLY the inner GPU Mesh Instance inside the stationary CSGVolume collider cage so you can fit it visually!")
-
-		if im.Button("Auto-Fit Instance to CSG Bounds", {half_w, 23}) {
-			csg_history_ensure_baseline(vol)
-			cad_csg.csg_autofit_faker_mesh_to_volume(vol)
-			csg_history_commit(vol)
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-		}
-		widgets.tooltip("Automatically centers and scales the inner Mesh Instance so its bounding box fits snugly inside the CSGVolume collider (minus CSG Margin)!")
-		im.SameLine(0, 4)
-		if im.Button("Reset Pos / Rot / Scale", {half_w, 23}) {
-			vol.faker_mesh_offset  = {0, 0, 0}
-			vol.faker_mesh_rot_deg = {0, 0, 0}
-			vol.faker_mesh_scale   = {1, 1, 1}
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-		}
-		widgets.tooltip("Resets the inner Mesh Instance offset to (0,0,0), rotation to (0,0,0), and scale to (1,1,1)")
-
-		fm_changed := false
-		im.SetNextItemWidth(avail_w - 88)
-		if im.DragFloat3("Instance Pos", &vol.faker_mesh_offset, 0.01, -25.0, 25.0, "%.3f m") do fm_changed = true
-		widgets.tooltip("Local X / Y / Z position offset of the inner GPU Mesh Instance relative to the CSGVolume collider")
-
-		im.SetNextItemWidth(avail_w - 88)
-		if im.DragFloat3("Instance Rot", &vol.faker_mesh_rot_deg, 0.5, -180.0, 180.0, "%.1f deg") do fm_changed = true
-		widgets.tooltip("Local Pitch / Yaw / Roll rotation (degrees) of the inner GPU Mesh Instance inside the CSGVolume collider")
-
-		im.SetNextItemWidth(avail_w - 88)
-		if im.DragFloat3("Instance Scale", &vol.faker_mesh_scale, 0.01, 0.01, 50.0, "%.3f") do fm_changed = true
-		widgets.tooltip("Local X / Y / Z scale of the inner GPU Mesh Instance inside the CSGVolume collider")
-
-		uni_s := (vol.faker_mesh_scale.x + vol.faker_mesh_scale.y + vol.faker_mesh_scale.z) / 3.0
-		im.SetNextItemWidth(avail_w - 88)
-		if im.SliderFloat("Uniform Scale", &uni_s, 0.05, 5.0, "%.3fx") {
-			vol.faker_mesh_scale = {uni_s, uni_s, uni_s}
-			fm_changed = true
-		}
-		widgets.tooltip("Uniformly scales X, Y, and Z of the inner Mesh Instance together")
-
-		im.SetNextItemWidth(avail_w - 88)
-		if im.SliderFloat("Fit Margin (m)", &vol.faker_margin, 0.0, 0.25, "%.3f m") {
-			fm_changed = true
-		}
-		widgets.tooltip("Clearance margin in meters between the outer CSG collider and the inner Mesh Instance when clicking Auto-Fit")
-
-		if fm_changed {
+		im.Spacing()
+		if im.Checkbox("Dynamic Physics Rigidbody", &vol.is_dynamic_rigidbody) {
 			vol.gpu_dirty = true
+			cad_csg.csg_volume_sync_colliders_only(vol)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 
-		// Visibility & Deformation Rules
-		im.SeparatorText("3. Faker CSG Shell & Deformation Rules")
-		if im.Checkbox("Hide Outer CSG Shell (Show Inner Mesh Instance)", &vol.faker_hide_outer_shell) {
-			vol.gpu_dirty = true
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-		}
-		widgets.tooltip("When checked, only the inner GPU Mesh Instance renders while the outer CSGVolume acts as an invisible physics/destruction collider. Uncheck to see the outer CSG shell in 3D!")
-
-		if im.Checkbox("Render Cut CSG Interior When Sliced/Blasted", &vol.faker_render_cut_interior) {
-			vol.gpu_dirty = true
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-		}
 		if vol.faker_render_cut_interior {
-			if _draw_cut_material_override_picker("faker_vol", &vol.faker_cut_material_guid, avail_w, "[Default Fallback: Same Texture as Mesh]") {
+			if _draw_cut_material_override_picker("faker_vol", &vol.faker_cut_material_guid, avail_w, "[Crater Material: Same as Mesh]") {
 				vol.gpu_dirty = true
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 		}
-		if im.Checkbox("Transfer Soft-Deform Dents to Inner Mesh", &vol.faker_transfer_dents) {
-			vol.gpu_dirty = true
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-		}
-		im.Checkbox("Split Faker CSG on 2-Point Clip Plane Slice", &vol.faker_split_on_slice)
 
-		// Save / Spawn Binary `.fmesh` & Revert button
 		obj_slug := "faker_object"
 		if w != nil && owner_h != {} {
 			if t_o := engine.pool_get(&w.transforms, engine.Handle(owner_h)); t_o != nil && len(t_o.name) > 0 {
@@ -8597,40 +9307,117 @@ _draw_csg_drawer_kitbash :: proc(avail_w, half_w: f32) {
 			}
 		}
 		fmesh_path := fmt.tprintf("assets/meshes/%s.fmesh", obj_slug)
-		if im.Button(fmt.ctprintf("%s Save Binary .fmesh", icons.ICON_MD_SAVE), {half_w, 23}) {
+		if im.Button(fmt.ctprintf("%s Save .fmesh", icons.ICON_MD_SAVE), {half_w, 24}) {
 			_ = cad_csg.csg_save_faker_mesh_binary(vol, fmesh_path)
 		}
-		widgets.tooltip(fmt.ctprintf("Saves this Faker CSG (inner Mesh Instance + outer CSG convex hulls) as '%s' (zero JSON!)", fmesh_path))
+		widgets.tooltip(fmt.ctprintf("Saves this .fmesh archetype as '%s' (zero JSON)", fmesh_path))
 		im.SameLine(0, 4)
-		if im.Button("+ Spawn .fmesh Copy", {half_w, 23}) {
+		if im.Button("+ Spawn Copy", {half_w, 24}) {
 			bh := cad_csg.csg_spawn_faker_mesh_from_binary(engine.transform_world(owner_h).position + {1.2, 0, 0}, fmesh_path)
 			if bh != {} do engine.inspector_request_select(bh)
 		}
 
-		im.PushStyleColorImVec4(.Button, {0.68, 0.24, 0.20, 0.95})
-		if im.Button("Detach Inner Mesh (Revert to Pure CSG Volume)", {avail_w, 22}) {
-			vol.is_faker_mesh               = false
-			vol.faker_hide_outer_shell      = false
+		if can_revert_or_rewrap_csg_mesh(owner_h) {
+			if widgets.button_colored("Revert -> Normal Mesh", {0.78, 0.36, 0.16, 0.95}, {half_w, 22}) {
+				if revert_csg_to_original_mesh(owner_h) do return
+			}
+			im.SameLine(0, 4)
+			if widgets.button_colored("Detach -> Pure CSG", {0.58, 0.24, 0.20, 0.95}, {half_w, 22}) {
+				vol.is_faker_mesh = false
+				vol.faker_hide_outer_shell = false
+				_ed.faker_edit_inner_instance_gizmo = false
+				cad_csg.csg_volume_rebuild(vol)
+				cad_csg.csg_volume_sync_colliders_only(vol)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+		} else if widgets.button_colored("Detach Inner Mesh (Revert to Pure CSG)", {0.68, 0.24, 0.20, 0.95}, {avail_w, 22}) {
+			vol.is_faker_mesh = false
+			vol.faker_hide_outer_shell = false
 			_ed.faker_edit_inner_instance_gizmo = false
 			cad_csg.csg_volume_rebuild(vol)
+			cad_csg.csg_volume_sync_colliders_only(vol)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
-		im.PopStyleColor(1)
+
+		if im.TreeNode("Fine-Tune Inner Mesh Fit & Gizmo") {
+			giz_act := _ed.faker_edit_inner_instance_gizmo
+			if giz_act do im.PushStyleColorImVec4(.Button, {0.88, 0.64, 0.12, 0.98})
+			if im.Button(
+				"3D Gizmo: Editing INNER MESH (W/E/R) [ON]" if giz_act else "Edit Inner Mesh with 3D Gizmo (W/E/R)",
+				{avail_w, 24},
+			) {
+				_ed.faker_edit_inner_instance_gizmo = !_ed.faker_edit_inner_instance_gizmo
+				if _ed.faker_edit_inner_instance_gizmo do deactivate_cad_tool()
+			}
+			if giz_act do im.PopStyleColor(1)
+
+			if im.Button("Auto-Fit to CSG", {half_w, 22}) {
+				csg_history_ensure_baseline(vol)
+				cad_csg.csg_autofit_faker_mesh_to_volume(vol)
+				csg_history_commit(vol)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+			im.SameLine(0, 4)
+			if im.Button("Reset Fit", {half_w, 22}) {
+				vol.faker_mesh_offset  = {0, 0, 0}
+				vol.faker_mesh_rot_deg = {0, 0, 0}
+				vol.faker_mesh_scale   = {1, 1, 1}
+				vol.gpu_dirty = true
+				cad_csg.csg_volume_sync_colliders_only(vol)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+
+			fm_changed := false
+			im.SetNextItemWidth(avail_w - 88)
+			if im.DragFloat3("Pos", &vol.faker_mesh_offset, 0.01, -25.0, 25.0, "%.3f m") do fm_changed = true
+			im.SetNextItemWidth(avail_w - 88)
+			if im.DragFloat3("Rot", &vol.faker_mesh_rot_deg, 0.5, -180.0, 180.0, "%.1f deg") do fm_changed = true
+			im.SetNextItemWidth(avail_w - 88)
+			if im.DragFloat3("Scale", &vol.faker_mesh_scale, 0.01, 0.01, 50.0, "%.3f") do fm_changed = true
+			im.SetNextItemWidth(avail_w - 88)
+			if im.SliderFloat("Margin (m)", &vol.faker_margin, 0.0, 0.25, "%.3f m") do fm_changed = true
+			if fm_changed {
+				vol.gpu_dirty = true
+				cad_csg.csg_volume_sync_colliders_only(vol)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+			im.TreePop()
+		}
+
+		if im.TreeNode("Advanced: Shell Rules & Legacy CSG Wrap") {
+			if im.Checkbox("Hide Outer CSG Shell (Show Inner Mesh)", &vol.faker_hide_outer_shell) {
+				vol.gpu_dirty = true
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+			if im.Checkbox("Render Cut Interior When Blasted/Sliced", &vol.faker_render_cut_interior) {
+				vol.gpu_dirty = true
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+			if im.Checkbox("Transfer Soft-Deform Dents", &vol.faker_transfer_dents) {
+				vol.gpu_dirty = true
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+			im.Checkbox("Split .fmesh on Clip Plane Slice", &vol.faker_split_on_slice)
+
+			if can_revert_or_rewrap_csg_mesh(owner_h) {
+				im.SeparatorText("SDF / CSG Wrap Strategy & Live Tuner")
+				_draw_csg_wrap_mode_selector(avail_w)
+				if widgets.button_colored("Apply / Re-Wrap with Selected Strategy", {0.18, 0.56, 0.82, 0.95}, {avail_w, 25}) {
+					_ed.show_sdf_colliders = true
+					_ = convert_editable_mesh_to_csg(make_dynamic_physics = vol.is_dynamic_rigidbody, append_to_active_volume = false)
+				}
+			}
+			im.TreePop()
+		}
 	}
 
-	// ------------------------------------------------------------------------
-	// 3D POLYGON GLASS BUILDER (`Draw_Glass_Poly`, Key 7)
-	// ------------------------------------------------------------------------
-	im.Spacing()
-	im.SeparatorText("3D Polygon Glass Loop Tool (Key: 7)")
-	s7_act := _ed.tool_active && _ed.sub_tool == .Draw_Glass_Poly
-	if s7_act do im.PushStyleColorImVec4(.Button, {0.16, 0.68, 0.78, 0.98})
-	if im.Button("Draw 3D Glass Loop (Click Points -> Fill)", {avail_w, 25}) {
-		toggle_cad_tool(.Draw_Glass_Poly)
+	if glass_total := _count_scene_glass_panes(); glass_total > 0 {
+		im.Spacing()
+		if widgets.button_colored(fmt.ctprintf("Remove %d Leftover Glass Pane(s)", glass_total), {0.78, 0.20, 0.18, 0.96}, {avail_w, 24}) {
+			_ = _purge_all_scene_glass_panes()
+		}
+		widgets.tooltip("Removes leftover shatterable glass panes from CSG volumes in the scene.")
 	}
-	if s7_act do im.PopStyleColor(1)
-	widgets.tooltip("Click 3+ points in 3D space (with live CAD Ruler segment lengths), then click P0 or press Enter to fill the closed loop with see-through shatterable glass!")
-	im.Checkbox("Auto-Carve Boolean Opening in Wall Behind Glass", &_ed.glass_draw_carve_wall)
 }
 
 // ============================================================================
@@ -8780,24 +9567,25 @@ _draw_mesh_drawer_poly_edit :: proc(avail_w, half_w, third_w, fourth_w: f32) {
 	im.TextColored({0.45, 0.88, 1.0, 1.0}, "Drawer 2: Poly Edit ([1]Vert [2]Edge [3]Face)")
 
 	sel_modes := [4]struct {
-		mode: Mesh_Select_Mode,
-		lbl:  cstring,
+		mode:   Mesh_Select_Mode,
+		sym:    widgets.CAD_Vector_Symbol,
+		lbl:    cstring,
+		btn_id: cstring,
+		tip:    cstring,
 	}{
-		{.Vertex, "[1] Vert"},
-		{.Edge,   "[2] Edge"},
-		{.Face,   "[3] Face"},
-		{.Object, "[4] Object"},
+		{.Vertex, .Vertex_Mode, "1 Vert", "##m_sel_v", "Vertex Mode (1): pick, move, weld, connect, or fill polygon vertices"},
+		{.Edge,   .Edge_Mode,   "2 Edge", "##m_sel_e", "Edge Mode (2): bevel, extrude, split, loop-cut, or mark UV seams on edges"},
+		{.Face,   .Face_Mode,   "3 Face", "##m_sel_f", "Face Mode (3): extrude, inset, bevel, subdivide, or flip polygon faces"},
+		{.Object, .Object_Mode, "4 Obj",  "##m_sel_o", "Object Mode (4): whole-mesh Q/E/R transform, pivot edit, and multi-mesh booleans"},
 	}
 	for sm, i in sel_modes {
 		if i > 0 do im.SameLine(0, 4)
 		act := (_mesh_ed.select_mode == sm.mode)
-		if act do im.PushStyleColorImVec4(.Button, {0.20, 0.58, 0.82, 0.98})
-		if im.Button(sm.lbl, {fourth_w, 25}) {
+		if widgets.cad_symbol_label_button(sm.sym, sm.lbl, sm.btn_id, {fourth_w, 26}, sm.tip, act, {0.20, 0.58, 0.82, 0.98}) {
 			_mesh_ed.select_mode = sm.mode
 			_mesh_ed.wire_draw_mode = false
 			_clear_active_op()
 		}
-		if act do im.PopStyleColor(1)
 	}
 
 	if _mesh_ed.select_mode != .Object {
@@ -9093,37 +9881,28 @@ _draw_mesh_drawer_booleans :: proc(avail_w, half_w, third_w: f32) {
 
 	has_tools := (tool_h != {})
 	if !has_tools do im.BeginDisabled()
-	im.PushStyleColorImVec4(.Button, {0.18, 0.62, 0.38, 0.98})
-	if im.Button("A + B (Union)", {third_w, 26}) {
+	if widgets.cad_symbol_label_button(.Union, "A+B Union", "##mesh_bool_union", {third_w, 26}, "Boolean Union (A + B): Welds Target A and Tool B together in world space, removing internal intersecting faces!", true, {0.18, 0.62, 0.38, 0.98}) {
 		all_tools := make([dynamic]engine.Transform_Handle, 0, len(extra_tools) + 1, context.temp_allocator)
 		append(&all_tools, tool_h)
 		append(&all_tools, ..extra_tools[:])
 		mesh_op_boolean_multi(target_h, all_tools[:], 0, _mesh_ed.bool_consume_tools)
 	}
-	im.PopStyleColor(1)
-	widgets.tooltip("Boolean Union (A + B): Welds Target A and Tool B together in world space, removing internal intersecting faces!")
 
 	im.SameLine(0, 4)
-	im.PushStyleColorImVec4(.Button, {0.84, 0.32, 0.22, 0.98})
-	if im.Button("A - B (Subtract)", {third_w, 26}) {
+	if widgets.cad_symbol_label_button(.Subtract, "A-B Cut", "##mesh_bool_sub", {third_w, 26}, "Boolean Subtract / Difference (A - B): Carves Tool Mesh B out of Target Mesh A in world space!", true, {0.84, 0.32, 0.22, 0.98}) {
 		all_tools := make([dynamic]engine.Transform_Handle, 0, len(extra_tools) + 1, context.temp_allocator)
 		append(&all_tools, tool_h)
 		append(&all_tools, ..extra_tools[:])
 		mesh_op_boolean_multi(target_h, all_tools[:], 1, _mesh_ed.bool_consume_tools)
 	}
-	im.PopStyleColor(1)
-	widgets.tooltip("Boolean Subtract / Difference (A - B): Carves Tool Mesh B out of Target Mesh A in world space!")
 
 	im.SameLine(0, 4)
-	im.PushStyleColorImVec4(.Button, {0.35, 0.52, 0.88, 0.98})
-	if im.Button("A & B (Intersect)", {third_w, 26}) {
+	if widgets.cad_symbol_label_button(.Intersect, "A&B Inter", "##mesh_bool_int", {third_w, 26}, "Boolean Intersection (A & B): Keeps only the overlapping volume shared by Target A and Tool B!", true, {0.35, 0.52, 0.88, 0.98}) {
 		all_tools := make([dynamic]engine.Transform_Handle, 0, len(extra_tools) + 1, context.temp_allocator)
 		append(&all_tools, tool_h)
 		append(&all_tools, ..extra_tools[:])
 		mesh_op_boolean_multi(target_h, all_tools[:], 2, _mesh_ed.bool_consume_tools)
 	}
-	im.PopStyleColor(1)
-	widgets.tooltip("Boolean Intersection (A & B): Keeps only the overlapping volume shared by Target A and Tool B!")
 	if !has_tools do im.EndDisabled()
 
 	im.TextDisabled("Tip: Right-click in Scene3D with 2+ Meshes/CSGs selected for quick Booleans!")
@@ -9214,13 +9993,30 @@ _draw_mesh_drawer_convert :: proc(avail_w, half_w: f32) {
 		im.TextColoredUnformatted({0.35, 0.98, 0.55, 1.0}, strings.clone_to_cstring(_mesh_ed.save_status, context.temp_allocator))
 	}
 
-	im.SeparatorText("Watertight Check & Multi-Pass Repair")
+	im.SeparatorText("Convert to .fmesh / CSG")
 	if _mesh_ed.report_dirty {
 		_evaluate_mesh_csg_compliance()
 	}
 	r := &_mesh_ed.report
+	is_dense_mesh := r.face_count > 1200
 	is_watertight_ready := r.has_valid_volume && r.open_boundary_edges == 0 && r.inverted_normal_faces == 0
-	if is_watertight_ready {
+	if is_dense_mesh {
+		im.PushStyleColorImVec4(.Text, {0.35, 0.95, 0.65, 1.0})
+		im.TextWrappedUnformatted(fmt.ctprintf("%s High-Poly Mesh (%dV, %dF) — Ready for 1-Click .fmesh (no CAD repair needed)", icons.ICON_MD_CHECK, r.vert_count, r.face_count))
+		im.PopStyleColor(1)
+		if im.TreeNode("Optional: Low-Poly Mesh Repair") {
+			if im.Button("Recalculate Outward Normals", {avail_w, 22}) {
+				mesh_op_recalculate_outward_normals()
+			}
+			if r.open_boundary_edges > 0 {
+				if im.Button("Close Small Open Holes", {avail_w, 22}) {
+					mesh_op_close_open_holes()
+					_rebuild_editable_mesh_gpu(commit = true)
+				}
+			}
+			im.TreePop()
+		}
+	} else if is_watertight_ready {
 		im.PushStyleColorImVec4(.Text, {0.28, 0.96, 0.48, 1.0})
 		if r.concave_face_count == 0 {
 			im.TextWrappedUnformatted(fmt.ctprintf("%s Watertight Convex Mesh (%dV, %dF)", icons.ICON_MD_CHECK, r.vert_count, r.face_count))
@@ -9248,35 +10044,30 @@ _draw_mesh_drawer_convert :: proc(avail_w, half_w: f32) {
 	}
 
 	im.Spacing()
+	im.SeparatorText("SDF / CSG Wrapper & Live Collider Tuner")
 	_draw_csg_wrap_mode_selector(avail_w)
+	im.Checkbox("Dynamic Physics (Falls / Collides)", &_mesh_ed.fmesh_make_dynamic)
+	widgets.tooltip("When checked, the wrapped volume simulates as a falling/colliding dynamic SDF rigidbody.")
+
 	if can_revert_or_rewrap_csg_mesh() {
-		im.PushStyleColorImVec4(.Button, {0.18, 0.56, 0.82, 0.98})
-		if im.Button("Re-Wrap CSG with Selected Method", {half_w, 26}) {
-			_ = convert_editable_mesh_to_csg(make_dynamic_physics = false, append_to_active_volume = false)
+		if widgets.button_colored("Re-Wrap with Selected Strategy", {0.18, 0.56, 0.82, 0.98}, {half_w, 26}) {
+			_ed.show_sdf_colliders = true
+			_ = convert_editable_mesh_to_csg(make_dynamic_physics = _mesh_ed.fmesh_make_dynamic, append_to_active_volume = false)
 		}
-		im.PopStyleColor(1)
-		widgets.tooltip("Re-runs Mesh -> CSG conversion using the newly selected CSG Wrap Mode so you can compare all 4 methods!")
 		im.SameLine(0, 4)
-		im.PushStyleColorImVec4(.Button, {0.82, 0.36, 0.16, 0.98})
-		if im.Button("Undo: Revert CSG -> Mesh", {half_w, 26}) {
+		if widgets.button_colored("Undo: Revert -> Mesh", {0.82, 0.36, 0.16, 0.98}, {half_w, 26}) {
 			_ = revert_csg_to_original_mesh()
 		}
-		im.PopStyleColor(1)
-		widgets.tooltip("Undoes the Mesh -> CSG conversion and restores the original MeshFilter + MeshRenderer!")
+	} else {
+		if widgets.button_colored("Wrap Mesh -> SDF / CSG Volume", {0.14, 0.68, 0.42, 0.98}, {avail_w, 28}) {
+			_ed.show_sdf_colliders = true
+			_ = convert_editable_mesh_to_csg(make_dynamic_physics = _mesh_ed.fmesh_make_dynamic, append_to_active_volume = false)
+		}
+		widgets.tooltip("Wraps the selected mesh with the chosen strategy (Analytic SDF Primitive, Jolt Multi-Prim Compound, Geodesic Hulls, or .fmesh Brickmap)!")
 	}
-	im.PushStyleColorImVec4(.Button, {0.16, 0.64, 0.36, 0.98})
-	if im.Button("Convert -> Multi-Hull Destructible CSG", {avail_w, 26}) {
-		convert_complex_mesh_to_multihull_csg(make_dynamic_physics = false)
-	}
-	im.PopStyleColor(1)
-	widgets.tooltip("Converts this mesh or posed rig into a destructible CSGVolume using the selected CSG Wrap Mode (Exact Face Decompose, Single Hull, Line-Trace Grid, or Anatomy Sliced Statue)!")
 
-	if im.Button("-> Dynamic Physics CSG", {half_w, 23}) {
-		convert_complex_mesh_to_multihull_csg(make_dynamic_physics = true)
-	}
-	im.SameLine(0, 4)
-	if im.Button("-> Add to Active CSG", {half_w, 23}) {
-		convert_editable_mesh_to_csg(make_dynamic_physics = false, append_to_active_volume = true)
+	if im.Button("-> Append Hulls into Active CSG Volume", {avail_w, 23}) {
+		_ = convert_editable_mesh_to_csg(make_dynamic_physics = false, append_to_active_volume = true)
 	}
 }
 
@@ -9284,47 +10075,59 @@ _draw_mesh_drawer_convert :: proc(avail_w, half_w: f32) {
 // PER-TOOL RIGHT-CLICK DROPDOWN SETTINGS CALLBACKS
 // ============================================================================
 
+// Responsive field width helper for CAD drawers & right-click settings popups so
+// trailing ImGui widget labels never clip on the right edge at narrow or default widths.
+@(private = "file")
+_cad_ctrl_width :: #force_inline proc(label_reserve: f32 = 118.0) -> f32 {
+	avail := im.GetContentRegionAvail().x
+	if avail <= 40.0 do return 160.0
+	return clamp(avail - label_reserve, 86.0, 260.0)
+}
+
 draw_spline_tool_right_click_settings :: proc() {
 	_ensure_init()
 	im.Text("2D Spline / Polyline Sketch Settings:")
 	im.Checkbox("Smooth Catmull-Rom Spline (C)", &_ed.sketch_next_smooth)
 	widgets.tooltip("The next placed point is a smooth curve point instead of a sharp corner (C toggles)")
-	im.Checkbox("Wall-Strip Corridor Mode (Open Line -> Thick Wall)", &_ed.spline_wall_strip)
+	im.Checkbox("Wall-Strip Mode (Open Line -> Wall)", &_ed.spline_wall_strip)
 	widgets.tooltip("Press Enter on 2+ open points to thicken the polyline into an architectural wall strip of exact thickness!")
 	if _ed.spline_wall_strip {
-		im.SetNextItemWidth(180)
-		im.SliderFloat("Wall Thickness (m)", &_ed.spline_wall_thickness, 0.08, 3.0, "%.2f m")
+		im.SetNextItemWidth(_cad_ctrl_width(118.0))
+		im.SliderFloat("Wall Thick (m)", &_ed.spline_wall_thickness, 0.08, 3.0, "%.2f m")
 		widgets.tooltip("Thickness in meters when extruding an open polyline wall strip")
 	}
-	im.Checkbox("Freehand Squiggly Stroke (Shift+Drag)", &_ed.sketch_freehand)
-	widgets.tooltip("Drag to draw a continuous freehand curve instead of clicking point by point")
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Curve Tension", &_ed.sketch_tension, 0.0, 0.85, "%.2f")
 	widgets.tooltip("How tightly smooth points curve: 0 = round and loose, higher = tighter")
-	im.SetNextItemWidth(180)
-	im.SliderFloat("Default Extrude H", &_ed.extrude_height, -10.0, 10.0, "%.2f m")
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
+	im.SliderFloat("Extrude Height", &_ed.extrude_height, -10.0, 10.0, "%.2f m")
 	widgets.tooltip("Default height a sketch is extruded to (negative = downward)")
 	im.Separator()
 	im.Checkbox("True Anchor Polar Angle Snap", &_ed.axis_snap_enabled)
 	widgets.tooltip("Projects angle rays strictly from your clicked anchor point (never snaps to world {0,0} before Point 1!). Hold Alt for momentary Free angle")
 	if _ed.axis_snap_enabled {
-		im.SetNextItemWidth(180)
-		if im.BeginCombo("Polar Step (°)", fmt.ctprintf("%.0f deg", _ed.polar_step_deg)) {
-			steps := [4]f32{15.0, 30.0, 45.0, 90.0}
+		im.SetNextItemWidth(_cad_ctrl_width(118.0))
+		p_custom := _ed.polar_step_deg
+		if im.DragFloat("Polar Step (°)", &p_custom, 0.5, 0.5, 90.0, "%.1f°") {
+			_ed.polar_step_deg = clamp(p_custom, 0.5, 90.0)
+		}
+		im.SetNextItemWidth(_cad_ctrl_width(118.0))
+		if im.BeginCombo("Polar Preset", fmt.ctprintf("%.1f°", _ed.polar_step_deg)) {
+			steps := [8]f32{1.0, 5.0, 10.0, 15.0, 22.5, 30.0, 45.0, 90.0}
 			for st in steps {
-				if im.Selectable(fmt.ctprintf("%.0f deg", st), abs(_ed.polar_step_deg - st) < 0.1) {
+				if im.Selectable(fmt.ctprintf("%.1f°", st), abs(_ed.polar_step_deg - st) < 0.05) {
 					_ed.polar_step_deg = st
 				}
 			}
 			im.EndCombo()
 		}
-		widgets.tooltip("Angular protractor increment around your anchor point (15, 30, 45, or 90 degrees)")
-		im.Checkbox("Polar Origin: First Point (P0) vs Last Vertex", &_ed.polar_origin_first_pt)
+		widgets.tooltip("Angular protractor increment around your anchor point (supports <15° custom angles!)")
+		im.Checkbox("Polar Origin: First Point (P0)", &_ed.polar_origin_first_pt)
 		widgets.tooltip("Unchecked = measure angle from the last placed segment vertex; Checked = measure radial angle from the very first clicked point (P0)")
 	}
-	im.Checkbox("Magnetic OSNAP (Vertex / Midpoint / Center)", &_ed.osnap_enabled)
+	im.Checkbox("Magnetic OSNAP (Vert / Mid / Center)", &_ed.osnap_enabled)
 	widgets.tooltip("Magnetically snaps to existing CSG vertices, edge midpoints, and face centers (hold Alt to bypass)")
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Grid Snap Step", &_ed.snap_step, 0.05, 2.0, "%.2f m")
 	widgets.tooltip("Radial / metric grid step in meters for drawing and extrusion")
 }
@@ -9334,7 +10137,7 @@ draw_box_tool_right_click_settings :: proc() {
 	im.Text("3D Box / Primitive Builder Settings:")
 	prim_names := [6]cstring{"Box", "Wedge (Ramp)", "Hex Pillar (6)", "Oct Column (8)", "Cylinder (12)", "Bevel Box"}
 	p_idx := clamp(int(_ed.primitive), 0, 5)
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	if im.BeginCombo("Primitive Shape", prim_names[p_idx]) {
 		for i in 0 ..< 6 {
 			if im.Selectable(prim_names[i], p_idx == i) {
@@ -9353,11 +10156,12 @@ draw_box_tool_right_click_settings :: proc() {
 	widgets.tooltip("Shows 6 Hammer/TrenchBroom-style face handles on the selected brush to push/pull individual faces while keeping the opposite face anchored!")
 	im.Checkbox("Destructible Brush", &_ed.brush_destructible)
 	widgets.tooltip("The new brush can be blasted by the Geo-Mod tool")
-	im.Checkbox("Magnetic OSNAP (Vertex / Midpoint / Center)", &_ed.osnap_enabled)
+	im.Checkbox("Magnetic OSNAP (Vert / Mid / Center)", &_ed.osnap_enabled)
 	widgets.tooltip("Magnetically snaps footprint corners to existing CSG vertices, edge midpoints, and face centers (Shift = 1:1 Square lock, Alt = Free)")
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Grid Snap Step", &_ed.snap_step, 0.05, 2.0, "%.2f m")
 	widgets.tooltip("Grid step in meters for footprint dimensions and height (type WxD + Enter for exact size!)")
+	im.SetNextItemWidth(_cad_ctrl_width(96.0))
 	im.ColorEdit4("Brush Tint", &_ed.brush_color)
 	widgets.tooltip("Color of newly drawn CSG brushes")
 }
@@ -9375,7 +10179,7 @@ draw_extrude_tool_right_click_settings :: proc() {
 		"Free Cursor 3D (Key: G)",
 	}
 	ax_idx := clamp(int(_ed.extrude_axis_mode), 0, 4)
-	im.SetNextItemWidth(190)
+	im.SetNextItemWidth(_cad_ctrl_width(114.0))
 	if im.BeginCombo("Extrude Axis", axis_names[ax_idx]) {
 		for i in 0 ..< 5 {
 			if im.Selectable(axis_names[i], ax_idx == i) {
@@ -9391,7 +10195,7 @@ draw_extrude_tool_right_click_settings :: proc() {
 		"Move / Resize Existing Face Plane",
 	}
 	b_idx := clamp(int(_ed.extrude_csg_behavior), 0, 1)
-	im.SetNextItemWidth(190)
+	im.SetNextItemWidth(_cad_ctrl_width(114.0))
 	if im.BeginCombo("CSG Mode (Tab)", beh_names[b_idx]) {
 		for i in 0 ..< 2 {
 			if im.Selectable(beh_names[i], b_idx == i) {
@@ -9402,11 +10206,11 @@ draw_extrude_tool_right_click_settings :: proc() {
 	}
 	widgets.tooltip("On CSG volumes: extrude a new segment / carve a pocket, or move the existing face plane (Tab switches)")
 
-	im.SetNextItemWidth(180)
-	im.SliderFloat("Face Inset Margin", &_ed.extrude_inset_margin, 0.0, 0.75, "%.2f")
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
+	im.SliderFloat("Inset Margin", &_ed.extrude_inset_margin, 0.0, 0.75, "%.2f")
 	widgets.tooltip("Inset of the new face ring when extruding a mesh face (0 = the whole face)")
-	im.SetNextItemWidth(180)
-	im.SliderFloat("Extrude Snap Step", &_ed.snap_step, 0.05, 2.0, "%.2f m")
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
+	im.SliderFloat("Snap Step (m)", &_ed.snap_step, 0.05, 2.0, "%.2f m")
 	widgets.tooltip("Snap step for the extrude distance in meters")
 	im.Checkbox("Edit Single Brush in Gizmo Mode", &_ed.gizmo_edits_brush)
 	widgets.tooltip("W / E / R moves only the clicked CSG brush instead of the whole volume")
@@ -9652,20 +10456,21 @@ _draw_cut_material_override_picker :: proc(
 draw_blast_tool_right_click_settings :: proc() {
 	_ensure_init()
 	im.Text("Red Faction Geo-Mod Crater Settings:")
-	im.SetNextItemWidth(190)
-	im.SliderFloat("Crater Radius ([ / ])", &_ed.blast_radius, 0.12, 8.0, "%.2f m")
+	im.SetNextItemWidth(_cad_ctrl_width(122.0))
+	im.SliderFloat("Radius ([ / ])", &_ed.blast_radius, 0.12, 8.0, "%.2f m")
 	widgets.tooltip("Radius of the Geo-Mod crater in meters (also [ and ] in Scene3D)")
-	im.SetNextItemWidth(190)
-	im.SliderFloat("Explosion Impulse", &_ed.blast_impulse, 1.0, 40.0, "%.1f")
+	im.SetNextItemWidth(_cad_ctrl_width(122.0))
+	im.SliderFloat("Blast Impulse", &_ed.blast_impulse, 1.0, 40.0, "%.1f")
 	widgets.tooltip("How hard debris and detached pieces are thrown by a blast")
-	im.SetNextItemWidth(190)
-	if im.SliderFloat("Crater Jaggedness", &cad_csg.csg_settings.blast_jaggedness, 0.0, 0.35, "%.2f") {
+	im.SetNextItemWidth(_cad_ctrl_width(122.0))
+	if im.SliderFloat("Jaggedness", &cad_csg.csg_settings.blast_jaggedness, 0.0, 0.35, "%.2f") {
 		if vol, _ := _resolve_active_volume(false); vol != nil && len(vol.recorded_blasts) > 0 {
 			cad_csg.csg_volume_rebuild(vol)
 		}
 	}
 	widgets.tooltip("Perturbs the 14 facet angles and depths of the blast polyhedron so craters look like jagged fractured rock instead of a smooth geometric crystal (0.00 = uniform crystal, 0.14 = natural rock, 0.35 = rough jagged shatter)")
-	_ = _draw_cut_material_override_picker("blast_tool", &_ed.tool_cut_material_guid, 250, "[Blunt Impact: Keep Mesh's Own Texture]")
+	pick_w := max(im.GetContentRegionAvail().x, 240.0)
+	_ = _draw_cut_material_override_picker("blast_tool", &_ed.tool_cut_material_guid, pick_w, "[Blunt Impact: Keep Mesh's Own Texture]")
 	im.PushStyleColorImVec4(.Button, {0.72, 0.28, 0.20, 0.95})
 	if im.Button("Reset Destruction Test (Restore CSG)", {-1, 24}) {
 		if vol_r, _ := _resolve_active_volume(false); vol_r != nil {
@@ -9678,14 +10483,14 @@ draw_blast_tool_right_click_settings :: proc() {
 
 draw_clip_plane_tool_right_click_settings :: proc() {
 	_ensure_init()
-	im.TextColored({0.35, 0.95, 1.0, 1.0}, "2-Point CSG Clip Plane Slicer (SabreCSG / RealtimeCSG):")
+	im.TextColored({0.35, 0.95, 1.0, 1.0}, "2-Point CSG Clip Plane Slicer:")
 	clip_names := [3]cstring{
 		"Split Both Halves (Two Hulls)",
 		"Keep Back (-Normal Half)",
 		"Keep Front (+Normal Half)",
 	}
 	cm_idx := clamp(int(_ed.clip_mode), 0, 2)
-	im.SetNextItemWidth(190)
+	im.SetNextItemWidth(_cad_ctrl_width(114.0))
 	if im.BeginCombo("Clip Mode (Tab)", clip_names[cm_idx]) {
 		for i in 0 ..< 3 {
 			if im.Selectable(clip_names[i], cm_idx == i) {
@@ -9695,13 +10500,14 @@ draw_clip_plane_tool_right_click_settings :: proc() {
 		im.EndCombo()
 	}
 	widgets.tooltip("• Split Both Halves: Slices the CSG volume into two separate watertight convex pieces across the plane.\n• Keep Back / Keep Front: Shaves off one side of the cutting plane to bevel or trim the volume (Shortcut: Tab).")
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Split Seam Gap", &_ed.clip_split_gap, 0.0, 0.50, "%.2f m")
 	widgets.tooltip("Optional gap width in meters between the two sliced halves")
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Grid Snap Step", &_ed.snap_step, 0.05, 2.0, "%.2f m")
 	widgets.tooltip("Grid step in meters for snapping Clip Point A and Point B")
-	_ = _draw_cut_material_override_picker("clip_tool", &_ed.tool_cut_material_guid, 250, "[Default Cut: Keep Mesh's Own Texture]")
+	pick_w := max(im.GetContentRegionAvail().x, 240.0)
+	_ = _draw_cut_material_override_picker("clip_tool", &_ed.tool_cut_material_guid, pick_w, "[Default Cut: Keep Mesh's Own Texture]")
 	if _ed.clip_has_pt_a {
 		if im.SmallButton("Cancel Point A (RMB)") {
 			_ed.clip_has_pt_a = false
@@ -9713,28 +10519,28 @@ draw_clip_plane_tool_right_click_settings :: proc() {
 
 draw_mesh_extrude_right_click_settings :: proc() {
 	_ensure_mesh_ed_init()
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Extrude Distance", &_mesh_ed.extrude_amount, -5.0, 5.0, "%.2f m")
 	widgets.tooltip("Distance used by Extrude (Shift+E) and Intrude; negative pushes inward")
 }
 
 draw_mesh_inset_right_click_settings :: proc() {
 	_ensure_mesh_ed_init()
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Inset Ratio", &_mesh_ed.inset_amount, 0.05, 0.80, "%.2f")
 	widgets.tooltip("How far Inset (I) shrinks the new inner face (fraction of the face size)")
 }
 
 draw_mesh_bevel_right_click_settings :: proc() {
 	_ensure_mesh_ed_init()
-	im.SetNextItemWidth(180)
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
 	im.SliderFloat("Bevel Amount", &_mesh_ed.bevel_amount, 0.05, 0.60, "%.2f m")
 	widgets.tooltip("Size of the chamfer created by Bevel (B)")
 }
 
 draw_soft_deform_tool_right_click_settings :: proc() {
 	_ensure_init()
-	im.TextColored({0.95, 0.55, 1.0, 1.0}, "Soft Deformer Body Brush (Mesh Coord Offset):")
+	im.TextColored({0.95, 0.55, 1.0, 1.0}, "Soft Deformer Body Brush:")
 	mode_names := [4]cstring{
 		"Dent Inward (-Normal)",
 		"Bulge Outward (+Normal)",
@@ -9742,8 +10548,8 @@ draw_soft_deform_tool_right_click_settings :: proc() {
 		"Twist Shear (Vortex)",
 	}
 	dm_idx := clamp(int(_ed.deform_mode), 0, 3)
-	im.SetNextItemWidth(185)
-	if im.BeginCombo("Deform Mode (Tab)", mode_names[dm_idx]) {
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
+	if im.BeginCombo("Deform Mode", mode_names[dm_idx]) {
 		for i in 0 ..< 4 {
 			if im.Selectable(mode_names[i], dm_idx == i) {
 				_ed.deform_mode = cad_csg.CSG_Soft_Deform_Mode(i)
@@ -9752,10 +10558,10 @@ draw_soft_deform_tool_right_click_settings :: proc() {
 		im.EndCombo()
 	}
 	widgets.tooltip("Deformation field mode: Dent Inward, Bulge Outward, Shockwave Ripple, or Twist Shear (Tab cycles)")
-	im.SetNextItemWidth(180)
-	im.SliderFloat("Deform Radius (m)", &_ed.deform_radius, 0.30, 8.0, "%.2f m")
-	im.SetNextItemWidth(180)
-	im.SliderFloat("Deform Amplitude (m)", &_ed.deform_amplitude, 0.05, 2.50, "%.2f m")
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
+	im.SliderFloat("Radius (m)", &_ed.deform_radius, 0.30, 8.0, "%.2f m")
+	im.SetNextItemWidth(_cad_ctrl_width(118.0))
+	im.SliderFloat("Amplitude (m)", &_ed.deform_amplitude, 0.05, 2.50, "%.2f m")
 	im.Checkbox("Show 3D Offset Vectors (p0 -> p')", &_ed.show_deform_vectors)
 	widgets.tooltip("Draws 3D displacement vector arrows from undeformed collision vertices (p0) to deformed visual vertices (p')!")
 
@@ -9808,59 +10614,6 @@ _ensure_proc_tex_preview :: proc() {
 		pixels := cad_csg.csg_generate_procedural_texture_rgba(params, context.temp_allocator)
 		engine.texture_upsert_procedural(_ed.proc_tex_preview_guid, pixels, params.width, params.height)
 	}
-}
-
-@(private = "file")
-_apply_procedural_texture_to_selection :: proc() {
-	_ensure_proc_tex_preview()
-	params := _build_current_proc_tex_params()
-	pixels := cad_csg.csg_generate_procedural_texture_rgba(params, context.temp_allocator)
-
-	// Dedicated procedural Texture & Material GUIDs for applied studio material
-	tex_guid := engine.Asset_GUID([16]u8{
-		0x50, 0x52, 0x4F, 0x43, 0x5F, 0x54, 0x45, 0x58,
-		0x5F, 0x41, 0x50, 0x50, 0x00, 0x00, u8(_ed.proc_tex_pattern), 0x02,
-	})
-	mat_guid := engine.Asset_GUID([16]u8{
-		0x50, 0x52, 0x4F, 0x43, 0x5F, 0x4D, 0x41, 0x54,
-		0x5F, 0x41, 0x50, 0x50, 0x00, 0x00, u8(_ed.proc_tex_pattern), 0x02,
-	})
-	// If it's a translucent glass/ice pattern, give `mat_guid` a high byte prefix `{0xFE, 0xFE, ...}` so it sorts after opaque!
-	is_translucent := _ed.proc_tex_pattern == .Glass_Frosted_Streaks || _ed.proc_tex_pattern == .Glass_Wired_Reinforced || _ed.proc_tex_pattern == .Sheet_Ice_Crystalline || _ed.proc_tex_color_a.a < 0.92
-	if is_translucent {
-		mat_guid = engine.Asset_GUID([16]u8{
-			0xFE, 0xFE, 0x47, 0x4C, 0x41, 0x53, 0x53, 0x21,
-			0x53, 0x54, 0x55, 0x44, 0x49, 0x4F, u8(_ed.proc_tex_pattern), 0xFE,
-		})
-	}
-	engine.texture_upsert_procedural(tex_guid, pixels, params.width, params.height)
-	engine.material_preview(mat_guid, engine.Material{
-		shader  = .Unlit if is_translucent else .Lit,
-		texture = tex_guid,
-		color   = {1.0, 1.0, 1.0, 1.0},
-	})
-
-	// 1. Apply to active CSGVolume if one exists
-	if vol, _ := _resolve_active_volume(false); vol != nil {
-		vol.custom_material_guid = mat_guid
-		vol.gpu_dirty = true
-	}
-	// 2. Also apply to selected MeshRenderer if one is selected
-	w := engine.ctx_world()
-	sel := engine.inspector_active_selection()
-	if w != nil && sel != {} && engine.pool_valid(&w.transforms, engine.Handle(sel)) {
-		if _, mr := engine.transform_get_comp(sel, engine.MeshRenderer); mr != nil {
-			prev_a := context.allocator
-			context.allocator = runtime.default_allocator()
-			if len(mr.materials) == 0 {
-				append(&mr.materials, mat_guid)
-			} else {
-				mr.materials[0] = mat_guid
-			}
-			context.allocator = prev_a
-		}
-	}
-	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 }
 
 @(private = "file")
@@ -9937,12 +10690,10 @@ _draw_csg_drawer_materials_and_deform :: proc(avail_w, half_w, third_w: f32) {
 	// ------------------------------------------------------------------------
 	im.SeparatorText("2. Soft Deformer Brush (Mesh + CSG + Faker CSG)")
 	sd_act := _ed.tool_active && _ed.sub_tool == .Soft_Deform_Brush
-	if sd_act do im.PushStyleColorImVec4(.Button, {0.78, 0.28, 0.86, 0.98})
-	if im.Button("Soft Deformer Brush (Key: 6)", {avail_w, 25}) {
+	if widgets.toggle_button("Soft Deformer Brush (Key: 6)", sd_act, {avail_w, 25}, {0.78, 0.28, 0.86, 0.98}) {
 		toggle_cad_tool(.Soft_Deform_Brush)
 	}
-	if sd_act do im.PopStyleColor(1)
-	widgets.tooltip("Click any [POLY MESH], [CSG VOLUME], or [FAKER CSG] surface in Scene3D to dent, bulge, ripple, or twist geometry AND update Jolt physics colliders! (Right-click rotates camera normally)")
+	widgets.tooltip("Click any [POLY MESH], [CSG VOLUME], or [FAKER CSG] surface in Scene3D to dent, bulge, ripple, or twist geometry AND update physics colliders! (Right-click rotates camera normally)")
 
 	mode_names_sd := [4]cstring{
 		"Dent Inward (-Normal)",
@@ -9971,7 +10722,7 @@ _draw_csg_drawer_materials_and_deform :: proc(avail_w, half_w, third_w: f32) {
 			_ = cad_csg.csg_apply_soft_deform_impulse(wp, {0, 0, 1}, _ed.deform_radius, _ed.deform_amplitude, .Dent_Inward, vol)
 			csg_history_commit(vol)
 		}
-		widgets.tooltip("Stamps an inward dent on the front of the volume and updates its Jolt physics collider!")
+		widgets.tooltip("Stamps an inward dent on the front of the volume and updates its physics collider!")
 		im.SameLine(0, 4)
 		if im.Button("+ Test Wave Ripple", {half_w, 23}) {
 			csg_history_ensure_baseline(vol)
@@ -10004,67 +10755,488 @@ _draw_csg_drawer_materials_and_deform :: proc(avail_w, half_w, third_w: f32) {
 }
 
 // ============================================================================
-// EMBEDDED PANEL FOR UNIFIED `VOID MATERIAL EDITOR` (TAB 3: PHYSICAL CSG & DEFORMER STUDIO)
-// ============================================================================
-
-draw_procedural_texture_and_material_studio_contents :: proc() {
-	_ensure_init()
-	_ensure_mesh_ed_init()
-
-	avail_w := max(im.GetContentRegionAvail().x, 200.0)
-	half_w  := (avail_w - 6.0) * 0.5
-	third_w := (avail_w - 12.0) / 3.0
-
-	_draw_csg_drawer_materials_and_deform(avail_w, half_w, third_w)
-
-	im.Spacing()
-	im.SeparatorText("4. 2D Deformation Coordinate-Offset Texture Map (R=dX, G=dY, B=dZ, A=Strain)")
-	vol, _ := _resolve_active_volume(false)
-	if vol == nil {
-		im.TextDisabled("Select a CSGVolume to inspect its 2D Deformation Offset Texture & Renderer Math.")
-	} else {
-		if engine.asset_guid_is_empty(_ed.deform_tex_preview_guid) {
-			_ed.deform_tex_preview_guid = engine.Asset_GUID([16]u8{
-				0x44, 0x45, 0x46, 0x4F, 0x52, 0x4D, 0x5F, 0x54,
-				0x45, 0x58, 0x5F, 0x4D, 0x41, 0x50, 0x00, 0x01,
-			})
-		}
-		def_pixels := cad_csg.csg_build_soft_deform_offset_texture_rgba8(vol, 64, 64, vol.deform_debug_heatmap, context.temp_allocator)
-		engine.texture_upsert_procedural(_ed.deform_tex_preview_guid, def_pixels, 64, 64)
-		if def_tex, dok := engine.texture_load(_ed.deform_tex_preview_guid); dok && def_tex != nil && def_tex.gfx != nil && def_tex.gfx.gpu != nil {
-			def_tid := im.TextureID(uintptr(gfx.texture_imgui_id(def_tex.gfx)))
-			im.Image(im.TextureRef{_TexID = def_tid}, {128, 128})
-			im.SameLine()
-		}
-		im.BeginGroup()
-		im.TextColoredUnformatted({0.45, 0.92, 1.0, 1.0}, fmt.ctprintf("Active Stamps: %d / %d", len(vol.soft_deform_stamps), cad_csg.MAX_SOFT_DEFORM_STAMPS))
-		im.TextWrapped("Encoding: Neutral (0,0,0) = RGB(128,128,128). Displacements map [-1m..+1m] -> [0..255].")
-		im.TextWrapped("Jolt Physics Colliders (LAYER_STATIC_WORLD) remain 100%% untouched while visual vertices deform via p' = p0 + delta_p(x, t)!")
-		if im.Button("Save Material DataTable JSON", {210, 23}) {
-			_ = cad_csg.csg_save_material_datatable_json()
-		}
-		im.SameLine()
-		if im.Button("Reload JSON", {110, 23}) {
-			_ = cad_csg.csg_load_material_datatable_json()
-		}
-		im.EndGroup()
-	}
-}
-
-// ============================================================================
 // SCENE3D RIGHT-CLICK CONTEXT MENU INTEGRATION (CSG & MESH BOOLEANS + PIVOT)
 // ============================================================================
 
-// Renders context-sensitive CSG & Mesh Boolean actions at the top of Scene3D's
-// right-click popup (`##scene_context_menu`) whenever 2+ CSG/Mesh objects are
-// selected (even if the user right-clicks empty space beside them), plus quick
-// single-CSG actions when 1 CSG volume is right-clicked or selected.
-draw_scene_context_menu_cad_items :: proc(clicked_target: engine.Transform_Handle) {
+// ============================================================================
+// UNREAL-STYLE INTERACTIVE CSG BOOLEAN CONFIRMATION BAR (Confirm / Swap A<->B / Keep B / Cancel)
+// ============================================================================
+
+@(phase={key=engine.Phase.Shutdown, order=5, mode=Editor})
+_csg_bool_preview_shutdown :: proc() {
+	csg_bool_preview_cleanup()
+}
+
+is_csg_bool_preview_active :: proc() -> bool {
+	return _csg_bool_preview.active
+}
+
+csg_bool_preview_consumed_escape :: proc() -> bool {
+	return _csg_bool_preview.consumed_escape_frame > 0 && _csg_bool_preview.consumed_escape_frame == gfx.frame_index
+}
+
+csg_bool_preview_cleanup :: proc() {
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	if _csg_bool_preview.has_snap_a {
+		_csg_snapshot_free(&_csg_bool_preview.snap_a)
+	}
+	if _csg_bool_preview.has_snap_b0 {
+		_csg_snapshot_free(&_csg_bool_preview.snap_b0)
+	}
+	delete(_csg_bool_preview.tools_b)
+	delete(_csg_bool_preview.b_was_active)
+	esc_frame := _csg_bool_preview.consumed_escape_frame
+	_csg_bool_preview = {
+		consumed_escape_frame = esc_frame,
+	}
+}
+
+@(private = "file")
+_csg_bool_preview_apply_visibility :: proc() {
+	w := engine.ctx_world()
+	if w == nil do return
+	if _csg_bool_preview.target_a != {} && engine.pool_valid(&w.transforms, engine.Handle(_csg_bool_preview.target_a)) {
+		if ta := engine.pool_get(&w.transforms, engine.Handle(_csg_bool_preview.target_a)); ta != nil {
+			ta.is_active = true
+		}
+	}
+	for th, idx in _csg_bool_preview.tools_b {
+		if th == {} || th == _csg_bool_preview.target_a || !engine.pool_valid(&w.transforms, engine.Handle(th)) do continue
+		if tb := engine.pool_get(&w.transforms, engine.Handle(th)); tb != nil {
+			if _csg_bool_preview.consume_tools {
+				tb.is_active = false
+			} else if idx < len(_csg_bool_preview.b_was_active) {
+				tb.is_active = _csg_bool_preview.b_was_active[idx]
+			}
+		}
+	}
+}
+
+csg_bool_preview_begin :: proc(target_h: engine.Transform_Handle, tool_handles: []engine.Transform_Handle, mode: int, consume_tools: bool) -> bool {
+	_ensure_mesh_ed_init()
+	w := engine.ctx_world()
+	if w == nil || target_h == {} || len(tool_handles) == 0 do return false
+	if !engine.pool_valid(&w.transforms, engine.Handle(target_h)) do return false
+
+	// Ghoul bone/rig booleans and non-CSG targets execute immediately through csg_op_boolean_multi.
+	_, vol_check := engine.transform_get_comp(target_h, cad_csg.CSGVolume)
+	_, adm_check := engine.transform_get_comp(target_h, control_rig.ArmatureDeformedMesh)
+	if adm_check != nil || vol_check == nil || !vol_check.enabled || vol_check.is_ghoul_bone_csg {
+		return csg_op_boolean_multi(target_h, tool_handles, mode, consume_tools)
+	}
+
+	if _csg_bool_preview.active {
+		_ = csg_bool_preview_confirm()
+	}
+
+	_, vol_a := engine.transform_get_comp(target_h, cad_csg.CSGVolume)
+	if vol_a == nil || !vol_a.enabled do return false
+
+	tools := make([dynamic]engine.Transform_Handle, 0, len(tool_handles), runtime.default_allocator())
+	was_act := make([dynamic]bool, 0, len(tool_handles), runtime.default_allocator())
+	for th in tool_handles {
+		if th == {} || th == target_h || !engine.pool_valid(&w.transforms, engine.Handle(th)) do continue
+		tb := engine.pool_get(&w.transforms, engine.Handle(th))
+		if tb == nil do continue
+		append(&tools, th)
+		append(&was_act, tb.is_active)
+	}
+	if len(tools) == 0 {
+		delete(tools)
+		delete(was_act)
+		return false
+	}
+
+	snap_a := _csg_snapshot_take(vol_a)
+	has_snap_b0 := false
+	snap_b0: CSG_Volume_Snapshot
+	if _, vol_b0 := engine.transform_get_comp(tools[0], cad_csg.CSGVolume); vol_b0 != nil && vol_b0.enabled {
+		snap_b0 = _csg_snapshot_take(vol_b0)
+		has_snap_b0 = true
+	}
+
+	any_ok := false
+	for th in tools {
+		if csg_op_boolean_with_other(target_h, th, mode, commit_undo = false) {
+			any_ok = true
+		}
+	}
+	if !any_ok {
+		_csg_snapshot_free(&snap_a)
+		if has_snap_b0 do _csg_snapshot_free(&snap_b0)
+		delete(tools)
+		delete(was_act)
+		return false
+	}
+
+	_csg_bool_preview.active        = true
+	_csg_bool_preview.mode          = mode
+	_csg_bool_preview.consume_tools = consume_tools
+	_csg_bool_preview.target_a      = target_h
+	_csg_bool_preview.tools_b       = tools
+	_csg_bool_preview.b_was_active  = was_act
+	_csg_bool_preview.snap_a        = snap_a
+	_csg_bool_preview.has_snap_a    = true
+	_csg_bool_preview.snap_b0       = snap_b0
+	_csg_bool_preview.has_snap_b0   = has_snap_b0
+	_csg_bool_preview.scene_ptr     = rawptr(engine.sm_scene_get_active())
+
+	_csg_bool_preview_apply_visibility()
+	engine.inspector_request_select(target_h)
+	engine.inspector_set_active_selection(target_h)
+	engine.inspector_set_selection_all({target_h})
+	return true
+}
+
+csg_bool_preview_set_consume :: proc(consume: bool) {
+	if !_csg_bool_preview.active do return
+	_csg_bool_preview.consume_tools = consume
+	_mesh_ed.bool_consume_tools = consume
+	_csg_bool_preview_apply_visibility()
+}
+
+csg_bool_preview_swap :: proc() -> bool {
+	if !_csg_bool_preview.active || !_csg_bool_preview.has_snap_a || !_csg_bool_preview.has_snap_b0 || len(_csg_bool_preview.tools_b) == 0 {
+		return false
+	}
+	w := engine.ctx_world()
+	if w == nil do return false
+	old_a := _csg_bool_preview.target_a
+	old_b0 := _csg_bool_preview.tools_b[0]
+	if old_a == {} || old_b0 == {} ||
+	   !engine.pool_valid(&w.transforms, engine.Handle(old_a)) ||
+	   !engine.pool_valid(&w.transforms, engine.Handle(old_b0)) {
+		return false
+	}
+
+	_csg_snapshot_restore(_csg_bool_preview.snap_a)
+	_csg_snapshot_restore(_csg_bool_preview.snap_b0)
+	ta_prev_act := true
+	if ta := engine.pool_get(&w.transforms, engine.Handle(old_a)); ta != nil {
+		ta_prev_act = ta.is_active
+	}
+	for th, idx in _csg_bool_preview.tools_b {
+		if tb := engine.pool_get(&w.transforms, engine.Handle(th)); tb != nil && idx < len(_csg_bool_preview.b_was_active) {
+			tb.is_active = _csg_bool_preview.b_was_active[idx]
+		}
+	}
+
+	b0_orig_act := _csg_bool_preview.b_was_active[0]
+	_csg_bool_preview.target_a = old_b0
+	_csg_bool_preview.tools_b[0] = old_a
+	tmp_snap := _csg_bool_preview.snap_a
+	_csg_bool_preview.snap_a = _csg_bool_preview.snap_b0
+	_csg_bool_preview.snap_b0 = tmp_snap
+	_csg_bool_preview.b_was_active[0] = ta_prev_act
+
+	any_ok := false
+	for th in _csg_bool_preview.tools_b {
+		if csg_op_boolean_with_other(_csg_bool_preview.target_a, th, _csg_bool_preview.mode, commit_undo = false) {
+			any_ok = true
+		}
+	}
+	if !any_ok {
+		_csg_snapshot_restore(_csg_bool_preview.snap_a)
+		_csg_snapshot_restore(_csg_bool_preview.snap_b0)
+		_csg_bool_preview.target_a = old_a
+		_csg_bool_preview.tools_b[0] = old_b0
+		tmp_snap = _csg_bool_preview.snap_a
+		_csg_bool_preview.snap_a = _csg_bool_preview.snap_b0
+		_csg_bool_preview.snap_b0 = tmp_snap
+		_csg_bool_preview.b_was_active[0] = b0_orig_act
+		for th in _csg_bool_preview.tools_b {
+			_ = csg_op_boolean_with_other(_csg_bool_preview.target_a, th, _csg_bool_preview.mode, commit_undo = false)
+		}
+		_csg_bool_preview_apply_visibility()
+		return false
+	}
+
+	_csg_bool_preview_apply_visibility()
+	engine.inspector_request_select(_csg_bool_preview.target_a)
+	engine.inspector_set_active_selection(_csg_bool_preview.target_a)
+	engine.inspector_set_selection_all({_csg_bool_preview.target_a})
+	return true
+}
+
+csg_bool_preview_confirm :: proc() -> bool {
+	if !_csg_bool_preview.active do return false
+	defer csg_bool_preview_cleanup()
+
+	w := engine.ctx_world()
+	if w == nil do return false
+	target_h := _csg_bool_preview.target_a
+
+	if target_h != {} && engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
+		if ta := engine.pool_get(&w.transforms, engine.Handle(target_h)); ta != nil {
+			ta.is_active = true
+		}
+		if _, vol_a := engine.transform_get_comp(target_h, cad_csg.CSGVolume); vol_a != nil && _csg_bool_preview.has_snap_a {
+			if !_mesh_ed.cad_cache_active do enter_cad_mode_memory_cache()
+			prev_alloc := context.allocator
+			context.allocator = runtime.default_allocator()
+			if _mesh_ed.has_csg_committed {
+				_csg_snapshot_free(&_mesh_ed.csg_committed)
+				_mesh_ed.has_csg_committed = false
+			}
+			append(&_mesh_ed.csg_undo_stack, _csg_bool_preview.snap_a)
+			if len(_mesh_ed.csg_undo_stack) > MESH_EDITOR_UNDO_MAX {
+				_csg_snapshot_free(&_mesh_ed.csg_undo_stack[0])
+				ordered_remove(&_mesh_ed.csg_undo_stack, 0)
+			}
+			for &cs in _mesh_ed.csg_redo_stack do _csg_snapshot_free(&cs)
+			clear(&_mesh_ed.csg_redo_stack)
+			_csg_bool_preview.has_snap_a = false
+			context.allocator = prev_alloc
+			_mesh_ed.csg_committed = _csg_snapshot_take(vol_a)
+			_mesh_ed.has_csg_committed = true
+			_mesh_ed.csg_history_owner = target_h
+		}
+	}
+
+	for th, idx in _csg_bool_preview.tools_b {
+		if th == {} || th == target_h || !engine.pool_valid(&w.transforms, engine.Handle(th)) do continue
+		if tb := engine.pool_get(&w.transforms, engine.Handle(th)); tb != nil && idx < len(_csg_bool_preview.b_was_active) {
+			tb.is_active = _csg_bool_preview.b_was_active[idx]
+		}
+		if _csg_bool_preview.consume_tools {
+			del_cmd, del_ok := undo.record_delete_pre(th)
+			engine.transform_destroy(th)
+			if del_ok do undo.record_commit(&del_cmd)
+		}
+	}
+
+	_mesh_ed.bool_target_b = {}
+	_mesh_ed.csg_bool_target_b = {}
+	if target_h != {} && engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
+		engine.inspector_request_select(target_h)
+		engine.inspector_set_active_selection(target_h)
+		engine.inspector_set_selection_all({target_h})
+	}
+	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+	return true
+}
+
+csg_bool_preview_cancel :: proc() -> bool {
+	if !_csg_bool_preview.active do return false
+	defer csg_bool_preview_cleanup()
+
+	w := engine.ctx_world()
+	target_h := _csg_bool_preview.target_a
+	first_b := len(_csg_bool_preview.tools_b) > 0 ? _csg_bool_preview.tools_b[0] : engine.Transform_Handle{}
+
+	if _csg_bool_preview.has_snap_a {
+		_csg_snapshot_restore(_csg_bool_preview.snap_a)
+	}
+	if _csg_bool_preview.has_snap_b0 {
+		_csg_snapshot_restore(_csg_bool_preview.snap_b0)
+	}
+	if w != nil {
+		if target_h != {} && engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
+			if ta := engine.pool_get(&w.transforms, engine.Handle(target_h)); ta != nil {
+				ta.is_active = true
+			}
+			if _, vol_a := engine.transform_get_comp(target_h, cad_csg.CSGVolume); vol_a != nil {
+				if _mesh_ed.has_csg_committed && _mesh_ed.csg_history_owner == target_h {
+					csg_history_reset(vol_a)
+				}
+			}
+		}
+		for th, idx in _csg_bool_preview.tools_b {
+			if th == {} || !engine.pool_valid(&w.transforms, engine.Handle(th)) do continue
+			if tb := engine.pool_get(&w.transforms, engine.Handle(th)); tb != nil && idx < len(_csg_bool_preview.b_was_active) {
+				tb.is_active = _csg_bool_preview.b_was_active[idx]
+			}
+		}
+		if target_h != {} && engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
+			if first_b != {} && first_b != target_h && engine.pool_valid(&w.transforms, engine.Handle(first_b)) {
+				engine.inspector_request_selection_batch({target_h, first_b})
+				engine.inspector_set_active_selection(target_h)
+				engine.inspector_set_selection_all({target_h, first_b})
+				_mesh_ed.bool_target_b = first_b
+			} else {
+				engine.inspector_request_select(target_h)
+				engine.inspector_set_active_selection(target_h)
+				engine.inspector_set_selection_all({target_h})
+			}
+		}
+	}
+	return true
+}
+
+@(private = "package")
+_draw_csg_bool_preview_gizmos :: proc() {
+	if !_csg_bool_preview.active do return
 	w := engine.ctx_world()
 	if w == nil do return
 
+	draw_ab_marker :: proc(w: ^engine.World, h: engine.Transform_Handle, col: [4]f32, prefix: string) {
+		if h == {} || !engine.pool_valid(&w.transforms, engine.Handle(h)) do return
+		t := engine.pool_get(&w.transforms, engine.Handle(h))
+		tw := engine.transform_world(h)
+		obj_name := t != nil && len(t.name) > 0 ? t.name : prefix
+		lo, hi := [3]f32{-0.5, -0.5, -0.5}, [3]f32{0.5, 0.5, 0.5}
+		if _, vol := engine.transform_get_comp(h, cad_csg.CSGVolume); vol != nil {
+			if vlo, vhi, ok := cad_csg.csg_volume_local_aabb(vol); ok {
+				lo, hi = vlo, vhi
+			}
+		} else if _, mf := engine.transform_get_comp(h, engine.MeshFilter); mf != nil && mf.mesh != {} {
+			if mesh, ok := engine.mesh_load_filter(mf); ok {
+				lo, hi = mesh.aabb_min, mesh.aabb_max
+			}
+		}
+		gizmos.in_local_space(h)
+		gizmos.with_depth_test(false)
+		gizmos.with_color(col)
+		gizmos.wire_box((lo + hi) * 0.5, linalg.max(hi - lo, [3]f32{0.05, 0.05, 0.05}))
+		top_pt := [3]f32{tw.position.x, tw.position.y + hi.y * max(abs(tw.scale.y), 0.25) + 0.35, tw.position.z}
+		_draw_3d_tracked_pill(top_pt, fmt.tprintf("%s: %s", prefix, obj_name), col)
+	}
+
+	draw_ab_marker(w, _csg_bool_preview.target_a, {0.22, 0.95, 0.55, 0.95}, "A (Target)")
+	if len(_csg_bool_preview.tools_b) > 0 {
+		draw_ab_marker(w, _csg_bool_preview.tools_b[0], {1.0, 0.35, 0.90, 0.95}, "B (Tool)")
+	}
+}
+
+@(private = "file")
+_draw_csg_bool_preview_bar :: proc(img_min, img_max: im.Vec2) {
+	if !_csg_bool_preview.active do return
+	w := engine.ctx_world()
+	if w == nil ||
+	   rawptr(engine.sm_scene_get_active()) != _csg_bool_preview.scene_ptr ||
+	   _csg_bool_preview.target_a == {} ||
+	   !engine.pool_valid(&w.transforms, engine.Handle(_csg_bool_preview.target_a)) {
+		csg_bool_preview_cleanup()
+		return
+	}
+
+	name_a := "Target A"
+	if ta := engine.pool_get(&w.transforms, engine.Handle(_csg_bool_preview.target_a)); ta != nil && len(ta.name) > 0 {
+		name_a = ta.name
+	}
+	name_b := "Tool B"
+	if len(_csg_bool_preview.tools_b) > 0 && engine.pool_valid(&w.transforms, engine.Handle(_csg_bool_preview.tools_b[0])) {
+		if tb := engine.pool_get(&w.transforms, engine.Handle(_csg_bool_preview.tools_b[0])); tb != nil && len(tb.name) > 0 {
+			name_b = tb.name
+		}
+	}
+
+	op_label := "Subtract (A - B)"
+	if _csg_bool_preview.mode == 0 {
+		op_label = "Union (A + B)"
+	} else if _csg_bool_preview.mode == 2 {
+		op_label = "Intersect (A & B)"
+	}
+
+	avail_w := max(img_max.x - img_min.x, 320.0)
+	bar_w := min(avail_w - 16.0, 760.0)
+	bar_x := img_min.x + (avail_w - bar_w) * 0.5
+	bar_y := img_min.y + 44.0
+
+	im.SetCursorScreenPos({bar_x, bar_y})
+	im.PushStyleColorImVec4(.ChildBg, {0.09, 0.11, 0.14, 0.96})
+	im.PushStyleColorImVec4(.Border, {0.35, 0.78, 0.98, 0.85})
+	im.PushStyleVar(.ChildRounding, 8.0)
+	im.PushStyleVar(.ChildBorderSize, 1.5)
+	im.PushStyleVarImVec2(.WindowPadding, {10, 7})
+
+	trigger_confirm := false
+	trigger_cancel := false
+	trigger_swap := false
+
+	if im.BeginChild("##csg_bool_preview_bar", {bar_w, 40.0}, {.Borders}, {.NoScrollbar, .NoScrollWithMouse}) {
+		if im.IsWindowHovered(im.HoveredFlags_AllowWhenBlockedByActiveItem | im.HoveredFlags_ChildWindows) {
+			_mesh_ed.drawer_hovered = true
+		}
+
+		im.AlignTextToFramePadding()
+		im.TextColored({0.95, 0.82, 0.32, 1.0}, "%s:", fmt.ctprintf("%s", op_label))
+		im.SameLine(0, 5)
+		im.TextColored({0.25, 0.95, 0.55, 1.0}, "A:%s", fmt.ctprintf("%s", name_a))
+		im.SameLine(0, 4)
+		im.TextUnformatted("<-")
+		im.SameLine(0, 4)
+		im.TextColored({1.0, 0.42, 0.92, 1.0}, "B:%s", fmt.ctprintf("%s", name_b))
+
+		im.SameLine(0, 12)
+		im.PushStyleColorImVec4(.Button, {0.16, 0.58, 0.34, 0.98})
+		if im.Button("Confirm (Enter)##csg_bp_ok") {
+			trigger_confirm = true
+		}
+		im.PopStyleColor()
+
+		im.SameLine(0, 6)
+		can_swap := _csg_bool_preview.has_snap_b0
+		if !can_swap do im.BeginDisabled()
+		im.PushStyleColorImVec4(.Button, {0.16, 0.48, 0.68, 0.98})
+		if im.Button("Swap A <-> B (Tab)##csg_bp_swap") {
+			trigger_swap = true
+		}
+		im.PopStyleColor()
+		if !can_swap do im.EndDisabled()
+		widgets.tooltip("Preview B operated by A instead (useful when A and B were picked in the opposite order)")
+
+		im.SameLine(0, 8)
+		keep_b := !_csg_bool_preview.consume_tools
+		if im.Checkbox("Keep B##csg_bp_keep", &keep_b) {
+			csg_bool_preview_set_consume(!keep_b)
+		}
+
+		im.SameLine(0, 8)
+		im.PushStyleColorImVec4(.Button, {0.72, 0.22, 0.20, 0.98})
+		if im.Button("Cancel (Esc)##csg_bp_cancel") {
+			trigger_cancel = true
+		}
+		im.PopStyleColor()
+	}
+	im.EndChild()
+	im.PopStyleVar(3)
+	im.PopStyleColor(2)
+
+	if !im.GetIO().WantTextInput && im.GetTopMostPopupModal() == nil && !im.IsPopupOpen("##scene_context_menu", {}) {
+		if im.IsKeyPressed(.Enter, false) || im.IsKeyPressed(.KeypadEnter, false) {
+			trigger_confirm = true
+		} else if im.IsKeyPressed(.Escape, false) {
+			_csg_bool_preview.consumed_escape_frame = gfx.frame_index
+			trigger_cancel = true
+		} else if _csg_bool_preview.has_snap_b0 && im.IsKeyPressed(.Tab, false) {
+			trigger_swap = true
+		}
+	}
+
+	if trigger_confirm {
+		_ = csg_bool_preview_confirm()
+	} else if trigger_cancel {
+		_ = csg_bool_preview_cancel()
+	} else if trigger_swap {
+		_ = csg_bool_preview_swap()
+	}
+}
+
+@(private = "file")
+_CAD_Context_Targets :: struct {
+	target_h:                   engine.Transform_Handle,
+	target_is_csg:              bool,
+	tools:                      [dynamic]engine.Transform_Handle,
+	all_tools_have_csg_brushes: bool,
+	name_a:                     string,
+	name_b:                     string,
+	extra_sfx:                  string,
+	single_h:                   engine.Transform_Handle,
+	single_vol:                 ^cad_csg.CSGVolume,
+}
+
+@(private = "file")
+_resolve_cad_context_targets :: proc(clicked_target: engine.Transform_Handle, alloc := context.temp_allocator) -> _CAD_Context_Targets {
+	res: _CAD_Context_Targets
+	w := engine.ctx_world()
+	if w == nil do return res
+
 	all_sel := engine.inspector_selection_all()
-	sel_candidates := make([dynamic]engine.Transform_Handle, 0, len(all_sel) + 2, context.temp_allocator)
+	sel_candidates := make([dynamic]engine.Transform_Handle, 0, len(all_sel) + 2, alloc)
 	for sh in all_sel {
 		if sh == {} || !engine.pool_valid(&w.transforms, engine.Handle(sh)) do continue
 		_, csg_p := engine.transform_get_comp(sh, cad_csg.CSGVolume)
@@ -10080,113 +11252,266 @@ draw_scene_context_menu_cad_items :: proc(clicked_target: engine.Transform_Handl
 		append(&sel_candidates, _mesh_ed.bool_target_b)
 	}
 
-	// Case 1: 2+ CSG/Mesh entities selected -> Direct Right-Click Booleans & Non-Destructive Join!
 	if len(sel_candidates) >= 2 {
-		target_h: engine.Transform_Handle = {}
-		target_is_csg := false
 		for sv in sel_candidates {
 			if _, csg_v := engine.transform_get_comp(sv, cad_csg.CSGVolume); csg_v != nil && csg_v.enabled {
-				target_h = sv
-				target_is_csg = true
+				res.target_h = sv
+				res.target_is_csg = true
 				break
 			}
 		}
-		if target_h == {} do target_h = sel_candidates[0]
+		if res.target_h == {} do res.target_h = sel_candidates[0]
 
-		tools := make([dynamic]engine.Transform_Handle, 0, len(sel_candidates) - 1, context.temp_allocator)
-		all_tools_have_csg_brushes := target_is_csg
+		res.tools = make([dynamic]engine.Transform_Handle, 0, len(sel_candidates) - 1, alloc)
+		res.all_tools_have_csg_brushes = res.target_is_csg
 		for sv in sel_candidates {
-			if sv == target_h do continue
-			append(&tools, sv)
+			if sv == res.target_h do continue
+			append(&res.tools, sv)
 			if _, tv := engine.transform_get_comp(sv, cad_csg.CSGVolume); tv == nil || !tv.enabled || len(tv.brushes) == 0 {
-				all_tools_have_csg_brushes = false
+				res.all_tools_have_csg_brushes = false
 			}
 		}
 
-		name_a := "Target A"
-		if t_a := engine.pool_get(&w.transforms, engine.Handle(target_h)); t_a != nil && len(t_a.name) > 0 {
-			name_a = t_a.name
+		res.name_a = "Target A"
+		if t_a := engine.pool_get(&w.transforms, engine.Handle(res.target_h)); t_a != nil && len(t_a.name) > 0 {
+			res.name_a = t_a.name
 		}
-		name_b := "Tool B"
-		if len(tools) > 0 {
-			if t_b := engine.pool_get(&w.transforms, engine.Handle(tools[0])); t_b != nil && len(t_b.name) > 0 {
-				name_b = t_b.name
+		res.name_b = "Tool B"
+		if len(res.tools) > 0 {
+			if t_b := engine.pool_get(&w.transforms, engine.Handle(res.tools[0])); t_b != nil && len(t_b.name) > 0 {
+				res.name_b = t_b.name
 			}
 		}
-		extra_sfx := len(tools) > 1 ? fmt.tprintf(" +%d", len(tools) - 1) : ""
+		res.extra_sfx = len(res.tools) > 1 ? fmt.tprintf(" +%d", len(res.tools) - 1) : ""
+		return res
+	}
 
-		im.TextColored({0.35, 0.95, 0.65, 1.0}, "%s", fmt.ctprintf("CSG / Mesh Booleans: %s  <-  %s%s", name_a, name_b, extra_sfx))
+	single_h := clicked_target
+	if single_h == {} && len(sel_candidates) == 1 do single_h = sel_candidates[0]
+	if single_h != {} && engine.pool_valid(&w.transforms, engine.Handle(single_h)) {
+		if _, vol := engine.transform_get_comp(single_h, cad_csg.CSGVolume); vol != nil && vol.enabled {
+			res.single_h = single_h
+			res.single_vol = vol
+		}
+	}
+	return res
+}
 
-		if all_tools_have_csg_brushes {
+@(private = "file")
+_CAD_Ctx_Action :: enum {
+	Join_Brushes_Consume,
+	Bool_Union_Consume,
+	Bool_Subtract_Consume,
+	Bool_Intersect_Consume,
+	Copy_Brushes_Keep,
+	Bool_Union_Keep,
+	Bool_Subtract_Keep,
+	Bool_Intersect_Keep,
+	Swap_A_B,
+	Center_Pivot,
+	Drop_To_Ground,
+	Move_Subtracts_End,
+	Split_Brushes,
+	Smart_Clean_Hulls,
+	Bake_To_Static_Mesh,
+}
+
+@(private = "file")
+_exec_cad_ctx_action :: proc(act: _CAD_Ctx_Action, ctx: ^_CAD_Context_Targets) {
+	switch act {
+	case .Join_Brushes_Consume:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		if _, vol_a := engine.transform_get_comp(ctx.target_h, cad_csg.CSGVolume); vol_a != nil {
+			csg_history_ensure_baseline(vol_a)
+			if cad_csg.csg_merge_volumes_non_destructive(ctx.target_h, ctx.tools[:], false, true) {
+				csg_history_commit(vol_a)
+				_mesh_ed.bool_target_b = {}
+				_mesh_ed.csg_bool_target_b = {}
+			}
+		}
+	case .Bool_Union_Consume:
+		if ctx.target_is_csg do csg_bool_preview_begin(ctx.target_h, ctx.tools[:], 0, true)
+		else                 do mesh_op_boolean_multi(ctx.target_h, ctx.tools[:], 0, true)
+	case .Bool_Subtract_Consume:
+		if ctx.target_is_csg do csg_bool_preview_begin(ctx.target_h, ctx.tools[:], 1, true)
+		else                 do mesh_op_boolean_multi(ctx.target_h, ctx.tools[:], 1, true)
+	case .Bool_Intersect_Consume:
+		if ctx.target_is_csg do csg_bool_preview_begin(ctx.target_h, ctx.tools[:], 2, true)
+		else                 do mesh_op_boolean_multi(ctx.target_h, ctx.tools[:], 2, true)
+	case .Copy_Brushes_Keep:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		if _, vol_a := engine.transform_get_comp(ctx.target_h, cad_csg.CSGVolume); vol_a != nil {
+			csg_history_ensure_baseline(vol_a)
+			if cad_csg.csg_merge_volumes_non_destructive(ctx.target_h, ctx.tools[:], false, false) {
+				csg_history_commit(vol_a)
+			}
+		}
+	case .Bool_Union_Keep:
+		if ctx.target_is_csg do csg_bool_preview_begin(ctx.target_h, ctx.tools[:], 0, false)
+		else                 do mesh_op_boolean_multi(ctx.target_h, ctx.tools[:], 0, false)
+	case .Bool_Subtract_Keep:
+		if ctx.target_is_csg do csg_bool_preview_begin(ctx.target_h, ctx.tools[:], 1, false)
+		else                 do mesh_op_boolean_multi(ctx.target_h, ctx.tools[:], 1, false)
+	case .Bool_Intersect_Keep:
+		if ctx.target_is_csg do csg_bool_preview_begin(ctx.target_h, ctx.tools[:], 2, false)
+		else                 do mesh_op_boolean_multi(ctx.target_h, ctx.tools[:], 2, false)
+	case .Swap_A_B:
+		if len(ctx.tools) > 0 {
+			_ensure_mesh_ed_init()
+			engine.inspector_request_select(ctx.tools[0])
+			_mesh_ed.bool_target_b = ctx.target_h
+		}
+	case .Center_Pivot:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		csg_history_ensure_baseline(ctx.single_vol)
+		if cad_csg.csg_volume_recenter_pivot(ctx.single_vol) {
+			csg_history_commit(ctx.single_vol)
+		}
+	case .Drop_To_Ground:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		_ = cad_csg.csg_volume_drop_to_ground(ctx.single_vol, 0.0)
+	case .Move_Subtracts_End:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		csg_history_ensure_baseline(ctx.single_vol)
+		if cad_csg.csg_volume_move_subtracts_to_end(ctx.single_vol) > 0 {
+			csg_history_commit(ctx.single_vol)
+		}
+	case .Split_Brushes:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		csg_history_ensure_baseline(ctx.single_vol)
+		_ = cad_csg.csg_split_all_brushes_to_volumes(ctx.single_vol, false)
+		_ed.selected_brush_idx = 0
+		deactivate_cad_tool()
+	case .Smart_Clean_Hulls:
+		_ensure_init()
+		_ensure_mesh_ed_init()
+		csg_history_ensure_baseline(ctx.single_vol)
+		_ = cad_csg.csg_volume_smart_clean_and_simplify(ctx.single_vol)
+		csg_history_commit(ctx.single_vol)
+	case .Bake_To_Static_Mesh:
+		_ = cad_csg.csg_volume_bake_to_static_mesh(ctx.single_vol)
+	}
+}
+
+draw_scene_context_menu_cad_items_filtered :: proc(
+	clicked_target: engine.Transform_Handle,
+	terms: []string,
+	match_count: ^int,
+	trigger_first: bool,
+) -> bool {
+	if len(terms) == 0 do return false
+	ctx := _resolve_cad_context_targets(clicked_target)
+
+	_CAD_Item_Def :: struct {
+		label: string,
+		act:   _CAD_Ctx_Action,
+	}
+	items := make([dynamic]_CAD_Item_Def, 0, 12, context.temp_allocator)
+	if ctx.target_h != {} {
+		if ctx.all_tools_have_csg_brushes {
+			append(&items, _CAD_Item_Def{"Join Brushes into CSG A (Keep Editable Stack)", .Join_Brushes_Consume})
+		}
+		append(&items,
+			_CAD_Item_Def{"Boolean Union (A + B) — Join & Delete B", .Bool_Union_Consume},
+			_CAD_Item_Def{"Boolean Subtract (A - B) — Carve & Delete B", .Bool_Subtract_Consume},
+			_CAD_Item_Def{"Boolean Intersect (A & B) — Overlap & Delete B", .Bool_Intersect_Consume},
+		)
+		if ctx.all_tools_have_csg_brushes {
+			append(&items, _CAD_Item_Def{"Copy Brushes into CSG A (Keep B)", .Copy_Brushes_Keep})
+		}
+		append(&items,
+			_CAD_Item_Def{"Union (A + B) — Keep B", .Bool_Union_Keep},
+			_CAD_Item_Def{"Subtract (A - B) — Keep B", .Bool_Subtract_Keep},
+			_CAD_Item_Def{"Intersect (A & B) — Keep B", .Bool_Intersect_Keep},
+		)
+		if len(ctx.tools) > 0 {
+			append(&items, _CAD_Item_Def{"Swap Target A <-> Tool B", .Swap_A_B})
+		}
+	} else if ctx.single_vol != nil {
+		append(&items,
+			_CAD_Item_Def{"CSG Volume Quick Actions > Center Pivot to Geometry", .Center_Pivot},
+			_CAD_Item_Def{"CSG Volume Quick Actions > Drop Bottom to Ground (Y = 0)", .Drop_To_Ground},
+		)
+		if len(ctx.single_vol.brushes) > 1 {
+			append(&items,
+				_CAD_Item_Def{"CSG Volume Quick Actions > Move '-' Subtract Cuts to End of Stack", .Move_Subtracts_End},
+				_CAD_Item_Def{fmt.tprintf("CSG Volume Quick Actions > Split %d Brushes -> Separate CSG Volumes", len(ctx.single_vol.brushes)), .Split_Brushes},
+			)
+		}
+		append(&items,
+			_CAD_Item_Def{"CSG Volume Quick Actions > Smart Clean & Simplify Coplanar Hulls", .Smart_Clean_Hulls},
+			_CAD_Item_Def{"CSG Volume Quick Actions > Bake CSG -> Static Mesh Object", .Bake_To_Static_Mesh},
+		)
+	}
+
+	for item in items {
+		if !widgets.search_match(item.label, terms) do continue
+		if trigger_first && match_count^ == 0 {
+			_exec_cad_ctx_action(item.act, &ctx)
+			return true
+		}
+		match_count^ += 1
+		if im.MenuItem(fmt.ctprintf("%s###cad_flt_%d", item.label, int(item.act))) {
+			_exec_cad_ctx_action(item.act, &ctx)
+		}
+	}
+	return false
+}
+
+// Renders context-sensitive CSG & Mesh Boolean actions at the top of Scene3D's
+// right-click popup (`##scene_context_menu`) whenever 2+ CSG/Mesh objects are
+// selected (even if the user right-clicks empty space beside them), plus quick
+// single-CSG actions when 1 CSG volume is right-clicked or selected.
+draw_scene_context_menu_cad_items :: proc(clicked_target: engine.Transform_Handle) {
+	ctx := _resolve_cad_context_targets(clicked_target)
+
+	// Case 1: 2+ CSG/Mesh entities selected -> Direct Right-Click Booleans & Non-Destructive Join!
+	if ctx.target_h != {} {
+		im.TextColored({0.35, 0.95, 0.65, 1.0}, "%s", fmt.ctprintf("CSG / Mesh Booleans: %s  <-  %s%s", ctx.name_a, ctx.name_b, ctx.extra_sfx))
+
+		if ctx.all_tools_have_csg_brushes {
 			if im.MenuItem("Join Brushes into CSG A (Keep Editable Stack)") {
-				_ensure_init()
-				_ensure_mesh_ed_init()
-				if _, vol_a := engine.transform_get_comp(target_h, cad_csg.CSGVolume); vol_a != nil {
-					csg_history_ensure_baseline(vol_a)
-					if cad_csg.csg_merge_volumes_non_destructive(target_h, tools[:], false, true) {
-						csg_history_commit(vol_a)
-						_mesh_ed.bool_target_b = {}
-						_mesh_ed.csg_bool_target_b = {}
-					}
-				}
+				_exec_cad_ctx_action(.Join_Brushes_Consume, &ctx)
 			}
 		}
 
 		if im.MenuItem("Boolean Union (A + B) — Join & Delete B") {
-			if target_is_csg {
-				csg_op_boolean_multi(target_h, tools[:], 0, true)
-			} else {
-				mesh_op_boolean_multi(target_h, tools[:], 0, true)
-			}
+			_exec_cad_ctx_action(.Bool_Union_Consume, &ctx)
 		}
 		if im.MenuItem("Boolean Subtract (A - B) — Carve & Delete B") {
-			if target_is_csg {
-				csg_op_boolean_multi(target_h, tools[:], 1, true)
-			} else {
-				mesh_op_boolean_multi(target_h, tools[:], 1, true)
-			}
+			_exec_cad_ctx_action(.Bool_Subtract_Consume, &ctx)
 		}
 		if im.MenuItem("Boolean Intersect (A & B) — Overlap & Delete B") {
-			if target_is_csg {
-				csg_op_boolean_multi(target_h, tools[:], 2, true)
-			} else {
-				mesh_op_boolean_multi(target_h, tools[:], 2, true)
-			}
+			_exec_cad_ctx_action(.Bool_Intersect_Consume, &ctx)
 		}
 
 		if im.BeginMenu("Boolean & Keep Tool B Untouched") {
-			if all_tools_have_csg_brushes {
+			if ctx.all_tools_have_csg_brushes {
 				if im.MenuItem("Copy Brushes into CSG A (Keep B)") {
-					_ensure_init()
-					_ensure_mesh_ed_init()
-					if _, vol_a := engine.transform_get_comp(target_h, cad_csg.CSGVolume); vol_a != nil {
-						csg_history_ensure_baseline(vol_a)
-						if cad_csg.csg_merge_volumes_non_destructive(target_h, tools[:], false, false) {
-							csg_history_commit(vol_a)
-						}
-					}
+					_exec_cad_ctx_action(.Copy_Brushes_Keep, &ctx)
 				}
 			}
 			if im.MenuItem("Union (A + B) — Keep B") {
-				if target_is_csg do csg_op_boolean_multi(target_h, tools[:], 0, false)
-				else             do mesh_op_boolean_multi(target_h, tools[:], 0, false)
+				_exec_cad_ctx_action(.Bool_Union_Keep, &ctx)
 			}
 			if im.MenuItem("Subtract (A - B) — Keep B") {
-				if target_is_csg do csg_op_boolean_multi(target_h, tools[:], 1, false)
-				else             do mesh_op_boolean_multi(target_h, tools[:], 1, false)
+				_exec_cad_ctx_action(.Bool_Subtract_Keep, &ctx)
 			}
 			if im.MenuItem("Intersect (A & B) — Keep B") {
-				if target_is_csg do csg_op_boolean_multi(target_h, tools[:], 2, false)
-				else             do mesh_op_boolean_multi(target_h, tools[:], 2, false)
+				_exec_cad_ctx_action(.Bool_Intersect_Keep, &ctx)
 			}
 			im.EndMenu()
 		}
 
-		if len(tools) > 0 {
+		if len(ctx.tools) > 0 {
 			if im.MenuItem("Swap Target A <-> Tool B") {
-				_ensure_mesh_ed_init()
-				engine.inspector_request_select(tools[0])
-				_mesh_ed.bool_target_b = target_h
+				_exec_cad_ctx_action(.Swap_A_B, &ctx)
 			}
 		}
 		im.Separator()
@@ -10194,56 +11519,31 @@ draw_scene_context_menu_cad_items :: proc(clicked_target: engine.Transform_Handl
 	}
 
 	// Case 2: Single CSGVolume right-clicked or selected -> Quick CSG Volume Actions submenu!
-	single_h := clicked_target
-	if single_h == {} && len(sel_candidates) == 1 do single_h = sel_candidates[0]
-	if single_h != {} && engine.pool_valid(&w.transforms, engine.Handle(single_h)) {
-		if _, vol := engine.transform_get_comp(single_h, cad_csg.CSGVolume); vol != nil && vol.enabled {
-			if im.BeginMenu("CSG Volume Quick Actions") {
-				if im.MenuItem("Center Pivot to Geometry") {
-					_ensure_init()
-					_ensure_mesh_ed_init()
-					csg_history_ensure_baseline(vol)
-					if cad_csg.csg_volume_recenter_pivot(vol) {
-						csg_history_commit(vol)
-					}
+	if ctx.single_vol != nil {
+		if im.BeginMenu("CSG Volume Quick Actions") {
+			if im.MenuItem("Center Pivot to Geometry") {
+				_exec_cad_ctx_action(.Center_Pivot, &ctx)
+			}
+			if im.MenuItem("Drop Bottom to Ground (Y = 0)") {
+				_exec_cad_ctx_action(.Drop_To_Ground, &ctx)
+			}
+			if len(ctx.single_vol.brushes) > 1 {
+				if im.MenuItem("Move '-' Subtract Cuts to End of Stack") {
+					_exec_cad_ctx_action(.Move_Subtracts_End, &ctx)
 				}
-				if im.MenuItem("Drop Bottom to Ground (Y = 0)") {
-					_ensure_init()
-					_ensure_mesh_ed_init()
-					_ = cad_csg.csg_volume_drop_to_ground(vol, 0.0)
+				if im.MenuItem(fmt.ctprintf("Split %d Brushes -> Separate CSG Volumes", len(ctx.single_vol.brushes))) {
+					_exec_cad_ctx_action(.Split_Brushes, &ctx)
 				}
-				if len(vol.brushes) > 1 {
-					if im.MenuItem("Move '-' Subtract Cuts to End of Stack") {
-						_ensure_init()
-						_ensure_mesh_ed_init()
-						csg_history_ensure_baseline(vol)
-						if cad_csg.csg_volume_move_subtracts_to_end(vol) > 0 {
-							csg_history_commit(vol)
-						}
-					}
-					if im.MenuItem(fmt.ctprintf("Split %d Brushes -> Separate CSG Volumes", len(vol.brushes))) {
-						_ensure_init()
-						_ensure_mesh_ed_init()
-						csg_history_ensure_baseline(vol)
-						_ = cad_csg.csg_split_all_brushes_to_volumes(vol, false)
-						_ed.selected_brush_idx = 0
-						deactivate_cad_tool()
-					}
-				}
-				if im.MenuItem("Smart Clean & Simplify Coplanar Hulls") {
-					_ensure_init()
-					_ensure_mesh_ed_init()
-					csg_history_ensure_baseline(vol)
-					_ = cad_csg.csg_volume_smart_clean_and_simplify(vol)
-					csg_history_commit(vol)
-				}
-				im.Separator()
-				if im.MenuItem("Bake CSG -> Static Mesh Object") {
-					_ = cad_csg.csg_volume_bake_to_static_mesh(vol)
-				}
-				im.EndMenu()
+			}
+			if im.MenuItem("Smart Clean & Simplify Coplanar Hulls") {
+				_exec_cad_ctx_action(.Smart_Clean_Hulls, &ctx)
 			}
 			im.Separator()
+			if im.MenuItem("Bake CSG -> Static Mesh Object") {
+				_exec_cad_ctx_action(.Bake_To_Static_Mesh, &ctx)
+			}
+			im.EndMenu()
 		}
+		im.Separator()
 	}
 }

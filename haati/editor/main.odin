@@ -3,6 +3,7 @@ package editor
 import "core:fmt"
 // Debug builds only (the tracking allocator below) — @(require) keeps -vet
 // from reading it as unused in a release build.
+@(require) import "base:runtime"
 @(require) import "core:mem"
 import sdl "vendor:sdl3"
 import gfx "../engine/gfx"
@@ -10,9 +11,11 @@ import input "../engine/input"
 import strings "core:strings"
 import im "haati:external/odin-imgui"
 import "haati:engine/gizmos"
+import file_explorer_editor "haati:editor/file_explorer/editor"
 import im_sdl "haati:external/odin-imgui/imgui_impl_sdl3"
 import im_sdlgpu "haati:external/odin-imgui/imgui_impl_sdlgpu3"
 import "inspector"
+import "haati:editor/icons"
 import "menu"
 import thm "haati:editor/theme"
 import clip "clipboard"
@@ -29,11 +32,9 @@ import crash_journal "../engine/crash_journal"
 import "core:path/filepath"
 import "../engine/log"
 import "core:encoding/uuid"
-import cs "haati:editor/code_studio"
-import vs "haati:editor/visual_script"
 
 main :: proc() {
-    if watchdog_check_guardian_cli() do return
+    if wolf_guard_check_guardian_cli() do return
     _run_editor_session()
     relaunch_execute_pending_direct_switch()
 }
@@ -43,6 +44,15 @@ _run_editor_session :: proc() {
     when ODIN_DEBUG {
         track: mem.Tracking_Allocator
         mem.tracking_allocator_init(&track, context.allocator)
+        // Never panic inside `tracking_allocator_proc` while `track.mutex` is locked:
+        // sandboxed UI panels unwind via `longjmp`, which would skip `defer mutex_unlock`
+        // and deadlock every allocator call on the next frame.
+        track.bad_free_callback = proc(t: ^mem.Tracking_Allocator, memory: rawptr, location: runtime.Source_Code_Location) {
+            mem.tracking_allocator_bad_free_callback_add_to_array(t, memory, location)
+            runtime.print_string("[Tracking_Allocator] bad free @ ")
+            runtime.print_caller_location(location)
+            runtime.print_byte('\n')
+        }
         context.allocator = mem.tracking_allocator(&track)
 
         defer {
@@ -60,6 +70,8 @@ _run_editor_session :: proc() {
     // startup mode when no last_project_path exists / --project-hub is passed).
     _, hub_mode := engine.editor_boot_resolve_roots(os.args[1:])
     defer engine.project_roots_shutdown()
+    engine.async_io_init()
+    defer engine.async_io_shutdown()
 
     // Before anything that can fault: from here on a crash lands in
     // logs/crash_<pid>.log with a stack (docs/CrashJournal.md).
@@ -85,6 +97,8 @@ _run_editor_session :: proc() {
         return
     }
     defer gfx.shutdown()
+    defer engine.reflection_probes_reset()
+    defer engine.world_sdf_reset()
     defer editor_settings_shutdown()
 
     // Hold Shift on launch (when not given an explicit --project=) to enter Project Hub.
@@ -98,8 +112,8 @@ _run_editor_session :: proc() {
 
     if engine.is_project_hub_startup() {
         dx, dy, dw, dh := gfx.display_usable_bounds()
-        hw := clamp(i32(860), 640, max(dw - 80, 640))
-        hh := clamp(i32(540), 420, max(dh - 80, 420))
+        hw := clamp(i32(1140), 720, max(dw - 80, 720))
+        hh := clamp(i32(720), 480, max(dh - 80, 480))
         gfx.set_window_geometry(dx + (dw - hw) / 2, dy + (dh - hh) / 2, hw, hh)
     } else if has_saved_settings && win_x != NO_SAVED_WINDOW_POS && win_y != NO_SAVED_WINDOW_POS && window_rect_visible_on_any_display(win_x, win_y, win_w, win_h) {
         gfx.set_window_geometry(win_x, win_y, win_w, win_h)
@@ -131,11 +145,16 @@ _run_editor_session :: proc() {
     // out with its title-bar button, window/viewports.odin) becomes its own
     // OS window. The SDL3 + SDL_GPU backends implement the platform side.
     io := im.GetIO()
-    io.ConfigFlags += {.DockingEnable, .ViewportsEnable}
+    io.ConfigFlags += {.DockingEnable}
+    io.ConfigMacOSXBehaviors = (ODIN_OS == .Darwin)
+    if wnd.platform_supports_multi_viewport() {
+        io.ConfigFlags += {.ViewportsEnable}
+    }
     // Popped-out panels are independent top-level OS windows (own taskbar
     // entry, alt-tab like any app window), not owned by the main window.
     io.ConfigViewportsNoDefaultParent = true
     io.ConfigWindowsMoveFromTitleBarOnly = true
+    io.ConfigInputTrickleEventQueue = false
 
     // Load UI fonts (default text font + merged Material Symbols icons). Must run
     // before the backend builds the font atlas texture.
@@ -174,6 +193,7 @@ _run_editor_session :: proc() {
     context.user_ptr = uc
     uc.is_editor = true // engine.application_is_editor; never changes at runtime
     engine.job_system_init()
+    defer engine.editor_frame_pump_shutdown()
     defer engine.job_system_shutdown()
     defer engine.hot_cartridge_shutdown()
 
@@ -195,6 +215,7 @@ _run_editor_session :: proc() {
     progress.begin("Starting Haati")
     phase_editor_run(.EditorInit)
     progress.end()
+    defer engine.job_flush_commits()
     defer phase_editor_run(.EditorShutdown)
 
     auto_rebuild_on_boot := !engine.is_project_hub_startup() &&
@@ -242,23 +263,27 @@ _run_editor_session :: proc() {
     mcp_bridge_init() // agent bridge on loopback TCP (docs/McpBridge.md)
     defer mcp_bridge_shutdown()
     defer relaunch_shm_cleanup()
+    overwatch_controller_init()
     defer overwatch_recorder_shutdown()
-    watchdog_init()
-    defer watchdog_shutdown()
+    wolf_guard_init()
+    defer wolf_guard_shutdown()
     studio_windows_init()
     menu.window_icon_lookup = wnd.icon_by_plain_title
     progress_overlay_uninstall()
     if auto_rebuild_on_boot {
-        relaunch_request_project(engine.active_project_root())
+        relaunch_request_project(engine.active_project_root(), skip_shm_snapshot = true)
     }
 
     for !menu.quit_requested && !gfx.quit_requested() {
         frame_start_ns := sdl.GetTicksNS()
         engine.overwatch_frame_begin()
+        engine.overwatch_phase_begin(.Asset_Refresh, "frame_housekeeping")
         relaunch_tick()
         studio_windows_frame_tick()
         overwatch_recorder_tick(gfx.delta_time())
-        watchdog_tick(frames_presented, gfx.delta_time())
+        if !auto_rebuild_on_boot && !menu.quit_requested {
+            wolf_guard_tick(frames_presented, gfx.delta_time())
+        }
         // Startup scenes load here, one per frame, once the dock layout has
         // settled (imgui sizes docked windows over the first few frames) —
         // the user sees the full layout, then scenes appear, instead of a
@@ -271,7 +296,7 @@ _run_editor_session :: proc() {
 
         // Events feed both the editor input snapshot and imgui (the SDL3
         // backend owns keyboard/mouse/text/clipboard/DisplaySize/DeltaTime).
-        gfx.poll_events(proc(e: ^sdl.Event) { im_sdl.ProcessEvent(e) })
+        gfx.poll_events(viewport_platform_process_sdl_event)
 
         // Unity-style Auto Refresh: re-scan assets when the editor window
         // regains focus (git checkouts, external editors). Incremental
@@ -290,8 +315,10 @@ _run_editor_session :: proc() {
         if !engine.is_project_hub_startup() && !auto_rebuild_on_boot {
             if asset_pipeline.asset_db_refresh_tick() {
                 project_dir_cache_invalidate()
+                studio_windows_on_asset_db_refreshed()
             }
         }
+        engine.overwatch_phase_end(.Asset_Refresh)
 
         // Skip GPU command buffer creation & offscreen rendering when minimized/hidden ONLY if no
         // popped-out secondary OS windows exist; otherwise keep the frame lifeline running for secondary windows!
@@ -299,18 +326,14 @@ _run_editor_session :: proc() {
         has_secondary_lifeline := editor_defaults.keep_secondary_alive_min && (viewport_any_secondary_window() || wnd.any_popped_or_outside())
         if (.MINIMIZED in win_flags || .HIDDEN in win_flags) && !sim_is_active() && !has_secondary_lifeline {
             mcp_bridge_tick()
-            sdl.Delay(50)
+            _ = sdl.WaitEventTimeout(nil, 50)
             free_all(context.temp_allocator)
             continue
         }
 
-        // Gently pace the loop when completely unfocused in the background (and not simulating)
-        // so the editor never spins the GPU or triggers Windows EcoQoS working-set paging.
-        if !input.focused() && !wnd.any_popped_or_outside() && !viewport_any_secondary_window() && !viewport_is_mouse_dragging() && sdl.GetKeyboardFocus() == nil && sdl.GetMouseFocus() == nil && !sim_is_active() && len(_pending_scene_loads) == 0 {
-            sdl.Delay(33)
-        }
-
         if !gfx.frame_begin() do continue
+        engine.texture_flush_pending_upserts()
+        engine.material_flush_pending_commits()
         progress_overlay_frame_scope(true)
 
         // Apply any pending selection operations from other windows or plugins
@@ -341,18 +364,23 @@ _run_editor_session :: proc() {
         im.GetStyle().FontScaleMain = wnd.get_main_scale()
         text_input_escape_frame() // Escape commits text fields (text_input.odin)
 
+        skip_for_mixed_hz := false
         if engine.is_project_hub_startup() {
-            project_hub_draw_startup_screen()
+            skip_for_mixed_hz = viewport_begin_mixed_hz_frame()
+            wnd.run_guarded_surface("builtin_project_hub_startup", nil, project_hub_draw_startup_screen, false)
             widgets.dialog_draw()
         } else {
             menu.process_shortcuts()
             draw_tool_bar()
+            wnd.apply_pending_dock_ops()
             // Dockspace host under the toolbar; must precede the dockable views'
             // Begin() calls (dock.odin — builds the default layout on first run).
             draw_dockspace()
 
             _process_undo_shortcuts()
+            _process_duplicate_shortcut()
             _process_simulate_shortcuts()
+            _process_hotswap_shortcut()
             // Ctrl+Shift+T: Reopen most recently closed editor tab (LIFO stack)
             if !im.GetIO().WantTextInput && im.GetIO().KeyCtrl && im.GetIO().KeyShift && im.IsKeyPressed(.T, false) {
                 if reopened, ok := wnd.reopen_last_closed(); ok {
@@ -381,8 +409,13 @@ _run_editor_session :: proc() {
             if v, ok := _game_gizmo_view(); ok do gizmos.set_view(v)
             input.set_app_focused(!sim_is_active() || game_view_focused)
             input.set_game_scope(true)
+            _ = engine.job_drain_commits(2.0)
+            engine.editor_frame_pump_run()
             engine.overwatch_phase_begin(.Sim_Tick, "sim_tick")
             sim_tick(gfx.delta_time())
+            if sim_is_active() {
+                engine.debug_print_hud_tick(gfx.delta_time())
+            }
             engine.overwatch_phase_end(.Sim_Tick)
             input.set_game_scope(false)
 
@@ -392,70 +425,72 @@ _run_editor_session :: proc() {
             project_selection_frame_sync()
 
             if menu.show_console {
-                draw_console_view()
+                wnd.run_guarded_surface("builtin_console", icons.TITLE_CONSOLE, draw_console_view)
             }
 
             if menu.show_history {
-                draw_history_view()
+                wnd.run_guarded_surface("builtin_history", icons.TITLE_HISTORY, draw_history_view)
             }
 
             // Package editor views (animation, playable graph, ...) — each owns
             // its own visibility flag (editor/preview).
-            preview.draw_views()
+            wnd.run_guarded_surface("builtin_preview_views", nil, preview.draw_views, false)
             engine.overwatch_phase_end(.Editor_UI)
 
             // The scrub preview poses the world ONLY for the scene/game render:
             // apply here, restore right after, so every other consumer of the
             // world this frame (saves, undo, inspector) sees authored values.
             preview.apply_all()
+            skip_for_mixed_hz = viewport_begin_mixed_hz_frame()
             // Handles and gizmo hooks record once per frame, before any view
             // renders: every view draws the same shapes (gizmo_pass.odin).
             engine.overwatch_phase_begin(.Gizmo_Pass, "gizmo_pass")
-            gizmo_pass()
+            wnd.run_guarded_surface("builtin_gizmo_pass", nil, gizmo_pass, false)
             engine.overwatch_phase_end(.Gizmo_Pass)
             if menu.show_scene {
                 engine.overwatch_phase_begin(.Scene_3D_View, "Scene3D")
-                draw_scene_view()
+                wnd.run_guarded_surface("builtin_scene_3d", icons.TITLE_SCENE, draw_scene_view)
                 engine.overwatch_phase_end(.Scene_3D_View)
             }
 
             if menu.show_scene_2d {
                 engine.overwatch_phase_begin(.Scene_2D_View, "Scene2D")
-                draw_scene_2d_view()
+                wnd.run_guarded_surface("builtin_scene_2d", icons.TITLE_SCENE_2D, draw_scene_2d_view)
                 engine.overwatch_phase_end(.Scene_2D_View)
             }
 
             if menu.show_game {
                 engine.overwatch_phase_begin(.Game_View, "Game")
-                draw_game_view()
+                wnd.run_guarded_surface("builtin_game", icons.TITLE_GAME, draw_game_view)
                 engine.overwatch_phase_end(.Game_View)
             }
             preview.restore_all()
 
             engine.overwatch_phase_begin(.Plugin_Windows, "plugin_windows")
             if menu.show_input_debug {
-                draw_input_debug()
+                wnd.run_guarded_surface("builtin_input_debug", icons.TITLE_INPUT_DEBUG, draw_input_debug)
             }
 
             if menu.show_output {
-                draw_output_view()
+                wnd.run_guarded_surface("builtin_output", icons.TITLE_OUTPUT, draw_output_view)
             }
 
             // Plugin-opened windows (editor/window, docs/Plugins.md).
             wnd.draw_all()
-            tab_menu_draw_floating_nodes()
-            wnd.apply_pending_dock_ops()
-            studio_windows_draw_popups()
-            project_hub_draw_modal()
+            wnd.run_guarded_surface("builtin_floating_tabs", nil, tab_menu_draw_floating_nodes, false)
+            wnd.run_guarded_surface("builtin_studio_popups", nil, studio_windows_draw_popups, false)
+            wnd.run_guarded_surface("builtin_unified_catalog", nil, file_explorer_editor.unified_catalog_draw_modal, false)
+            wnd.run_guarded_surface("builtin_project_hub", nil, project_hub_draw_modal, false)
 
             draw_about_popup()
             // Confirmations and other modal questions (widgets/dialog.odin).
             widgets.dialog_draw()
             widgets.code_jump_popup_draw()
-            watchdog_draw_recovery_banner()
+            wolf_guard_draw_recovery_banner()
             relaunch_draw_error_banner()
             draw_status_bar()
             draw_pending_scene_overlay()
+            draw_boot_project_rebuild_overlay(auto_rebuild_on_boot)
             engine.overwatch_phase_end(.Plugin_Windows)
 
             // Import settings undo steps: a finished change to a settings document
@@ -474,28 +509,10 @@ _run_editor_session :: proc() {
         engine.overwatch_phase_begin(.Swapchain_Present, "swapchain_present")
         t_pres_0 := sdl.GetTicksNS()
         im.Render()
-        @(static) _last_main_present_ns: u64 = 0
-        skip_for_mixed_hz := false
-        if viewport_active_dragged_os_viewport() != nil {
-            now_ns := sdl.GetTicksNS()
-            if _last_main_present_ns != 0 && now_ns - _last_main_present_ns < 40_000_000 {
-                skip_for_mixed_hz = true
-            }
-        } else if viewport_any_secondary_window() && !gfx.is_main_mailbox_active() {
-            main_hz := viewport_main_refresh_hz()
-            target_hz := viewport_target_refresh_hz()
-            if target_hz > main_hz + 5.0 {
-                main_interval_ns := u64(1_000_000_000.0 / f64(max(main_hz, 30.0)))
-                now_ns := sdl.GetTicksNS()
-                if _last_main_present_ns != 0 && now_ns - _last_main_present_ns < main_interval_ns {
-                    skip_for_mixed_hz = true
-                }
-            }
-        }
         swap_bg := thm.palette().bg_canvas
         swapped := !skip_for_mixed_hz && gfx.pass_begin_swapchain([4]f32{swap_bg.x, swap_bg.y, swap_bg.z, 1}, depth = false)
         if swapped {
-            _last_main_present_ns = sdl.GetTicksNS()
+            viewport_note_main_presented()
             dd := im.GetDrawData()
             im_sdlgpu.PrepareDrawData(dd, gfx.command_buffer())
             gfx.pass_end(proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURenderPass) {
@@ -509,19 +526,35 @@ _run_editor_session :: proc() {
         t_pres_sub := sdl.GetTicksNS()
         imgui_present_platform_windows()
         t_pres_plat := sdl.GetTicksNS()
-        if (!swapped || viewport_any_secondary_window()) && !gfx.swapchain_waited_this_frame {
-            cur_flags := sdl.GetWindowFlags(gfx.window())
-            any_focused := viewport_any_editor_window_has_focus()
-            if (.MINIMIZED in cur_flags || .HIDDEN in cur_flags) && !has_secondary_lifeline && !viewport_is_mouse_dragging() {
-                sdl.Delay(editor_defaults_background_delay_ms())
-            } else if !any_focused && !viewport_is_mouse_dragging() {
-                sdl.Delay(editor_defaults_background_delay_ms())
+        editor_defaults_sync_live_frame_pacing()
+        cur_flags := sdl.GetWindowFlags(gfx.window())
+        any_focused := viewport_any_editor_window_has_focus()
+        if (.MINIMIZED in cur_flags || .HIDDEN in cur_flags) && !has_secondary_lifeline && !viewport_is_mouse_dragging() {
+            if (!swapped || viewport_any_secondary_window()) && !gfx.swapchain_waited_this_frame {
+                _ = sdl.WaitEventTimeout(nil, i32(editor_defaults_background_delay_ms()))
+            }
+        } else if !any_focused && !viewport_is_mouse_dragging() {
+            if (!swapped || viewport_any_secondary_window()) && !gfx.swapchain_waited_this_frame {
+                _ = sdl.WaitEventTimeout(nil, i32(editor_defaults_background_delay_ms()))
+            }
+        } else if !gfx.swapchain_waited_this_frame {
+            if editor_defaults.present_mode == 0 {
+                if !swapped || viewport_any_secondary_window() {
+                    hz := f64(viewport_target_refresh_hz())
+                    target_ns := u64(1_000_000_000.0 / max(hz, 30.0))
+                    elapsed_ns := sdl.GetTicksNS() - frame_start_ns
+                    if elapsed_ns < target_ns {
+                        sdl.DelayPrecise(target_ns - elapsed_ns)
+                    }
+                }
             } else {
-                hz := f64(viewport_target_refresh_hz())
-                target_ns := u64(1_000_000_000.0 / max(hz, 30.0))
-                elapsed_ns := sdl.GetTicksNS() - frame_start_ns
-                if elapsed_ns < target_ns {
-                    sdl.DelayPrecise(target_ns - elapsed_ns)
+                cap_hz := editor_defaults_foreground_cap_hz()
+                if cap_hz > 0.0 {
+                    target_ns := u64(1_000_000_000.0 / cap_hz)
+                    elapsed_ns := sdl.GetTicksNS() - frame_start_ns
+                    if elapsed_ns < target_ns {
+                        sdl.DelayPrecise(target_ns - elapsed_ns)
+                    }
                 }
             }
         }
@@ -537,18 +570,26 @@ _run_editor_session :: proc() {
                 total_ms)
         }
         engine.overwatch_phase_end(.Swapchain_Present)
-        engine.overwatch_frame_end(gfx.delta_time(), sim_is_active())
-        progress_overlay_frame_scope(false)
-        frames_presented += 1
 
         @(static) _settings_autosave_sec: f32 = 0
-        if input.focused() && !engine.is_project_hub_startup() && !auto_rebuild_on_boot && !im.IsMouseDown(.Left) && !im.IsMouseDown(.Right) {
+        @(static) _last_autosave_hash: u64 = 0
+        if input.focused() && !engine.is_project_hub_startup() && !auto_rebuild_on_boot && !im.IsAnyItemActive() && !im.IsMouseDown(.Left) && !im.IsMouseDown(.Right) {
             _settings_autosave_sec += gfx.delta_time()
             if _settings_autosave_sec >= 4.0 {
                 _settings_autosave_sec = 0.0
-                save_editor_settings()
+                cur_hash := _compute_editor_settings_autosave_hash()
+                if cur_hash != _last_autosave_hash {
+                    _last_autosave_hash = cur_hash
+                    engine.overwatch_phase_begin(.Editor_UI, "autosave_editor_settings")
+                    save_editor_settings()
+                    engine.overwatch_phase_end(.Editor_UI)
+                }
             }
         }
+
+        engine.overwatch_frame_end(gfx.delta_time(), sim_is_active())
+        progress_overlay_frame_scope(false)
+        frames_presented += 1
 
         free_all(context.temp_allocator)
     }
@@ -681,6 +722,15 @@ queue_scenes_from_settings :: proc() {
             }
         }
     }
+    if len(_pending_scene_loads) == 0 {
+        fallback := engine.project_read_main_scene("", context.temp_allocator)
+        if fallback == "" && os.exists("assets/scenes/main.scene") {
+            fallback = "assets/scenes/main.scene"
+        }
+        if fallback != "" && os.exists(fallback) {
+            append(&_pending_scene_loads, strings.clone(fallback))
+        }
+    }
 }
 
 // One pending scene per call (the per-frame step). The frame presented just
@@ -710,7 +760,10 @@ load_next_pending_scene :: proc() {
     // No pumped frames here — an overlay-only frame would blank the views.
     progress_overlay_frame_scope(true)
     defer progress_overlay_frame_scope(false)
-    engine.scene_load_additive_path(path)
+    sc := engine.scene_load_additive_path(path)
+    if sc != nil && engine.sm_scene_get_active() == nil {
+        engine.sm_scene_set_active(sc)
+    }
 }
 
 // Drawn as part of the NORMAL frame while scene loads are pending — the
@@ -729,6 +782,26 @@ draw_pending_scene_overlay :: proc() {
         im.TextUnformatted("Loading scene")
         im.ProgressBar(-1 * f32(im.GetTime()), im.Vec2{-1, 0}, "")
         im.TextDisabled("%s", fmt.ctprintf("%s", _pending_scene_loads[0]))
+    }
+    im.End()
+}
+
+// Shown while linking a project's Odin scripts into the editor on first launch so
+// the silent background rebuild never looks like a freeze or Wolf Guard crash.
+draw_boot_project_rebuild_overlay :: proc(active: bool) {
+    if !active || !relaunch_pending() do return
+    vp := im.GetMainViewport()
+    im.SetNextWindowPos(
+        im.Vec2{vp.Pos.x + vp.Size.x * 0.5, vp.Pos.y + vp.Size.y * 0.5},
+        .Always, im.Vec2{0.5, 0.5},
+    )
+    scale := wnd.get_main_scale()
+    im.SetNextWindowSize(im.Vec2{460 * scale, 0}, .Always)
+    if im.Begin("##boot_project_rebuild", nil,
+        {.NoTitleBar, .NoResize, .NoMove, .NoCollapse, .NoSavedSettings, .NoDocking}) {
+        im.TextUnformatted(fmt.ctprintf("Compiling project scripts for '%s'...", engine.active_project_name()))
+        im.ProgressBar(-1 * f32(im.GetTime()), im.Vec2{-1, 0}, "")
+        im.TextDisabled("Linking project Odin components into the editor binary. Haati will reopen automatically.")
     }
     im.End()
 }
@@ -822,16 +895,66 @@ _frame_may_finish_edit :: proc() -> bool {
 _process_undo_shortcuts :: proc() {
 	redo_chord_y := im.KeyChord(im.Key.ImGuiMod_Ctrl) | im.KeyChord(im.Key.Y)
 	if im.Shortcut(redo_chord_y, {.RouteGlobal}) {
-		if cs.code_studio_has_focus() {
-			cs.code_studio_redo()
-			return
-		}
-		if vs.visual_script_has_focus() {
-			vs.vs_redo()
-			return
-		}
-		if s := undo.get(); s != nil {
-			undo.apply_redo(s)
+		if _edit_can_redo() {
+			edit_redo_menu()
 		}
 	}
+}
+
+// Fallback global Ctrl+D dispatcher when focused child panels consume im.Shortcut.
+_process_duplicate_shortcut :: proc() {
+	io := im.GetIO()
+	if io.WantTextInput || im.GetFrameCount() == _duplicate_handled_frame do return
+	if im.GetTopMostPopupModal() != nil do return
+	ctrl_or_cmd := io.KeyCtrl || io.KeySuper
+	if ctrl_or_cmd && !io.KeyAlt && !io.KeyShift && im.IsKeyPressed(.D, false) {
+		if _edit_can_duplicate() {
+			hierarchy_duplicate_menu()
+		}
+	}
+}
+
+@(private = "file")
+_fnv1a_mix_str :: #force_inline proc(h: u64, s: string) -> u64 {
+	acc := h
+	for i := 0; i < len(s); i += 1 {
+		acc = (acc ~ u64(s[i])) * 1099511628211
+	}
+	return (acc ~ 0xFF) * 1099511628211
+}
+
+@(private = "file")
+_fnv1a_mix_i32 :: #force_inline proc(h: u64, v: i32) -> u64 {
+	u := u32(v)
+	acc := h
+	acc = (acc ~ u64(u & 0xFF)) * 1099511628211
+	acc = (acc ~ u64((u >> 8) & 0xFF)) * 1099511628211
+	acc = (acc ~ u64((u >> 16) & 0xFF)) * 1099511628211
+	acc = (acc ~ u64((u >> 24) & 0xFF)) * 1099511628211
+	return acc
+}
+
+// Computes a fast 64-bit FNV-1a fingerprint of persisted editor session state so
+// the 4s autosave check performs zero JSON marshaling or disk writes when idle.
+@(private = "file")
+_compute_editor_settings_autosave_hash :: proc() -> u64 {
+	h: u64 = 14695981039346656037
+	ws := gfx.window_size()
+	h = _fnv1a_mix_i32(h, ws.x)
+	h = _fnv1a_mix_i32(h, ws.y)
+	if !gfx.is_wayland_video_driver() {
+		wp := gfx.window_position()
+		h = _fnv1a_mix_i32(h, wp.x)
+		h = _fnv1a_mix_i32(h, wp.y)
+	}
+	if sc := engine.sm_scene_get_active(); sc != nil {
+		h = _fnv1a_mix_str(h, sc.path)
+	}
+	h = _fnv1a_mix_str(h, editor_settings.project_settings_tab)
+	for r in wnd.registered(context.temp_allocator) {
+		if wnd.is_open(r.id) {
+			h = _fnv1a_mix_str(h, r.id)
+		}
+	}
+	return h == 0 ? 1 : h
 }

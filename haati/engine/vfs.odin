@@ -118,6 +118,59 @@ _vfs_lookup_key_locked :: proc(norm_path: string) -> (key: string, found: bool) 
 		stripped := norm_path[len("haati/"):]
 		if stripped in _vfs_pak.entries do return stripped, true
 	}
+	for k in _vfs_pak.entries {
+		if strings.equal_fold(k, norm_path) do return k, true
+	}
+	return "", false
+}
+
+// Resolves mixed-case asset paths on case-sensitive Linux filesystems (`"Assets/Wood.png"` -> `"assets/wood.png"`)
+// only as a cold fallback when exact `os.exists(path)` misses.
+vfs_resolve_disk_path :: proc(path: string, allocator := context.temp_allocator) -> (resolved: string, found: bool) {
+	if path == "" do return "", false
+	if os.exists(path) {
+		r, _ := strings.clone(path, allocator)
+		return r, true
+	}
+	when ODIN_OS == .Linux {
+		slashed, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+		is_abs := strings.has_prefix(slashed, "/")
+		cur := is_abs ? "/" : "."
+		parts := strings.split(strings.trim(slashed, "/"), "/", context.temp_allocator)
+		if len(parts) == 0 do return "", false
+
+		for seg in parts {
+			if seg == "" || seg == "." do continue
+			cand_exact := cur == "/" \
+				? strings.concatenate({"/", seg}, context.temp_allocator) \
+				: (cur == "." ? seg : strings.concatenate({cur, "/", seg}, context.temp_allocator))
+			if os.exists(cand_exact) {
+				cur = cand_exact
+				continue
+			}
+			dh, derr := os.open(cur)
+			if derr != nil do return "", false
+			entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
+			os.close(dh)
+			if rerr != nil do return "", false
+
+			matched := ""
+			for e in entries {
+				if strings.equal_fold(e.name, seg) {
+					matched = e.name
+					break
+				}
+			}
+			if matched == "" do return "", false
+			cur = cur == "/" \
+				? strings.concatenate({"/", matched}, context.temp_allocator) \
+				: (cur == "." ? matched : strings.concatenate({cur, "/", matched}, context.temp_allocator))
+		}
+		if os.exists(cur) {
+			r, _ := strings.clone(cur, allocator)
+			return r, true
+		}
+	}
 	return "", false
 }
 
@@ -171,10 +224,11 @@ vfs_has_file :: proc(path: string) -> bool {
 vfs_exists :: proc(path: string) -> bool {
 	if path == "" do return false
 	if vfs_has_file(path) do return true
-	return os.exists(path)
+	_, ok := vfs_resolve_disk_path(path, context.temp_allocator)
+	return ok
 }
 
-// Reads `path` from the mounted `.pak` VFS first; falls back to `os.read_entire_file`.
+// Reads `path` from the mounted `.pak` VFS first; falls back to `os.read_entire_file` (with Linux case fallback).
 vfs_read_entire_file :: proc(path: string, allocator := context.allocator) -> (bytes: []u8, err: os.Error) {
 	if path == "" do return nil, os.General_Error.Invalid_Path
 	norm := vfs_normalize_path(path, context.temp_allocator)
@@ -191,5 +245,8 @@ vfs_read_entire_file :: proc(path: string, allocator := context.allocator) -> (b
 	}
 	sync.rw_mutex_shared_unlock(&_vfs_mu)
 
+	if resolved, rok := vfs_resolve_disk_path(path, context.temp_allocator); rok {
+		return os.read_entire_file(resolved, allocator)
+	}
 	return os.read_entire_file(path, allocator)
 }

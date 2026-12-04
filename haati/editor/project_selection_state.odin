@@ -8,7 +8,9 @@ import "core:encoding/uuid"
 import engine "../engine"
 import "haati:engine_editor/asset_pipeline"
 import "inspector"
+import mat_studio "material_studio"
 import "undo"
+import wnd "haati:editor/window"
 import file_explorer_editor "haati:editor/file_explorer/editor"
 
 ProjectViewData :: struct {
@@ -69,11 +71,16 @@ _project_set_selected :: proc(path: string) {
 }
 
 _is_inspector_asset :: proc(path: string) -> bool {
-	return strings.has_suffix(path, ".asset") || strings.has_suffix(path, ".mat")
+	return strings.has_suffix(strings.to_lower(path, context.temp_allocator), ".asset")
+}
+
+_is_material_file :: proc(path: string) -> bool {
+	return strings.has_suffix(strings.to_lower(path, context.temp_allocator), ".mat")
 }
 
 _project_inspect_path :: proc(full_path: string) {
 	if inspector.is_locked() do return
+	if _is_material_file(full_path) do return
 	if project_path_is_package_root(full_path) {
 		inspector.load_package(project_package_root_name(full_path), full_path, _project_package_asset_count(full_path))
 		return
@@ -161,8 +168,13 @@ project_selection_frame_sync :: proc() {
 		_last_fe_selected = strings.clone(fe_sel)
 		_last_fe_epoch = fe_epoch
 		if fe_sel != "" {
-			_project_set_selected(fe_sel)
-			_project_inspect_path(fe_sel)
+			if _is_material_file(fe_sel) {
+				// Selecting a .mat connects Material Shader Graph without clearing/overriding the active Scene Object Inspector.
+				_project_set_active(fe_sel)
+			} else {
+				_project_set_selected(fe_sel)
+				_project_inspect_path(fe_sel)
+			}
 		}
 	}
 
@@ -188,8 +200,15 @@ project_selection_frame_sync :: proc() {
 	}
 	if open_guid, ok := engine.inspector_take_pending_open_asset(); ok {
 		if path, pok := engine.asset_db_get_path(uuid.Identifier(open_guid)); pok {
-			_project_reveal_path(path, select = true)
-			_project_activate_file(path)
+			if _is_material_file(path) {
+				_project_set_active(path)
+				mat_studio.connect_material_editor_to_path(path)
+				wnd.open("material_editor")
+				file_explorer_editor.fe_reveal_asset_path(path, false)
+			} else {
+				_project_reveal_path(path, select = true)
+				_project_activate_file(path)
+			}
 		}
 	}
 }

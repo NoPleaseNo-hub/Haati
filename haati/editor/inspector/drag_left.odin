@@ -41,7 +41,9 @@ package inspector
 // are: call any proc, read Style, never read a Window / Context / IO field.
 
 import "core:fmt"
+import "core:math"
 import im "haati:external/odin-imgui"
+import thm "haati:editor/theme"
 
 // Value alignment inside the frame. {0, 0.5} is left, vertically centered.
 // The text rect is inset on both sides, so {0.5, 0.5} still centers and this
@@ -212,25 +214,66 @@ _drag_scalar_n :: proc(
 	changed := false
 	im.BeginGroup()
 	im.PushID(label)
-	im.PushMultiItemsWidths(components, im.CalcItemWidth())
-	p := p_data
-	for i in 0 ..< components {
-		im.PushIDInt(i)
-		if i > 0 do im.SameLine(0, style.ItemInnerSpacing.x)
-		// Each component reports its own mixed state, so a selection agreeing on
-		// X and Y but not Z dashes Z alone.
-		_drag_component_index = int(i)
-		if _drag_scalar("", data_type, p, v_speed, p_min, p_max, format, flags) do changed = true
-		// Each component is its OWN imgui item. A caller that wants the row's
-		// gesture as a whole wraps this call in im.BeginGroup/EndGroup: imgui
-		// forwards the active item, its release and its edited flag to the
-		// group, so IsItemActivated/IsItemDeactivatedAfterEdit after EndGroup
-		// describe whichever component had the gesture (field_edit_row does
-		// this for every row).
-		_drag_component_index = -1
-		im.PopID()
-		im.PopItemWidth()
-		p = rawptr(uintptr(p) + type_size)
+
+	// Universal colored axis badges (X / Y / Z / W) for all float vector fields.
+	if data_type == .Float && components >= 2 && components <= 4 {
+		pal := thm.palette()
+		axis_names := [4]cstring{"X", "Y", "Z", "W"}
+		axis_cols := [4]im.Vec4{pal.axis_x, pal.axis_y, pal.axis_z, pal.axis_w}
+
+		total_w := im.CalcItemWidth()
+		fh := im.GetFrameHeight()
+		ui_s := max(im.GetFontSize() / 14.0, 0.6)
+		badge_w := math.ceil(max(14.0 * ui_s, fh * 0.68))
+		if total_w < f32(components) * (badge_w + 26.0) {
+			badge_w = math.ceil(max(11.0 * ui_s, fh * 0.56))
+		}
+		gap := f32(3.0)
+		field_w := max(22.0, (total_w - f32(components) * (badge_w + 1.0) - f32(components - 1) * gap) / f32(components))
+
+		p := p_data
+		for i in 0 ..< components {
+			im.PushIDInt(i)
+			if i > 0 do im.SameLine(0, gap)
+
+			bg := axis_cols[i]
+			im.PushStyleColorImVec4(.Button, bg)
+			im.PushStyleColorImVec4(.ButtonHovered, {min(1.0, bg.r * 1.18), min(1.0, bg.g * 1.18), min(1.0, bg.b * 1.18), 1.0})
+			im.PushStyleColorImVec4(.ButtonActive, {bg.r * 0.8, bg.g * 0.8, bg.b * 0.8, 1.0})
+			im.PushStyleColorImVec4(.Text, {1.0, 1.0, 1.0, 1.0})
+			badge_clicked := im.Button(axis_names[i], {badge_w, fh})
+			im.PopStyleColor(4)
+
+			if badge_clicked {
+				fp := cast(^f32)p
+				def_v := current_field_default_vec4[i]
+				if fp^ != def_v {
+					fp^ = def_v
+					changed = true
+				}
+			}
+
+			im.SameLine(0, 1.0)
+			im.SetNextItemWidth(field_w)
+			_drag_component_index = int(i)
+			if _drag_scalar("", data_type, p, v_speed, p_min, p_max, format, flags) do changed = true
+			_drag_component_index = -1
+			im.PopID()
+			p = rawptr(uintptr(p) + type_size)
+		}
+	} else {
+		im.PushMultiItemsWidths(components, im.CalcItemWidth())
+		p := p_data
+		for i in 0 ..< components {
+			im.PushIDInt(i)
+			if i > 0 do im.SameLine(0, style.ItemInnerSpacing.x)
+			_drag_component_index = int(i)
+			if _drag_scalar("", data_type, p, v_speed, p_min, p_max, format, flags) do changed = true
+			_drag_component_index = -1
+			im.PopID()
+			im.PopItemWidth()
+			p = rawptr(uintptr(p) + type_size)
+		}
 	}
 	im.PopID()
 

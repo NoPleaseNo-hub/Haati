@@ -1,6 +1,8 @@
 package editor
 
+import "base:runtime"
 import "core:fmt"
+import "core:math/linalg"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -11,6 +13,8 @@ import "undo"
 import cad_csg "haati:packages/cad_csg"
 import cad_csg_editor "haati:packages/cad_csg/editor"
 import control_rig "haati:packages/control_rig"
+import physics3d "haati:packages/physics3d"
+import file_explorer_editor "haati:editor/file_explorer/editor"
 
 // Extracts component struct names from an .odin source file if present:
 // Looks for '@(component' followed by '<Ident> :: struct'
@@ -104,6 +108,113 @@ _get_transform_name :: proc(tH: engine.Transform_Handle) -> string {
 	t := engine.pool_get(&w.transforms, engine.Handle(tH))
 	if t != nil do return t.name
 	return ""
+}
+
+@(private = "file")
+_apply_dropped_material_to_control_rig_or_rope :: proc(
+	raw_path:  string,
+	target_tH: engine.Transform_Handle,
+	drop_ray:  engine.Ray,
+	has_ray:   bool,
+) -> bool {
+	if target_tH == {} do return false
+	w := engine.ctx_world()
+	if w == nil || !engine.pool_valid(&w.transforms, engine.Handle(target_tH)) do return false
+
+	_, adm := engine.transform_get_comp(target_tH, control_rig.ArmatureDeformedMesh)
+	has_adm := adm != nil && adm.enabled
+	_, rope := engine.transform_get_comp(target_tH, physics3d.PhysicsRope3D)
+	has_rope := rope != nil && rope.enabled
+	if !has_adm && !has_rope do return false
+
+	mat_guid, _, m_ok := cad_csg_editor.resolve_dropped_material_guid(raw_path)
+	if !m_ok do return false
+
+	applied := false
+	if has_adm {
+		mesh_guid := adm.mesh
+		part: i32 = 0
+		_, sib_mf := engine.transform_get_comp(target_tH, engine.MeshFilter)
+		if engine.asset_guid_is_empty(mesh_guid) && sib_mf != nil && !engine.asset_guid_is_empty(sib_mf.mesh.guid) {
+			mesh_guid = sib_mf.mesh.guid
+			if p, ok := engine.mesh_filter_part(sib_mf); ok do part = p
+		}
+
+		slot_idx := 0
+		if has_ray && !engine.asset_guid_is_empty(mesh_guid) && linalg.length2(drop_ray.direction) > 1e-6 {
+			if mesh, mok := engine.mesh_load(mesh_guid, part); mok && mesh != nil && len(mesh.submeshes) > 1 {
+				if adm.is_skinned && len(adm.posed) > 0 && len(mesh.bind_indices) >= 3 {
+					if s, _, hit := engine.ray_hit_mesh_submesh(drop_ray, adm.posed[:], mesh.bind_indices, mesh.submeshes); hit {
+						slot_idx = s
+					}
+				} else {
+					verts := mesh.bind_vertices
+					inds := mesh.bind_indices
+					if len(verts) == 0 || len(inds) < 3 {
+						tmp_mf := sib_mf^ if (engine.asset_guid_is_empty(adm.mesh) && sib_mf != nil) else engine.MeshFilter{mesh = engine.PPtr{guid = mesh_guid}}
+						if v_cpu, i_cpu, cpu_ok := engine.mesh_read_cpu_geometry(&tmp_mf, context.temp_allocator); cpu_ok {
+							verts = v_cpu
+							inds = i_cpu
+						}
+					}
+					if len(verts) > 0 && len(inds) >= 3 {
+						tw := engine.transform_world(target_tH)
+						model_mat := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
+						if adm.root_bone.handle != {} && engine.pool_valid(&w.transforms, adm.root_bone.handle) {
+							btw := engine.transform_world(engine.Transform_Handle(adm.root_bone.handle))
+							model_mat = engine.trs_matrix(btw.position, btw.rotation, btw.scale)
+						}
+						if abs(linalg.determinant(model_mat)) > 1e-8 {
+							inv := linalg.inverse(model_mat)
+							local_o := (inv * [4]f32{drop_ray.origin.x, drop_ray.origin.y, drop_ray.origin.z, 1}).xyz
+							local_d := (inv * [4]f32{drop_ray.direction.x, drop_ray.direction.y, drop_ray.direction.z, 0}).xyz
+							if s, _, hit := engine.ray_hit_mesh_submesh(engine.Ray{origin = local_o, direction = local_d}, verts, inds, mesh.submeshes); hit {
+								slot_idx = s
+							}
+						}
+					}
+				}
+			}
+		}
+
+		comp_h, hok := engine.comp_handle_of(&adm.base)
+		sess: undo.Edit_Session
+		if hok {
+			sess = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Apply Material")
+		}
+		prev_a := context.allocator
+		context.allocator = runtime.default_allocator()
+		for len(adm.materials) <= slot_idx {
+			append(&adm.materials, engine.Asset_GUID{})
+		}
+		adm.materials[slot_idx] = mat_guid
+		context.allocator = prev_a
+		if hok {
+			undo.edit_session_end(&sess)
+		}
+		applied = true
+	} else if has_rope {
+		comp_h, hok := engine.comp_handle_of(&rope.base)
+		sess: undo.Edit_Session
+		if hok {
+			sess = undo.edit_session_begin({undo.edit_target_pooled(comp_h, &rope.material, typeid_of(engine.Asset_GUID))}, "Apply Material")
+		}
+		rope.material = mat_guid
+		rope.last_visual_hash = 0
+		if hok {
+			undo.edit_session_end(&sess)
+		}
+		applied = true
+	}
+
+	if applied {
+		sel_scene_only(target_tH)
+		engine.inspector_request_select(target_tH)
+		if sc := engine.sm_scene_get_active(); sc != nil {
+			sc.dirty = true
+		}
+	}
+	return applied
 }
 
 // Drops an asset onto a specific transform (or creates a new entity if target_tH is empty)
@@ -211,6 +322,10 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 	// 2c. Material (.mat) & Texture (.png, .jpg, .jpeg, .bmp, .tga) -> Apply to object & under-cursor UV face!
 	if ext == ".mat" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga" {
 		dest_tH := target_tH if target_tH != {} else hierarchy_get_selected()
+		if _apply_dropped_material_to_control_rig_or_rope(norm_path, dest_tH, {}, false) {
+			fmt.printfln("[Void] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
+			return true
+		}
 		if cad_csg_editor.apply_dropped_material_or_texture(norm_path, dest_tH, {}, false) {
 			fmt.printfln("[Void] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
 			return true
@@ -218,7 +333,14 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 		return false
 	}
 
-	// 3. Script / Component files (.odin)
+	// 3. Script / Blueprint files (.bodin, .mhgraph, .odin)
+	if ext == ".bodin" || ext == ".mhgraph" {
+		if dest_tH, attached := file_explorer_editor.vh_attach_script_asset(target_tH, norm_path, true, spawn_pos); attached {
+			sel_scene_only(dest_tH)
+			return true
+		}
+		return false
+	}
 	node := find_component_node_for_asset(norm_path)
 	if node != nil {
 		dest_tH := target_tH
@@ -264,6 +386,10 @@ editor_drop_asset_in_scene :: proc(path: string, mouse_screen_pos: im.Vec2) -> b
 	if ext == ".mat" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga" {
 		ray := engine.render_view_screen_ray(_scene_view_last, px, py)
 		picked_tH := tH if hit else {}
+		if _apply_dropped_material_to_control_rig_or_rope(path, picked_tH, ray, true) {
+			fmt.printfln("[Void] Applied material/texture '%s' to Control Rig / Rope object", filepath.base(path))
+			return true
+		}
 		if cad_csg_editor.apply_dropped_material_or_texture(path, picked_tH, ray, true) {
 			fmt.printfln("[Void] Applied material/texture '%s' to object & under-cursor UV face", filepath.base(path))
 			return true

@@ -224,10 +224,49 @@ _asset_doc_free :: proc(doc: ^Asset_Doc) {
     free(doc)
 }
 
+@(private="file")
+_asset_doc_path_changed :: proc(path: string) {
+    raw_guid, ok := engine.asset_db_get_guid(path)
+    if !ok do return
+    guid := engine.Asset_GUID(raw_guid)
+    doc, found := _docs[Doc_Key{guid, .File}]
+    if !found || doc == nil || doc.dirty do return
+    prev_alloc := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
+    fresh, load_ok := ser.load_from_file(path)
+    if !load_ok do return
+    doc_data_release(doc.data)
+    doc.data = fresh
+    if inspectorData.doc == doc {
+        inspectorData.fileData = doc.data
+    }
+}
+
+// Syncs an in-memory material edit (Material Shader Graph or File Explorer Live Editor)
+// into the cached inspector Asset_Doc so _material_live_preview never overwrites
+// engine.material_cache with stale data on subsequent frames.
+asset_doc_sync_material :: proc(guid: engine.Asset_GUID, mat: engine.Material, clear_dirty := false) {
+    if _docs == nil || guid == {} do return
+    doc, found := _docs[Doc_Key{guid, .File}]
+    if !found || doc == nil || doc.data.data == nil || doc.data.id != typeid_of(engine.Material) do return
+    prev_alloc := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
+    dst := cast(^engine.Material)doc.data.data
+    engine.cleanup_Material(dst)
+    dst^ = engine.material_clone(mat, runtime.default_allocator())
+    if clear_dirty do doc.dirty = false
+    if inspectorData.doc == doc {
+        inspectorData.fileData = doc.data
+    }
+}
+
 @(init)
 _asset_docs_register :: proc "contextless" () {
     context = runtime.default_context()
     engine.asset_db_add_asset_gone_hook(_asset_doc_gone)
+    engine.asset_db_add_path_changed_hook(_asset_doc_path_changed)
 }
 
 asset_docs_shutdown :: proc() {

@@ -1,0 +1,6 @@
+{
+  "name": "proving_ground",
+  "guid": "a7f3c812-4d91-4b28-9e63-1c8a50f2d941",
+  "description": "Component-Based Blueprint & Jobs V2 Helldivers-Scale Proving Ground (PBR Metallic Parity, Light Respect, CSG64 Destruction, AI NavMesh, and Overwatch Tour)",
+  "dependencies": ["cad_csg", "physics3d", "physics_sdf"]
+}

@@ -62,79 +62,7 @@ _settings_split_ratio: f32 = 0.25
 // Formats an Odin `snake_case` settings identifier into a clean, readable UI label
 // with smart unit suffixes and acronym casing (`problem_check_delay_sec` -> `"Problem Check Delay (s)"`).
 humanize_setting_label :: proc(ident: string, allocator := context.temp_allocator) -> string {
-	if ident == "" do return ""
-	s := ident
-	unit_suffix := ""
-	if strings.has_suffix(s, "_sec") {
-		s = s[:len(s) - 4]
-		unit_suffix = " (s)"
-	} else if strings.has_suffix(s, "_ms") {
-		s = s[:len(s) - 3]
-		unit_suffix = " (ms)"
-	} else if strings.has_suffix(s, "_hz") {
-		s = s[:len(s) - 3]
-		unit_suffix = " (Hz)"
-	} else if strings.has_suffix(s, "_px") {
-		s = s[:len(s) - 3]
-		unit_suffix = " (px)"
-	} else if strings.has_suffix(s, "_pct") {
-		s = s[:len(s) - 4]
-		unit_suffix = " (%)"
-	} else if strings.has_suffix(s, "_deg") {
-		s = s[:len(s) - 4]
-		unit_suffix = " (deg)"
-	} else if strings.has_suffix(s, "_mb") {
-		s = s[:len(s) - 3]
-		unit_suffix = " (MB)"
-	}
-
-	parts := strings.split(s, "_", context.temp_allocator)
-	sb := strings.builder_make(0, len(ident) + 12, allocator)
-	wrote := 0
-	for raw_w in parts {
-		if raw_w == "" do continue
-		if wrote > 0 do strings.write_byte(&sb, ' ')
-		wrote += 1
-		lw := strings.to_lower(raw_w, context.temp_allocator)
-		switch lw {
-		case "ui":    strings.write_string(&sb, "UI")
-		case "ide":   strings.write_string(&sb, "IDE")
-		case "fps":   strings.write_string(&sb, "FPS")
-		case "hz":    strings.write_string(&sb, "Hz")
-		case "csg":   strings.write_string(&sb, "CSG")
-		case "ik":    strings.write_string(&sb, "IK")
-		case "mcp":   strings.write_string(&sb, "MCP")
-		case "vfs":   strings.write_string(&sb, "VFS")
-		case "ssao":  strings.write_string(&sb, "SSAO")
-		case "fxaa":  strings.write_string(&sb, "FXAA")
-		case "taa":   strings.write_string(&sb, "TAA")
-		case "gi":    strings.write_string(&sb, "GI")
-		case "fov":   strings.write_string(&sb, "FOV")
-		case "lod":   strings.write_string(&sb, "LOD")
-		case "gpu":   strings.write_string(&sb, "GPU")
-		case "cpu":   strings.write_string(&sb, "CPU")
-		case "dpi":   strings.write_string(&sb, "DPI")
-		case "os":    strings.write_string(&sb, "OS")
-		case "ram":   strings.write_string(&sb, "RAM")
-		case "ai":    strings.write_string(&sb, "AI")
-		case "vfx":   strings.write_string(&sb, "VFX")
-		case "vsync": strings.write_string(&sb, "VSync")
-		case "2d":    strings.write_string(&sb, "2D")
-		case "3d":    strings.write_string(&sb, "3D")
-		case:
-			c0 := lw[0]
-			if c0 >= 'a' && c0 <= 'z' {
-				strings.write_byte(&sb, c0 - 32)
-				strings.write_string(&sb, lw[1:])
-			} else {
-				strings.write_string(&sb, lw)
-			}
-		}
-	}
-	if unit_suffix != "" {
-		strings.write_string(&sb, unit_suffix)
-	}
-	return strings.to_string(sb)
+	return widgets.humanize_label(ident, allocator)
 }
 
 @(private = "file")
@@ -189,6 +117,8 @@ _settings_sync_after_write :: proc(tab_name: string) {
 		editor_defaults_sync_from_settings(tab_name == "Code & Script IDE")
 	} else if tab_name == "MCP" {
 		mcp_bridge_set_enabled(engine.mcp_settings.enabled)
+	} else if tab_name == "Graphics & Rendering" {
+		engine.world_sdf_mark_dirty()
 	}
 }
 
@@ -253,11 +183,13 @@ _settings_tab_group_and_icon :: proc(tab: ^_Settings_Tab) -> (grp: _Settings_Nav
 		return .Project, icons.ICON_MD_DEPLOYED_CODE
 	}
 	switch tab.name {
-	case "Input Manager":          return .Engine, icons.ICON_MD_KEYBOARD
-	case "CAD & Destructible CSG": return .Engine, icons.ICON_MD_ARCHITECTURE
-	case "Skeleton & Bones":       return .Engine, icons.ICON_MD_HUB
-	case "Serialization":          return .Engine, icons.ICON_MD_SAVE
-	case "Time":                   return .Engine, icons.ICON_MD_HISTORY
+	case "Graphics & Rendering":        return .Engine, icons.ICON_MD_TUNE
+	case "Global Illumination & Probes": return .Engine, icons.ICON_MD_BLUR_ON
+	case "Input Manager":                return .Engine, icons.ICON_MD_KEYBOARD
+	case "CAD & Destructible CSG":       return .Engine, icons.ICON_MD_ARCHITECTURE
+	case "Skeleton & Bones":             return .Engine, icons.ICON_MD_HUB
+	case "Serialization":                return .Engine, icons.ICON_MD_SAVE
+	case "Time":                         return .Engine, icons.ICON_MD_HISTORY
 	}
 	return .Engine, icons.ICON_MD_WIDGETS
 }
@@ -398,25 +330,26 @@ _draw_mcp_bridge_card :: proc() {
 	im.TextDisabled("Discovery: %s", fmt.ctprintf("%s", disc_path))
 	im.SameLine(0, 8)
 	if im.SmallButton(fmt.ctprintf("%s Copy .mcp.json##mcp_cpy", icons.ICON_MD_CONTENT_COPY)) {
-		snippet := `{"mcpServers":{"haati":{"command":"tools/odin/odin.exe","args":["run","haati/mcp_shim","-collection:haati=haati","--"]}}}`
+		odin_cmd :: "tools/odin/odin.exe" when ODIN_OS == .Windows else "tools/odin/odin"
+		snippet := fmt.tprintf(`{{"mcpServers":{{"haati":{{"command":"%s","args":["run","haati/mcp_shim","-collection:haati=haati","--"]}}}}}}`, odin_cmd)
 		im.SetClipboardText(strings.clone_to_cstring(snippet, context.temp_allocator))
 	}
 	widgets.tooltip("Copy ready-to-use Haati `.mcp.json` configuration snippet to clipboard")
 }
 
 @(private = "file")
-_draw_watch_wolf_guardian_card :: proc() {
+_draw_wolf_guard_guardian_card :: proc() {
 	p := thm.palette()
 	im.Spacing()
-	im.TextColoredUnformatted(p.accent, "Watch-Wolf Out-of-Process Crash Guardian")
+	im.TextColoredUnformatted(p.accent, "Wolf Guard Out-of-Process Crash Guardian")
 	im.Separator()
 
-	armed := watchdog_is_armed()
-	wanted := watchdog_want_enabled()
+	armed := wolf_guard_is_armed()
+	wanted := wolf_guard_want_enabled()
 	quarantined := engine.hot_cartridge_is_quarantined()
 
 	tint := armed ? p.status_success : (wanted ? p.status_warning : p.text_muted)
-	widgets.watch_wolf_draw(34.0, tint)
+	widgets.wolf_guard_draw(34.0, tint)
 	im.SameLine(0, 10)
 	im.BeginGroup()
 	if armed {
@@ -563,8 +496,8 @@ _draw_settings_tab_fields :: proc(
 		}
 	}
 
-	if tab.name == "Code & Script IDE" && (view == .All || len(filter) == 0 || widgets.search_match("watchdog watch wolf guardian crash vault safe mode quarantine hub", filter)) {
-		_draw_watch_wolf_guardian_card()
+	if tab.name == "Code & Script IDE" && (view == .All || len(filter) == 0 || widgets.search_match("wolf guard guardian crash vault safe mode quarantine hub", filter)) {
+		_draw_wolf_guard_guardian_card()
 		drawn_fields += 1
 	}
 

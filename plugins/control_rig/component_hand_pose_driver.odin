@@ -128,7 +128,7 @@ Hand_Calibrated_Bones :: struct {
 @(component={menu="Animation/HandPoseDriver"})
 @(typ_guid={guid = "c48e912a-7b3d-4f16-9a52-1d8e6f0b3c74"})
 HandPoseDriver :: struct {
-	using base:        engine.CompData `inspect:"-"`,
+	using base:        engine.CompData,
 	active:            bool,
 	weight:            f32,
 	mirror_hands:      bool,

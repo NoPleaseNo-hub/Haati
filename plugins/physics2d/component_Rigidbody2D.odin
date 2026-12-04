@@ -18,7 +18,7 @@ Body_Type :: enum {
 @(component={menu="Physics2D/Rigidbody2D"})
 @(typ_guid={guid = "add56122-a3b9-4fcb-a924-0fa64b35d523"})
 Rigidbody2D :: struct {
-	using base:      engine.CompData `inspect:"-"`,
+	using base:      engine.CompData,
 	body_type:       Body_Type,
 	gravity_scale:   f32,
 	linear_damping:  f32,

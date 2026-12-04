@@ -23,7 +23,7 @@ import physics3d "haati:packages/physics3d"
 @(component={menu="Animation/ArmatureDeformedMesh"})
 @(typ_guid={guid = "9b4c718a-64d2-4e89-a215-3e91f07b1d42"})
 ArmatureDeformedMesh :: struct {
-	using base:             engine.CompData `inspect:"-"`,
+	using base:             engine.CompData,
 
 	// Mesh reference (supports .glb, .gltf submeshes, and .mesh)
 	mesh:                   engine.Asset_GUID `ext:"mesh,glb,gltf"`,
@@ -822,7 +822,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 				}
 				local_hulls = pruned_hulls
 
-				// Also purge disconnected distal hulls from `vol.chunks` so their Jolt colliders are removed!
+				// Also purge disconnected distal hulls from `vol.chunks` so their physics colliders are removed!
 				if pruned_any {
 					for _, ch in vol.chunks {
 						if ch == nil do continue
@@ -952,7 +952,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 			_ = pass
 		}
 
-		// Retire Jolt colliders & primitive wireframe colliders on all completely severed child bones
+		// Retire physics colliders & primitive wireframe colliders on all completely severed child bones
 		// so zero floating green/orange colliders remain in mid-air after dismemberment!
 		for j in 0 ..< min(total_joints, len(adm.joints)) {
 			if !joint_severed[j] do continue

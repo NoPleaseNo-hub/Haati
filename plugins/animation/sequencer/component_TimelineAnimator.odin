@@ -89,7 +89,7 @@ Animator_State_Runtime :: struct {
 @(component={menu="Animation/TimelineAnimator"})
 @(typ_guid={guid = "0959886b-dc83-491c-9843-df105c69e01d"})
 TimelineAnimator :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	speed:   f32, // playback speed, 0 runs at 1
 	// Drawn by the States tree (editor/inspector_timeline_animator.odin), not by

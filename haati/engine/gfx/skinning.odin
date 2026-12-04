@@ -280,8 +280,8 @@ skinned_mesh_destroy :: proc(m: ^Skinned_Mesh) {
 			ordered_remove(&_pending_skin_dispatches, i)
 		}
 	}
-	if m.vbuf != nil do sdl.ReleaseGPUBuffer(_gfx.device, m.vbuf)
-	if m.palette != nil do sdl.ReleaseGPUBuffer(_gfx.device, m.palette)
+	if m.vbuf != nil do _defer_release_gpu_buffer(m.vbuf)
+	if m.palette != nil do _defer_release_gpu_buffer(m.palette)
 	if m.transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, m.transfer)
 	m^ = {}
 }

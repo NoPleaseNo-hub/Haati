@@ -1,0 +1,185 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ProbePrefilterUBO
+{
+    float4 params;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 probe_face_uv_to_dir(thread const int& face, thread const float2& uv)
+{
+    float s = (uv.x * 2.0) - 1.0;
+    float t = 1.0 - (uv.y * 2.0);
+    if (face == 0)
+    {
+        return normalize(float3(1.0, t, s));
+    }
+    if (face == 1)
+    {
+        return normalize(float3(-1.0, t, -s));
+    }
+    if (face == 2)
+    {
+        return normalize(float3(s, 1.0, t));
+    }
+    if (face == 3)
+    {
+        return normalize(float3(s, -1.0, -t));
+    }
+    if (face == 4)
+    {
+        return normalize(float3(-s, t, 1.0));
+    }
+    return normalize(float3(s, t, -1.0));
+}
+
+static inline __attribute__((always_inline))
+float2 probe_atlas_uv_for_dir(thread const int& slot, thread const int& mip, thread const float3& dir, constant ProbePrefilterUBO& v_307)
+{
+    float ax = abs(dir.x);
+    float ay = abs(dir.y);
+    float az = abs(dir.z);
+    int face;
+    float2 fuv;
+    if ((ax >= ay) && (ax >= az))
+    {
+        if (dir.x >= 0.0)
+        {
+            face = 0;
+            fuv = float2(0.5 + (0.5 * (dir.z / fast::max(ax, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(ax, 9.9999999747524270787835121154785e-07))));
+        }
+        else
+        {
+            face = 1;
+            fuv = float2(0.5 - (0.5 * (dir.z / fast::max(ax, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(ax, 9.9999999747524270787835121154785e-07))));
+        }
+    }
+    else
+    {
+        if (ay >= az)
+        {
+            if (dir.y >= 0.0)
+            {
+                face = 2;
+                fuv = float2(0.5 + (0.5 * (dir.x / fast::max(ay, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.z / fast::max(ay, 9.9999999747524270787835121154785e-07))));
+            }
+            else
+            {
+                face = 3;
+                fuv = float2(0.5 + (0.5 * (dir.x / fast::max(ay, 9.9999999747524270787835121154785e-07))), 0.5 + (0.5 * (dir.z / fast::max(ay, 9.9999999747524270787835121154785e-07))));
+            }
+        }
+        else
+        {
+            if (dir.z >= 0.0)
+            {
+                face = 4;
+                fuv = float2(0.5 - (0.5 * (dir.x / fast::max(az, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(az, 9.9999999747524270787835121154785e-07))));
+            }
+            else
+            {
+                face = 5;
+                fuv = float2(0.5 + (0.5 * (dir.x / fast::max(az, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(az, 9.9999999747524270787835121154785e-07))));
+            }
+        }
+    }
+    float _247;
+    if (mip == 0)
+    {
+        _247 = 64.0;
+    }
+    else
+    {
+        _247 = (mip == 1) ? 32.0 : 16.0;
+    }
+    float face_px = _247;
+    float pad = 0.5 / face_px;
+    fuv = fast::clamp(fuv, float2(pad), float2(1.0 - pad));
+    int col = ((slot % 4) * 6) + face;
+    int row = slot / 4;
+    float2 org = float2(0.0);
+    if (mip == 1)
+    {
+        org = float2(0.0, 1024.0);
+    }
+    else
+    {
+        if (mip == 2)
+        {
+            org = float2(768.0, 1024.0);
+        }
+    }
+    return (org + ((float2(float(col), float(row)) + fuv) * face_px)) * v_307.params.w;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant ProbePrefilterUBO& v_307 [[buffer(0)]], texture2d<float> u_probe_atlas [[texture(0)]], sampler u_probe_atlasSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    int slot = clamp(int(round(v_307.params.x)), 0, 63);
+    int src_mip = clamp(int(round(v_307.params.y)), 0, 1);
+    int face = clamp(int(floor(in.frag_uv.x * 6.0)), 0, 5);
+    float2 face_uv = float2(fract(in.frag_uv.x * 6.0), in.frag_uv.y);
+    int param = face;
+    float2 param_1 = face_uv;
+    float3 N = probe_face_uv_to_dir(param, param_1);
+    float3 up_ref = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(N.y) < 0.999000012874603271484375));
+    float3 T = normalize(cross(up_ref, N));
+    float3 B = cross(N, T);
+    float3 acc = float3(0.0);
+    float w_sum = 0.0;
+    if (src_mip == 0)
+    {
+        float cos_outer = fast::clamp(1.0 - v_307.params.z, 0.25, 0.980000019073486328125);
+        for (int i = 0; i < 16; i++)
+        {
+            float u = (float(i) + 0.5) / 16.0;
+            float cos_t = sqrt(mix(1.0, cos_outer, u));
+            float sin_t = sqrt(fast::max(1.0 - (cos_t * cos_t), 0.0));
+            float phi = float(i) * 2.3999631404876708984375;
+            float3 L = normalize(((T * (cos(phi) * sin_t)) + (B * (sin(phi) * sin_t))) + (N * cos_t));
+            int param_2 = slot;
+            int param_3 = 0;
+            float3 param_4 = L;
+            float2 uv = probe_atlas_uv_for_dir(param_2, param_3, param_4, v_307);
+            float3 c = u_probe_atlas.sample(u_probe_atlasSmplr, uv).xyz;
+            acc += (c * cos_t);
+            w_sum += cos_t;
+        }
+    }
+    else
+    {
+        for (int i_1 = 0; i_1 < 32; i_1++)
+        {
+            float u_1 = (float(i_1) + 0.5) / 32.0;
+            float cos_t_1 = sqrt(fast::max(1.0 - u_1, 0.0));
+            float sin_t_1 = sqrt(u_1);
+            float phi_1 = float(i_1) * 2.3999631404876708984375;
+            float3 L_1 = normalize(((T * (cos(phi_1) * sin_t_1)) + (B * (sin(phi_1) * sin_t_1))) + (N * cos_t_1));
+            int param_5 = slot;
+            int param_6 = 1;
+            float3 param_7 = L_1;
+            float2 uv_1 = probe_atlas_uv_for_dir(param_5, param_6, param_7, v_307);
+            float3 c_1 = u_probe_atlas.sample(u_probe_atlasSmplr, uv_1).xyz;
+            acc += c_1;
+            w_sum += 1.0;
+        }
+    }
+    out.out_color = float4(fast::max(acc / float3(fast::max(w_sum, 9.9999997473787516355514526367188e-05)), float3(0.0)), 1.0);
+    return out;
+}
+

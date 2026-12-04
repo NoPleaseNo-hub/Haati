@@ -1,0 +1,904 @@
+package proving_ground
+
+import "base:runtime"
+import cad_csg "haati:packages/cad_csg"
+import engine "haati:engine"
+import core "haati:engine/core"
+
+PG_District_Kind :: enum u8 {
+	PBR_Pavilion        = 0,
+	Light_Respect_Bunker = 1,
+	Destruction_Outpost = 2,
+	Open_Battlefield    = 3,
+}
+
+_PG_Mesh_Spec :: struct {
+	name:         string,
+	district:     PG_District_Kind,
+	mesh_guid:    engine.Asset_GUID,
+	mat_guid:     engine.Asset_GUID,
+	pos:          [3]f32,
+	rot_euler_deg:[3]f32,
+	scale:        [3]f32,
+	cast_shadows: bool,
+	has_box_col:  bool,
+	col_size:     [3]f32,
+	is_dynamic_rb:bool,
+	is_sphere_col:bool,
+	col_radius:   f32,
+}
+
+_PG_CSG_Brush_Spec :: struct {
+	name:         string,
+	op:           cad_csg.Brush_Op,
+	primitive:    cad_csg.Brush_Primitive,
+	center:       [3]f32,
+	size:         [3]f32,
+	yaw_deg:      f32,
+	color:        [4]u8,
+	destructible: bool,
+	anchored:     bool,
+	uv_scale:     f32,
+}
+
+_PG_CSG_Glass_Spec :: struct {
+	name:      string,
+	center:    [3]f32,
+	size_2d:   [2]f32,
+	normal:    [3]f32,
+	cells_x:   i32,
+	cells_y:   i32,
+	thickness: f32,
+}
+
+_PG_CSG_Vol_Spec :: struct {
+	name:                    string,
+	district:                PG_District_Kind,
+	pos:                     [3]f32,
+	rot_euler_deg:           [3]f32,
+	scale:                   [3]f32,
+	chunk_size:              f32,
+	custom_mat:              engine.Asset_GUID,
+	cut_mat:                 engine.Asset_GUID,
+	material_preset:         cad_csg.CSG_Material_Preset,
+	destruction_backend:     cad_csg.CSG_Destruction_Backend,
+	is_faker_mesh:           bool,
+	faker_mesh_guid:         engine.Asset_GUID,
+	faker_hide_outer_shell:  bool,
+	is_dynamic_rb:           bool,
+	cast_shadows:            bool,
+	brushes:                 [dynamic]_PG_CSG_Brush_Spec,
+	glasses:                 [dynamic]_PG_CSG_Glass_Spec,
+}
+
+_PG_Light_Spec :: struct {
+	name:             string,
+	district:         PG_District_Kind,
+	type:             engine.Light_Type,
+	pos:              [3]f32,
+	look_target:      [3]f32,
+	color:            [4]f32,
+	intensity:        f32,
+	range:            f32,
+	spot_angle:       f32,
+	inner_spot_angle: f32,
+	ambient:          f32,
+	cast_shadows:     bool,
+	shadow_strength:  f32,
+}
+
+_PG_Probe_Spec :: struct {
+	name:             string,
+	district:         PG_District_Kind,
+	pos:              [3]f32,
+	intensity:        f32,
+	influence_radius: f32,
+	box_projection:   bool,
+	box_extents:      [3]f32,
+	priority:         i32,
+	diffuse_gi_boost: f32,
+}
+
+_PG_Nav_Invoker_Spec :: struct {
+	name:              string,
+	pos:               [3]f32,
+	generation_radius: f32,
+	removal_radius:    f32,
+}
+
+_PG_Nav_Agent_Spec :: struct {
+	name:          string,
+	pos:           [3]f32,
+	goal_a:        [3]f32,
+	goal_b:        [3]f32,
+	speed:         f32,
+	radius:        f32,
+	beacon_mat:    engine.Asset_GUID,
+}
+
+_PG_Chain_Spec :: struct {
+	name:              string,
+	district:          PG_District_Kind,
+	anchor_pos:        [3]f32,
+	length:            f32,
+	segments:          i32,
+	thickness:         f32,
+	payload_name:      string,
+	payload_pos:       [3]f32,
+	payload_scale:     [3]f32,
+	payload_mesh:      engine.Asset_GUID,
+	payload_mat:       engine.Asset_GUID,
+	is_sphere_payload: bool,
+}
+
+_PG_District_Stage :: struct {
+	meshes:  [dynamic]_PG_Mesh_Spec,
+	csg:     [dynamic]_PG_CSG_Vol_Spec,
+	lights:  [dynamic]_PG_Light_Spec,
+	probes:  [dynamic]_PG_Probe_Spec,
+	invokers:[dynamic]_PG_Nav_Invoker_Spec,
+	agents:  [dynamic]_PG_Nav_Agent_Spec,
+	chains:  [dynamic]_PG_Chain_Spec,
+}
+
+_PG_Build_Request :: struct {
+	seed:                u32,
+	map_half_extent:     f32,
+	enable_pbr:          bool,
+	enable_bunker:       bool,
+	enable_destruction:  bool,
+	enable_battlefield:  bool,
+	enable_sky_sun:      bool,
+}
+
+_PG_Sector_Ctx :: struct {
+	req:     _PG_Build_Request,
+	sectors: [16]_PG_District_Stage,
+}
+
+_PG_Build_Job :: struct {
+	req:       _PG_Build_Request,
+	target_tH: engine.Transform_Handle,
+	gen:       u32,
+	stages:    [4]_PG_District_Stage,
+	sectors:   [16]_PG_District_Stage,
+}
+
+@(private = "package")
+_pg_init_stage :: proc(s: ^_PG_District_Stage) {
+	alloc := runtime.default_allocator()
+	s.meshes   = make([dynamic]_PG_Mesh_Spec, 0, 32, alloc)
+	s.csg      = make([dynamic]_PG_CSG_Vol_Spec, 0, 8, alloc)
+	s.lights   = make([dynamic]_PG_Light_Spec, 0, 4, alloc)
+	s.probes   = make([dynamic]_PG_Probe_Spec, 0, 2, alloc)
+	s.invokers = make([dynamic]_PG_Nav_Invoker_Spec, 0, 4, alloc)
+	s.agents   = make([dynamic]_PG_Nav_Agent_Spec, 0, 16, alloc)
+	s.chains   = make([dynamic]_PG_Chain_Spec, 0, 4, alloc)
+}
+
+@(private = "package")
+_pg_free_stage :: proc(s: ^_PG_District_Stage) {
+	for &c in s.csg {
+		delete(c.brushes)
+		delete(c.glasses)
+	}
+	delete(s.meshes)
+	delete(s.csg)
+	delete(s.lights)
+	delete(s.probes)
+	delete(s.invokers)
+	delete(s.agents)
+	delete(s.chains)
+	s^ = {}
+}
+
+@(private = "package")
+_pg_free_build_job :: proc(job: ^_PG_Build_Job) {
+	if job == nil do return
+	for i in 0 ..< len(job.stages) {
+		_pg_free_stage(&job.stages[i])
+	}
+	for i in 0 ..< len(job.sectors) {
+		_pg_free_stage(&job.sectors[i])
+	}
+	free(job, runtime.default_allocator())
+}
+
+_pg_rng_next :: #force_inline proc(state: ^u32) -> u32 {
+	x := state^
+	if x == 0 do x = 0x9E3779B9
+	x ~= x << 13
+	x ~= x >> 17
+	x ~= x << 5
+	state^ = x
+	return x
+}
+
+_pg_rng_01 :: #force_inline proc(state: ^u32) -> f32 {
+	return f32(_pg_rng_next(state) & 0x00FFFFFF) / f32(0x01000000)
+}
+
+_pg_rng_range :: #force_inline proc(state: ^u32, lo, hi: f32) -> f32 {
+	return lo + (hi - lo) * _pg_rng_01(state)
+}
+
+// =============================================================================
+// DISTRICT 0: PBR & REFLECTION PAVILION (Unreal Ball Gallery + 1:1 CSG Parity)
+// =============================================================================
+_pg_generate_pbr_pavilion :: proc(s: ^_PG_District_Stage, req: _PG_Build_Request) {
+	alloc := runtime.default_allocator()
+	ox :: f32(0.0)
+	oz :: f32(-28.0)
+
+	// Base Pavilion Deck (CSG matte concrete apron + recessed obsidian inlay)
+	deck := _PG_CSG_Vol_Spec{
+		name            = "D0_Pavilion_Deck",
+		district        = .PBR_Pavilion,
+		pos             = {ox, 0, oz},
+		scale           = {1, 1, 1},
+		chunk_size      = 16.0,
+		custom_mat      = PG_MAT_DARK_BASALT_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 4, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&deck.brushes, _PG_CSG_Brush_Spec{
+		name = "Apron", op = .Add, primitive = .Box,
+		center = {0, -0.25, 0}, size = {36.0, 0.5, 24.0},
+		color = {255, 255, 255, 255}, destructible = false, anchored = true,
+	})
+	append(&s.csg, deck)
+
+	// 1. Enclosed Hero Probe Alcove (right side of Pavilion: x = +8) — rich colored stripes give Chrome & Gold real features to reflect!
+	ax := ox + 8.0
+	az := oz - 1.5
+	alcove := _PG_CSG_Vol_Spec{
+		name            = "D0_Hero_Probe_Alcove",
+		district        = .PBR_Pavilion,
+		pos             = {ax, 0, az},
+		scale           = {1, 1, 1},
+		chunk_size      = 16.0,
+		custom_mat      = PG_MAT_MATTE_CONCRETE_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 6, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&alcove.brushes,
+		_PG_CSG_Brush_Spec{name = "BackWall",  op = .Add, primitive = .Box, center = {0, 2.5, -5.0},   size = {14.0, 5.0, 0.4}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "WestWall",  op = .Add, primitive = .Box, center = {-6.8, 2.5, 0},   size = {0.4, 5.0, 10.4}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "EastWall",  op = .Add, primitive = .Box, center = { 6.8, 2.5, 0},   size = {0.4, 5.0, 10.4}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "Roof",      op = .Add, primitive = .Box, center = {0, 5.2, -1.5},   size = {14.0, 0.4, 7.4}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, alcove)
+
+	// Colorful architectural accent ribs inside alcove so Chrome reflections visibly warp around the room
+	stripe_mats := [4]engine.Asset_GUID{PG_MAT_STRIPE_TEAL_GUID, PG_MAT_STRIPE_AMBER_GUID, PG_MAT_CAR_PAINT_RED_GUID, PG_MAT_EMISSIVE_CYAN_GUID}
+	for si in 0 ..< 4 {
+		px := ax - 4.5 + f32(si) * 3.0
+		append(&s.meshes, _PG_Mesh_Spec{
+			name         = "D0_Alcove_AccentColumn",
+			district     = .PBR_Pavilion,
+			mesh_guid    = PROVING_PILLAR_GUID,
+			mat_guid     = stripe_mats[si],
+			pos          = {px, 2.5, az - 4.35},
+			scale        = {0.45, 4.6, 0.45},
+			cast_shadows = true,
+			has_box_col  = true,
+			col_size     = {1.0, 1.0, 1.0},
+		})
+	}
+
+	// Indoor Box-Projected Hero ReflectionProbe covering the alcove
+	append(&s.probes, _PG_Probe_Spec{
+		name             = "D0_Probe_Hero_Alcove",
+		district         = .PBR_Pavilion,
+		pos              = {ax, 2.2, az - 0.5},
+		intensity        = 1.25,
+		influence_radius = 12.0,
+		box_projection   = true,
+		box_extents      = {6.8, 4.2, 5.2},
+		priority         = 10,
+		diffuse_gi_boost = 1.0,
+	})
+	append(&s.lights, _PG_Light_Spec{
+		name             = "D0_Alcove_Fill_Point",
+		district         = .PBR_Pavilion,
+		type             = .Point,
+		pos              = {ax, 4.3, az - 0.8},
+		look_target      = {ax, 0.0, az - 0.8},
+		color            = {1.0, 0.96, 0.90, 1.0},
+		intensity        = 3.4,
+		range            = 16.0,
+		cast_shadows     = false,
+	})
+
+	// Hero Side-by-Side Comparison Row: UV Sphere (Mesh) right next to a CSG Monolith sharing the EXACT same Material GUID!
+	hero_pairs := [6]engine.Asset_GUID{
+		PG_MAT_CHROME_GUID,
+		PG_MAT_GOLD_GUID,
+		PG_MAT_COPPER_GUID,
+		PG_MAT_BRUSHED_STEEL_GUID,
+		PG_MAT_CAR_PAINT_RED_GUID,
+		PG_MAT_GLOSSY_OBSIDIAN_GUID,
+	}
+	for mg, hi in hero_pairs {
+		hx := ax - 5.0 + f32(hi) * 2.0
+		// Pedestal
+		append(&s.meshes, _PG_Mesh_Spec{
+			name = "D0_Hero_Pedestal", district = .PBR_Pavilion,
+			mesh_guid = PROVING_CUBE_GUID, mat_guid = PG_MAT_DARK_BASALT_GUID,
+			pos = {hx, 0.45, az + 1.2}, scale = {0.9, 0.9, 0.9},
+			cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+		})
+		// Sphere (MeshRenderer)
+		append(&s.meshes, _PG_Mesh_Spec{
+			name = "D0_Hero_Sphere", district = .PBR_Pavilion,
+			mesh_guid = PROVING_SPHERE_GUID, mat_guid = mg,
+			pos = {hx, 1.45, az + 1.2}, scale = {1.0, 1.0, 1.0},
+			cast_shadows = true, is_sphere_col = true, col_radius = 0.5,
+		})
+		// Identical Flat + Angled CSG Parity Monolith directly behind the sphere!
+		csg_mono := _PG_CSG_Vol_Spec{
+			name            = "D0_Hero_CSG_ParityWall",
+			district        = .PBR_Pavilion,
+			pos             = {hx, 0, az - 1.4},
+			scale           = {1, 1, 1},
+			chunk_size      = 8.0,
+			custom_mat      = mg,
+			material_preset = .Steel_Plate,
+			cast_shadows    = true,
+			brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 2, alloc),
+			glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+		}
+		append(&csg_mono.brushes,
+			_PG_CSG_Brush_Spec{name = "Slab", op = .Add, primitive = .Box, center = {0, 1.25, 0}, size = {1.3, 2.5, 0.45}, yaw_deg = 0, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+			_PG_CSG_Brush_Spec{name = "PrismWing", op = .Add, primitive = .Cylinder, center = {0, 0.95, 0.35}, size = {0.75, 1.9, 0.75}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		)
+		append(&s.csg, csg_mono)
+	}
+
+	// 2. Open-Air 5x5 Metallic x Roughness Sphere Matrix (left side of Pavilion: x = -9) + CSG Backboard
+	mx0 := ox - 12.5
+	mz0 := oz - 1.0
+	for m_i in 0 ..< 5 {
+		px := mx0 + f32(m_i) * 1.95
+		// CSG Metallic Backboard Wall behind each metallic column (`metallic = 0.0 -> 1.0, rough = 0.05`)
+		back_csg := _PG_CSG_Vol_Spec{
+			name            = "D0_Matrix_CSG_Col",
+			district        = .PBR_Pavilion,
+			pos             = {px, 0, mz0 - 2.2},
+			scale           = {1, 1, 1},
+			chunk_size      = 12.0,
+			custom_mat      = pg_matrix_mat_guid(m_i, 0),
+			material_preset = .Steel_Plate,
+			cast_shadows    = true,
+			brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 1, alloc),
+			glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+		}
+		append(&back_csg.brushes, _PG_CSG_Brush_Spec{
+			name = "ColSlab", op = .Add, primitive = .Box,
+			center = {0, 2.2, 0}, size = {1.4, 4.4, 0.45},
+			color = {255, 255, 255, 255}, destructible = true, anchored = true,
+		})
+		append(&s.csg, back_csg)
+
+		for r_i in 0 ..< 5 {
+			py := 0.9 + f32(4 - r_i) * 1.35
+			append(&s.meshes, _PG_Mesh_Spec{
+				name         = "D0_Matrix_Sphere",
+				district     = .PBR_Pavilion,
+				mesh_guid    = PROVING_SPHERE_GUID,
+				mat_guid     = pg_matrix_mat_guid(m_i, r_i),
+				pos          = {px, py, mz0 + 0.8},
+				scale        = {1.05, 1.05, 1.05},
+				cast_shadows = true,
+				is_sphere_col= true,
+				col_radius   = 0.5,
+			})
+		}
+	}
+
+	// Outdoor open-sky probe over half the matrix (left half covered by probe, far right/back tests analytic sky fallback)
+	append(&s.probes, _PG_Probe_Spec{
+		name             = "D0_Probe_Outdoor_Matrix",
+		district         = .PBR_Pavilion,
+		pos              = {mx0 + 3.9, 3.2, mz0 + 1.5},
+		intensity        = 1.0,
+		influence_radius = 12.0,
+		box_projection   = false,
+		box_extents      = {9.0, 6.0, 9.0},
+		priority         = 5,
+		diffuse_gi_boost = 1.0,
+	})
+	_ = req
+}
+
+// =============================================================================
+// DISTRICT 1: LIGHT RESPECT & SHADOW BUNKER
+// =============================================================================
+_pg_generate_light_bunker :: proc(s: ^_PG_District_Stage, req: _PG_Build_Request) {
+	alloc := runtime.default_allocator()
+	ox :: f32(56.0)
+	oz :: f32(-18.0)
+
+	// 1. Sealed Thin-Wall 0.25m Zero-Leak Dark Bunker + S-Bend Entrance + 3 Light-Respect Bays + Slit Corridor
+	bunker := _PG_CSG_Vol_Spec{
+		name            = "D1_LightRespect_Bunker",
+		district        = .Light_Respect_Bunker,
+		pos             = {ox, 0, oz},
+		scale           = {1, 1, 1},
+		chunk_size      = 12.0,
+		custom_mat      = PG_MAT_MATTE_CONCRETE_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 18, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	// Main base slab (24m x 22m)
+	append(&bunker.brushes,
+		_PG_CSG_Brush_Spec{name = "Floor", op = .Add, primitive = .Box, center = {0, -0.25, 0}, size = {24.0, 0.5, 22.0}, color = {255, 255, 255, 255}, anchored = true},
+		// Sealed Blackout Room (west half, x = -11 .. -1, z = -10 .. +2)
+		_PG_CSG_Brush_Spec{name = "BlackRoof",   op = .Add, primitive = .Box, center = {-6.0, 3.9, -4.0}, size = {10.5, 0.30, 12.0}, color = {255, 255, 255, 255}, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BlackWest",   op = .Add, primitive = .Box, center = {-11.0, 1.9, -4.0}, size = {0.25, 3.8, 12.0}, color = {255, 255, 255, 255}, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BlackNorth",  op = .Add, primitive = .Box, center = {-6.0, 1.9, -9.9}, size = {10.2, 3.8, 0.25}, color = {255, 255, 255, 255}, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BlackSouth",  op = .Add, primitive = .Box, center = {-4.5, 1.9,  1.9}, size = {7.2,  3.8, 0.25}, color = {255, 255, 255, 255}, anchored = true},
+		// S-bend light trap baffle blocking direct sun from entering the Blackout Room entrance (x = -11..-8.1, z = +2..+6)
+		_PG_CSG_Brush_Spec{name = "TrapBaffle1", op = .Add, primitive = .Box, center = {-9.2, 1.9,  4.2}, size = {4.2,  3.8, 0.30}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "TrapBaffle2", op = .Add, primitive = .Box, center = {-7.2, 1.9,  3.0}, size = {0.30, 3.8, 2.5},  color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "TrapRoof",    op = .Add, primitive = .Box, center = {-9.0, 3.9,  3.2}, size = {4.8,  0.30, 3.0},  color = {255, 255, 255, 255}, anchored = true},
+		// Center Spine Wall separating Blackout Room from the 3 Color-Isolated Light Bays (x = -0.9)
+		_PG_CSG_Brush_Spec{name = "SpineWall",   op = .Add, primitive = .Box, center = {-0.9, 1.9, -2.0}, size = {0.30, 3.8, 16.0}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		// East Perimeter + 3 Isolated Light Bays (x = -0.9 .. +11, z = -10 .. +6)
+		_PG_CSG_Brush_Spec{name = "BaysEast",    op = .Add, primitive = .Box, center = {10.8, 1.9, -2.0}, size = {0.30, 3.8, 16.0}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BaysNorth",   op = .Add, primitive = .Box, center = { 5.0, 1.9, -9.9}, size = {12.0, 3.8, 0.30}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BaysDiv1",    op = .Add, primitive = .Box, center = { 5.0, 1.9, -4.6}, size = {11.8, 3.8, 0.30}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BaysDiv2",    op = .Add, primitive = .Box, center = { 5.0, 1.9,  0.7}, size = {11.8, 3.8, 0.30}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BaysRoof",    op = .Add, primitive = .Box, center = { 5.0, 3.9, -2.0}, size = {12.2, 0.30, 16.0}, color = {255, 255, 255, 255}, anchored = true},
+		// Sunlit Slit Pergola Beams (South Porch z = +6.5..+10.5) casting sharp parallel shafts onto floor
+		_PG_CSG_Brush_Spec{name = "SlitBeam1",   op = .Add, primitive = .Box, center = { 0.0, 3.8,  7.0}, size = {18.0, 0.35, 0.85}, color = {255, 255, 255, 255}, anchored = true},
+		_PG_CSG_Brush_Spec{name = "SlitBeam2",   op = .Add, primitive = .Box, center = { 0.0, 3.8,  8.3}, size = {18.0, 0.35, 0.85}, color = {255, 255, 255, 255}, anchored = true},
+		_PG_CSG_Brush_Spec{name = "SlitBeam3",   op = .Add, primitive = .Box, center = { 0.0, 3.8,  9.6}, size = {18.0, 0.35, 0.85}, color = {255, 255, 255, 255}, anchored = true},
+	)
+	append(&s.csg, bunker)
+
+	// 3 Shadow-Casting Lights inside the 3 isolated bays (proving CSG walls strictly block Point & Spot spill!)
+	append(&s.lights,
+		_PG_Light_Spec{
+			name = "D1_Bay1_Spot_Cyan", district = .Light_Respect_Bunker,
+			type = .Spot, pos = {ox + 5.0, 3.25, oz - 7.2}, look_target = {ox + 5.0, 0.0, oz - 7.2},
+			color = {0.25, 0.85, 1.0, 1.0}, intensity = 5.5, range = 11.0, spot_angle = 52.0, inner_spot_angle = 30.0,
+			cast_shadows = true, shadow_strength = 1.0,
+		},
+		_PG_Light_Spec{
+			name = "D1_Bay2_Point_Amber", district = .Light_Respect_Bunker,
+			type = .Point, pos = {ox + 5.0, 2.55, oz - 2.0}, look_target = {ox + 5.0, 0.0, oz - 2.0},
+			color = {1.0, 0.62, 0.18, 1.0}, intensity = 4.2, range = 9.0,
+			cast_shadows = true, shadow_strength = 1.0,
+		},
+		_PG_Light_Spec{
+			name = "D1_Bay3_Point_Crimson", district = .Light_Respect_Bunker,
+			type = .Point, pos = {ox + 5.0, 2.55, oz + 3.4}, look_target = {ox + 5.0, 0.0, oz + 3.4},
+			color = {1.0, 0.22, 0.18, 1.0}, intensity = 4.2, range = 9.0,
+			cast_shadows = true, shadow_strength = 1.0,
+		},
+	)
+
+	// Box-projected interior probe so dark metallic objects inside Bay 1..3 also reflect their bay color cleanly
+	append(&s.probes, _PG_Probe_Spec{
+		name = "D1_Probe_Bays", district = .Light_Respect_Bunker,
+		pos = {ox + 5.0, 2.0, oz - 2.0}, intensity = 0.85, influence_radius = 12.0,
+		box_projection = true, box_extents = {6.0, 3.0, 8.0}, priority = 4, diffuse_gi_boost = 1.0,
+	})
+
+	// Outdoor CSM Cascade Split Ruler Colonnade (`4m, 8m, 10m, 16m, 24m, 32m, 48m, 72m, 100m, 118m`)
+	ruler_dists := [10]f32{4.0, 8.0, 10.0, 16.0, 24.0, 32.0, 48.0, 72.0, 96.0, 116.0}
+	for d, ri in ruler_dists {
+		mat := PG_MAT_EMISSIVE_CYAN_GUID if (ri == 2 || ri == 5) else PG_MAT_OLIVE_ARMOR_GUID
+		append(&s.meshes, _PG_Mesh_Spec{
+			name = "D1_CSM_Ruler_Pillar", district = .Light_Respect_Bunker,
+			mesh_guid = PROVING_PILLAR_GUID, mat_guid = mat,
+			pos = {ox + 15.5, 2.0, oz - 10.0 + d}, scale = {0.7, 4.0, 0.7},
+			cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+		})
+	}
+	_ = req
+}
+
+// =============================================================================
+// DISTRICT 2: DESTRUCTION, `.FMESH` SLICING & EMISSIVE STRESS OUTPOST
+// =============================================================================
+_pg_generate_destruction_outpost :: proc(s: ^_PG_District_Stage, req: _PG_Build_Request) {
+	alloc := runtime.default_allocator()
+	ox :: f32(-56.0)
+	oz :: f32(-18.0)
+
+	// 1. Fortified CSG64 Compound with Destructible Concrete/Steel Walls + Open Firing Embrasures
+	compound := _PG_CSG_Vol_Spec{
+		name                = "D2_Fortified_CSG64_Compound",
+		district            = .Destruction_Outpost,
+		pos                 = {ox, 0, oz},
+		scale               = {1, 1, 1},
+		chunk_size          = 10.0,
+		custom_mat          = PG_MAT_OLIVE_ARMOR_GUID,
+		cut_mat             = PG_MAT_DARK_BASALT_GUID,
+		material_preset     = .Reinforced_Concrete,
+		destruction_backend = .Lazy_Voxel_SDF,
+		cast_shadows        = true,
+		brushes             = make([dynamic]_PG_CSG_Brush_Spec, 0, 8, alloc),
+		glasses             = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&compound.brushes,
+		_PG_CSG_Brush_Spec{name = "OutpostFloor", op = .Add, primitive = .Box, center = {0, -0.25, 0},    size = {26.0, 0.5, 22.0}, color = {255, 255, 255, 255}, destructible = false, anchored = true},
+		_PG_CSG_Brush_Spec{name = "WestBastion",  op = .Add, primitive = .Box, center = {-10.0, 1.8, 0},  size = {1.2, 3.6, 16.0},  color = {255, 255, 255, 255}, destructible = true,  anchored = true},
+		_PG_CSG_Brush_Spec{name = "NorthBastion", op = .Add, primitive = .Box, center = {0, 1.8, -8.5},   size = {20.0, 3.6, 1.0},  color = {255, 255, 255, 255}, destructible = true,  anchored = true},
+		_PG_CSG_Brush_Spec{name = "WindowWinCut", op = .Subtract, primitive = .Box, center = {-4.0, 1.8, -8.5}, size = {3.2, 1.6, 1.6}, color = {255, 255, 255, 255}},
+		_PG_CSG_Brush_Spec{name = "WindowWinCut2",op = .Subtract, primitive = .Box, center = { 4.0, 1.8, -8.5}, size = {3.2, 1.6, 1.6}, color = {255, 255, 255, 255}},
+		_PG_CSG_Brush_Spec{name = "SteelRib1",    op = .Add, primitive = .Box, center = {0, 1.8, -8.5},   size = {0.45, 3.6, 1.25}, color = {255, 255, 255, 255}, destructible = true,  anchored = true},
+	)
+	append(&s.csg, compound)
+
+	// 2. `.fmesh` Sliceable Range (Metallic Chrome, Car Paint, Gold, and Emissive Power Cores — exercises slice cube-pop & emissive soup fixes!)
+	fmesh_mats := [6]engine.Asset_GUID{
+		PG_MAT_CHROME_GUID,
+		PG_MAT_CAR_PAINT_RED_GUID,
+		PG_MAT_GOLD_GUID,
+		PG_MAT_EMISSIVE_CYAN_GUID,
+		PG_MAT_EMISSIVE_MAGENTA_GUID,
+		PG_MAT_EMISSIVE_AMBER_GUID,
+	}
+	for mg, fi in fmesh_mats {
+		fx := ox - 7.5 + f32(fi) * 3.0
+		fz := oz + 3.5
+		fv := _PG_CSG_Vol_Spec{
+			name                   = "D2_Sliceable_FMesh_Core",
+			district               = .Destruction_Outpost,
+			pos                    = {fx, 0.65, fz},
+			scale                  = {1, 1, 1},
+			chunk_size             = 8.0,
+			custom_mat             = mg,
+			cut_mat                = PG_MAT_BRUSHED_STEEL_GUID,
+			material_preset        = .Steel_Plate,
+			destruction_backend    = .Lazy_Voxel_SDF,
+			is_faker_mesh          = true,
+			faker_mesh_guid        = PROVING_BEVEL_CRATE_GUID,
+			faker_hide_outer_shell = true,
+			is_dynamic_rb          = true,
+			cast_shadows           = true,
+			brushes                = make([dynamic]_PG_CSG_Brush_Spec, 0, 1, alloc),
+			glasses                = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+		}
+		append(&fv.brushes, _PG_CSG_Brush_Spec{
+			name = "FMeshCoreBox", op = .Add, primitive = .Box,
+			center = {0, 0, 0}, size = {1.3, 1.3, 1.3},
+			color = {255, 255, 255, 255}, destructible = true, anchored = false,
+		})
+		append(&s.csg, fv)
+	}
+
+	// 3. Dynamic Physics Crate Pyramid for Impact & Settling Torture
+	for row in 0 ..< 3 {
+		cnt := 3 - row
+		for ci in 0 ..< cnt {
+			px := ox + 5.5 + (f32(ci) - f32(cnt - 1) * 0.5) * 1.15
+			py := 0.55 + f32(row) * 1.05
+			append(&s.meshes, _PG_Mesh_Spec{
+				name          = "D2_Dynamic_Crate",
+				district      = .Destruction_Outpost,
+				mesh_guid     = PROVING_BEVEL_CRATE_GUID,
+				mat_guid      = (row + ci) % 2 == 0 ? PG_MAT_OLIVE_ARMOR_GUID : PG_MAT_STRIPE_AMBER_GUID,
+				pos           = {px, py, oz + 7.5},
+				scale         = {1.0, 1.0, 1.0},
+				cast_shadows  = true,
+				has_box_col   = true,
+				col_size      = {1.0, 1.0, 1.0},
+				is_dynamic_rb = true,
+			})
+		}
+	}
+
+	// 4. Steel Chain Simulation Gantry & Live `PhysicsRope3D` (.Chain_Links) Hanging Payloads
+	gantry_z := oz + 7.8
+	gantry := _PG_CSG_Vol_Spec{
+		name            = "D2_Chain_Gantry",
+		district        = .Destruction_Outpost,
+		pos             = {ox - 4.5, 0, gantry_z},
+		scale           = {1, 1, 1},
+		chunk_size      = 10.0,
+		custom_mat      = PG_MAT_BRUSHED_STEEL_GUID,
+		material_preset = .Steel_Plate,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 3, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&gantry.brushes,
+		_PG_CSG_Brush_Spec{name = "GantryLeftPillar",  op = .Add, primitive = .Box, center = {-3.2, 2.75, 0}, size = {0.45, 5.5, 0.45}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "GantryRightPillar", op = .Add, primitive = .Box, center = { 3.2, 2.75, 0}, size = {0.45, 5.5, 0.45}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "GantryTopBeam",     op = .Add, primitive = .Box, center = { 0.0, 5.35, 0}, size = {7.0,  0.40, 0.50}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, gantry)
+
+	append(&s.chains,
+		_PG_Chain_Spec{
+			name              = "D2_Heavy_Chain_Crate",
+			district          = .Destruction_Outpost,
+			anchor_pos        = {ox - 6.0, 5.15, gantry_z},
+			length            = 2.65,
+			segments          = 16,
+			thickness         = 0.045,
+			payload_name      = "D2_Chain_Suspended_Crate",
+			payload_pos       = {ox - 6.0, 2.50, gantry_z},
+			payload_scale     = {0.85, 0.85, 0.85},
+			payload_mesh      = PROVING_BEVEL_CRATE_GUID,
+			payload_mat       = PG_MAT_STRIPE_AMBER_GUID,
+			is_sphere_payload = false,
+		},
+		_PG_Chain_Spec{
+			name              = "D2_Swinging_Chain_Weight",
+			district          = .Destruction_Outpost,
+			anchor_pos        = {ox - 3.0, 5.15, gantry_z},
+			length            = 2.50,
+			segments          = 16,
+			thickness         = 0.045,
+			payload_name      = "D2_Chain_Wrecking_Ball",
+			payload_pos       = {ox - 1.9, 2.95, gantry_z},
+			payload_scale     = {0.85, 0.85, 0.85},
+			payload_mesh      = PROVING_SPHERE_GUID,
+			payload_mat       = PG_MAT_BRUSHED_STEEL_GUID,
+			is_sphere_payload = true,
+		},
+	)
+	_ = req
+}
+
+// =============================================================================
+// DISTRICT 3: HELLDIVERS-SCALE 360m x 360m OPEN BATTLEFIELD (JOBS V2 SECTORS)
+// =============================================================================
+_pg_battlefield_sector_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
+	ctx := cast(^_PG_Sector_Ctx)user_data
+	if ctx == nil do return
+	for idx in start_idx ..< end_idx {
+	if idx < 0 || idx >= 16 do continue
+
+	gx := idx % 4
+	gz := idx / 4
+	ext := max(ctx.req.map_half_extent, 60.0)
+	step := (ext * 2.0) / 4.0
+	cx := -ext + (f32(gx) + 0.5) * step
+	cz := -ext + (f32(gz) + 0.5) * step
+
+	// Skip the center-south inner corridor where Districts 0, 1, 2 and Landing Pad sit cleanly
+	if abs(cx) < 85.0 && cz > -65.0 && cz < 35.0 {
+		continue
+	}
+
+	s := &ctx.sectors[idx]
+	rng := ctx.req.seed ~ (u32(idx + 1) * 0x85EBCA6B)
+	alloc := runtime.default_allocator()
+
+	// 1. Sector Ground / Raised Mesa Slab + Trench Cover Wall (`CSGVolume` per outer sector = 12 CSGs across whole 360m map!)
+	mesa := _PG_CSG_Vol_Spec{
+		name            = "D3_Sector_Mesa",
+		district        = .Open_Battlefield,
+		pos             = {cx, 0, cz},
+		scale           = {1, 1, 1},
+		chunk_size      = 32.0,
+		custom_mat      = PG_MAT_DARK_BASALT_GUID,
+		material_preset = .Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 3, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	trench_yaw := _pg_rng_range(&rng, -35.0, 35.0)
+	mesa_h := _pg_rng_range(&rng, 1.2, 3.8)
+	append(&mesa.brushes,
+		_PG_CSG_Brush_Spec{
+			name = "MesaRidge", op = .Add, primitive = .Box,
+			center = {_pg_rng_range(&rng, -18.0, 18.0), mesa_h * 0.5, _pg_rng_range(&rng, -18.0, 18.0)},
+			size   = {_pg_rng_range(&rng, 12.0, 22.0), mesa_h, _pg_rng_range(&rng, 8.0, 16.0)},
+			yaw_deg = trench_yaw, color = {255, 255, 255, 255}, destructible = true, anchored = true,
+		},
+		_PG_CSG_Brush_Spec{
+			name = "TrenchBarricade", op = .Add, primitive = .Box,
+			center = {_pg_rng_range(&rng, -24.0, 24.0), 0.75, _pg_rng_range(&rng, -24.0, 24.0)},
+			size   = {10.0, 1.5, 1.1},
+			yaw_deg = trench_yaw + 90.0, color = {255, 255, 255, 255}, destructible = true, anchored = true,
+		},
+	)
+	append(&s.csg, mesa)
+
+	// 2. Scatter 8 Basalt Rocks / Steel Pylons / Beveled Armor Crates inside each sector (`~96-112` props total across battlefield)
+	for pi in 0 ..< 8 {
+		rx := cx + _pg_rng_range(&rng, -step * 0.42, step * 0.42)
+		rz := cz + _pg_rng_range(&rng, -step * 0.42, step * 0.42)
+		kind := _pg_rng_next(&rng) % 3
+		if kind == 0 {
+			h := _pg_rng_range(&rng, 2.2, 8.5)
+			w := _pg_rng_range(&rng, 1.2, 3.0)
+			append(&s.meshes, _PG_Mesh_Spec{
+				name = "D3_Pillar_Spire", district = .Open_Battlefield,
+				mesh_guid = PROVING_PILLAR_GUID, mat_guid = PG_MAT_OLIVE_ARMOR_GUID,
+				pos = {rx, h * 0.5, rz}, rot_euler_deg = {0, _pg_rng_range(&rng, 0, 360), 0},
+				scale = {w, h, w}, cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+			})
+		} else if kind == 1 {
+			sy := _pg_rng_range(&rng, 1.0, 2.4)
+			sx := _pg_rng_range(&rng, 1.6, 4.2)
+			sz := _pg_rng_range(&rng, 1.4, 3.4)
+			append(&s.meshes, _PG_Mesh_Spec{
+				name = "D3_Basalt_Cover", district = .Open_Battlefield,
+				mesh_guid = PROVING_CUBE_GUID, mat_guid = PG_MAT_DARK_BASALT_GUID,
+				pos = {rx, sy * 0.5, rz}, rot_euler_deg = {0, _pg_rng_range(&rng, 0, 180), 0},
+				scale = {sx, sy, sz}, cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+			})
+		} else {
+			append(&s.meshes, _PG_Mesh_Spec{
+				name = "D3_Armor_Crate", district = .Open_Battlefield,
+				mesh_guid = PROVING_BEVEL_CRATE_GUID, mat_guid = pi % 2 == 0 ? PG_MAT_BRUSHED_STEEL_GUID : PG_MAT_STRIPE_AMBER_GUID,
+				pos = {rx, 0.6, rz}, rot_euler_deg = {0, _pg_rng_range(&rng, 0, 90), 0},
+				scale = {1.2, 1.2, 1.2}, cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+			})
+		}
+	}
+	}
+}
+
+_pg_generate_open_battlefield_anchors :: proc(s: ^_PG_District_Stage, req: _PG_Build_Request) {
+	alloc := runtime.default_allocator()
+	ext := max(req.map_half_extent, 60.0)
+	full_span := ext * 2.0
+
+	// 1. Massive Continental Battlefield Ground Slab + Central Drop-Pod Pad (`{0,0,0}`) + North Extraction Beacon (`{0,0,115}`)
+	floor_csg := _PG_CSG_Vol_Spec{
+		name            = "D3_Helldivers_Ground_Slab",
+		district        = .Open_Battlefield,
+		pos             = {0, 0, 0},
+		scale           = {1, 1, 1},
+		chunk_size      = 128.0,
+		custom_mat      = PG_MAT_BLACK_RUBBER_GUID,
+		material_preset = .Concrete,
+		cast_shadows    = false,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 3, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&floor_csg.brushes,
+		// Keep top face at Y=-0.05 so District 0/1/2 decks at Y=0.00 never coplanar z-fight.
+		_PG_CSG_Brush_Spec{name = "PlanetSurface", op = .Add, primitive = .Box, center = {0, -0.55, 0}, size = {full_span, 1.0, full_span}, color = {255, 255, 255, 255}, destructible = false, anchored = true},
+		_PG_CSG_Brush_Spec{name = "DropPad",       op = .Add, primitive = .Cylinder, center = {0, 0.15, 0}, size = {12.0, 0.30, 12.0}, color = {255, 255, 255, 255}, destructible = false, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ExtractPad",    op = .Add, primitive = .Cylinder, center = {0, 0.25, 115.0}, size = {18.0, 0.50, 18.0}, color = {255, 255, 255, 255}, destructible = false, anchored = true},
+	)
+	append(&s.csg, floor_csg)
+
+	// Extraction Beacon Emissive Tower (`{0, 0, 115}`)
+	append(&s.meshes,
+		_PG_Mesh_Spec{
+			name = "D3_Extract_Pylon", district = .Open_Battlefield,
+			mesh_guid = PROVING_PILLAR_GUID, mat_guid = PG_MAT_OLIVE_ARMOR_GUID,
+			pos = {0, 4.5, 115.0}, scale = {1.4, 9.0, 1.4},
+			cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+		},
+		_PG_Mesh_Spec{
+			name = "D3_Extract_Beacon", district = .Open_Battlefield,
+			mesh_guid = PROVING_SPHERE_GUID, mat_guid = PG_MAT_EMISSIVE_CYAN_GUID,
+			pos = {0, 9.6, 115.0}, scale = {1.3, 1.3, 1.3},
+			cast_shadows = false,
+		},
+	)
+
+	// Extraction Beacon Point Light (far from Light Respect Bunker so local light budgets stay crisp)
+	append(&s.lights, _PG_Light_Spec{
+		name = "D3_Extract_Point", district = .Open_Battlefield,
+		type = .Point, pos = {0, 10.5, 115.0}, look_target = {0, 0, 115.0},
+		color = {0.25, 0.90, 1.0, 1.0}, intensity = 5.0, range = 28.0,
+		cast_shadows = false,
+	})
+
+	// 3 NavInvoker streaming anchors along the combat lane
+	append(&s.invokers,
+		_PG_Nav_Invoker_Spec{name = "D3_NavInvoker_DropPad",  pos = {0, 0.5, 28.0},   generation_radius = 42.0, removal_radius = 64.0},
+		_PG_Nav_Invoker_Spec{name = "D3_NavInvoker_MidField", pos = {0, 0.5, 76.0},   generation_radius = 48.0, removal_radius = 72.0},
+		_PG_Nav_Invoker_Spec{name = "D3_NavInvoker_Extract",  pos = {0, 0.5, 115.0},  generation_radius = 48.0, removal_radius = 72.0},
+	)
+
+	// 16 Patrol Units (NavMeshAgents with metallic armor bodies + colored squad beacons)
+	rng := req.seed ~ 0x517CC1B7
+	for ai in 0 ..< 16 {
+		lane_x := -42.0 + f32(ai % 4) * 28.0 + _pg_rng_range(&rng, -4.0, 4.0)
+		start_z := 24.0 + f32(ai / 4) * 24.0
+		goal_z  := start_z + (ai % 2 == 0 ? f32(28.0) : f32(-18.0))
+		append(&s.agents, _PG_Nav_Agent_Spec{
+			name       = "D3_Patrol_Unit",
+			pos        = {lane_x, 0.9, start_z},
+			goal_a     = {lane_x, 0.9, goal_z},
+			goal_b     = {lane_x, 0.9, start_z},
+			speed      = _pg_rng_range(&rng, 3.8, 5.6),
+			radius     = 0.45,
+			beacon_mat = (ai % 3 == 0) ? PG_MAT_EMISSIVE_AMBER_GUID : ((ai % 3 == 1) ? PG_MAT_EMISSIVE_CYAN_GUID : PG_MAT_EMISSIVE_MAGENTA_GUID),
+		})
+	}
+}
+
+_pg_job_stage_0 :: proc(user_data: rawptr) {
+	j := cast(^_PG_Build_Job)user_data
+	if j != nil && j.req.enable_pbr {
+		_pg_generate_pbr_pavilion(&j.stages[0], j.req)
+	}
+}
+
+_pg_job_stage_1 :: proc(user_data: rawptr) {
+	j := cast(^_PG_Build_Job)user_data
+	if j != nil && j.req.enable_bunker {
+		_pg_generate_light_bunker(&j.stages[1], j.req)
+	}
+}
+
+_pg_job_stage_2 :: proc(user_data: rawptr) {
+	j := cast(^_PG_Build_Job)user_data
+	if j != nil && j.req.enable_destruction {
+		_pg_generate_destruction_outpost(&j.stages[2], j.req)
+	}
+}
+
+_pg_job_stage_3_anchors :: proc(user_data: rawptr) {
+	j := cast(^_PG_Build_Job)user_data
+	if j != nil && j.req.enable_battlefield {
+		_pg_generate_open_battlefield_anchors(&j.stages[3], j.req)
+	}
+}
+
+// Runs all enabled district generators & the 16-sector parallel battlefield builder across Jobs V2 `.Background` threads.
+_pg_build_worker_parallel :: proc(job: ^_PG_Build_Job, fence: ^core.Job_Fence, on_done_main: core.Job_Proc) {
+	alloc := runtime.default_allocator()
+	for i in 0 ..< len(job.stages)  do _pg_init_stage(&job.stages[i])
+	for i in 0 ..< len(job.sectors) do _pg_init_stage(&job.sectors[i])
+
+	// Sub-fence so all district workers + 16 parallel battlefield sectors complete BEFORE firing main-thread commit
+	sub_fence: core.Job_Fence
+	engine.job_dispatch(_pg_job_stage_0, job, &sub_fence, lane = .Background)
+	engine.job_dispatch(_pg_job_stage_1, job, &sub_fence, lane = .Background)
+	engine.job_dispatch(_pg_job_stage_2, job, &sub_fence, lane = .Background)
+	engine.job_dispatch(_pg_job_stage_3_anchors, job, &sub_fence, lane = .Background)
+
+	if job.req.enable_battlefield {
+		sctx := new(_PG_Sector_Ctx, alloc)
+		sctx.req = job.req
+		for si in 0 ..< 16 do _pg_init_stage(&sctx.sectors[si])
+		engine.job_parallel_for(16, 2, _pg_battlefield_sector_worker, sctx, lane = .Background)
+		for si in 0 ..< 16 {
+			append(&job.sectors[si].meshes, ..sctx.sectors[si].meshes[:])
+			append(&job.sectors[si].csg,    ..sctx.sectors[si].csg[:])
+			delete(sctx.sectors[si].meshes)
+			delete(sctx.sectors[si].csg)
+			delete(sctx.sectors[si].lights)
+			delete(sctx.sectors[si].probes)
+			delete(sctx.sectors[si].invokers)
+			delete(sctx.sectors[si].agents)
+			delete(sctx.sectors[si].chains)
+		}
+		free(sctx, alloc)
+	}
+
+	engine.job_wait(&sub_fence, assist_bg = true)
+
+	// If no directional sun is added in districts, add hero outdoor sun right inside stage 0/1/3 when requested
+	if job.req.enable_sky_sun {
+		append(&job.stages[0].lights, _PG_Light_Spec{
+			name             = "ProvingGround_Sun",
+			district         = .PBR_Pavilion,
+			type             = .Directional,
+			pos              = {0, 40, 0},
+			look_target      = {-18.0, 0.0, 14.0},
+			color            = {1.0, 0.96, 0.89, 1.0},
+			intensity        = 2.6,
+			ambient          = 0.06,
+			cast_shadows     = true,
+			shadow_strength  = 1.0,
+		})
+	}
+
+	if on_done_main != nil {
+		engine.job_commit_main(on_done_main, job)
+	}
+	_ = fence
+}

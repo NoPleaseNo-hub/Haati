@@ -23,7 +23,7 @@ import particles "haati:packages/particles"
 @(component={menu="Playables/Tracks/TrackParticles"})
 @(typ_guid={guid = "e4302a74-3eae-4bce-93c0-b3cc8eba2661"})
 TrackParticles :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	system: engine.Ref_Local `ref:"ParticleSystem"`,
 }
@@ -31,7 +31,7 @@ TrackParticles :: struct {
 @(component={menu="Playables/Clips/ClipParticles"})
 @(typ_guid={guid = "8ab6c411-bcd5-4f71-8e0d-ff13b17dc52f"})
 ClipParticles :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 }
 
 @(phase={key=ImportersInit, order=4})

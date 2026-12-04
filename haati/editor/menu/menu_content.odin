@@ -1,6 +1,5 @@
 package menu
 
-import im "haati:external/odin-imgui"
 import "../inspector"
 import "haati:engine"
 import "haati:engine_editor/asset_pipeline"
@@ -46,7 +45,7 @@ show_playable_graph := false
 @(private = "file")
 _open_window :: proc(show: ^bool, title: cstring) {
 	show^ = true
-	im.SetWindowFocusStr(title)
+	wnd.request_focus_by_title(title)
 }
 
 // The open flag behind a built-in view's window title, so the tab menu can

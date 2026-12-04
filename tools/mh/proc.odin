@@ -15,8 +15,7 @@ EXE :: ".exe" when ODIN_OS == .Windows else ""
 
 // Flags every package in this repo needs. One definition — commands never
 // repeat them. Dual collection mapping keeps `haati:` as canonical while
-// allowing exempted external plugins (e.g. `void_odin`) importing `moonhug:`
-// to compile unmodified.
+// allowing external plugins importing legacy `moonhug:` to compile cleanly.
 COLLECTION_HAATI  :: "-collection:haati=haati"
 COLLECTION_COMPAT :: "-collection:moonhug=haati"
 IGNORE_ATTRS :: "-ignore-unknown-attributes"
@@ -49,7 +48,7 @@ run :: proc(command: ..string) -> int {
 	return state.exit_code
 }
 
-// run_timeout executes a command with a hard watchdog timeout so a hung test binary
+// run_timeout executes a command with a hard timeout so a hung test binary
 // or subprocess is automatically killed and never blocks the build/test pipeline forever.
 run_timeout :: proc(timeout: time.Duration, command: ..string) -> int {
 	p, err := os.process_start({command = command, stdout = os.stdout, stderr = os.stderr, stdin = os.stdin})
@@ -214,17 +213,28 @@ spawn_detached_env :: proc(env: []string, command: ..string) -> bool {
 
 // Reports true when `path` exists on disk and is currently write-locked by a running OS process.
 file_is_write_locked :: proc(path: string) -> bool {
-	if !os.exists(path) do return false
-	fd, err := os.open(path, {.Write})
-	if err != nil do return true
-	os.close(fd)
-	return false
+	if !os.exists(path) || os.is_dir(path) do return false
+	when ODIN_OS == .Windows {
+		fd, err := os.open(path, {.Write})
+		if err != nil do return true
+		os.close(fd)
+		return false
+	} else {
+		// On POSIX, opening an active executable for write returns ETXTBSY on Linux,
+		// whereas dlopen'd shared libraries are never write-locked (always unlink before replacing).
+		if strings.has_suffix(path, ".so") || strings.has_suffix(path, ".dylib") {
+			return false
+		}
+		fd, err := os.open(path, {.Write})
+		if err != nil do return true
+		os.close(fd)
+		return false
+	}
 }
 
-// run_in is `run` with a working directory, for the vendored library builds
-// that only work from their own source folder.
-run_in :: proc(dir: string, command: ..string) -> int {
-	p, err := os.process_start({command = command, working_dir = dir, stdout = os.stdout, stderr = os.stderr, stdin = os.stdin})
+// run_in_env runs a command in `dir` with an optional custom environment slice.
+run_in_env :: proc(dir: string, env: []string, command: ..string) -> int {
+	p, err := os.process_start({command = command, working_dir = dir, env = env, stdout = os.stdout, stderr = os.stderr, stdin = os.stdin})
 	if err != nil {
 		fmt.eprintfln("mh: cannot start %s in %s: %v", command[0], dir, err)
 		return -1
@@ -235,6 +245,12 @@ run_in :: proc(dir: string, command: ..string) -> int {
 		return -1
 	}
 	return state.exit_code
+}
+
+// run_in is `run` with a working directory, for the vendored library builds
+// that only work from their own source folder.
+run_in :: proc(dir: string, command: ..string) -> int {
+	return run_in_env(dir, nil, ..command)
 }
 
 // step runs a command and reports failure with the stage that failed, so a
@@ -250,7 +266,7 @@ step :: proc(what: string, command: ..string) -> bool {
 // _bundled_tools_path resolves `<repo>/tools/...` so the bundled standalone
 // toolchain (`tools/odin`, `tools/shader_tools`) always takes priority over
 // global PATH or external ODIN_ROOT installs.
-@(private = "file")
+@(private = "package")
 _bundled_tools_path :: proc(parts: ..string) -> (string, bool) {
 	base := ""
 	if root, ok := repo_root(); ok {
@@ -274,28 +290,76 @@ _resolve_on_path :: proc(tool: string) -> (string, bool) {
 	for dir in strings.split(path, sep, context.temp_allocator) {
 		if dir == "" do continue
 		p, err := filepath.join({dir, name}, context.temp_allocator)
-		if err == nil && os.exists(p) do return p, true
+		if err == nil && os.exists(p) && !os.is_dir(p) do return p, true
 	}
 	return "", false
+}
+
+resolve_system_tool :: proc(tool: string) -> (string, bool) {
+	return _resolve_on_path(tool)
+}
+
+// Returns `-extra-linker-flags:...` for Linux/SteamOS & macOS RPATHs, symbol export, and Homebrew/system library search paths.
+host_extra_linker_flags :: proc(is_shared_lib: bool = false) -> string {
+	when ODIN_OS == .Linux {
+		parts := make([dynamic]string, 0, 4, context.temp_allocator)
+		append(&parts, "-Wl,-rpath,$ORIGIN")
+		if !is_shared_lib {
+			append(&parts, "-Wl,-export-dynamic")
+		}
+		if os.is_dir("haati/lib/linux") {
+			append(&parts, "-Lhaati/lib/linux", "-Wl,-rpath,haati/lib/linux")
+		}
+		return fmt.tprintf("-extra-linker-flags:%s", strings.join(parts[:], " ", context.temp_allocator))
+	} else when ODIN_OS == .Darwin {
+		_ = is_shared_lib
+		parts := make([dynamic]string, 0, 8, context.temp_allocator)
+		append(&parts, "-Wl,-rpath,@executable_path", "-Wl,-rpath,@executable_path/../Frameworks", "-Wl,-rpath,@loader_path")
+		for lib_dir in ([?]string{"haati/lib/darwin", "/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib"}) {
+			if os.is_dir(lib_dir) {
+				append(&parts, fmt.tprintf("-L%s", lib_dir), fmt.tprintf("-Wl,-rpath,%s", lib_dir))
+			}
+		}
+		return fmt.tprintf("-extra-linker-flags:%s", strings.join(parts[:], " ", context.temp_allocator))
+	} else {
+		_ = is_shared_lib
+		return ""
+	}
+}
+
+// Re-signs Mach-O binaries/dylibs/bundles ad-hoc on Apple Silicon & Intel macOS so `amfid` never sends SIGKILL.
+adhoc_codesign_darwin :: proc(target_path: string) {
+	when ODIN_OS == .Darwin {
+		if target_path == "" || !os.exists(target_path) do return
+		if !os.exists("/usr/bin/codesign") do return
+		p, err := os.process_start({
+			command = {"/usr/bin/codesign", "--force", "--deep", "-s", "-", target_path},
+		})
+		if err == nil {
+			_, _ = os.process_wait(p)
+		}
+	} else {
+		_ = target_path
+	}
 }
 
 @(private = "file")
 _resolve_tool :: proc(tool, bundled_subdir, env_var: string, check_odin_root := false) -> (string, bool) {
 	name := strings.concatenate({tool, EXE}, context.temp_allocator)
 	if bundled_subdir != "" {
-		if bundled, ok := _bundled_tools_path(bundled_subdir, name); ok {
+		if bundled, ok := _bundled_tools_path(bundled_subdir, name); ok && !os.is_dir(bundled) {
 			return bundled, true
 		}
 	}
 	if env_var != "" {
 		if custom_dir, custom_ok := os.lookup_env(env_var, context.temp_allocator); custom_ok && custom_dir != "" {
 			cand, cerr := filepath.join({custom_dir, name}, context.temp_allocator)
-			if cerr == nil && os.exists(cand) do return cand, true
+			if cerr == nil && os.exists(cand) && !os.is_dir(cand) do return cand, true
 		}
 	}
 	if check_odin_root {
 		root_bin, _ := filepath.join({ODIN_ROOT, name}, context.temp_allocator)
-		if os.exists(root_bin) do return root_bin, true
+		if os.exists(root_bin) && !os.is_dir(root_bin) do return root_bin, true
 	}
 	return _resolve_on_path(tool)
 }

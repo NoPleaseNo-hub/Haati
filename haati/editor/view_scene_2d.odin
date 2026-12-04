@@ -45,6 +45,12 @@ import sprites "haati:packages/sprites"
 import text_pkg "haati:packages/text"
 
 scene_2d_rt: ^gfx.Render_Target
+scene_2d_hovered: bool
+scene_2d_hover_frame: u64
+
+_scene_2d_is_hovered_now :: #force_inline proc() -> bool {
+	return scene_2d_hover_frame > 0 && scene_2d_hover_frame >= gfx.frame_index && scene_2d_hovered
+}
 
 Scene_2D_Resolution :: struct {
 	label: cstring,
@@ -2461,9 +2467,12 @@ draw_scene_2d_view :: proc() {
 	im.PushStyleVarImVec2(.WindowPadding, im.Vec2{0, 0})
 	open := wnd.begin(icons.TITLE_SCENE_2D, &menu.show_scene_2d, {.NoCollapse, .NoScrollbar, .NoScrollWithMouse})
 	im.PopStyleVar()
+	scene_2d_hovered = false
 
 	if open {
 		wnd.decorate_floating_window(icons.TITLE_SCENE_2D, &menu.show_scene_2d)
+		scene_2d_hovered = im.IsWindowHovered(im.HoveredFlags_RootAndChildWindows)
+		scene_2d_hover_frame = gfx.frame_index + 1
 		content_min := im.GetCursorScreenPos()
 		full := im.GetContentRegionAvail()
 
@@ -2496,7 +2505,9 @@ draw_scene_2d_view :: proc() {
 
 		// Render offscreen 2D Canvas + 2D World preview
 		ref := _s2d_ref_size()
-		_s2d_render_offscreen(i32(ref.x), i32(ref.y))
+		if !viewport_should_skip_rt_render(im.GetWindowViewport(), scene_2d_rt, i32(ref.x), i32(ref.y)) {
+			_s2d_render_offscreen(i32(ref.x), i32(ref.y))
+		}
 
 		// Reserve interactive canvas area
 		im.SetCursorScreenPos(view_min)
@@ -2644,12 +2655,9 @@ draw_scene_2d_view :: proc() {
 					_s2d_ruler_has_cur = false
 					clear(&_s2d_ruler_pinned)
 				}
-				// Delete & Ctrl+D Duplicate inside Scene 2D
+				// Delete inside Scene 2D (Ctrl+D duplication handled globally via hierarchy_menu)
 				if im.IsKeyPressed(.Delete, false) {
 					_delete_selected()
-				}
-				if io.KeyCtrl && im.IsKeyPressed(.D, false) {
-					_duplicate_selected()
 				}
 
 				// Arrow Key Nudging for selected RectTransform (1px / 10px) or 2D World node (0.05m / 0.5m)

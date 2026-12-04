@@ -41,7 +41,7 @@ Rig_Control :: struct {
 @(component={menu="Animation/ControlRig"})
 @(typ_guid={guid = "81a21c0f-3252-4d1e-9e4b-325ef04d762f"})
 ControlRig :: struct {
-	using base:              engine.CompData `inspect:"-"`,
+	using base:              engine.CompData,
 	active:                  bool,
 
 	// --- RIG CONTROLS (Character Local Space) ---

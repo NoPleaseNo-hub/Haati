@@ -43,6 +43,18 @@ _texture_sprites_free :: proc(tex: ^Texture2D) {
 
 texture_cache: map[Asset_GUID]Texture2D
 
+@(private = "file")
+_Pending_Proc_Tex :: struct {
+    guid:   Asset_GUID,
+    pixels: []u8,
+    width:  i32,
+    height: i32,
+    ppu:    f32,
+}
+
+@(private = "file")
+_pending_proc_upserts: [dynamic]_Pending_Proc_Tex
+
 texture_cache_init :: proc() {
     texture_cache = make(map[Asset_GUID]Texture2D, runtime.default_allocator())
     // Cached textures bake pixels_per_unit at load — evict on reimport so
@@ -55,11 +67,66 @@ texture_cache_init :: proc() {
 }
 
 texture_cache_shutdown :: proc() {
+    alloc := runtime.default_allocator()
+    for &p in _pending_proc_upserts {
+        if p.pixels != nil do delete(p.pixels, alloc)
+    }
+    delete(_pending_proc_upserts)
+    _pending_proc_upserts = nil
     for _, &tex in texture_cache {
         _texture_sprites_free(&tex)
         gfx.texture_destroy(tex.gfx)
     }
     delete(texture_cache)
+}
+
+// Queues a procedural RGBA8 texture upload to commit safely at the next frame boundary
+// before any scene/probe render pass begins, coalescing rapid slider edits per GUID.
+texture_queue_procedural_upsert :: proc(guid: Asset_GUID, rgba_pixels: []u8, width, height: i32, ppu: f32 = PIXELS_PER_UNIT) {
+    if guid == {} || width <= 0 || height <= 0 do return
+    needed := int(width * height * 4)
+    if len(rgba_pixels) < needed do return
+    alloc := runtime.default_allocator()
+    if _pending_proc_upserts == nil {
+        _pending_proc_upserts = make([dynamic]_Pending_Proc_Tex, 0, 4, alloc)
+    }
+    px_copy := make([]u8, needed, alloc)
+    copy(px_copy, rgba_pixels[:needed])
+    use_ppu := ppu if ppu > 0 else PIXELS_PER_UNIT
+    for &p in _pending_proc_upserts {
+        if p.guid == guid {
+            if p.pixels != nil do delete(p.pixels, alloc)
+            p.pixels = px_copy
+            p.width  = width
+            p.height = height
+            p.ppu    = use_ppu
+            return
+        }
+    }
+    append(&_pending_proc_upserts, _Pending_Proc_Tex{
+        guid   = guid,
+        pixels = px_copy,
+        width  = width,
+        height = height,
+        ppu    = use_ppu,
+    })
+}
+
+// Drains queued procedural texture uploads at the frame boundary; returns number flushed.
+texture_flush_pending_upserts :: proc() -> int {
+    if len(_pending_proc_upserts) == 0 do return 0
+    alloc := runtime.default_allocator()
+    flushed := 0
+    for &p in _pending_proc_upserts {
+        if len(p.pixels) > 0 {
+            if _, ok := texture_upsert_procedural(p.guid, p.pixels, p.width, p.height, p.ppu); ok {
+                flushed += 1
+            }
+        }
+        if p.pixels != nil do delete(p.pixels, alloc)
+    }
+    clear(&_pending_proc_upserts)
+    return flushed
 }
 
 texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
@@ -78,7 +145,12 @@ texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
     if !path_ok do return nil, false
     artifact := _artifact_path(uuid.Identifier(guid))
     defer delete(artifact)
-    g := _texture_decode_file(artifact)
+    g := artifact != "" ? _texture_decode_file(artifact) : nil
+    if g == nil && asset_pipeline_request_import(path, force = artifact != "") {
+        delete(artifact)
+        artifact = _artifact_path(uuid.Identifier(guid))
+        if artifact != "" do g = _texture_decode_file(artifact)
+    }
     if g == nil do g = _texture_decode_file(path)
     if g == nil do return nil, false
 

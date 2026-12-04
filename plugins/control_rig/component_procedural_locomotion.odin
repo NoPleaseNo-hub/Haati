@@ -14,7 +14,7 @@ import engine "haati:engine"
 @(component={menu="Animation/ProceduralLocomotion"})
 @(typ_guid={guid = "d87a4192-36c1-4b78-9e51-64d8a1f28e93"})
 ProceduralLocomotion :: struct {
-	using base:         engine.CompData `inspect:"-"`,
+	using base:         engine.CompData,
 	active:             bool,
 	mode:               Gait_Mode,
 	preset:             Pose_Preset,

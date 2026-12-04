@@ -9,6 +9,7 @@ package visual_script
 
 import "base:runtime"
 import "core:fmt"
+import "core:reflect"
 import "core:strings"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
@@ -20,25 +21,25 @@ import im "haati:external/odin-imgui"
 @(private = "file")
 _container_short_badge :: #force_inline proc(ck: engine.VG_Container_Kind) -> cstring {
 	switch ck {
-	case .Single:        return icons.ICON_MD_CIRCLE
-	case .Fixed_Array:   return "[N]"
-	case .Bounded_Array: return "[<=]"
-	case .Slice:         return fmt.ctprintf("%s []", icons.ICON_MD_VIEW_TIMELINE)
-	case .Dynamic_Array: return fmt.ctprintf("%s [+]", icons.ICON_MD_STACKS)
+	case .Single:        return icons.ICON_MD_LINE_END_CIRCLE
+	case .Fixed_Array:   return fmt.ctprintf("%s [N]", icons.ICON_MD_GRID_3X3)
+	case .Bounded_Array: return fmt.ctprintf("%s [<=]", icons.ICON_MD_DATA_ARRAY)
+	case .Slice:         return fmt.ctprintf("%s []", icons.ICON_MD_VIEW_ARRAY)
+	case .Dynamic_Array: return fmt.ctprintf("%s [+]", icons.ICON_MD_STACKS_LAYERS)
 	}
-	return icons.ICON_MD_CIRCLE
+	return icons.ICON_MD_LINE_END_CIRCLE
 }
 
 @(private = "file")
 _container_display_label :: #force_inline proc(ck: engine.VG_Container_Kind) -> cstring {
 	switch ck {
-	case .Single:        return "Single Value"
-	case .Slice:         return fmt.ctprintf("%s [] Slice View ([]T)", icons.ICON_MD_VIEW_TIMELINE)
-	case .Dynamic_Array: return fmt.ctprintf("%s [dynamic] Heap Array ([dynamic]T)", icons.ICON_MD_STACKS)
-	case .Fixed_Array:   return "[N] Fixed Stack Array"
-	case .Bounded_Array: return "[<=N] Bounded Stack Array"
+	case .Single:        return fmt.ctprintf("%s Single Value (T)", icons.ICON_MD_LINE_END_CIRCLE)
+	case .Slice:         return fmt.ctprintf("%s [] Slice View ([]T)", icons.ICON_MD_VIEW_ARRAY)
+	case .Dynamic_Array: return fmt.ctprintf("%s [dynamic] Heap Array ([dynamic]T)", icons.ICON_MD_STACKS_LAYERS)
+	case .Fixed_Array:   return fmt.ctprintf("%s [N] Fixed Stack Array ([N]T)", icons.ICON_MD_GRID_3X3)
+	case .Bounded_Array: return fmt.ctprintf("%s [<=N] Bounded Stack Array", icons.ICON_MD_DATA_ARRAY)
 	}
-	return "Single Value"
+	return fmt.ctprintf("%s Single Value (T)", icons.ICON_MD_LINE_END_CIRCLE)
 }
 
 @(private = "file")
@@ -46,9 +47,9 @@ _container_icon_and_color :: proc(v: engine.VG_Var_Decl) -> (c_icon: cstring, t_
 	ck := engine.vg_resolve_container_kind(v)
 	c_icon, t_icon, col = thm.studio_var_icon_and_color(v.pin_type, ck != .Single, ck == .Bounded_Array, false)
 	if ck == .Slice {
-		c_icon = icons.ICON_MD_VIEW_TIMELINE
+		c_icon = icons.ICON_MD_VIEW_ARRAY
 	} else if ck == .Dynamic_Array {
-		c_icon = icons.ICON_MD_STACKS
+		c_icon = icons.ICON_MD_STACKS_LAYERS
 	}
 	return
 }
@@ -100,9 +101,7 @@ draw_f32_list_editor :: proc(
 		im.SameLine(0, 4)
 		im.SetNextItemWidth(max(im.GetContentRegionAvail().x - 28.0, 64.0))
 		val := list^[i]
-		ch := has_range \
-			? im.SliderFloat(fmt.ctprintf("##%s_el", id_prefix), &val, min_v, max_v, "%.3f") \
-			: im.DragFloat(fmt.ctprintf("##%s_el", id_prefix), &val, 0.05)
+		ch := widgets.drag_float_ue(fmt.ctprintf("##%s_el", id_prefix), &val, 0.02, has_range, min_v, max_v, "%.3f")
 		_record_undo_on_widget_activate()
 		if ch {
 			list^[i] = val
@@ -173,9 +172,9 @@ _draw_pin_type_combo :: proc(id: cstring, cur_pt_i32: ^i32, width: f32 = 72.0) {
 }
 
 @(private)
-_draw_left_my_blueprint_dock :: proc(height: f32) {
+_draw_left_my_blueprint_dock :: proc(width, height: f32) {
 	p := thm.palette()
-	open := im.BeginChild("##bp_left_my_blueprint", {256, height}, {.Borders})
+	open := im.BeginChild("##bp_left_my_blueprint", {width, height}, {.Borders})
 	defer im.EndChild()
 	if !open do return
 
@@ -333,18 +332,29 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 		widgets.tooltip("Select which Struct (`Self State` or any POD struct) new variables/fields & the `::` RAM Scratchpad target")
 
 		if active_st_idx < 0 {
+			delete_var_idx := -1
 			for &v, vi in _vs.graph.variables {
 				im.PushIDInt(i32(vi))
-				eye_col := v.instance_editable ? p.status_success : p.text_muted
-				im.PushStyleColorImVec4(.Text, eye_col)
-				if im.SmallButton(v.instance_editable ? icons.ICON_MD_VISIBILITY : icons.ICON_MD_VISIBILITY_OFF) {
-					vs_push_undo()
-					v.instance_editable = !v.instance_editable
-					_vs.dirty_unbaked   = true
-					_sync_ide_blueprint_context()
+				is_rt_local := strings.has_prefix(v.name, "_")
+				if is_rt_local {
+					im.BeginDisabled()
+					im.PushStyleColorImVec4(.Text, p.text_muted)
+					_ = im.SmallButton(icons.ICON_MD_VISIBILITY_OFF)
+					im.PopStyleColor()
+					im.EndDisabled()
+					widgets.tooltip("Runtime-local ('_' prefix): Always hidden in Scene Inspector and UNSAVED in .scene files.")
+				} else {
+					eye_col := v.instance_editable ? p.status_success : p.text_muted
+					im.PushStyleColorImVec4(.Text, eye_col)
+					if im.SmallButton(v.instance_editable ? icons.ICON_MD_VISIBILITY : icons.ICON_MD_VISIBILITY_OFF) {
+						vs_push_undo()
+						v.instance_editable = !v.instance_editable
+						_vs.dirty_unbaked   = true
+						_sync_ide_blueprint_context()
+					}
+					im.PopStyleColor()
+					widgets.tooltip(v.instance_editable ? "Eye OPEN: Visible in Scene Inspector & Saved in .scene (Click to mark `hide`)" : "Eye CLOSED (`hide` tag): Hidden in Scene Inspector & still Saved in .scene (Click to expose)")
 				}
-				im.PopStyleColor()
-				widgets.tooltip(v.instance_editable ? "Instance Editable ON: Exposed per-entity in the Scene Inspector! (Click to hide)" : "Instance Editable OFF: Internal Blueprint variable (Click to expose in Scene Inspector)")
 
 				im.SameLine(0, 4)
 				c_icon, t_icon, v_col := _container_icon_and_color(v)
@@ -363,9 +373,32 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 					im.EndDragDropSource()
 				}
 				widgets.tooltip_unsafe_delayed(
-					"Drag into canvas (plain = Get/Set popup, Ctrl = Get, Alt = Set), or click to inspect in Right Details",
+					"Drag into canvas (plain = Get/Set popup, Ctrl = Get, Alt = Set), right-click for actions/Delete, or click to inspect in Right Details",
 					bp_unsafe_tooltip_warning(v.pin_type, engine.vg_resolve_container_kind(v), false),
 				)
+				if im.BeginPopupContextItem(fmt.ctprintf("##bp_var_ctx_%d", vi)) {
+					if im.MenuItem(fmt.ctprintf("%s Get '%s'", icons.ICON_MD_DATA_OBJECT, v.name)) {
+						_spawn_graph_node(.Get_Variable, _canvas_view_spawn_pos(0.38), v.name)
+					}
+					if im.MenuItem(fmt.ctprintf("%s Set '%s'", icons.ICON_MD_EDIT, v.name)) {
+						_spawn_graph_node(.Set_Variable, _canvas_view_spawn_pos(0.42), v.name)
+					}
+					if !is_rt_local {
+						if im.MenuItem(v.instance_editable ? "Hide in Scene Inspector" : "Expose in Scene Inspector") {
+							vs_push_undo()
+							v.instance_editable = !v.instance_editable
+							_vs.dirty_unbaked   = true
+							_sync_ide_blueprint_context()
+						}
+					}
+					im.Separator()
+					im.PushStyleColorImVec4(.Text, p.status_error)
+					if im.MenuItem(fmt.ctprintf("%s Delete Variable '%s'", icons.ICON_MD_DELETE, v.name)) {
+						delete_var_idx = vi
+					}
+					im.PopStyleColor()
+					im.EndPopup()
+				}
 
 				im.SameLine(0, 4)
 				v_ck := engine.vg_resolve_container_kind(v)
@@ -389,6 +422,9 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 					im.EndPopup()
 				}
 				im.PopID()
+			}
+			if delete_var_idx >= 0 {
+				_delete_blueprint_variable(delete_var_idx)
 			}
 
 			im.SetNextItemWidth(104)
@@ -452,7 +488,10 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 			if im.SmallButton("Make") {
 				n_uid := _spawn_graph_node(.Make_Struct, _canvas_view_spawn_pos(0.36), st.name)
 				if nd := engine.vg_find_node(&_vs.graph, n_uid); nd != nil {
+					prev_alloc := context.allocator
+					context.allocator = runtime.default_allocator()
 					engine.vg_sync_struct_node_pins(&_vs.graph, nd, st.name)
+					context.allocator = prev_alloc
 					_vs.dirty_unbaked = true
 				}
 			}
@@ -460,7 +499,10 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 			if im.SmallButton("Break") {
 				n_uid := _spawn_graph_node(.Break_Struct, _canvas_view_spawn_pos(0.40), st.name)
 				if nd := engine.vg_find_node(&_vs.graph, n_uid); nd != nil {
+					prev_alloc := context.allocator
+					context.allocator = runtime.default_allocator()
 					engine.vg_sync_struct_node_pins(&_vs.graph, nd, st.name)
+					context.allocator = prev_alloc
 					_vs.dirty_unbaked = true
 				}
 			}
@@ -536,33 +578,44 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 					im.EndCombo()
 				}
 
+				delete_field_idx := -1
 				for fi := 0; fi < len(st.fields); fi += 1 {
 					fld := &st.fields[fi]
 					im.PushIDInt(i32(fi))
 					ft_lbl := fld.custom_type != "" ? fld.custom_type : engine.vg_pin_odin_type(fld.pin_type, false)
-					im.TextDisabled("  %s", fmt.ctprintf("%s : %s", fld.name, ft_lbl))
-					if !st.code_authored {
-						im.SameLine()
-						if im.SmallButton("-##rm_sf") {
-							vs_push_undo()
-							prev_alloc := context.allocator
-							context.allocator = runtime.default_allocator()
-							delete(fld.name)
-							delete(fld.custom_type)
-							ordered_remove(&st.fields, fi)
-							for &gn in _vs.graph.nodes {
-								if (gn.kind == .Make_Struct || gn.kind == .Break_Struct) && gn.target_var_or_type == st.name {
-									engine.vg_sync_struct_node_pins(&_vs.graph, &gn, st.name)
-								}
+					_ = im.Selectable(fmt.ctprintf("  %s : %s##sf_row_%d", fld.name, ft_lbl, fi), false)
+					if im.BeginPopupContextItem(fmt.ctprintf("##sf_ctx_%d", fi)) {
+						if !st.code_authored {
+							im.PushStyleColorImVec4(.Text, p.status_error)
+							if im.MenuItem(fmt.ctprintf("%s Delete Field '%s'", icons.ICON_MD_DELETE, fld.name)) {
+								delete_field_idx = fi
 							}
-							context.allocator = prev_alloc
-							_vs.dirty_unbaked = true
-							_sync_ide_blueprint_context()
-							im.PopID()
-							break
+							im.PopStyleColor()
+						} else {
+							if im.MenuItem(fmt.ctprintf("%s Edit / Delete in .bodin (Ln %d)", icons.ICON_MD_CODE, max(st.source_line, 1))) {
+								_jump_to_bodin_line(st.source_line)
+							}
 						}
+						im.EndPopup()
 					}
 					im.PopID()
+				}
+				if delete_field_idx >= 0 && delete_field_idx < len(st.fields) {
+					vs_push_undo()
+					prev_alloc := context.allocator
+					context.allocator = runtime.default_allocator()
+					fld := &st.fields[delete_field_idx]
+					delete(fld.name)
+					delete(fld.custom_type)
+					ordered_remove(&st.fields, delete_field_idx)
+					for &gn in _vs.graph.nodes {
+						if (gn.kind == .Make_Struct || gn.kind == .Break_Struct) && gn.target_var_or_type == st.name {
+							engine.vg_sync_struct_node_pins(&_vs.graph, &gn, st.name)
+						}
+					}
+					context.allocator = prev_alloc
+					_vs.dirty_unbaked = true
+					_sync_ide_blueprint_context()
 				}
 
 				im.SetNextItemWidth(92)
@@ -763,98 +816,9 @@ _draw_left_my_blueprint_dock :: proc(height: f32) {
 
 	im.Separator()
 
-	// --- Section 3: Custom Odin Delegates (with Rename & Delete!) ---
-	if im.CollapsingHeader(icons.ICON_MD_HUB + " Odin Delegates", {.DefaultOpen}) {
-		for di := 0; di < len(_vs.graph.delegates); di += 1 {
-			d := _vs.graph.delegates[di]
-			im.PushIDInt(i32(1000 + di))
-			if _vs.del_rename_idx == di {
-				im.SetNextItemWidth(134)
-				entered := im.InputText("##del_ren_in", cstring(raw_data(_vs.del_rename_buf[:])), len(_vs.del_rename_buf), {.EnterReturnsTrue})
-				im.SameLine()
-				if im.SmallButton("OK") || entered {
-					new_nm := sanitize_odin_ident(strings.trim_space(_c_str(_vs.del_rename_buf[:])), context.temp_allocator)
-					if new_nm != "" && new_nm != d {
-						vs_push_undo()
-						prev_alloc := context.allocator
-						context.allocator = runtime.default_allocator()
-						if engine.vg_rename_delegate(&_vs.graph, d, new_nm) {
-							_vs.dirty_unbaked = true
-						}
-						context.allocator = prev_alloc
-					}
-					_vs.del_rename_idx = -1
-				}
-				im.SameLine()
-				if im.SmallButton("Esc") {
-					_vs.del_rename_idx = -1
-				}
-			} else {
-				im.TextColored(thm.studio_pin_color(.Delegate), "%s", fmt.ctprintf("%s %s", icons.ICON_MD_DIAMOND, d))
-				if im.SmallButton("Bind") {
-					_spawn_graph_node(.Delegate_Bind, _canvas_view_spawn_pos(0.36), d)
-				}
-				im.SameLine(0, 3)
-				if im.SmallButton("Unbind") {
-					_spawn_graph_node(.Delegate_Unbind, _canvas_view_spawn_pos(0.40), d)
-				}
-				im.SameLine(0, 3)
-				if im.SmallButton("Cast") {
-					_spawn_graph_node(.Delegate_Broadcast, _canvas_view_spawn_pos(0.44), d)
-				}
-				widgets.tooltip("Spawn Delegate Broadcast node")
-				im.SameLine(0, 3)
-				if im.SmallButton("Ren") {
-					_vs.del_rename_idx = di
-					_set_c_buf(_vs.del_rename_buf[:], d)
-				}
-				widgets.tooltip("Rename Delegate signal (updates Bind / Unbind / Broadcast nodes)")
-				im.SameLine(0, 3)
-				if im.SmallButton("X") {
-					vs_push_undo()
-					prev_alloc := context.allocator
-					context.allocator = runtime.default_allocator()
-					if engine.vg_delete_delegate(&_vs.graph, d) {
-						_vs.dirty_unbaked = true
-						_vs.del_rename_idx = -1
-					}
-					context.allocator = prev_alloc
-					im.PopID()
-					break
-				}
-				widgets.tooltip("Delete Delegate signal & orphaned Delegate nodes")
-			}
-			im.PopID()
-		}
-
-		im.SetNextItemWidth(154)
-		im.InputTextWithHint("##new_del_nm", "On_Damaged...", cstring(raw_data(_vs.new_del_buf[:])), len(_vs.new_del_buf))
-		im.SameLine()
-		if im.Button(fmt.ctprintf("+ %s Del", icons.ICON_MD_DIAMOND)) {
-			dnm := sanitize_odin_ident(strings.trim_space(_c_str(_vs.new_del_buf[:])), context.temp_allocator)
-			if dnm != "" {
-				exists := false
-				for ed in _vs.graph.delegates do if ed == dnm { exists = true; break }
-				if !exists {
-					vs_push_undo()
-					prev_alloc := context.allocator
-					context.allocator = runtime.default_allocator()
-					defer context.allocator = prev_alloc
-					append(&_vs.graph.delegates, strings.clone(dnm))
-					_vs.new_del_buf[0] = 0
-					_vs.dirty_unbaked  = true
-				}
-			}
-		}
-		widgets.tooltip("Declare a custom Odin Delegate signal (`Bind` / `Unbind` / `Broadcast` dynamically at runtime)")
-	}
-
-	im.Separator()
-
-	// --- Section 4: Pin Legend ---
+	// --- Section 3: Pin Discipline Legend ---
 	if im.CollapsingHeader("Pin Discipline Legend") {
 		im.TextColored(thm.studio_pin_color(.Exec), "%s", fmt.ctprintf("  %s  Exec Flow", icons.ICON_MD_PLAY_ARROW))
-		im.TextColored(thm.studio_pin_color(.Delegate), "%s", fmt.ctprintf("  %s  Odin Delegate (Proc)", icons.ICON_MD_DIAMOND))
 		im.TextColored(thm.studio_pin_color(.Float), "%s", fmt.ctprintf("  %s  Copy Value (T)", icons.ICON_MD_CIRCLE))
 		im.TextColored(thm.studio_pin_color(.Float, true), "%s", fmt.ctprintf("  %s  Mutable Ref (^T)", icons.ICON_MD_DIAMOND))
 	}
@@ -1017,6 +981,9 @@ format_slot_override_value :: proc(
 			s = string(slot.val_cstr)
 		}
 		return strings.clone(s, allocator)
+	case .Gameplay_Tag:
+		tn := engine.gameplay_tag_name(engine.Gameplay_Tag(slot.val_u32))
+		return tn != "" ? strings.clone(tn, allocator) : strings.clone("None", allocator)
 	}
 	return ""
 }
@@ -1036,6 +1003,7 @@ draw_hot_slot_value_editor :: proc(
 	width:            f32 = -1.0,
 	compact:          bool = false,
 	record_vs_undo:   bool = false,
+	is_color:         bool = false,
 ) -> (changed: bool, new_str: string) {
 	if slot == nil do return false, in_str
 	lbl := display_lbl != "" ? fmt.ctprintf("%s##%s", display_lbl, id_tag) : fmt.ctprintf("##%s", id_tag)
@@ -1053,70 +1021,63 @@ draw_hot_slot_value_editor :: proc(
 		if width != 0 do im.SetNextItemWidth(width)
 		ch := im.InputScalar(lbl, .U8, &uv, &s1)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_u8 = uv; slot.val_u64 = u64(uv); slot.val_int = i32(uv); return true, in_str }
+		if ch { slot.val_u8 = uv; return true, in_str }
 	case .I8:
 		s1: i8 = 1
 		iv := slot.val_i8
 		if width != 0 do im.SetNextItemWidth(width)
 		ch := im.InputScalar(lbl, .S8, &iv, &s1)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_i8 = iv; slot.val_int = i32(iv); return true, in_str }
+		if ch { slot.val_i8 = iv; return true, in_str }
 	case .U16:
 		s1: u16 = 1
 		uv := slot.val_u16
 		if width != 0 do im.SetNextItemWidth(width)
 		ch := im.InputScalar(lbl, .U16, &uv, &s1)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_u16 = uv; slot.val_u64 = u64(uv); slot.val_int = i32(uv); return true, in_str }
+		if ch { slot.val_u16 = uv; return true, in_str }
 	case .I16:
-		s1: i16 = 1
 		iv := slot.val_i16
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.InputScalar(lbl, .S16, &iv, &s1)
+		ch := widgets.drag_scalar_ue(lbl, .S16, &iv, 0.25)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_i16 = iv; slot.val_int = i32(iv); return true, in_str }
+		if ch { slot.val_i16 = iv; return true, in_str }
 	case .Int:
 		it := slot.val_int
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragInt(lbl, &it, 1.0)
+		ch := widgets.drag_int_ue(lbl, &it, 0.25)
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_int = it; return true, in_str }
 	case .U32:
-		s1: u32 = 1
 		uv := slot.val_u32
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.InputScalar(lbl, .U32, &uv, &s1)
+		ch := widgets.drag_scalar_ue(lbl, .U32, &uv, 0.25)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_u32 = uv; slot.val_u64 = u64(uv); slot.val_int = i32(min(uv, u32(max(i32)))); return true, in_str }
+		if ch { slot.val_u32 = uv; return true, in_str }
 	case .Int64:
-		s1: i64 = 1
 		iv := slot.val_i64
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.InputScalar(lbl, .S64, &iv, &s1)
+		ch := widgets.drag_scalar_ue(lbl, .S64, &iv, 0.25)
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_i64 = iv; return true, in_str }
 	case .U64:
-		s1: u64 = 1
 		uv := slot.val_u64
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.InputScalar(lbl, .U64, &uv, &s1)
+		ch := widgets.drag_scalar_ue(lbl, .U64, &uv, 0.25)
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_u64 = uv; return true, in_str }
 	case .Float:
 		fv := slot.val_f32
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := (!compact && slider_max > slider_min) \
-			? im.SliderFloat(lbl, &fv, slider_min, slider_max) \
-			: im.DragFloat(lbl, &fv, 0.05)
+		ch := widgets.drag_float_ue(lbl, &fv, 0.02, !compact && slider_max > slider_min, slider_min, slider_max, "%.2f")
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_f32 = fv; return true, in_str }
 	case .F64:
-		s1: f64 = 0.05
 		dv := slot.val_f64
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.InputScalar(lbl, .Double, &dv, &s1)
+		ch := widgets.drag_scalar_ue(lbl, .Double, &dv, 0.02, "%.3f")
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_f64 = dv; slot.val_f32 = f32(dv); return true, in_str }
+		if ch { slot.val_f64 = dv; return true, in_str }
 	case .Enum_U8:
 		if ed := g != nil ? engine.vg_find_enum_decl(g, custom_type_name) : nil; ed != nil && len(ed.variants) > 0 {
 			cur_i := clamp(int(slot.val_u8), 0, len(ed.variants) - 1)
@@ -1127,8 +1088,6 @@ draw_hot_slot_value_editor :: proc(
 					if im.Selectable(fmt.ctprintf("%s##ev_%s", vr, id_tag), cur_i == evi) {
 						if record_vs_undo do vs_push_undo()
 						slot.val_u8  = u8(evi)
-						slot.val_u64 = u64(evi)
-						slot.val_int = i32(evi)
 						enum_ch      = true
 					}
 				}
@@ -1141,7 +1100,7 @@ draw_hot_slot_value_editor :: proc(
 			if width != 0 do im.SetNextItemWidth(width)
 			ch := im.InputScalar(lbl, .U8, &uv, &s1)
 			if record_vs_undo do _record_undo_on_widget_activate()
-			if ch { slot.val_u8 = uv; slot.val_u64 = u64(uv); slot.val_int = i32(uv); return true, in_str }
+			if ch { slot.val_u8 = uv; return true, in_str }
 		}
 	case .BitSet_U8:
 		if !compact {
@@ -1157,7 +1116,6 @@ draw_hot_slot_value_editor :: proc(
 						if has do mask_v |= bit
 						else   do mask_v &= ~bit
 						slot.val_u8  = mask_v
-						slot.val_u64 = u64(mask_v)
 						return true, in_str
 					}
 				}
@@ -1169,33 +1127,42 @@ draw_hot_slot_value_editor :: proc(
 		if width != 0 do im.SetNextItemWidth(width)
 		ch := im.InputScalar(lbl, .U8, &uv, &s1)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_u8 = uv; slot.val_u64 = u64(uv); return true, in_str }
+		if ch { slot.val_u8 = uv; return true, in_str }
 	case .Vec2:
 		v2 := slot.val_vec2
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragFloat2(lbl, &v2, 0.05)
+		ch := im.DragFloat2(lbl, &v2, 0.02)
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_vec2 = v2; return true, in_str }
 	case .Vec3:
 		v3 := slot.val_vec3
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragFloat3(lbl, &v3, 0.05)
+		ch := im.DragFloat3(lbl, &v3, 0.02)
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_vec3 = v3; return true, in_str }
 	case .Vec4:
 		v4 := slot.val_vec4
-		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragFloat4(lbl, &v4, 0.05)
-		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_vec4 = v4; return true, in_str }
+		use_color := is_color || widgets.is_color_field_name(display_lbl)
+		if use_color {
+			cflags: im.ColorEditFlags = compact ? {.NoInputs, .AlphaBar} : {.AlphaBar}
+			if !compact && width != 0 do im.SetNextItemWidth(width)
+			ch := im.ColorEdit4(lbl, &v4, cflags)
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if ch { slot.val_vec4 = v4; return true, in_str }
+		} else {
+			if width != 0 do im.SetNextItemWidth(width)
+			ch := im.DragFloat4(lbl, &v4, 0.02)
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if ch { slot.val_vec4 = v4; return true, in_str }
+		}
 	case .Quat:
 		q4 := slot.val_quat
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragFloat4(lbl, &q4, compact ? 0.05 : 0.02)
+		ch := im.DragFloat4(lbl, &q4, 0.02)
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_quat = q4; slot.val_vec4 = q4; return true, in_str }
+		if ch { slot.val_quat = q4; return true, in_str }
 	case .String, .Asset:
-		sbuf: [128]byte
+		sbuf: [256]byte
 		src_s := in_str
 		if src_s == "" && slot.val_cstr != nil do src_s = string(slot.val_cstr)
 		_set_c_buf(sbuf[:], src_s)
@@ -1205,6 +1172,56 @@ draw_hot_slot_value_editor :: proc(
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch {
 			return true, strings.clone(_c_str(sbuf[:]), context.temp_allocator)
+		}
+	case .Gameplay_Tag:
+		cur_tag := engine.Gameplay_Tag(slot.val_u32)
+		if cur_tag == engine.GAMEPLAY_TAG_NONE && in_str != "" {
+			cur_tag = engine.gameplay_tag_make(in_str)
+		}
+		cur_name := engine.gameplay_tag_name(cur_tag)
+		disp := cur_name != "" ? cur_name : "None"
+		if width != 0 do im.SetNextItemWidth(width)
+		if im.BeginCombo(lbl, fmt.ctprintf("%s", disp)) {
+			if im.Selectable(fmt.ctprintf("None##gt_%s", id_tag), cur_tag == engine.GAMEPLAY_TAG_NONE) {
+				if record_vs_undo do vs_push_undo()
+				slot.val_u32 = 0
+				im.EndCombo()
+				return true, "None"
+			}
+			tbuf: [128]byte
+			im.SetNextItemWidth(160)
+			enter_tag := im.InputTextWithHint(
+				fmt.ctprintf("##new_gt_%s", id_tag),
+				"New tag (e.g. Status.Burn)...",
+				cstring(raw_data(tbuf[:])),
+				len(tbuf),
+				{.EnterReturnsTrue},
+			)
+			im.SameLine()
+			add_clicked := im.SmallButton(fmt.ctprintf("+##add_gt_%s", id_tag))
+			if enter_tag || add_clicked {
+				cand := strings.trim_space(_c_str(tbuf[:]))
+				if cand != "" {
+					if record_vs_undo do vs_push_undo()
+					nt := engine.gameplay_tag_make(cand)
+					slot.val_u32 = u32(nt)
+					im.EndCombo()
+					return true, strings.clone(engine.gameplay_tag_name(nt), context.temp_allocator)
+				}
+			}
+			im.Separator()
+			all_tags := engine.gameplay_tag_list_all(context.temp_allocator)
+			for t in all_tags {
+				tn := engine.gameplay_tag_name(t)
+				if tn == "" do continue
+				if im.Selectable(fmt.ctprintf("%s##gt_item_%s_%u", tn, id_tag, u32(t)), t == cur_tag) {
+					if record_vs_undo do vs_push_undo()
+					slot.val_u32 = u32(t)
+					im.EndCombo()
+					return true, strings.clone(tn, context.temp_allocator)
+				}
+			}
+			im.EndCombo()
 		}
 	}
 	return false, in_str
@@ -1229,44 +1246,55 @@ _draw_default_value_widgets :: proc(
 	display_lbl: string = "",
 	width: f32 = -1.0,
 	compact: bool = false,
+	is_color: bool = false,
 ) -> bool {
-	slot := hot.Hot_Slot{
-		pin_type = pin_type,
-		val_bool = p_bool^,
-		val_u8   = (pin_type == .Enum_U8 || pin_type == .BitSet_U8) ? u8(p_u64^) : u8(p_u64^ != 0 ? p_u64^ : u64(clamp(p_int^, 0, 255))),
-		val_i8   = i8(clamp(p_int^, -128, 127)),
-		val_u16  = u16(p_u64^ != 0 ? p_u64^ : u64(clamp(p_int^, 0, 65535))),
-		val_i16  = i16(clamp(p_int^, -32768, 32767)),
-		val_int  = p_int^,
-		val_u32  = u32(p_u64^ != 0 ? p_u64^ : u64(max(p_int^, 0))),
-		val_i64  = p_i64^,
-		val_u64  = p_u64^,
-		val_f32  = p_f32^,
-		val_f64  = p_f64^ != 0 ? p_f64^ : f64(p_f32^),
-		val_vec2 = p_v2^,
-		val_vec3 = p_v3^,
-		val_vec4 = p_v4^,
-		val_quat = p_v4^,
+	slot := hot.Hot_Slot{pin_type = pin_type}
+	#partial switch pin_type {
+	case .Bool:              slot.val_bool = p_bool^
+	case .Enum_U8, .BitSet_U8: slot.val_u8 = u8(p_u64^)
+	case .U8:                slot.val_u8   = u8(p_u64^ != 0 ? p_u64^ : u64(clamp(p_int^, 0, 255)))
+	case .I8:                slot.val_i8   = i8(clamp(p_int^, -128, 127))
+	case .U16:               slot.val_u16  = u16(p_u64^ != 0 ? p_u64^ : u64(clamp(p_int^, 0, 65535)))
+	case .I16:               slot.val_i16  = i16(clamp(p_int^, -32768, 32767))
+	case .Int:               slot.val_int  = p_int^
+	case .U32, .Gameplay_Tag: slot.val_u32 = u32(p_u64^ != 0 ? p_u64^ : u64(max(p_int^, 0)))
+	case .Int64:             slot.val_i64  = p_i64^
+	case .U64:               slot.val_u64  = p_u64^
+	case .Float:             slot.val_f32  = p_f32^
+	case .F64:               slot.val_f64  = p_f64^ != 0 ? p_f64^ : f64(p_f32^)
+	case .Vec2:              slot.val_vec2 = p_v2^
+	case .Vec3:              slot.val_vec3 = p_v3^
+	case .Vec4:              slot.val_vec4 = p_v4^
+	case .Quat:              slot.val_quat = p_v4^
 	}
 	ch, ed_s := draw_hot_slot_value_editor(
 		g, id_tag, pin_type, custom_type_name, &slot, p_str^, display_lbl,
-		0, 0, width, compact, record_vs_undo = true,
+		0, 0, width, compact, record_vs_undo = true, is_color = is_color,
 	)
 	if !ch do return false
 	#partial switch pin_type {
 	case .Bool:             p_bool^ = slot.val_bool
-	case .U8, .U16, .U32, .Enum_U8:
-		p_u64^ = slot.val_u64
-		p_int^ = slot.val_int
-	case .BitSet_U8:        p_u64^ = slot.val_u64
-	case .I8, .I16, .Int:   p_int^ = slot.val_int
+	case .U8, .Enum_U8:
+		p_u64^ = u64(slot.val_u8)
+		p_int^ = i32(slot.val_u8)
+	case .BitSet_U8:        p_u64^ = u64(slot.val_u8)
+	case .U16:
+		p_u64^ = u64(slot.val_u16)
+		p_int^ = i32(slot.val_u16)
+	case .U32:
+		p_u64^ = u64(slot.val_u32)
+		p_int^ = i32(min(slot.val_u32, u32(max(i32))))
+	case .I8:               p_int^ = i32(slot.val_i8)
+	case .I16:              p_int^ = i32(slot.val_i16)
+	case .Int:              p_int^ = slot.val_int
 	case .Int64:            p_i64^ = slot.val_i64
 	case .U64:              p_u64^ = slot.val_u64
 	case .Float:            p_f32^ = slot.val_f32
-	case .F64:              p_f64^ = slot.val_f64; p_f32^ = slot.val_f32
+	case .F64:              p_f64^ = slot.val_f64; p_f32^ = f32(slot.val_f64)
 	case .Vec2:             p_v2^  = slot.val_vec2
 	case .Vec3:             p_v3^  = slot.val_vec3
-	case .Vec4, .Quat:      p_v4^  = slot.val_vec4
+	case .Vec4:             p_v4^  = slot.val_vec4
+	case .Quat:             p_v4^  = slot.val_quat
 	case .String, .Asset:
 		prev_alloc := context.allocator
 		context.allocator = runtime.default_allocator()
@@ -1278,13 +1306,13 @@ _draw_default_value_widgets :: proc(
 }
 
 @(private)
-_draw_right_details_inspector :: proc(height: f32) {
+_draw_right_details_inspector :: proc(width, height: f32) {
 	p := thm.palette()
-	open := im.BeginChild("##bp_right_details", {276, height}, {.Borders})
+	open := im.BeginChild("##bp_right_details", {width, height}, {.Borders})
 	defer im.EndChild()
 	if !open do return
 
-	im.TextColored(p.accent, icons.ICON_MD_TUNE + " DETAILS INSPECTOR")
+	im.TextColored(p.accent, icons.ICON_MD_TUNE + " DETAILS")
 	im.Separator()
 
 	// --- Mode A: Variable Details Inspector ---
@@ -1386,14 +1414,17 @@ _draw_right_details_inspector :: proc(height: f32) {
 				im.TextDisabled("Layout: %s", fmt.ctprintf("%d fields, %dB (align %d)", len(flds), sz, al))
 			}
 		}
-		edit_tmp := v.instance_editable
+		is_rt_local_var := strings.has_prefix(v.name, "_")
+		edit_tmp := !is_rt_local_var && v.instance_editable
+		if is_rt_local_var do im.BeginDisabled()
 		if im.Checkbox(fmt.ctprintf("%s Instance Editable (Scene Inspector)", icons.ICON_MD_VISIBILITY), &edit_tmp) {
 			vs_push_undo()
 			v.instance_editable = edit_tmp
 			_vs.dirty_unbaked = true
 			_sync_ide_blueprint_context()
 		}
-		widgets.tooltip("When checked, every entity with this graph attached displays a per-instance editable control in the Scene Inspector!")
+		if is_rt_local_var do im.EndDisabled()
+		widgets.tooltip(is_rt_local_var ? "Runtime-local ('_' prefix): always hidden & unsaved (remove leading '_' to expose or persist)." : "Open Eye: Visible in Scene Inspector & Saved in .scene. Unchecked (`hide`): Hidden in Inspector & still Saved.")
 
 		im.Separator()
 		im.TextDisabled("Default Value:")
@@ -1415,13 +1446,13 @@ _draw_right_details_inspector :: proc(height: f32) {
 			im.TextDisabled("Inspector Slider Range (Min / Max):")
 			im.SetNextItemWidth(115)
 			smin_tmp := v.slider_min
-			smin_ch := im.DragFloat("##vd_smin", &smin_tmp, 0.1)
+			smin_ch := widgets.drag_float_ue("##vd_smin", &smin_tmp, 0.02)
 			_record_undo_on_widget_activate()
 			if smin_ch { v.slider_min = smin_tmp; _vs.dirty_unbaked = true }
 			im.SameLine()
 			im.SetNextItemWidth(115)
 			smax_tmp := v.slider_max
-			smax_ch := im.DragFloat("##vd_smax", &smax_tmp, 0.1)
+			smax_ch := widgets.drag_float_ue("##vd_smax", &smax_tmp, 0.02)
 			_record_undo_on_widget_activate()
 			if smax_ch { v.slider_max = smax_tmp; _vs.dirty_unbaked = true }
 		}
@@ -1453,24 +1484,6 @@ _draw_right_details_inspector :: proc(height: f32) {
 			_vs.dirty_unbaked = true
 		}
 
-		im.Separator()
-		if im.Button("Delete Variable", {-1, 0}) {
-			vs_push_undo()
-			prev_alloc := context.allocator
-			context.allocator = runtime.default_allocator()
-			if v.name             != "" do delete(v.name)
-			if v.category         != "" do delete(v.category)
-			if v.tooltip_text     != "" do delete(v.tooltip_text)
-			if v.default_str      != "" do delete(v.default_str)
-			if v.custom_type_name != "" do delete(v.custom_type_name)
-			ordered_remove(&_vs.graph.variables, vi)
-			context.allocator = prev_alloc
-			_vs.selected_var_idx       = -1
-			_vs.rename_target_var      = -1
-			_vs.preview_bb.initialized = false
-			_vs.dirty_unbaked          = true
-			_sync_ide_blueprint_context()
-		}
 		return
 	}
 
@@ -1492,6 +1505,43 @@ _draw_right_details_inspector :: proc(height: f32) {
 		im.Separator()
 
 		#partial switch n.kind {
+		case .Get_Variable, .Set_Variable:
+			miss_vn, is_miss := vg_node_missing_var_name(&_vs.graph, n)
+			if is_miss {
+				im.TextColored(p.status_error, "%s", fmt.ctprintf("%s Missing Variable: '%s'", icons.ICON_MD_ERROR, miss_vn != "" ? miss_vn : "<none>"))
+				if miss_vn != "" {
+					if im.Button(fmt.ctprintf("%s Recreate Variable '%s'", icons.ICON_MD_ADD_CIRCLE_OUTLINE, miss_vn), {-1, 0}) {
+						_ = _recreate_missing_var_from_node(n)
+					}
+				}
+				im.Separator()
+			}
+			im.TextDisabled("Bound Variable:")
+			cur_bv := n.var_name != "" ? n.var_name : "<Select Variable>"
+			im.SetNextItemWidth(-1)
+			if im.BeginCombo("##det_var_rebind", fmt.ctprintf("%s", cur_bv)) {
+				for &rv in _vs.graph.variables {
+					if im.Selectable(fmt.ctprintf("%s : %s", rv.name, engine.vg_var_odin_type_ex(&_vs.graph, rv)), n.var_name == rv.name) {
+						vs_push_undo()
+						prev_alloc := context.allocator
+						context.allocator = runtime.default_allocator()
+						if n.var_name != "" do delete(n.var_name)
+						n.var_name = strings.clone(rv.name)
+						if n.title != "" do delete(n.title)
+						n.title = strings.clone(fmt.tprintf("%s %s", n.kind == .Get_Variable ? "Get" : "Set", rv.name))
+						_sync_var_nodes_pins(&_vs.graph, rv.name, rv.pin_type, engine.vg_resolve_container_kind(rv), rv.custom_type_name)
+						if _, now_ok := vg_validate_graph_for_compile(&_vs.graph, context.temp_allocator); now_ok && _vs.compile_block_err != "" {
+							delete(_vs.compile_block_err)
+							_vs.compile_block_err = ""
+						}
+						context.allocator = prev_alloc
+						_vs.dirty_unbaked = true
+						_sync_ide_blueprint_context()
+					}
+				}
+				im.EndCombo()
+			}
+
 		case .For_Loop:
 			im.TextDisabled("Odin `for` Loop Mode:")
 			mode_lbls := [5]cstring{
@@ -1661,6 +1711,37 @@ _draw_right_details_inspector :: proc(height: f32) {
 				im.EndCombo()
 			}
 
+		case .Get_Component:
+			im.TextDisabled("Target Component Type:")
+			cur_comp := n.target_var_or_type != "" ? n.target_var_or_type : "Light"
+			im.SetNextItemWidth(-1)
+			if im.BeginCombo("Component##det_gc_comp", fmt.ctprintf("%s", cur_comp)) {
+				set_comp := proc(node: ^engine.VG_Node, cname: string) {
+					vs_push_undo()
+					prev_alloc := context.allocator
+					context.allocator = runtime.default_allocator()
+					if node.target_var_or_type != "" do delete(node.target_var_or_type)
+					node.target_var_or_type = strings.clone(cname)
+					if node.title != "" do delete(node.title)
+					node.title = strings.clone(fmt.tprintf("Get Component: %s", cname))
+					if len(node.outputs) > 1 {
+						if node.outputs[1].custom_type_name != "" do delete(node.outputs[1].custom_type_name)
+						node.outputs[1].custom_type_name = strings.clone(cname)
+					}
+					context.allocator = prev_alloc
+					_vs.dirty_unbaked = true
+				}
+				if im.Selectable("Transform", cur_comp == "Transform") {
+					set_comp(n, "Transform")
+				}
+				for kn in reflect.enum_field_names(engine.TypeKey) {
+					if im.Selectable(fmt.ctprintf("%s##gc_tk_%s", kn, kn), cur_comp == kn) {
+						set_comp(n, kn)
+					}
+				}
+				im.EndCombo()
+			}
+
 		case .Bind_Input_Action, .Unbind_Input_Action:
 			im.TextDisabled("Input Manager Action:")
 			actions := _merged_input_actions(context.temp_allocator)
@@ -1715,7 +1796,7 @@ _draw_right_details_inspector :: proc(height: f32) {
 				im.TextDisabled("Listener Priority:")
 				im.SetNextItemWidth(-1)
 				pri_tmp := n.input_priority
-				pri_ch := im.DragInt("##det_prio", &pri_tmp, 1.0, -100, 1000)
+				pri_ch := widgets.drag_int_ue("##det_prio", &pri_tmp, 0.25, true, -100, 1000)
 				_record_undo_on_widget_activate()
 				if pri_ch {
 					n.input_priority  = pri_tmp
@@ -1750,7 +1831,7 @@ _draw_right_details_inspector :: proc(height: f32) {
 			if n.kind == .Bind_Input_Vector {
 				im.SetNextItemWidth(-1)
 				vpri_tmp := n.input_priority
-				vpri_ch := im.DragInt("Priority##det_vprio", &vpri_tmp, 1.0, -100, 1000)
+				vpri_ch := widgets.drag_int_ue("Priority##det_vprio", &vpri_tmp, 0.25, true, -100, 1000)
 				_record_undo_on_widget_activate()
 				if vpri_ch { n.input_priority = vpri_tmp; _vs.dirty_unbaked = true }
 				vcon_tmp := n.consume_input
@@ -1789,7 +1870,7 @@ _draw_right_details_inspector :: proc(height: f32) {
 				}
 				im.SetNextItemWidth(-1)
 				dkpri_tmp := n.input_priority
-				dkpri_ch := im.DragInt("Priority##det_dk_prio", &dkpri_tmp, 1.0, -100, 1000)
+				dkpri_ch := widgets.drag_int_ue("Priority##det_dk_prio", &dkpri_tmp, 0.25, true, -100, 1000)
 				_record_undo_on_widget_activate()
 				if dkpri_ch { n.input_priority = dkpri_tmp; _vs.dirty_unbaked = true }
 				im.Separator()
@@ -1852,6 +1933,92 @@ _draw_right_details_inspector :: proc(height: f32) {
 			im.TextDisabled("Target Blueprint Procedure:")
 			_draw_target_proc_selector(n)
 
+		case .EQS_Run_Query:
+			gen, mode, dbg, los_flt, los_inv := engine.vg_eqs_unpack_sub_op(n.sub_op)
+			gen_lbls := [5]cstring{"Nav2D Grid", "Nav2D Donut", "Air3D Grid (Flying / Probes)", "Air3D Donut", "Custom Generator"}
+			gen_i := i32(gen)
+			im.TextDisabled("Generator Space:")
+			im.SetNextItemWidth(-1)
+			if im.ComboChar("##det_eqs_gen", &gen_i, raw_data(gen_lbls[:]), len(gen_lbls)) {
+				vs_push_undo()
+				n.sub_op = engine.vg_eqs_pack_sub_op(hot.Hot_EQS_Generator_Kind(gen_i), mode, dbg, los_flt, los_inv)
+				_vs.dirty_unbaked = true
+			}
+
+			mode_lbls := [4]cstring{"Single Best", "Random Best 5%", "Random Best 25%", "All Sorted (Multi-Point)"}
+			mode_i := i32(mode)
+			im.TextDisabled("Run Mode:")
+			im.SetNextItemWidth(-1)
+			if im.ComboChar("##det_eqs_mode", &mode_i, raw_data(mode_lbls[:]), len(mode_lbls)) {
+				vs_push_undo()
+				n.sub_op = engine.vg_eqs_pack_sub_op(gen, hot.Hot_EQS_Run_Mode(mode_i), dbg, los_flt, los_inv)
+				_vs.dirty_unbaked = true
+			}
+
+			if im.Checkbox("Debug Draw 3D Scores##det_eqs_dbg", &dbg) {
+				vs_push_undo()
+				n.sub_op = engine.vg_eqs_pack_sub_op(gen, mode, dbg, los_flt, los_inv)
+				_vs.dirty_unbaked = true
+			}
+			if im.Checkbox("Physics LoS Filter##det_eqs_los", &los_flt) {
+				vs_push_undo()
+				n.sub_op = engine.vg_eqs_pack_sub_op(gen, mode, dbg, los_flt, los_inv)
+				_vs.dirty_unbaked = true
+			}
+			if los_flt {
+				if im.Checkbox("Invert LoS (Prefer Hidden Cover)##det_eqs_linv", &los_inv) {
+					vs_push_undo()
+					n.sub_op = engine.vg_eqs_pack_sub_op(gen, mode, dbg, los_flt, los_inv)
+					_vs.dirty_unbaked = true
+				}
+			}
+			im.Separator()
+			im.TextDisabled("On Complete Procedure:")
+			_draw_target_proc_selector(n)
+
+		case .Make_Literal:
+			im.TextDisabled("Literal Value Type:")
+			lit_kinds := [5]struct {
+				tag:   string,
+				label: cstring,
+				title: string,
+				pt:    hot.Hot_Pin_Type,
+			}{
+				{"f32",    "Float (f32)",   "Literal Float (f32)", .Float},
+				{"i32",    "Int (i32)",     "Literal Int (i32)",   .Int},
+				{"bool",   "Bool",          "Literal Bool",        .Bool},
+				{"string", "String / Text", "Literal String",      .String},
+				{"u8",     "Byte (u8)",     "Literal Byte (u8)",   .U8},
+			}
+			cur_pt := len(n.outputs) > 0 ? n.outputs[0].pin_type : hot.Hot_Pin_Type.Float
+			cur_lbl: cstring = "Float (f32)"
+			for lk in lit_kinds {
+				if lk.pt == cur_pt {
+					cur_lbl = lk.label
+					break
+				}
+			}
+			im.SetNextItemWidth(-1)
+			if im.BeginCombo("Type##det_lit_type", cur_lbl) {
+				for lk in lit_kinds {
+					if im.Selectable(lk.label, lk.pt == cur_pt) && lk.pt != cur_pt {
+						vs_push_undo()
+						prev_alloc := context.allocator
+						context.allocator = runtime.default_allocator()
+						if n.target_var_or_type != "" do delete(n.target_var_or_type)
+						n.target_var_or_type = strings.clone(lk.tag)
+						if n.title != "" do delete(n.title)
+						n.title = strings.clone(lk.title)
+						if len(n.inputs) > 0 do n.inputs[0].pin_type = lk.pt
+						if len(n.outputs) > 0 do n.outputs[0].pin_type = lk.pt
+						context.allocator = prev_alloc
+						_prune_oob_wires_for_node(n.uid)
+						_vs.dirty_unbaked = true
+					}
+				}
+				im.EndCombo()
+			}
+
 		case .Odin_Function_Node:
 			if im.Button(fmt.ctprintf("%s Open Scoped Popup IDE", icons.ICON_MD_CODE), {-1, 0}) {
 				_open_odin_node_in_popup_ide(n)
@@ -1910,7 +2077,7 @@ _draw_right_details_inspector :: proc(height: f32) {
 					&_vs.graph, fmt.tprintf("uwd_%d", ipi), ip.pin_type, ip.custom_type_name,
 					&ip.default_bool, &ip.default_int, &ip.default_i64, &ip.default_u64,
 					&ip.default_f32, &ip.default_f64, &ip.default_vec2, &ip.default_vec3, &ip.default_vec4,
-					&ip.default_str, ip.name,
+					&ip.default_str, ip.name, is_color = widgets.is_color_field_name(ip.name),
 				) {
 					_vs.dirty_unbaked = true
 				}

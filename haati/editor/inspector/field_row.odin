@@ -3,6 +3,8 @@ package inspector
 import "core:fmt"
 import "core:math"
 import im "haati:external/odin-imgui"
+import thm "haati:editor/theme"
+import "haati:editor/widgets"
 
 // Unity's inspector row: the label occupies a fixed-width left column and the
 // value fills the rest of the row. Ported from UnityCsReference —
@@ -70,14 +72,53 @@ _panel_content_bounds :: proc() -> (left: f32, right: f32) {
 field_row :: proc(label: cstring) -> cstring {
 	if im.CalcTextSize(label, nil, true).x <= 0 do return label
 
+	p := im.GetCursorScreenPos()
+	fh := im.GetFrameHeight()
+	left, right := _panel_content_bounds()
+	dx := p.x - im.GetCursorPosX()
+	pal := thm.palette()
+	dl := im.GetWindowDrawList()
+
+	// Subtle full-row hover band across the property columns.
+	row_min := im.Vec2{dx + left - 3, p.y}
+	row_max := im.Vec2{dx + right - ROW_PADDING_RIGHT + 4, p.y + fh}
+	if im.IsWindowHovered({}) && im.IsMouseHoveringRect(row_min, row_max, false) {
+		im.DrawList_AddRectFilled(dl, row_min, row_max, im.GetColorU32ImVec4(thm.with_alpha(pal.text_primary, 0.045)), 3.0)
+	}
+	if current_field_modified {
+		im.DrawList_AddRectFilled(
+			dl,
+			im.Vec2{p.x - 5, p.y + 4},
+			im.Vec2{p.x - 2.5, p.y + fh - 4},
+			im.GetColorU32ImVec4(pal.accent),
+			1.5,
+		)
+	}
+
 	// Clip the label to its column so a long name truncates instead of running
 	// under the value, matching the width Unity gives the label rect.
-	p := im.GetCursorScreenPos()
 	label_w := max(_field_column_x() - PREFIX_PADDING_RIGHT - im.GetCursorPosX(), 0)
-	im.PushClipRect(p, im.Vec2{p.x + label_w, p.y + im.GetFrameHeight()}, true)
+	im.PushClipRect(p, im.Vec2{p.x + label_w, p.y + fh}, true)
 	im.AlignTextToFramePadding()
+	if !current_field_overridden {
+		im.PushStyleColorImVec4(.Text, pal.text_secondary)
+	}
 	im.TextEx(label, im.FindRenderedTextEnd(label), {})
+	if !current_field_overridden {
+		im.PopStyleColor()
+	}
 	im.PopClipRect()
+
+	if current_field_raw_name != "" && im.IsItemHovered(im.HoveredFlags_DelayNormal) {
+		if im.BeginTooltip() {
+			if current_field_type_name != "" {
+				widgets.textf("%s : %s", current_field_raw_name, current_field_type_name)
+			} else {
+				widgets.text(current_field_raw_name)
+			}
+			im.EndTooltip()
+		}
+	}
 
 	return field_row_value(label)
 }
@@ -94,7 +135,7 @@ field_row_value :: proc(label: cstring) -> cstring {
 	// group by the caller, so that distinction matters.
 	im.SameLine(0, 0)
 	im.SetCursorPosX(field_x)
-	im.SetNextItemWidth(max(right - field_x - ROW_PADDING_RIGHT, MIN_FIELD_WIDTH))
+	im.SetNextItemWidth(max(right - field_x - ROW_PADDING_RIGHT - current_field_trailing_w, MIN_FIELD_WIDTH))
 	return fmt.ctprintf("##%s", label)
 }
 

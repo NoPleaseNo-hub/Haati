@@ -13,10 +13,10 @@ import "haati:engine/gizmos"
 import "core:strings"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
+import file_explorer_editor "haati:editor/file_explorer/editor"
 import "haati:editor/widgets"
 import "core:fmt"
 import "core:encoding/uuid"
-import "haati:editor/undo"
 import wnd "haati:editor/window"
 import editor_visuals "haati:editor/editor_visuals"
 import "haati:editor/handles"
@@ -51,7 +51,12 @@ _orbit_active: bool
 _orbit_pivot: [3]f32
 
 scene_view_hovered: bool
+scene_view_hover_frame: u64
 scene_flythrough_active: bool
+
+_scene_view_is_hovered_now :: #force_inline proc() -> bool {
+	return scene_view_hover_frame > 0 && scene_view_hover_frame >= gfx.frame_index && scene_view_hovered
+}
 
 // Projection and the 2D Planar view. Orthographic is an optional toggle inside
 // Camera Settings (for 2D scene capture / compass setup). By default, both 3D
@@ -590,6 +595,12 @@ _selection_bounds :: proc(tH: engine.Transform_Handle, quads: Drawn_Quads) -> (c
 	if n, _, lo, hi := _owner_quads(tH, quads); n > 0 {
 		center = (lo + hi) * 0.5
 		radius = max(linalg.length(hi - lo) * 0.5, 0.1)
+		return
+	}
+
+	for provider in handles.pick_providers() {
+		if provider.bounds == nil do continue
+		if c, r, ok := provider.bounds(tH); ok do return c, r
 	}
 	return
 }
@@ -653,9 +664,45 @@ render_scene_rt :: proc(w, h: i32) {
 	if w < 1 || h < 1 do return
 	gfx.rt_resize(scene_rt, w, h)
 
+	cam_fwd, _, _ := _scene_cam_basis()
+	engine.render_set_scene_camera_forward(cam_fwd)
+	engine.world_sdf_update(scene_cam_pos, .SceneView)
+	engine.reflection_probes_step_and_capture(scene_cam_pos, .SceneView, cam_fwd, gfx.delta_time())
+
 	gfx.pass_begin_target(scene_rt, [4]f32{0.15, 0.15, 0.15, 1})
-	gfx.set_post_fx(gfx.POST_FX_DEFAULT)
 	view := scene_render_view(f32(w), f32(h), unclipped_ortho = false)
+	pfx := engine.camera_post_fx_config(nil)
+	if !scene_2d_mode {
+		pfx.proj = view.proj
+		pfx.inv_proj = linalg.inverse(view.proj)
+		pfx.has_inv_proj = true
+		pfx.view_proj = view.view_proj
+		pfx.inv_view = linalg.inverse(view.view)
+		pfx.has_world_xform = true
+		pfx.cam_pos = view.cam_pos
+		sky_t, sky_h, void_i := engine.lumen_void_sky_params(.SceneView)
+		pfx.sky_top = sky_t
+		pfx.sky_horizon = sky_h
+		pfx.void_mode = void_i != 0
+		if pfx.lumen_mode != 0 {
+			emit_dyn := make([dynamic]gfx.Lumen_Emitter, 0, gfx.LUMEN_MAX_EMITTERS, context.temp_allocator)
+			engine.lumen_collect_dynamic_emitters(view.cam_pos, &emit_dyn)
+			n_emit := min(len(emit_dyn), gfx.LUMEN_MAX_EMITTERS)
+			for ei in 0 ..< n_emit {
+				pfx.emitters[ei] = emit_dyn[ei]
+			}
+			pfx.emitter_count = i32(n_emit)
+		}
+		if ldir_vs, has_ldir := engine.render_primary_directional_light_view_dir(view.view); has_ldir {
+			pfx.key_light_view_dir = ldir_vs
+			pfx.has_key_light = true
+		}
+	} else {
+		pfx.ao_enabled = false
+		pfx.sscs_enabled = false
+		pfx.lumen_mode = 0
+	}
+	gfx.set_post_fx(pfx)
 	gfx.set_view_proj(view.view_proj, view.cam_pos)
 
 	commands := make([dynamic]engine.Render_Command, 0, 64, context.temp_allocator)
@@ -851,16 +898,16 @@ _draw_grid_plane :: proc(u, v: [3]f32, plane_offset: [3]f32 = {0, 0, 0}) {
 	for i in -n ..= n {
 		off := f32(i) * step
 		col := i % sub == 0 ? cell_col : sub_col
-		gfx.draw_line(plane_offset + u * off - v * half, plane_offset + u * off + v * half, col, depth_write = true)
-		gfx.draw_line(plane_offset + v * off - u * half, plane_offset + v * off + u * half, col, depth_write = true)
+		gfx.draw_line(plane_offset + u * off - v * half, plane_offset + u * off + v * half, col, depth_write = false)
+		gfx.draw_line(plane_offset + v * off - u * half, plane_offset + v * off + u * half, col, depth_write = false)
 	}
 }
 
 draw_axis_lines :: proc() {
 	if !grid_settings.show_axes do return
-	gfx.draw_line({0, 0, 0}, {5, 0, 0}, {0.9, 0.16, 0.22, 1}, depth_write = true) // X red
-	gfx.draw_line({0, 0, 0}, {0, 5, 0}, {0, 0.89, 0.19, 1}, depth_write = true)   // Y green
-	gfx.draw_line({0, 0, 0}, {0, 0, 5}, {0, 0.47, 0.95, 1}, depth_write = true)   // Z blue
+	gfx.draw_line({0, 0, 0}, {5, 0, 0}, {0.9, 0.16, 0.22, 1}, depth_write = false) // X red
+	gfx.draw_line({0, 0, 0}, {0, 5, 0}, {0, 0.89, 0.19, 1}, depth_write = false)   // Y green
+	gfx.draw_line({0, 0, 0}, {0, 0, 5}, {0, 0.47, 0.95, 1}, depth_write = false)   // Z blue
 }
 
 @(private = "file") _last_active_scene_path: string
@@ -949,6 +996,7 @@ draw_scene_view :: proc() {
 	}
 	open := wnd.begin(scene_title, &menu.show_scene, scene_flags)
 	im.PopStyleVar()
+	scene_view_hovered = false
 	if open {
 		_scene_was_docked = im.IsWindowDocked()
 		wnd.decorate_floating_window(scene_title, &menu.show_scene)
@@ -959,18 +1007,20 @@ draw_scene_view :: proc() {
 
 		// Docked toolbar strips take their space first; the image gets what
 		// is left, so a strip sits beside the render instead of over it.
-		overlays_measure_bars()
-		bar_l, bar_r, bar_t, bar_b := overlay_bar_insets()
 		content_min := im.GetCursorScreenPos()
 		avail := im.GetContentRegionAvail()
 		content_max := content_min + avail
+		overlays_measure_bars(avail.x)
+		bar_l, bar_r, bar_t, bar_b := overlay_bar_insets()
 		avail.x = max(avail.x - bar_l - bar_r, 0)
 		avail.y = max(avail.y - bar_t - bar_b, 0)
 		w := i32(avail.x)
 		h := i32(avail.y)
 
 		if w > 0 && h > 0 {
-			render_scene_rt(w, h)
+			if !viewport_should_skip_rt_render(im.GetWindowViewport(), scene_rt, w, h) {
+				render_scene_rt(w, h)
+			}
 			tex_id := im.TextureID(uintptr(gfx.rt_imgui_id(scene_rt)))
 			im.SetCursorScreenPos({content_min.x + bar_l, content_min.y + bar_t})
 			if tex_id != 0 {
@@ -1000,16 +1050,22 @@ draw_scene_view :: proc() {
 				_draw_handle_label(dl, _scene_img_min + px + l.offset_px, l)
 			}
 			overlays_draw(_scene_img_min, _scene_img_min + avail, content_min, content_max)
-			cad_csg_editor.draw_cad_left_drawer(_scene_img_min, _scene_img_min + avail)
+			tl_off, tr_off := overlays_side_top_offsets()
+			cad_csg_editor.draw_cad_left_drawer(_scene_img_min, _scene_img_min + avail, tl_off, tr_off)
 			_draw_cad_ruler_overlay(dl, _scene_img_min, _scene_img_min + avail)
 			if scene_2d_mode {
 				_draw_2d_cad_hud(dl, _scene_img_min, _scene_img_min + avail)
 			} else if _speed_hud_timer > 0 {
 				_draw_3d_speed_hud(dl, _scene_img_min, _scene_img_min + avail)
 			}
+			draw_debug_print_3d_overlay(dl, _scene_view_last, _scene_img_min, _scene_img_min + avail)
+			if sim_is_active() {
+				draw_debug_print_hud_overlay(dl, _scene_img_min, _scene_img_min + avail)
+			}
 		}
 
 		scene_view_hovered = im.IsWindowHovered(im.HoveredFlags_AllowWhenBlockedByActiveItem)
+		scene_view_hover_frame = gfx.frame_index + 1
 		if scene_view_hovered && (im.IsMouseClicked(.Left) || im.IsMouseClicked(.Right) || im.IsMouseClicked(.Middle)) && !overlay_wants_mouse() {
 			im.SetWindowFocus()
 		}
@@ -1028,6 +1084,17 @@ draw_scene_view :: proc() {
 		}
 		_draw_pick_menu()
 		_draw_scene_context_menu()
+
+		// Shift+A opens the Unified Node & Component Catalog at the cursor's 3D spawn point (Blender/Godot style)
+		io_s := im.GetIO()
+		if scene_view_hovered && w > 0 && h > 0 && !io_s.WantTextInput &&
+		   !im.IsPopupOpen(nil, im.PopupFlags_AnyPopupId | im.PopupFlags_AnyPopupLevel) &&
+		   io_s.KeyShift && !io_s.KeyCtrl && !io_s.KeyAlt && im.IsKeyPressed(.A, false) {
+			view_sa := scene_render_view(f32(w), f32(h))
+			mp_sa := im.GetMousePos()
+			_, _scene_spawn_pos = _scene_pick_or_ground_pos(view_sa, mp_sa.x - _scene_img_min.x, mp_sa.y - _scene_img_min.y)
+			file_explorer_editor.unified_catalog_open_spawn_at_pos({}, _scene_spawn_pos)
+		}
 	}
 	im.End()
 }
@@ -1050,9 +1117,11 @@ CONTEXT_CLICK_MAX_HOLD_SEC :: f32(0.24)
 @(private = "file") _ctx_click_hold_time: f32
 @(private = "file") _ctx_menu_target: engine.Transform_Handle // {} = empty space
 @(private = "file") _scene_spawn_pos: [3]f32 // 3D world coordinates where clicked
+@(private = "file") _ctx_search_buf: [96]u8
+@(private = "file") _ctx_search_just_opened: bool
 
 @(private = "file")
-_scene_context_menu_open :: proc(view: engine.Render_View, px, py: f32) {
+_scene_pick_or_ground_pos :: proc(view: engine.Render_View, px, py: f32) -> (target: engine.Transform_Handle, spawn_pos: [3]f32) {
 	prev_suppress := engine.canvas_suppress_overlay_in_scene_3d()
 	if !scene_2d_mode do engine.canvas_set_suppress_overlay_in_scene_3d(true)
 	hits := scene_view_pick_all(view, px, py)
@@ -1060,203 +1129,30 @@ _scene_context_menu_open :: proc(view: engine.Render_View, px, py: f32) {
 	ray := engine.render_view_screen_ray(view, px, py)
 
 	if len(hits) > 0 {
-		_ctx_menu_target = hits[0].tH
-		_scene_spawn_pos = ray.origin + ray.direction * hits[0].t
-		if !sel_scene_is(hits[0].tH) {
-			sel_scene_only(hits[0].tH)
-			engine.inspector_set_active_selection(hits[0].tH)
-			engine.inspector_set_selection_all({hits[0].tH})
-		}
-	} else {
-		_ctx_menu_target = {}
-		// Intersect with ground plane Y = 0 if ray is pointing towards it
-		if abs(ray.direction.y) > 0.001 {
-			t_ground := -ray.origin.y / ray.direction.y
-			if t_ground > 0.1 && t_ground < 100.0 {
-				_scene_spawn_pos = ray.origin + ray.direction * t_ground
-			} else {
-				_scene_spawn_pos = ray.origin + ray.direction * 5.0
-			}
-		} else {
-			_scene_spawn_pos = ray.origin + ray.direction * 5.0
+		return hits[0].tH, ray.origin + ray.direction * hits[0].t
+	}
+	if abs(ray.direction.y) > 0.001 {
+		t_ground := -ray.origin.y / ray.direction.y
+		if t_ground > 0.1 && t_ground < 100.0 {
+			return {}, ray.origin + ray.direction * t_ground
 		}
 	}
+	return {}, ray.origin + ray.direction * 5.0
+}
+
+@(private = "file")
+_scene_context_menu_open :: proc(view: engine.Render_View, px, py: f32) {
+	hit_tH, spawn_pos := _scene_pick_or_ground_pos(view, px, py)
+	_ctx_menu_target = hit_tH
+	_scene_spawn_pos = spawn_pos
+	if hit_tH != {} && !sel_scene_is(hit_tH) {
+		sel_scene_only(hit_tH)
+		engine.inspector_set_active_selection(hit_tH)
+		engine.inspector_set_selection_all({hit_tH})
+	}
+	_ctx_search_buf[0] = 0
+	_ctx_search_just_opened = true
 	im.OpenPopup("##scene_context_menu")
-}
-
-@(private = "file")
-_scene_create_node :: proc(name: string, comp_keys: []engine.TypeKey, pos: [3]f32, parent: engine.Transform_Handle = {}) {
-	scene := engine.sm_scene_get_active()
-	if scene == nil do return
-	w := engine.ctx_world()
-
-	actual_parent := parent
-	if actual_parent == {} || !engine.pool_valid(&w.transforms, engine.Handle(actual_parent)) {
-		actual_parent = engine.Transform_Handle(scene.root.handle)
-	}
-
-	g := undo.group_begin(fmt.tprintf("Create %s", name))
-	defer undo.group_end(&g)
-	undo.record_selection_snapshot()
-
-	newH := engine.transform_new(name, actual_parent)
-	undo.record_create(newH, actual_parent)
-	engine.transform_ensure_unique_name(newH)
-
-	t := engine.pool_get(&w.transforms, engine.Handle(newH))
-	if t != nil {
-		if actual_parent == engine.Transform_Handle(scene.root.handle) {
-			t.position = pos
-		} else {
-			pw := engine.transform_world(actual_parent)
-			safe_scale := [3]f32{
-				pw.scale.x != 0 ? pw.scale.x : 1,
-				pw.scale.y != 0 ? pw.scale.y : 1,
-				pw.scale.z != 0 ? pw.scale.z : 1,
-			}
-			inv_rot := linalg.quaternion_inverse(engine.quat_to_native(pw.rotation))
-			t.position = linalg.quaternion128_mul_vector3(inv_rot, pos - pw.position) / safe_scale
-			t.scale = [3]f32{1, 1, 1} / safe_scale
-		}
-	}
-
-	for key in comp_keys {
-		owned, ptr := engine.transform_add_comp(newH, key)
-		if ptr != nil {
-			if key == .MeshFilter {
-				if mf := cast(^engine.MeshFilter)ptr; mf != nil {
-					if guid, err := uuid.read("9b978885-12f8-4d30-be4d-d9c2c2074477"); err == nil {
-						mf.mesh = engine.PPtr{guid = engine.Asset_GUID(guid)}
-					}
-				}
-			} else if key == .MeshRenderer {
-				if mr := cast(^engine.MeshRenderer)ptr; mr != nil {
-					if guid, err := uuid.read("86518465-b823-4eb9-b3f5-c0deef450fc6"); err == nil {
-						append(&mr.materials, engine.Asset_GUID(guid))
-					}
-				}
-			} else if key == .Light {
-				if l := cast(^engine.Light)ptr; l != nil {
-					engine.reset_Light(l)
-					if strings.contains(name, "Point") {
-						l.type = .Point
-						l.intensity = 1.6
-						l.range = 14.0
-					} else if strings.contains(name, "Spot") {
-						l.type = .Spot
-						l.intensity = 2.0
-						l.range = 16.0
-						l.spot_angle = 42.0
-						l.inner_spot_angle = 28.0
-					}
-				}
-				if t_light := engine.pool_get(&w.transforms, engine.Handle(newH)); t_light != nil {
-					if t_light.position.y < 0.5 {
-						t_light.position.y += 4.5
-					}
-					if t_light.rotation == engine.QUAT_IDENTITY {
-						t_light.rotation = {-0.402641, 0.272532, 0.127084, 0.864361}
-					}
-				}
-			} else if key == .Camera {
-				if c := cast(^engine.Camera)ptr; c != nil {
-					c.fov = 60.0
-					c.near_clip = 0.3
-					c.far_clip = 1000.0
-				}
-			}
-			t_curr := engine.pool_get(&w.transforms, engine.Handle(newH))
-			if t_curr != nil {
-				undo.record_add_component(newH, owned.handle, len(t_curr.components) - 1)
-			}
-		}
-	}
-
-	scene.dirty = true
-	undo.group_commit(&g)
-	engine.inspector_request_select(newH)
-}
-
-@(private = "file")
-_scene_draw_create_node_menu_items :: proc(parent: engine.Transform_Handle, pos: [3]f32) {
-	if im.MenuItem(fmt.ctprintf("%s  Node (Empty)", icons.ICON_MD_ACCOUNT_TREE)) {
-		_scene_create_node("Node", nil, pos, parent)
-	}
-	im.Separator()
-
-	// 3D Nodes (Godot Node3D style)
-	if im.BeginMenu(fmt.ctprintf("%s  3D Nodes (Node3D)", icons.ICON_MD_DEPLOYED_CODE)) {
-		if im.MenuItem(fmt.ctprintf("%s  Mesh (MeshFilter + MeshRenderer)", icons.ICON_MD_DEPLOYED_CODE)) {
-			_scene_create_node("Mesh", {.MeshFilter, .MeshRenderer}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  SkinnedMesh (MeshFilter + SkinnedMeshRenderer)", icons.ICON_MD_ANIMATION)) {
-			_scene_create_node("SkinnedMesh", {.MeshFilter, .SkinnedMeshRenderer}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Camera3D", icons.ICON_MD_VISIBILITY)) {
-			_scene_create_node("Camera3D", {.Camera}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Directional Light (Sun + Shadows)", icons.ICON_MD_RECORD)) {
-			_scene_create_node("DirectionalLight3D", {.Light}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Point Light (Omni + Shadows)", icons.ICON_MD_RECORD)) {
-			_scene_create_node("PointLight3D", {.Light}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Spot Light (Cone + Shadows)", icons.ICON_MD_RECORD)) {
-			_scene_create_node("SpotLight3D", {.Light}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  RigidBody3D (Rigidbody + BoxCollider)", icons.ICON_MD_WIDGETS)) {
-			_scene_create_node("RigidBody3D", {.Rigidbody, .BoxCollider}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  ParticleSystem", icons.ICON_MD_ANIMATION)) {
-			_scene_create_node("ParticleSystem", {.ParticleSystem}, pos, parent)
-		}
-		im.EndMenu()
-	}
-
-	// 2D Nodes (Godot Node2D style)
-	if im.BeginMenu(fmt.ctprintf("%s  2D Nodes (Node2D)", icons.ICON_MD_IMAGE)) {
-		if im.MenuItem(fmt.ctprintf("%s  Sprite2D (SpriteRenderer)", icons.ICON_MD_IMAGE)) {
-			_scene_create_node("Sprite2D", {.SpriteRenderer}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  RigidBody2D (Rigidbody2D + BoxCollider2D)", icons.ICON_MD_WIDGETS)) {
-			_scene_create_node("RigidBody2D", {.Rigidbody2D, .BoxCollider2D}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  SpriteSortingGroup", icons.ICON_MD_LAYERS)) {
-			_scene_create_node("SpriteSortingGroup", {.SpriteSortingGroup}, pos, parent)
-		}
-		im.EndMenu()
-	}
-
-	// UI Elements (Godot Control style)
-	if im.BeginMenu(fmt.ctprintf("%s  UI Elements (Control)", icons.ICON_MD_DESCRIPTION)) {
-		if im.MenuItem(fmt.ctprintf("%s  Canvas (Root UI)", icons.ICON_MD_LAYERS)) {
-			_scene_create_node("Canvas", {.Canvas, .CanvasScaler, .GraphicRaycaster}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Text (Label)", icons.ICON_MD_DESCRIPTION)) {
-			_scene_create_node("Text", {.RectTransform, .Text}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Button", icons.ICON_MD_WIDGETS)) {
-			_scene_create_node("Button", {.RectTransform, .Image, .Button}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Image (TextureRect)", icons.ICON_MD_IMAGE)) {
-			_scene_create_node("Image", {.RectTransform, .Image}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  LayoutGroup (Container)", icons.ICON_MD_ACCOUNT_TREE)) {
-			_scene_create_node("LayoutGroup", {.RectTransform, .LayoutGroup}, pos, parent)
-		}
-		im.EndMenu()
-	}
-
-	// Audio
-	if im.BeginMenu(fmt.ctprintf("%s  Audio", icons.ICON_MD_VOLUME_UP)) {
-		if im.MenuItem(fmt.ctprintf("%s  AudioSource", icons.ICON_MD_VOLUME_UP)) {
-			_scene_create_node("AudioSource", {.AudioSource}, pos, parent)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  AudioListener", icons.ICON_MD_VOLUME_UP)) {
-			_scene_create_node("AudioListener", {.AudioListener}, pos, parent)
-		}
-		im.EndMenu()
-	}
 }
 
 @(private = "file")
@@ -1265,31 +1161,77 @@ _draw_scene_context_menu :: proc() {
 	defer im.EndPopup()
 	w := engine.ctx_world()
 
+	has_target := _ctx_menu_target != {} && w != nil && engine.pool_valid(&w.transforms, engine.Handle(_ctx_menu_target))
+	target_t := has_target ? engine.pool_get(&w.transforms, engine.Handle(_ctx_menu_target)) : nil
+
+	sr := widgets.search_bar(_ctx_search_buf[:], widgets.Search_Bar_Opts{
+		id            = "##scene_ctx_search",
+		hint          = "Search actions, CAD/CSG, catalog...",
+		mode          = .Popup,
+		width         = 260,
+		auto_focus    = _ctx_search_just_opened,
+		enter_returns = true,
+	})
+	_ctx_search_just_opened = false
+	if sr.escape_close {
+		im.CloseCurrentPopup()
+		return
+	}
+	im.Separator()
+
+	if len(strings.trim_space(sr.query)) > 0 {
+		terms := widgets.search_terms(sr.query)
+		trigger_first := sr.submitted || (sr.active && (im.IsKeyPressed(.Enter) || im.IsKeyPressed(.KeypadEnter)))
+		match_count := 0
+
+		if cad_csg_editor.draw_scene_context_menu_cad_items_filtered(_ctx_menu_target, terms, &match_count, trigger_first) {
+			im.CloseCurrentPopup()
+			return
+		}
+		if has_target && target_t != nil {
+			if menu.draw_menu_sections_filtered({
+				menu.section("Edit", min_order = menu.EDIT_SECTION_SELECTION_MIN, max_order = menu.EDIT_SECTION_SELECTION_MAX),
+			}, terms, &match_count, trigger_first) {
+				im.CloseCurrentPopup()
+				return
+			}
+		} else {
+			if menu.draw_menu_sections_filtered({
+				menu.section("GameObject", min_order = menu.GO_SECTION_VIEW),
+			}, terms, &match_count, trigger_first) {
+				im.CloseCurrentPopup()
+				return
+			}
+		}
+		if match_count == 0 {
+			im.TextDisabled("No matching actions")
+		}
+		return
+	}
+
 	cad_csg_editor.draw_scene_context_menu_cad_items(_ctx_menu_target)
 
-	if _ctx_menu_target != {} && engine.pool_valid(&w.transforms, engine.Handle(_ctx_menu_target)) {
-		t := engine.pool_get(&w.transforms, engine.Handle(_ctx_menu_target))
-		if t != nil {
-			widgets.text_coloredf(thm.palette().accent, "%s  %s", icons.ICON_MD_DEPLOYED_CODE, t.name)
+	if has_target {
+		if target_t != nil {
+			widgets.text_coloredf(thm.palette().accent, "%s  %s", icons.ICON_MD_DEPLOYED_CODE, target_t.name)
 			im.Separator()
 		}
 
-		if im.BeginMenu(fmt.ctprintf("%s  Add Child Node", icons.ICON_MD_ADD)) {
-			_scene_draw_create_node_menu_items(_ctx_menu_target, _scene_spawn_pos)
-			im.EndMenu()
+		if im.MenuItem(fmt.ctprintf("%s  Add Child Node...", icons.ICON_MD_ADD)) {
+			file_explorer_editor.unified_catalog_open_spawn_at_pos(_ctx_menu_target, _scene_spawn_pos)
+			im.CloseCurrentPopup()
 		}
-
-		if im.BeginMenu(fmt.ctprintf("%s  Add Sibling at Surface (%.1f, %.1f, %.1f)", icons.ICON_MD_TRIP_ORIGIN, _scene_spawn_pos.x, _scene_spawn_pos.y, _scene_spawn_pos.z)) {
-			parentH := engine.Transform_Handle(t.parent.handle)
-			_scene_draw_create_node_menu_items(parentH, _scene_spawn_pos)
-			im.EndMenu()
+		if im.MenuItem(fmt.ctprintf("%s  Spawn Sibling at Surface (%.1f, %.1f, %.1f)...", icons.ICON_MD_TRIP_ORIGIN, _scene_spawn_pos.x, _scene_spawn_pos.y, _scene_spawn_pos.z)) {
+			parentH := target_t != nil ? engine.Transform_Handle(target_t.parent.handle) : engine.Transform_Handle{}
+			file_explorer_editor.unified_catalog_open_spawn_at_pos(parentH, _scene_spawn_pos)
+			im.CloseCurrentPopup()
+		}
+		if im.MenuItem(fmt.ctprintf("%s  Add Component to '%s'...", icons.ICON_MD_WIDGETS, target_t != nil ? target_t.name : "Node")) {
+			file_explorer_editor.unified_catalog_open_attach(_ctx_menu_target)
+			im.CloseCurrentPopup()
 		}
 
 		im.Separator()
-
-		if im.MenuItem(fmt.ctprintf("%s  Frame Selected (F)", icons.ICON_MD_CENTER_FOCUS)) {
-			scene_frame_selected()
-		}
 
 		menu.draw_menu_sections({
 			menu.section("Edit", min_order = menu.EDIT_SECTION_SELECTION_MIN, max_order = menu.EDIT_SECTION_SELECTION_MAX),
@@ -1298,11 +1240,17 @@ _draw_scene_context_menu :: proc() {
 		widgets.text_disabledf("Spawn Position: [%.1f, %.1f, %.1f]", _scene_spawn_pos.x, _scene_spawn_pos.y, _scene_spawn_pos.z)
 		im.Separator()
 
-		_scene_draw_create_node_menu_items({}, _scene_spawn_pos)
+		if im.MenuItem(fmt.ctprintf("%s  Spawn Node / Bundle / Level... (Shift+A)", icons.ICON_MD_WIDGETS)) {
+			file_explorer_editor.unified_catalog_open_spawn_at_pos({}, _scene_spawn_pos)
+			im.CloseCurrentPopup()
+		}
+		if im.MenuItem(fmt.ctprintf("%s  Empty Node at Cursor", icons.ICON_MD_ACCOUNT_TREE)) {
+			_ = file_explorer_editor.catalog_spawn_node("Node", nil, {}, true, true, _scene_spawn_pos)
+			im.CloseCurrentPopup()
+		}
 
 		im.Separator()
 		menu.draw_menu_sections({
-			menu.section("GameObject", max_order = menu.GO_SECTION_PARENTING - 1),
 			menu.section("GameObject", min_order = menu.GO_SECTION_VIEW),
 		})
 	}
@@ -1337,6 +1285,7 @@ _draw_pick_menu :: proc() {
 		if t == nil do continue // gone since the click
 		im.PushIDInt(i32(h.index))
 		if im.MenuItem(strings.clone_to_cstring(t.name, context.temp_allocator)) {
+			_ = inspector.vec3_gizmo_clear_selection()
 			engine.inspector_request_select(h)
 		}
 		im.PopID()
@@ -1358,6 +1307,7 @@ _update_rubber_band :: proc() {
 		vmin := [2]f32{rmin.x - _scene_img_min.x, rmin.y - _scene_img_min.y}
 		vmax := [2]f32{rmax.x - _scene_img_min.x, rmax.y - _scene_img_min.y}
 		hits := scene_view_band_query(view, vmin, vmax)
+		_ = inspector.vec3_gizmo_clear_selection()
 		sel_scene_clear()
 		if _band_additive {
 			for h in _band_base do sel_scene_add(h)
@@ -1515,6 +1465,7 @@ draw_tools_overlay :: proc(vertical: bool) {
 @(scene_overlay={id="View", order=50})
 draw_view_overlay :: proc(vertical: bool) {
 	@(static) cam_popup_pos: im.Vec2
+	@(static) fake_light_popup_pos: im.Vec2
 
 	if overlay_tool_button("2D", "2D planar view (use the top-right 3D Orientation gizmo to snap to Front/Back/Left/Right/Top/Bottom; Wheel moves depth, WASD/MMB/RMB pans)", scene_2d_mode, width = vertical ? OVERLAY_BUTTON_SIZE : 28.0) {
 		scene_set_2d(!scene_2d_mode)
@@ -1526,19 +1477,75 @@ draw_view_overlay :: proc(vertical: bool) {
 	}
 
 	light_mode := engine.render_effective_scene_lighting_mode()
+	if light_mode == .Unlit {
+		engine.render_set_scene_lighting_mode(.FakeLight)
+		light_mode = .FakeLight
+	}
 	if !vertical do im.SameLine(0, 4)
 	if overlay_tool_button("Lit", "Real-time Lit view (0 lights = true pitch black, 16-tile GPU shadow atlas)", light_mode == .Lit, width = vertical ? OVERLAY_BUTTON_SIZE : 28.0) {
 		engine.render_set_scene_lighting_mode(.Lit)
 	}
 
 	if !vertical do im.SameLine(0, 2)
-	if overlay_tool_button("Unlit", "Scene-view Unlit inspection mode (flat full-bright lighting, Game View stays true Lit)", light_mode == .Unlit, width = vertical ? OVERLAY_BUTTON_SIZE : 38.0) {
-		engine.render_set_scene_lighting_mode(.Unlit)
-	}
-
-	if !vertical do im.SameLine(0, 2)
-	if overlay_tool_button("FakeLight", "Scene-view Studio FakeLight (angled directional light with real 3-cascade CSM shadows even with 0 scene Lights; Game View stays true Lit)", light_mode == .FakeLight, width = vertical ? OVERLAY_BUTTON_SIZE : 62.0) {
+	if overlay_tool_button("FakeLight", "Scene-view Studio FakeLight (Left-click: enable | Right-click: Light Direction Joystick & Shadow Toggle; Game View stays true Lit)", light_mode == .FakeLight, width = vertical ? OVERLAY_BUTTON_SIZE : 62.0) {
 		engine.render_set_scene_lighting_mode(.FakeLight)
+	}
+	if im.IsItemClicked(.Right) {
+		fake_light_popup_pos = {im.GetItemRectMin().x, im.GetItemRectMax().y + 2}
+		im.OpenPopup("##fake_light_ctx")
+	}
+	im.SetNextWindowPos(fake_light_popup_pos, .Appearing)
+	if im.BeginPopup("##fake_light_ctx") {
+		im.SeparatorText("Studio Fake Light")
+		fl := &engine.fake_light_settings
+		joy_sz :: f32(136)
+		_ = im.InvisibleButton("##fake_light_joy", {joy_sz, joy_sz})
+		rmin := im.GetItemRectMin()
+		rmax := im.GetItemRectMax()
+		ctr := im.Vec2{(rmin.x + rmax.x) * 0.5, (rmin.y + rmax.y) * 0.5}
+		R := joy_sz * 0.5 - 6.0
+		if im.IsItemActive() {
+			mp := im.GetIO().MousePos
+			dx := mp.x - ctr.x
+			dy := mp.y - ctr.y
+			dist := math.sqrt(dx * dx + dy * dy)
+			clamped_d := min(dist, R)
+			if dist > 1e-4 {
+				fl.azimuth_deg = math.to_degrees(math.atan2(dy, dx))
+			}
+			fl.elevation_deg = clamp(89.0 - (clamped_d / max(R, 1.0)) * 84.0, 5.0, 89.0)
+			fl.follow_camera = false
+			engine.render_set_scene_lighting_mode(.FakeLight)
+		}
+		az := math.to_radians(fl.azimuth_deg)
+		r_norm := clamp((89.0 - clamp(fl.elevation_deg, 5.0, 89.0)) / 84.0, 0.0, 1.0)
+		hx := ctr.x + math.cos(az) * (r_norm * R)
+		hy := ctr.y + math.sin(az) * (r_norm * R)
+		dl := im.GetWindowDrawList()
+		im.DrawList_AddCircleFilled(dl, ctr, R, im.GetColorU32ImVec4({0.10, 0.11, 0.13, 1.0}), 48)
+		im.DrawList_AddCircle(dl, ctr, R, im.GetColorU32ImVec4({0.36, 0.40, 0.48, 1.0}), 48, 1.5)
+		im.DrawList_AddCircle(dl, ctr, R * 0.66, im.GetColorU32ImVec4({0.24, 0.27, 0.33, 0.8}), 36, 1.0)
+		im.DrawList_AddCircle(dl, ctr, R * 0.33, im.GetColorU32ImVec4({0.24, 0.27, 0.33, 0.8}), 24, 1.0)
+		im.DrawList_AddLine(dl, {ctr.x - R, ctr.y}, {ctr.x + R, ctr.y}, im.GetColorU32ImVec4({0.25, 0.28, 0.34, 0.6}), 1.0)
+		im.DrawList_AddLine(dl, {ctr.x, ctr.y - R}, {ctr.x, ctr.y + R}, im.GetColorU32ImVec4({0.25, 0.28, 0.34, 0.6}), 1.0)
+		im.DrawList_AddLine(dl, ctr, {hx, hy}, im.GetColorU32ImVec4({1.0, 0.82, 0.25, 0.9}), 2.0)
+		im.DrawList_AddCircleFilled(dl, {hx, hy}, 6.0, im.GetColorU32ImVec4({1.0, 0.86, 0.30, 1.0}), 16)
+		im.DrawList_AddCircle(dl, {hx, hy}, 6.0, im.GetColorU32ImVec4({0.10, 0.10, 0.12, 1.0}), 16, 1.2)
+		widgets.textf("Az: %.0f deg  El: %.0f deg", fl.azimuth_deg, fl.elevation_deg)
+		if im.Checkbox("Cast Shadows", &fl.cast_shadows) {
+			engine.render_set_scene_lighting_mode(.FakeLight)
+		}
+		if im.Checkbox("Follow Camera", &fl.follow_camera) {
+			engine.render_set_scene_lighting_mode(.FakeLight)
+		}
+		im.SetNextItemWidth(136)
+		_ = im.SliderFloat("Intensity##fl_int", &fl.intensity, 0.1, 4.0, "%.2f")
+		im.SetNextItemWidth(136)
+		_ = im.SliderFloat("Ambient Fill##fl_amb", &fl.ambient, 0.0, 0.85, "%.2f")
+		if im.Button("Reset Default") {
+			engine.render_reset_fake_light_settings()
+		}
+		im.EndPopup()
 	}
 
 	// Viewport Controls Dropdown (adjustment values: FOV, Fly Speed, Snappiness, Sensitivity, 2D Depth Step)
@@ -2270,20 +2277,13 @@ _draw_cad_ruler_overlay :: proc(dl: ^im.DrawList, img_min, img_max: im.Vec2) {
 	// World Axis Lock Quick Toggles (Free / X / Y Height / Z)
 	for a in Ruler_Axis_Lock {
 		active_a := _ruler_axis_lock == a || (_ruler_mode == .Vertical_Height && a == .World_Y && _ruler_axis_lock == .None)
-		if active_a {
-			im.PushStyleColorImVec4(.Button, {0.22, 0.52, 0.32, 0.98})
-		}
-		if im.Button(fmt.ctprintf("%s##raxis_%d", _ruler_axis_lock_label(a), int(a))) {
+		if widgets.toggle_button(fmt.ctprintf("%s##raxis_%d", _ruler_axis_lock_label(a), int(a)), active_a, {}, {0.22, 0.52, 0.32, 0.98}) {
 			_ruler_axis_lock = a
 			if a == .World_Y {
 				_ruler_mode = .Vertical_Height
 			} else if a == .None && _ruler_mode == .Vertical_Height {
 				_ruler_mode = .Surface_Clearance
 			}
-		}
-		widgets.tooltip("Lock the ruler to this world axis so camera tilt never skews the measurement (hotkeys X / Y / Z, N = free)")
-		if active_a {
-			im.PopStyleColor()
 		}
 		widgets.tooltip("Lock ruler measurement to World Axis (Hotkeys while Ruler active: X, Y for Vertical Height, Z, or N for Free)")
 		im.SameLine(0, 2)
@@ -2925,7 +2925,9 @@ handle_scene_input :: proc() {
 	// gizmo_tool_frame would leave its undo step open). During a
 	// band it cancels the band and restores the pre-band selection instead.
 	if im.IsKeyPressed(.Escape) && !scene_tools_dragging() {
-		if _ruler_has_measurement || scene_2d_ruler_active || len(_ruler_pinned) > 0 {
+		if cad_csg_editor.is_csg_bool_preview_active() || cad_csg_editor.csg_bool_preview_consumed_escape() {
+			// Active CSG Boolean confirmation bar owns Escape to restore A/B untouched.
+		} else if _ruler_has_measurement || scene_2d_ruler_active || len(_ruler_pinned) > 0 {
 			_ruler_dragging = false
 			_ruler_has_measurement = false
 			scene_2d_ruler_active = false
@@ -2936,6 +2938,8 @@ handle_scene_input :: proc() {
 			for h in _band_base do sel_scene_add(h)
 		} else if scene_rig_controls_mode_active() && scene_rig_controls_clear_if_any() {
 			// Cleared selected rig control(s) while keeping the active character selected
+		} else if inspector.vec3_gizmo_clear_selection() {
+			// Deselected active 3D vector diamond while keeping the owning entity selected
 		} else {
 			sel_scene_clear()
 		}
@@ -2992,13 +2996,16 @@ handle_scene_input :: proc() {
 				tH, hit := scene_view_pick(view, px, py)
 				engine.canvas_set_suppress_overlay_in_scene_3d(prev_suppress)
 				if hit {
+					_ = inspector.vec3_gizmo_clear_selection()
 					if cmd {
 						sel_scene_toggle(tH)
 					} else {
 						engine.inspector_request_select(tH)
 					}
 				} else if !cmd {
-					sel_scene_clear()
+					if !inspector.vec3_gizmo_clear_selection() {
+						sel_scene_clear()
+					}
 				}
 			}
 		}

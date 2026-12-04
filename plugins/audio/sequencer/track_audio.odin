@@ -28,7 +28,7 @@ import audio "haati:packages/audio"
 @(component={menu="Playables/Tracks/TrackAudio"})
 @(typ_guid={guid = "b6ddf9c5-02a9-4ff9-8e6d-8a64e5e1edd6"})
 TrackAudio :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	// The AudioSource this track plays through. A TimelineAnimator playing the
 	// timeline shows this field beside its state (Track_Desc.binding_field), so
@@ -39,7 +39,7 @@ TrackAudio :: struct {
 @(component={menu="Playables/Clips/ClipAudio"})
 @(typ_guid={guid = "889f7ce4-b7cc-4ad1-b669-540bfb5a27ff"})
 ClipAudio :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	clip: engine.Asset_GUID `ext:"mp3,wav,ogg,flac"`,
 }

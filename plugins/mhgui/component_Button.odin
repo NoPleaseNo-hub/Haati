@@ -40,7 +40,7 @@ Color_Block :: struct {
 @(component={menu="UI/Button"})
 @(typ_guid={guid = "df76380d-f03d-4b86-9872-9f35af0d58e6"})
 Button :: struct {
-	using base:     engine.CompData `inspect:"-"`,
+	using base:     engine.CompData,
 	interactable:   bool,
 	transition:     Selectable_Transition,
 	target_graphic: engine.Ref_Local `ref:"Transform"`, // the node whose graphic takes the tint; empty = this node

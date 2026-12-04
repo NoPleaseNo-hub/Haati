@@ -373,6 +373,7 @@ canvas_begin_context_menu :: proc(
 	node_positions: []im.Vec2 = nil,
 	base_node_id: int = 0,
 	suppress_marquee: bool = false,
+	client_owns_marquee: bool = false,
 ) -> bool {
 	if cv == nil do return false
 	cv.ctx_handled = true
@@ -380,11 +381,25 @@ canvas_begin_context_menu :: proc(
 		io := im.GetIO()
 		dl := im.GetWindowDrawList()
 
-		im.SetCursorScreenPos(cv.origin)
-		im.InvisibleButton("##canvas_bg", {max(cv.size.x, 1.0), max(cv.size.y, 1.0)})
-		bg_clicked_left  := im.IsItemClicked(.Left)
-		bg_active_left   := im.IsItemActive() && im.IsMouseDown(.Left)
-		bg_hovered       := im.IsItemHovered()
+		bg_clicked_left := false
+		bg_active_left  := false
+		bg_hovered      := false
+
+		// Only submit a full-canvas background button when this call owns marquee selection.
+		// Clients with their own `SetNextItemAllowOverlap()` node cards (e.g. Material Graph)
+		// pass `suppress_marquee = true`, and a later overlapping `##canvas_bg` button would
+		// otherwise steal hover and left-click dragging from every earlier `AllowOverlap` node!
+		if !suppress_marquee {
+			im.SetCursorScreenPos(cv.origin)
+			im.InvisibleButton("##canvas_bg", {max(cv.size.x, 1.0), max(cv.size.y, 1.0)})
+			bg_clicked_left = im.IsItemClicked(.Left)
+			bg_active_left  = im.IsItemActive() && im.IsMouseDown(.Left)
+			bg_hovered      = im.IsItemHovered()
+		} else {
+			in_canvas := io.MousePos.x >= cv.origin.x && io.MousePos.x <= cv.origin.x + cv.size.x &&
+			             io.MousePos.y >= cv.origin.y && io.MousePos.y <= cv.origin.y + cv.size.y
+			bg_hovered = in_canvas && im.IsWindowHovered(im.HoveredFlags_ChildWindows)
+		}
 
 		// 1. Left-Click / Left-Drag on Empty Space -> Marquee Box Multi-Selection!
 		if !suppress_marquee {
@@ -420,7 +435,7 @@ canvas_begin_context_menu :: proc(
 					cv.marquee_active = false
 				}
 			}
-		} else {
+		} else if !client_owns_marquee {
 			cv.marquee_active = false
 		}
 

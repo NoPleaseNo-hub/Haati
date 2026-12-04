@@ -149,6 +149,25 @@ provide :: proc(w: ^db.World) -> bool {
 				fmt.eprintf("components_gen: @(component) %s in editor package %s — components belong in the package root\n", type_name, decl.pkg_path)
 				continue
 			}
+			has_comp_base := false
+			if db.has(fields, entity) {
+				f_list := db.get(fields, entity).fields
+				if len(f_list) > 0 {
+					ft0 := strings.trim_space(f_list[0].type)
+					if ft0 == "CompData" || strings.has_suffix(ft0, ".CompData") {
+						has_comp_base = true
+					}
+				}
+			}
+			if !has_comp_base {
+				fmt.eprintf(
+					"components_gen: @(component) `%s` (%s:%d) must declare `using base: engine.CompData` as its first field!\n",
+					type_name,
+					gen_facts.decl_rel_path(decl),
+					decl.decl.pos.line,
+				)
+				return false
+			}
 			menu_path := args.fields["menu"]
 			if menu_path == "" do menu_path = type_name
 			// reset_T, cleanup_T and on_validate_T are type_guid_gen's: one

@@ -19,10 +19,35 @@ package animation_tests
 // path needs a built artifact, which a headless suite has no guarantee of, so
 // this covers the invariant through the one entry point that is reachable here.
 
+import "core:encoding/uuid"
 import "core:mem"
+import "core:strings"
 import "core:testing"
+import "haati:engine"
 import anim "haati:packages/animation"
 import common "haati:tests/common"
+
+@(private = "file")
+_const_clip :: proc(path: anim.Animation_Path, value: [4]f32, length: f32 = 1, wrap: anim.Animation_Wrap = .Loop, target := "") -> anim.AnimationClip {
+	clip := anim.AnimationClip{length = length, wrap = wrap}
+	clip.channels = make([dynamic]anim.Animation_Channel)
+	ch := anim.Animation_Channel{path = path}
+	if target != "" do ch.target = strings.clone(target)
+	ch.times = make([dynamic]f32)
+	ch.values = make([dynamic][4]f32)
+	append(&ch.times, 0)
+	append(&ch.values, value)
+	append(&clip.channels, ch)
+	return clip
+}
+
+@(private = "file")
+_clip_guid :: proc(n: u8) -> engine.Asset_GUID {
+	id: uuid.Identifier
+	id[15] = n
+	id[0] = 0xAA
+	return engine.Asset_GUID(id)
+}
 
 @(test)
 test_clip_cache_does_not_borrow_caller_allocator :: proc(t: ^testing.T) {
@@ -40,7 +65,7 @@ test_clip_cache_does_not_borrow_caller_allocator :: proc(t: ^testing.T) {
 	anim.animation_clip_cache_init()
 	defer anim.animation_clip_cache_shutdown()
 
-	doc := _const_clip(.Position, {7, 0, 0, 0}, length = 2)
+	doc := _const_clip(.Position, {7, 0, 0, 0}, 2)
 	defer anim.cleanup_AnimationClip(&doc)
 
 	guid := _clip_guid(77)

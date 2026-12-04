@@ -3,6 +3,7 @@ package engine
 import "base:runtime"
 import "core:math"
 import "core:math/linalg"
+import "core:sync"
 
 // =============================================================================
 // Multi-Core NavMesh Baker, Triangle Adjacency Graph & A* Pathfinder
@@ -63,6 +64,8 @@ navmesh_notify_geometry_changed :: proc(bounds_min, bounds_max: [3]f32) {
 	if _nav_dirty.callback != nil {
 		_nav_dirty.callback(bounds_min, bounds_max)
 	}
+	reflection_probes_notify_geometry_changed(bounds_min, bounds_max)
+	world_sdf_mark_dirty()
 }
 
 navmesh_consume_dirty :: proc() -> (dirty: bool, min_b, max_b: [3]f32) {
@@ -77,6 +80,7 @@ navmesh_consume_dirty :: proc() -> (dirty: bool, min_b, max_b: [3]f32) {
 
 @(private = "file")
 _active_navmesh: struct {
+	mu:    sync.RW_Mutex,
 	ready: bool,
 	nm:    NavMesh,
 }
@@ -102,22 +106,59 @@ navmesh_destroy :: proc(nm: ^NavMesh) {
 	nm.bounds_max = {}
 }
 
-navmesh_set_active :: proc(nm: NavMesh) {
-	navmesh_clear_active()
-	_active_navmesh.nm    = nm
-	_active_navmesh.ready = true
-}
-
-navmesh_get_active :: proc() -> ^NavMesh {
-	if !_active_navmesh.ready do return nil
-	return &_active_navmesh.nm
-}
-
-navmesh_clear_active :: proc() {
+@(private = "file")
+_navmesh_clear_active_unlocked :: proc() {
 	if _active_navmesh.ready {
 		navmesh_destroy(&_active_navmesh.nm)
 		_active_navmesh.ready = false
 	}
+}
+
+navmesh_set_active :: proc(nm: NavMesh) {
+	sync.rw_mutex_lock(&_active_navmesh.mu)
+	defer sync.rw_mutex_unlock(&_active_navmesh.mu)
+	_navmesh_clear_active_unlocked()
+	_active_navmesh.nm    = nm
+	_active_navmesh.ready = true
+}
+
+// Main-thread convenience accessor. Worker threads must use `navmesh_read_lock` / `navmesh_read_unlock`.
+navmesh_get_active :: proc() -> ^NavMesh {
+	sync.rw_mutex_shared_lock(&_active_navmesh.mu)
+	defer sync.rw_mutex_shared_unlock(&_active_navmesh.mu)
+	if !_active_navmesh.ready do return nil
+	return &_active_navmesh.nm
+}
+
+// Acquires a shared reader lock on the active NavMesh. Callers MUST always `defer navmesh_read_unlock()` even if `nil` is returned.
+navmesh_read_lock :: proc() -> ^NavMesh {
+	sync.rw_mutex_shared_lock(&_active_navmesh.mu)
+	if !_active_navmesh.ready do return nil
+	return &_active_navmesh.nm
+}
+
+navmesh_read_unlock :: proc() {
+	sync.rw_mutex_shared_unlock(&_active_navmesh.mu)
+}
+
+navmesh_active_version :: proc() -> u64 {
+	sync.rw_mutex_shared_lock(&_active_navmesh.mu)
+	defer sync.rw_mutex_shared_unlock(&_active_navmesh.mu)
+	if !_active_navmesh.ready do return 0
+	return _active_navmesh.nm.version
+}
+
+navmesh_set_sphere_walkable_active :: proc(center: [3]f32, radius: f32, walkable: bool) -> int {
+	sync.rw_mutex_lock(&_active_navmesh.mu)
+	defer sync.rw_mutex_unlock(&_active_navmesh.mu)
+	if !_active_navmesh.ready do return 0
+	return navmesh_set_sphere_walkable(&_active_navmesh.nm, center, radius, walkable)
+}
+
+navmesh_clear_active :: proc() {
+	sync.rw_mutex_lock(&_active_navmesh.mu)
+	defer sync.rw_mutex_unlock(&_active_navmesh.mu)
+	_navmesh_clear_active_unlocked()
 }
 
 @(private = "file")
@@ -333,7 +374,7 @@ _navmesh_build_grid :: proc(nm: ^NavMesh, allocator := context.allocator) {
 	}
 }
 
-@(private = "file")
+@(private)
 _closest_point_on_triangle :: proc(p, a, b, c: [3]f32) -> [3]f32 {
 	ab := b - a
 	ac := c - a
@@ -465,7 +506,7 @@ navmesh_find_nearest_point :: proc(nm: ^NavMesh, pt: [3]f32) -> (poly_idx: i32, 
 	return best_idx, best_pt, true
 }
 
-@(private = "file")
+@(private)
 _nav_heap_sift_up :: proc(heap: []i32, heap_pos: []i32, f_score: []f32, idx: int) {
 	i := idx
 	node := heap[i]
@@ -482,7 +523,7 @@ _nav_heap_sift_up :: proc(heap: []i32, heap_pos: []i32, f_score: []f32, idx: int
 	heap_pos[node] = i32(i)
 }
 
-@(private = "file")
+@(private)
 _nav_heap_sift_down :: proc(heap: []i32, heap_pos: []i32, f_score: []f32, count: int, idx: int) {
 	i := idx
 	node := heap[i]
@@ -647,7 +688,8 @@ navmesh_find_path :: proc(
 			edge := left - right
 			elen := math.sqrt(edge.x * edge.x + edge.z * edge.z)
 			if elen > 1e-4 {
-				inset := min(agent_radius, elen * 0.45)
+				// Extra clearance inset on wider portals pulls paths away from hard corners while keeping tight doorways passable.
+				inset := elen > agent_radius * 2.2 ? min(agent_radius * 1.35, elen * 0.42) : min(agent_radius, elen * 0.45)
 				dir := edge / elen
 				right += dir * inset
 				left -= dir * inset

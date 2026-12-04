@@ -22,6 +22,7 @@ import thm "haati:editor/theme"
 import "haati:editor/widgets"
 import "haati:editor/inspector"
 import file_exp "haati:editor/file_explorer"
+import vs "haati:editor/visual_script"
 import undo "haati:editor/undo"
 import clip "haati:editor/clipboard"
 
@@ -50,11 +51,11 @@ _vi_name_buf: [256]byte
 _vi_name_owner: engine.Transform_Handle = {}
 
 @(private = "file")
-_vi_add_comp_open: bool = false
+_vi_transform_open: bool = true
 @(private = "file")
-_vi_add_comp_open_pending: bool = false
+_vi_scroll_to_transform: bool = false
 @(private = "file")
-_vi_search_buf: [128]byte
+_vi_scroll_to_comp: engine.Handle = {}
 
 @(editor_window={id="inspector", title="Inspector", icon="TUNE", width=420, height=720})
 inspector_window :: proc() {
@@ -62,6 +63,10 @@ inspector_window :: proc() {
 
 	im.PushStyleVarImVec2(.WindowPadding, {10, 10})
 	defer im.PopStyleVar()
+
+	if im.IsWindowFocused({.RootWindow, .ChildWindows}) && im.GetIO().KeyCtrl && im.IsKeyPressed(.F) {
+		inspector.filter_open_and_focus()
+	}
 
 	w := engine.ctx_world()
 	if w == nil {
@@ -99,7 +104,13 @@ inspector_window :: proc() {
 		}
 	}
 
-	_draw_top_bar(tH, asset_mode)
+	t: ^engine.Transform = nil
+	if !asset_mode && tH != {} && engine.pool_valid(&w.transforms, engine.Handle(tH)) {
+		t = engine.pool_get(&w.transforms, engine.Handle(tH))
+	}
+
+	_draw_unified_header(t, tH, asset_mode)
+	_draw_filter_bar()
 	im.Separator()
 	im.Spacing()
 
@@ -108,12 +119,6 @@ inspector_window :: proc() {
 		return
 	}
 
-	if tH == {} || !engine.pool_valid(&w.transforms, engine.Handle(tH)) {
-		_draw_empty_selection_card()
-		return
-	}
-
-	t := engine.pool_get(&w.transforms, engine.Handle(tH))
 	if t == nil {
 		_draw_empty_selection_card()
 		return
@@ -122,77 +127,140 @@ inspector_window :: proc() {
 	undo.push_transform_owner(tH)
 	defer undo.pop_owner()
 
-	// 2. Entity Identity Card
-	_draw_identity_card(t, tH)
-	im.Spacing()
+	// 2. Quick-Jump Component Pills (when 3+ components are attached)
+	_draw_component_jump_strip(t)
 
-	// 3. Modern Transform Widget
-	_draw_transform_widget(t, tH)
-	im.Spacing()
+	// 3. Card-on-Canvas Transform Widget
+	transform_drawn := _draw_transform_widget(t, tH)
+	if transform_drawn do im.Spacing()
 
 	// 4. Component Cards
-	_draw_components_list(t, tH)
-	im.Spacing()
+	comps_drawn := _draw_components_list(t, tH)
+	if comps_drawn > 0 do im.Spacing()
+
+	if inspector.filter_is_active() && !transform_drawn && comps_drawn == 0 {
+		p := thm.palette()
+		im.Spacing()
+		im.TextColored(p.text_muted, "No properties match the active filter.")
+		im.SameLine()
+		if im.SmallButton("Clear Filter") {
+			inspector.filter_clear_and_close()
+		}
+		im.Spacing()
+	}
 
 	// 5. Add Component Button & Modal
 	_draw_add_component_section(t, tH)
 }
 
 // ─────────────────────────────────────────────────────────────
-// TOP STATUS & ACTION BAR
+// UNIFIED TOP HEADER & ON-DEMAND FILTER BAR
 // ─────────────────────────────────────────────────────────────
 
 @(private = "file")
-_draw_top_bar :: proc(tH: engine.Transform_Handle, asset_mode: bool = false) {
-	// Lock Toggle
+_draw_unified_header :: proc(t: ^engine.Transform, tH: engine.Transform_Handle, asset_mode: bool = false) {
+	p := thm.palette()
+	fs := inspector.filter_state()
+	fh := im.GetFrameHeight()
+	btn_sz := im.Vec2{26, fh}
+
+	// Row 1: [Lock] [Active?] [Icon + Entity Name / Asset Title] ... [Filter] [Focus] [Dup] [Del]
 	locked := asset_mode ? inspector.is_locked() : _vi_locked
 	lock_icon := locked ? icons.ICON_MD_LOCK : icons.ICON_MD_LOCK_OPEN
-	lock_label := fmt.ctprintf("%s##ViLock", lock_icon)
-	if im.Button(lock_label, {28, 24}) {
+	if locked {
+		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.status_warning, 0.24))
+		im.PushStyleColorImVec4(.Text, p.status_warning)
+	}
+	if im.Button(fmt.ctprintf("%s##ViLock", lock_icon), btn_sz) {
 		if asset_mode {
 			inspector.set_locked(!locked)
 		} else {
 			_vi_locked = !_vi_locked
-			if _vi_locked {
-				_vi_locked_target = tH
-			} else {
-				_vi_locked_target = {}
+			_vi_locked_target = _vi_locked ? tH : {}
+		}
+	}
+	if locked do im.PopStyleColor(2)
+	widgets.tooltip(locked ? "Locked (click to follow active selection)" : "Unlocked (click to pin Inspector to current target)")
+
+	filter_active := inspector.filter_is_active()
+	action_count := t != nil ? 4 : 1
+	right_btns_w := f32(action_count) * (btn_sz.x + 3.0) + 2.0
+
+	if t != nil {
+		im.SameLine(0, 5)
+		is_active := t.is_active
+		if im.Checkbox("##ActiveToggle", &is_active) {
+			e := undo.edit_begin(tH, &t.is_active, typeid_of(bool), "Toggle Active")
+			t.is_active = is_active
+			undo.edit_end(&e)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+		}
+		widgets.tooltip("Toggle GameObject Active / Enabled")
+
+		badge := _get_component_badge(t.name)
+		im.SameLine(0, 4)
+		im.TextColoredUnformatted(badge.text_color, badge.icon)
+		im.SameLine(0, 5)
+
+		if _vi_name_owner != tH {
+			_vi_name_owner = tH
+			_vi_name_buf = {}
+			copy(_vi_name_buf[:], t.name)
+		}
+
+		name_w := max(im.GetContentRegionAvail().x - right_btns_w - 4.0, 60.0)
+		im.SetNextItemWidth(name_w)
+		buf_cstr := cstring(raw_data(_vi_name_buf[:]))
+		if im.InputText("##EntityName", buf_cstr, c.size_t(len(_vi_name_buf)), {.EnterReturnsTrue}) {
+			new_name := strings.trim_space(string(buf_cstr))
+			if len(new_name) > 0 && new_name != t.name {
+				e := undo.edit_begin(tH, &t.name, typeid_of(string), "Rename GameObject")
+				delete(t.name)
+				t.name = strings.clone(new_name)
+				undo.edit_end(&e)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 		}
-	}
-	widgets.tooltip(locked ? "Unlock (follow active selection)" : "Lock (freeze on current target)")
-
-	p := thm.palette()
-	im.SameLine()
-	if locked {
-		im.TextColored(p.status_warning, "[PINNED]")
+		widgets.tooltip("Entity Name (press Enter to apply)")
+	} else if asset_mode {
+		im.SameLine(0, 8)
+		im.TextColoredUnformatted(p.accent, fmt.ctprintf("%s  Asset", icons.ICON_MD_DESCRIPTION))
 	} else {
-		im.TextDisabled("[AUTO]")
+		im.SameLine(0, 8)
+		im.TextDisabled("Inspector")
 	}
 
-	if tH != {} {
-		im.SameLine(0, 15)
-		im.TextColoredUnformatted(p.accent, fmt.ctprintf("%s GameObject", icons.ICON_MD_ACCOUNT_TREE))
+	// Right-aligned action icons
+	avail_after := im.GetContentRegionAvail().x
+	if avail_after > right_btns_w {
+		im.SameLine(im.GetCursorPosX() + avail_after - right_btns_w)
+	} else {
+		im.SameLine()
+	}
 
-		// Quick Action Icons on the right
-		btn_w: f32 = 26
-		avail := im.GetContentRegionAvail().x
-		right_margin: f32 = 3 * (btn_w + 4)
-		if avail > right_margin {
-			im.SameLine(im.GetWindowWidth() - right_margin - 12)
+	if fs.open || filter_active {
+		im.PushStyleColorImVec4(.Button, p.accent_soft)
+		im.PushStyleColorImVec4(.Text, p.accent)
+	}
+	if im.Button(fmt.ctprintf("%s##ViFilterBtn", icons.ICON_MD_SEARCH), btn_sz) {
+		if fs.open && !filter_active {
+			inspector.filter_clear_and_close()
 		} else {
-			im.SameLine()
+			inspector.filter_open_and_focus()
 		}
+	}
+	if fs.open || filter_active do im.PopStyleColor(2)
+	widgets.tooltip("Filter properties & Blueprint variables (Ctrl+F)")
 
-		// Focus
-		if im.Button(fmt.ctprintf("%s##ViFocus", icons.ICON_MD_CENTER_FOCUS), {btn_w, 24}) {
+	if t != nil {
+		im.SameLine(0, 3)
+		if im.Button(fmt.ctprintf("%s##ViFocus", icons.ICON_MD_CENTER_FOCUS), btn_sz) {
 			engine.inspector_request_ping(tH)
 		}
 		widgets.tooltip("Focus in Scene (F)")
 
-		im.SameLine()
-		// Duplicate
-		if im.Button(fmt.ctprintf("%s##ViDup", icons.ICON_MD_CONTENT_COPY), {btn_w, 24}) {
+		im.SameLine(0, 3)
+		if im.Button(fmt.ctprintf("%s##ViDup", icons.ICON_MD_CONTENT_COPY), btn_sz) {
 			w_dup := engine.ctx_world()
 			t_cur := w_dup != nil ? engine.pool_get(&w_dup.transforms, engine.Handle(tH)) : nil
 			parentH := t_cur != nil ? engine.Transform_Handle(t_cur.parent.handle) : {}
@@ -210,17 +278,214 @@ _draw_top_bar :: proc(tH: engine.Transform_Handle, asset_mode: bool = false) {
 		}
 		widgets.tooltip("Duplicate Object (Ctrl+D)")
 
-		im.SameLine()
-		// Delete
-		if im.Button(fmt.ctprintf("%s##ViDel", icons.ICON_MD_DELETE), {btn_w, 24}) {
+		im.SameLine(0, 3)
+		if im.Button(fmt.ctprintf("%s##ViDel", icons.ICON_MD_DELETE), btn_sz) {
 			targets := [1]engine.Transform_Handle{tH}
 			_vh_delete_handles(targets[:])
 		}
 		widgets.tooltip("Delete Object (Del)")
-	} else if asset_mode {
-		im.SameLine(0, 15)
-		im.TextColoredUnformatted(p.accent, fmt.ctprintf("%s Asset", icons.ICON_MD_DESCRIPTION))
+
+		// Row 2: Render Layer, Local ID, Active 3D Vector Pins clear badge, Collapse/Expand All
+		im.SetNextItemWidth(104)
+		cur_layer_name := strings.clone_to_cstring(engine.render_layer_name(t.render_layer), context.temp_allocator)
+		if im.BeginCombo("##VIRenderLayer", cur_layer_name) {
+			im.Checkbox("Apply Recursively to Children", &_vi_render_layer_recursive)
+			widgets.tooltip("When checked, changing this node's Render Layer also assigns the same layer to all child nodes below it.")
+			im.Separator()
+			for def in engine.RENDER_LAYER_DEFS {
+				is_sel := t.render_layer == def.mask
+				if im.Selectable(strings.clone_to_cstring(def.name, context.temp_allocator), is_sel) {
+					if _vi_render_layer_recursive {
+						engine.transform_set_render_layer_recursive(tH, def.mask)
+					} else {
+						t.render_layer = def.mask
+						if t.scene != nil do t.scene.dirty = true
+					}
+				}
+			}
+			im.EndCombo()
+		}
+		widgets.tooltip(
+			"Visual Culling Layer (matched against Camera.render_layer_mask).\n" +
+			"• Cameras only draw Mesh / Sprite / UI nodes whose Render Layer bit is enabled on that Camera.\n" +
+			"• Recursive by default (toggleable inside the dropdown).",
+		)
+
+		im.SameLine(0, 6)
+		im.TextDisabledUnformatted(fmt.ctprintf("#%d", t.local_id))
+
+		if pin_cnt := inspector.vec3_gizmo_count_for_entity(tH); pin_cnt > 0 {
+			im.SameLine(0, 8)
+			im.PushStyleColorImVec4(.Button, p.accent_soft)
+			im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(p.accent, 0.35))
+			im.PushStyleColorImVec4(.Text, p.accent)
+			if im.SmallButton(fmt.ctprintf("%s %d %s##ClearVecPins", icons.ICON_MD_DIAMOND, pin_cnt, icons.ICON_MD_CLOSE)) {
+				inspector.vec3_gizmo_clear_for_entity(tH)
+			}
+			im.PopStyleColor(3)
+			widgets.tooltip("Clear all active 3D Vector Diamond Gizmos on this entity")
+		}
+
+		if len(t.components) >= 3 {
+			collapse_w := f32(52)
+			avail_r2 := im.GetContentRegionAvail().x
+			if avail_r2 > collapse_w {
+				im.SameLine(im.GetCursorPosX() + avail_r2 - collapse_w)
+			} else {
+				im.SameLine()
+			}
+			if im.SmallButton(fmt.ctprintf("%s##CollapseAll", icons.ICON_MD_EXPAND_LESS)) {
+				_vi_transform_open = false
+				for &c in t.components do _vi_comp_open[c.handle] = false
+			}
+			widgets.tooltip("Collapse all component cards")
+			im.SameLine(0, 2)
+			if im.SmallButton(fmt.ctprintf("%s##ExpandAll", icons.ICON_MD_EXPAND_MORE)) {
+				_vi_transform_open = true
+				for &c in t.components do _vi_comp_open[c.handle] = true
+			}
+			widgets.tooltip("Expand all component cards")
+		}
 	}
+}
+
+@(private = "file")
+_draw_filter_bar :: proc() {
+	fs := inspector.filter_state()
+	if !fs.open && !inspector.filter_is_active() do return
+
+	p := thm.palette()
+	im.Spacing()
+	mod_w := f32(72)
+	close_w := f32(26)
+	input_w := max(im.GetContentRegionAvail().x - mod_w - close_w - 8.0, 80.0)
+
+	if fs.focus_pending {
+		im.SetKeyboardFocusHere()
+		fs.focus_pending = false
+	}
+	im.SetNextItemWidth(input_w)
+	im.InputTextWithHint("##ViPropFilter", "Filter properties & variables...", cstring(raw_data(fs.query_buf[:])), c.size_t(len(fs.query_buf)))
+	if im.IsItemFocused() && im.IsKeyPressed(.Escape) {
+		inspector.filter_clear_and_close()
+		return
+	}
+
+	im.SameLine(0, 4)
+	if fs.modified_only {
+		im.PushStyleColorImVec4(.Button, p.accent)
+		im.PushStyleColorImVec4(.ButtonHovered, p.accent_hover)
+		im.PushStyleColorImVec4(.Text, {1, 1, 1, 1})
+	} else {
+		im.PushStyleColorImVec4(.Button, p.bg_elevated)
+		im.PushStyleColorImVec4(.ButtonHovered, p.bg_hover)
+		im.PushStyleColorImVec4(.Text, p.text_secondary)
+	}
+	if im.Button("Modified##ViModOnly", {mod_w, 0}) {
+		fs.modified_only = !fs.modified_only
+	}
+	im.PopStyleColor(3)
+	widgets.tooltip("Show only properties modified from component / Blueprint defaults")
+
+	im.SameLine(0, 4)
+	if im.Button(fmt.ctprintf("%s##ViFilterClose", icons.ICON_MD_CLOSE), {close_w, 0}) {
+		inspector.filter_clear_and_close()
+	}
+	widgets.tooltip("Clear & close filter (Esc)")
+}
+
+@(private = "file")
+_draw_component_jump_strip :: proc(t: ^engine.Transform) {
+	if t == nil || len(t.components) < 3 || inspector.filter_is_active() do return
+	w := engine.ctx_world()
+	if w == nil do return
+	p := thm.palette()
+
+	im.PushStyleVarImVec2(.FramePadding, {6, 2})
+	im.PushStyleVar(.FrameRounding, 10.0)
+	defer im.PopStyleVar(2)
+
+	max_x := im.GetWindowPos().x + im.GetWindowWidth() - im.GetStyle().WindowPadding.x
+	line_has := false
+
+	draw_pill :: proc(label: cstring, accent: im.Vec4, p: thm.Theme_Palette, max_x: f32, line_has: ^bool) -> bool {
+		pill_w := im.CalcTextSize(label, nil, true).x + 14.0
+		if line_has^ {
+			last_x := im.GetItemRectMax().x
+			if last_x + 4.0 + pill_w <= max_x {
+				im.SameLine(0, 4)
+			}
+		}
+		line_has^ = true
+		im.PushStyleColorImVec4(.Button, thm.lerp_col(p.bg_elevated, accent, 0.14))
+		im.PushStyleColorImVec4(.ButtonHovered, thm.lerp_col(p.bg_elevated, accent, 0.28))
+		im.PushStyleColorImVec4(.Text, accent)
+		clicked := im.SmallButton(label)
+		im.PopStyleColor(3)
+		return clicked
+	}
+
+	if draw_pill("Transform##JumpTr", p.accent, p, max_x, &line_has) {
+		_vi_transform_open = true
+		_vi_scroll_to_transform = true
+	}
+
+	for &comp in t.components {
+		if comp.handle.type_key == engine.INVALID_TYPE_KEY do continue
+		tid := engine.get_typeid_by_type_key(comp.handle.type_key)
+		if tid == nil do continue
+		pComp := engine.world_pool_get(w, comp.handle)
+		if pComp == nil do continue
+		type_name := fmt.tprintf("%v", tid)
+		badge := _get_component_badge(type_name)
+		short_nm := type_name
+		if comp.handle.type_key == .VisualScriptRunner {
+			if vsr := cast(^engine.VisualScriptRunner)pComp; vsr != nil && vsr.graph_path != "" {
+				base_nm := vsr.graph_path
+				if sl := strings.last_index_any(base_nm, "/\\"); sl >= 0 && sl + 1 < len(base_nm) {
+					base_nm = base_nm[sl + 1:]
+				}
+				stem := strings.trim_suffix(strings.trim_suffix(base_nm, ".bodin"), ".mhgraph")
+				if stem != "" do short_nm = fmt.tprintf("BP: %s", stem)
+			}
+		}
+		if draw_pill(fmt.ctprintf("%s##Jump_%v_%v", short_nm, comp.handle.type_key, comp.handle.index), badge.text_color, p, max_x, &line_has) {
+			_vi_comp_open[comp.handle] = true
+			_vi_scroll_to_comp = comp.handle
+		}
+	}
+	im.Spacing()
+}
+
+@(private = "file")
+_begin_inspector_card :: proc() -> (dl: ^im.DrawList, card_min: im.Vec2) {
+	dl = im.GetWindowDrawList()
+	card_min = im.GetCursorScreenPos()
+	im.DrawList_ChannelsSplit(dl, 2)
+	im.DrawList_ChannelsSetCurrent(dl, 1)
+	return
+}
+
+@(private = "file")
+_end_inspector_card :: proc(dl: ^im.DrawList, card_min: im.Vec2, accent: im.Vec4, body_open: bool) {
+	p := thm.palette()
+	im.DrawList_ChannelsSetCurrent(dl, 0)
+	card_w := max(im.GetContentRegionAvail().x, 40.0)
+	end_y := body_open ? (im.GetCursorScreenPos().y + 2.0) : im.GetItemRectMax().y
+	card_max := im.Vec2{card_min.x + card_w, max(end_y, card_min.y + 4.0)}
+	if body_open {
+		card_bg := thm.lerp_col(p.bg_panel, p.bg_elevated, p.is_light ? 0.45 : 0.52)
+		im.DrawList_AddRectFilled(dl, card_min, card_max, im.GetColorU32ImVec4(card_bg), 5.0)
+		im.DrawList_AddRect(dl, card_min, card_max, im.GetColorU32ImVec4(thm.with_alpha(p.border_subtle, 0.72)), 5.0, 1.0)
+	}
+	im.DrawList_AddRectFilled(
+		dl,
+		{card_min.x, card_min.y + 3},
+		{card_min.x + 2.5, card_max.y - 3},
+		im.GetColorU32ImVec4(accent),
+		1.5,
+	)
+	im.DrawList_ChannelsMerge(dl)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -284,83 +549,47 @@ _draw_empty_selection_card :: proc() {
 }
 
 // ─────────────────────────────────────────────────────────────
-// ENTITY IDENTITY CARD
+// SEGMENTED TRANSFORM CARD
 // ─────────────────────────────────────────────────────────────
 
 @(private = "file")
-_draw_identity_card :: proc(t: ^engine.Transform, tH: engine.Transform_Handle) {
-	badge := _get_component_badge(t.name)
+_draw_segmented_pill_pair :: proc(
+	left_lbl:  cstring,
+	right_lbl: cstring,
+	is_right:  bool,
+	p:         thm.Theme_Palette,
+) -> (pick_left, pick_right: bool) {
+	im.PushStyleVarImVec2(.FramePadding, {6, 1})
+	im.PushStyleVar(.FrameRounding, 3.0)
+	defer im.PopStyleVar(2)
 
-	// Active Checkbox
-	is_active := t.is_active
-	if im.Checkbox("##ActiveToggle", &is_active) {
-		e := undo.edit_begin(tH, &t.is_active, typeid_of(bool), "Toggle Active")
-		t.is_active = is_active
-		undo.edit_end(&e)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+	if !is_right {
+		im.PushStyleColorImVec4(.Button, p.accent)
+		im.PushStyleColorImVec4(.ButtonHovered, p.accent_hover)
+		im.PushStyleColorImVec4(.Text, {1, 1, 1, 1})
+	} else {
+		im.PushStyleColorImVec4(.Button, p.bg_elevated)
+		im.PushStyleColorImVec4(.ButtonHovered, p.bg_hover)
+		im.PushStyleColorImVec4(.Text, p.text_secondary)
 	}
-	widgets.tooltip("Toggle GameObject Active / Enabled")
+	pick_left = im.SmallButton(left_lbl)
+	im.PopStyleColor(3)
 
-	im.SameLine()
-	im.TextColoredUnformatted(badge.text_color, badge.icon)
-	im.SameLine()
+	im.SameLine(0, 1)
 
-	// Inline Name Edit
-	if _vi_name_owner != tH {
-		_vi_name_owner = tH
-		_vi_name_buf = {}
-		copy(_vi_name_buf[:], t.name)
+	if is_right {
+		im.PushStyleColorImVec4(.Button, p.accent)
+		im.PushStyleColorImVec4(.ButtonHovered, p.accent_hover)
+		im.PushStyleColorImVec4(.Text, {1, 1, 1, 1})
+	} else {
+		im.PushStyleColorImVec4(.Button, p.bg_elevated)
+		im.PushStyleColorImVec4(.ButtonHovered, p.bg_hover)
+		im.PushStyleColorImVec4(.Text, p.text_secondary)
 	}
-
-	im.SetNextItemWidth(-145)
-	buf_cstr := cstring(raw_data(_vi_name_buf[:]))
-	if im.InputText("##EntityName", buf_cstr, c.size_t(len(_vi_name_buf)), {.EnterReturnsTrue}) {
-		new_name := strings.trim_space(string(buf_cstr))
-		if len(new_name) > 0 && new_name != t.name {
-			e := undo.edit_begin(tH, &t.name, typeid_of(string), "Rename GameObject")
-			delete(t.name)
-			t.name = strings.clone(new_name)
-			undo.edit_end(&e)
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-		}
-	}
-	widgets.tooltip("Entity Name (press Enter to apply)")
-
-	// Render Layer Selector + ID Badge on right
-	im.SameLine()
-	im.SetNextItemWidth(92)
-	cur_layer_name := strings.clone_to_cstring(engine.render_layer_name(t.render_layer), context.temp_allocator)
-	if im.BeginCombo("##VIRenderLayer", cur_layer_name) {
-		im.Checkbox("Apply Recursively to Children", &_vi_render_layer_recursive)
-		widgets.tooltip("When checked, changing this node's Render Layer also assigns the same layer to all child nodes below it.")
-		im.Separator()
-		for def in engine.RENDER_LAYER_DEFS {
-			is_sel := t.render_layer == def.mask
-			if im.Selectable(strings.clone_to_cstring(def.name, context.temp_allocator), is_sel) {
-				if _vi_render_layer_recursive {
-					engine.transform_set_render_layer_recursive(tH, def.mask)
-				} else {
-					t.render_layer = def.mask
-					if t.scene != nil do t.scene.dirty = true
-				}
-			}
-		}
-		im.EndCombo()
-	}
-	widgets.tooltip(
-		"Visual Culling Layer (matched against Camera.render_layer_mask).\n" +
-		"• Cameras only draw Mesh / Sprite / UI nodes whose Render Layer bit is enabled on that Camera.\n" +
-		"• Why Empty Nodes have it: every Transform stores a layer so you can set a layer on a parent/root container and cascade it down to all child meshes at once.\n" +
-		"• Recursive by default (toggleable inside the dropdown).",
-	)
-
-	im.SameLine()
-	im.TextDisabledUnformatted(fmt.ctprintf("#%d", t.local_id))
+	pick_right = im.SmallButton(right_lbl)
+	im.PopStyleColor(3)
+	return
 }
-
-// ─────────────────────────────────────────────────────────────
-// GODOT / UNREAL STYLE TRANSFORM WIDGET
-// ─────────────────────────────────────────────────────────────
 
 @(private = "file")
 _draw_colored_axis_badge :: proc(axis: cstring, bg_col: [4]f32) -> bool {
@@ -376,15 +605,71 @@ _draw_colored_axis_badge :: proc(axis: cstring, bg_col: [4]f32) -> bool {
 }
 
 @(private = "file")
-_draw_transform_widget :: proc(t: ^engine.Transform, tH: engine.Transform_Handle) {
+_draw_transform_widget :: proc(t: ^engine.Transform, tH: engine.Transform_Handle) -> bool {
 	p := thm.palette()
-	im.PushStyleColorImVec4(im.Col.Header, p.bg_elevated)
+	pos_mod := abs(t.position.x) > 1e-5 || abs(t.position.y) > 1e-5 || abs(t.position.z) > 1e-5
+	q_id := engine.QUAT_IDENTITY
+	rot_mod := abs(t.rotation.x - q_id.x) > 1e-5 || abs(t.rotation.y - q_id.y) > 1e-5 || abs(t.rotation.z - q_id.z) > 1e-5 || abs(t.rotation.w - q_id.w) > 1e-5
+	scl_mod := abs(t.scale.x - 1) > 1e-5 || abs(t.scale.y - 1) > 1e-5 || abs(t.scale.z - 1) > 1e-5
+
+	show_pos := !inspector.filter_is_active() || inspector.filter_matches("position", "Position", "Transform", pos_mod)
+	show_rot := !inspector.filter_is_active() || inspector.filter_matches("rotation", "Rotation", "Transform", rot_mod)
+	show_scl := !inspector.filter_is_active() || inspector.filter_matches("scale", "Scale", "Transform", scl_mod)
+	if !show_pos && !show_rot && !show_scl {
+		return false
+	}
+
+	if _vi_scroll_to_transform {
+		im.SetScrollHereY(0.15)
+		_vi_scroll_to_transform = false
+		_vi_transform_open = true
+	}
+
+	dl, card_min := _begin_inspector_card()
+
+	im.PushStyleColorImVec4(im.Col.Header, thm.lerp_col(p.bg_elevated, p.accent, p.is_light ? 0.06 : 0.08))
 	im.PushStyleColorImVec4(im.Col.HeaderHovered, p.bg_hover)
 	im.PushStyleColorImVec4(im.Col.HeaderActive, p.bg_active)
-	defer im.PopStyleColor(3)
 
-	open := im.CollapsingHeader(fmt.ctprintf("%s  Transform", icons.ICON_MD_OPEN_WITH), {.DefaultOpen})
-	if !open do return
+	want_open := inspector.filter_is_active() ? true : _vi_transform_open
+	im.SetNextItemOpen(want_open)
+	open := im.CollapsingHeader(fmt.ctprintf("%s  Transform", icons.ICON_MD_OPEN_WITH), {.DefaultOpen, .AllowOverlap})
+	im.PopStyleColor(3)
+
+	// Inline segmented pills [Local|World] and [Euler|Quat] right-aligned in the Transform header bar.
+	tw := engine.transform_world(tH)
+	pill_block_w := f32(174)
+	avail_hdr := im.GetContentRegionAvail().x
+	header_btn_hit := false
+	if avail_hdr > pill_block_w {
+		im.SameLine(im.GetCursorPosX() + avail_hdr - pill_block_w)
+		l_hit, w_hit := _draw_segmented_pill_pair("Local##Spc", "World##Spc", _vi_world_space, p)
+		if l_hit { _vi_world_space = false; header_btn_hit = true }
+		if w_hit { _vi_world_space = true;  header_btn_hit = true }
+		im.SameLine(0, 6)
+		e_hit, q_hit := _draw_segmented_pill_pair("Euler##RotM", "Quat##RotM", _vi_rot_mode_quat, p)
+		if e_hit {
+			header_btn_hit = true
+			if _vi_rot_mode_quat {
+				_vi_rot_mode_quat = false
+				curr_q := _vi_world_space ? tw.rotation : t.rotation
+				rad := engine.quat_to_euler_xyz(curr_q)
+				_vi_cached_euler_deg = {rad.x * (180.0 / math.PI), rad.y * (180.0 / math.PI), rad.z * (180.0 / math.PI)}
+			}
+		}
+		if q_hit { _vi_rot_mode_quat = true; header_btn_hit = true }
+	}
+	if !inspector.filter_is_active() {
+		if header_btn_hit {
+			open = want_open
+		}
+		_vi_transform_open = open
+	}
+
+	if !open {
+		_end_inspector_card(dl, card_min, p.accent, false)
+		return true
+	}
 
 	ui_s := max(im.GetFontSize() / 14.0, 0.6)
 	fh := im.GetFrameHeight()
@@ -396,436 +681,277 @@ _draw_transform_widget :: proc(t: ^engine.Transform, tH: engine.Transform_Handle
 	three_badges_pad := (badge_w + 2.0 * ui_s) * 3.0 + 8.0 * ui_s + 2.0
 	four_badges_pad  := (badge_w + 2.0 * ui_s) * 4.0 + 12.0 * ui_s + 2.0
 
-	im.Indent(4.0 * ui_s)
-	defer im.Unindent(4.0 * ui_s)
-
-	tw := engine.transform_world(tH)
-
-	// Top Options Bar: Space Mode (Local / World) & Rotation Mode (Euler / Quat)
-	im.TextDisabled("Space:")
-	im.SameLine(0, 4)
-	if im.RadioButton("Local##Spc", !_vi_world_space) {
-		_vi_world_space = false
-	}
-	im.SameLine(0, 6)
-	if im.RadioButton("World##Spc", _vi_world_space) {
-		_vi_world_space = true
-	}
-
-	im.SameLine(0, 16)
-	im.TextDisabled("Rot Mode:")
-	im.SameLine(0, 4)
-	if im.RadioButton("Euler##RotM", !_vi_rot_mode_quat) {
-		if _vi_rot_mode_quat {
-			_vi_rot_mode_quat = false
-			curr_q := _vi_world_space ? tw.rotation : t.rotation
-			rad := engine.quat_to_euler_xyz(curr_q)
-			_vi_cached_euler_deg = [3]f32{
-				rad.x * (180.0 / math.PI),
-				rad.y * (180.0 / math.PI),
-				rad.z * (180.0 / math.PI),
-			}
-		}
-	}
-	im.SameLine(0, 6)
-	if im.RadioButton("Quat##RotM", _vi_rot_mode_quat) {
-		_vi_rot_mode_quat = true
-	}
-	im.Spacing()
+	im.Indent(6.0 * ui_s)
 
 	// ── 1. POSITION ──────────────────────────────────────────
-	pos := _vi_world_space ? tw.position : t.position
-	im.AlignTextToFramePadding()
-	im.TextColored(p.text_secondary, "Position")
-	im.SameLine(lbl_x)
+	if show_pos {
+		pos := _vi_world_space ? tw.position : t.position
+		im.AlignTextToFramePadding()
+		im.TextColored(p.text_secondary, "Position")
+		im.SameLine(lbl_x)
 
-	// Reset button [↺]
-	if im.Button(fmt.ctprintf("%s##ResPos", icons.ICON_MD_REFRESH), icon_btn_sz) {
-		e := undo.edit_begin(tH, &t.position, typeid_of([3]f32), "Reset Position")
-		if _vi_world_space {
-			engine.transform_set_world_position(tH, {0, 0, 0})
-		} else {
-			t.position = {0, 0, 0}
+		if pos_mod do im.PushStyleColorImVec4(.Text, p.accent)
+		if im.Button(fmt.ctprintf("%s##ResPos", icons.ICON_MD_REFRESH), icon_btn_sz) {
+			e := undo.edit_begin(tH, &t.position, typeid_of([3]f32), "Reset Position")
+			if _vi_world_space {
+				engine.transform_set_world_position(tH, {0, 0, 0})
+			} else {
+				t.position = {0, 0, 0}
+			}
+			undo.edit_end(&e)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
-		undo.edit_end(&e)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	}
-	widgets.tooltip("Reset Position to (0, 0, 0)")
+		if pos_mod do im.PopStyleColor()
+		widgets.tooltip("Reset Position to (0, 0, 0)")
 
-	im.SameLine(X_OFFSET)
-	avail_w := im.GetContentRegionAvail().x
-	if avail_w < three_badges_pad + 90.0 * ui_s {
-		im.NewLine()
-		avail_w = im.GetContentRegionAvail().x
-	}
-	item_w := max(25.0, (avail_w - three_badges_pad) / 3.0)
-
-	pos_changed := false
-
-	// X Axis
-	if _draw_colored_axis_badge("X##Pos", p.axis_x) {
-		pos.x = 0
-		pos_changed = true
-	}
-	widgets.tooltip("Click to reset X to 0")
-	im.SameLine(0, 2)
-	im.SetNextItemWidth(item_w)
-	if im.DragFloat("##PosX", &pos.x, 0.05, -10000.0, 10000.0, "%.2f") {
-		pos_changed = true
-	}
-
-	// Y Axis
-	im.SameLine(0, 4)
-	if _draw_colored_axis_badge("Y##Pos", p.axis_y) {
-		pos.y = 0
-		pos_changed = true
-	}
-	widgets.tooltip("Click to reset Y to 0")
-	im.SameLine(0, 2)
-	im.SetNextItemWidth(item_w)
-	if im.DragFloat("##PosY", &pos.y, 0.05, -10000.0, 10000.0, "%.2f") {
-		pos_changed = true
-	}
-
-	// Z Axis
-	im.SameLine(0, 4)
-	if _draw_colored_axis_badge("Z##Pos", p.axis_z) {
-		pos.z = 0
-		pos_changed = true
-	}
-	widgets.tooltip("Click to reset Z to 0")
-	im.SameLine(0, 2)
-	im.SetNextItemWidth(item_w)
-	if im.DragFloat("##PosZ", &pos.z, 0.05, -10000.0, 10000.0, "%.2f") {
-		pos_changed = true
-	}
-
-	if pos_changed {
-		e := undo.edit_begin(tH, &t.position, typeid_of([3]f32), "Change Position")
-		if _vi_world_space {
-			engine.transform_set_world_position(tH, pos)
-		} else {
-			t.position = pos
-		}
-		undo.edit_end(&e)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	}
-
-	// ── 2. ROTATION (Euler degrees or Quaternion) ───────────
-	im.AlignTextToFramePadding()
-	im.TextColored(p.text_secondary, "Rotation")
-	im.SameLine(lbl_x)
-
-	// Reset button [↺]
-	if im.Button(fmt.ctprintf("%s##ResRot", icons.ICON_MD_REFRESH), icon_btn_sz) {
-		e := undo.edit_begin(tH, &t.rotation, typeid_of([4]f32), "Reset Rotation")
-		if _vi_world_space {
-			engine.transform_set_world_rotation(tH, engine.QUAT_IDENTITY)
-		} else {
-			t.rotation = engine.QUAT_IDENTITY
-		}
-		_vi_cached_euler_deg = {0, 0, 0}
-		undo.edit_end(&e)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	}
-	widgets.tooltip("Reset Rotation to Identity")
-
-	im.SameLine(X_OFFSET)
-	avail_w = im.GetContentRegionAvail().x
-
-	if !_vi_rot_mode_quat {
-		// Euler Mode: 3 fields (Pitch X, Yaw Y, Roll Z in degrees)
+		im.SameLine(X_OFFSET)
+		avail_w := im.GetContentRegionAvail().x
 		if avail_w < three_badges_pad + 90.0 * ui_s {
 			im.NewLine()
 			avail_w = im.GetContentRegionAvail().x
 		}
-		item_w = max(25.0, (avail_w - three_badges_pad) / 3.0)
+		item_w := max(25.0, (avail_w - three_badges_pad - 6.0) / 3.0)
 
-		curr_q := _vi_world_space ? tw.rotation : t.rotation
-		if _vi_cached_euler_owner != tH {
-			_vi_cached_euler_owner = tH
-			rad := engine.quat_to_euler_xyz(curr_q)
-			_vi_cached_euler_deg = [3]f32{
-				rad.x * (180.0 / math.PI),
-				rad.y * (180.0 / math.PI),
-				rad.z * (180.0 / math.PI),
-			}
+		pos_specs := [3]_Transform_Axis_Spec{
+			{"X##Pos", "##PosX", p.axis_x, "Click to reset X to 0", 0},
+			{"Y##Pos", "##PosY", p.axis_y, "Click to reset Y to 0", 0},
+			{"Z##Pos", "##PosZ", p.axis_z, "Click to reset Z to 0", 0},
 		}
-
-		euler_deg := _vi_cached_euler_deg
-		rot_changed := false
-
-		// X
-		if _draw_colored_axis_badge("X##Rot", p.axis_x) {
-			euler_deg.x = 0
-			rot_changed = true
-		}
-		widgets.tooltip("Click to reset Pitch (X) to 0°")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##RotX", &euler_deg.x, 0.5, -360.0, 360.0, "%.1f°") {
-			rot_changed = true
-		}
-
-		// Y
-		im.SameLine(0, 4)
-		if _draw_colored_axis_badge("Y##Rot", p.axis_y) {
-			euler_deg.y = 0
-			rot_changed = true
-		}
-		widgets.tooltip("Click to reset Yaw (Y) to 0°")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##RotY", &euler_deg.y, 0.5, -360.0, 360.0, "%.1f°") {
-			rot_changed = true
-		}
-
-		// Z
-		im.SameLine(0, 4)
-		if _draw_colored_axis_badge("Z##Rot", p.axis_z) {
-			euler_deg.z = 0
-			rot_changed = true
-		}
-		widgets.tooltip("Click to reset Roll (Z) to 0°")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##RotZ", &euler_deg.z, 0.5, -360.0, 360.0, "%.1f°") {
-			rot_changed = true
-		}
-
-		if rot_changed {
-			_vi_cached_euler_deg = euler_deg
-			rad := [3]f32{
-				euler_deg.x * (math.PI / 180.0),
-				euler_deg.y * (math.PI / 180.0),
-				euler_deg.z * (math.PI / 180.0),
-			}
-			new_q := engine.quat_from_euler_xyz(rad.x, rad.y, rad.z)
-			e := undo.edit_begin(tH, &t.rotation, typeid_of([4]f32), "Change Rotation")
+		if _draw_transform_axes(&pos, pos_specs, item_w, 0.05, -10000.0, 10000.0, "%.2f") {
+			e := undo.edit_begin(tH, &t.position, typeid_of([3]f32), "Change Position")
 			if _vi_world_space {
-				engine.transform_set_world_rotation(tH, new_q)
+				engine.transform_set_world_position(tH, pos)
 			} else {
-				t.rotation = new_q
+				t.position = pos
 			}
 			undo.edit_end(&e)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
-	} else {
-		// Quaternion Mode: 4 fields [X, Y, Z, W]
-		if avail_w < four_badges_pad + 100.0 * ui_s {
-			im.NewLine()
-			avail_w = im.GetContentRegionAvail().x
-		}
-		item_w = max(20.0, (avail_w - four_badges_pad) / 4.0)
+	}
 
-		quat := _vi_world_space ? tw.rotation : t.rotation
-		quat_changed := false
+	// ── 2. ROTATION (Euler degrees or Quaternion) ───────────
+	if show_rot {
+		im.AlignTextToFramePadding()
+		im.TextColored(p.text_secondary, "Rotation")
+		im.SameLine(lbl_x)
 
-		// X
-		if _draw_colored_axis_badge("X##Quat", p.axis_x) {
-			quat.x = 0
-			quat_changed = true
-		}
-		widgets.tooltip("Quaternion X")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##QuatX", &quat.x, 0.01, -1.0, 1.0, "%.3f") {
-			quat_changed = true
-		}
-
-		// Y
-		im.SameLine(0, 4)
-		if _draw_colored_axis_badge("Y##Quat", p.axis_y) {
-			quat.y = 0
-			quat_changed = true
-		}
-		widgets.tooltip("Quaternion Y")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##QuatY", &quat.y, 0.01, -1.0, 1.0, "%.3f") {
-			quat_changed = true
-		}
-
-		// Z
-		im.SameLine(0, 4)
-		if _draw_colored_axis_badge("Z##Quat", p.axis_z) {
-			quat.z = 0
-			quat_changed = true
-		}
-		widgets.tooltip("Quaternion Z")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##QuatZ", &quat.z, 0.01, -1.0, 1.0, "%.3f") {
-			quat_changed = true
-		}
-
-		// W
-		im.SameLine(0, 4)
-		if _draw_colored_axis_badge("W##Quat", p.axis_w) {
-			quat.w = 1.0
-			quat_changed = true
-		}
-		widgets.tooltip("Quaternion W (Scalar)")
-		im.SameLine(0, 2)
-		im.SetNextItemWidth(item_w)
-		if im.DragFloat("##QuatW", &quat.w, 0.01, -1.0, 1.0, "%.3f") {
-			quat_changed = true
-		}
-
-		if quat_changed {
-			len_sq := quat.x*quat.x + quat.y*quat.y + quat.z*quat.z + quat.w*quat.w
-			if len_sq > 0.000001 && !math.is_nan(len_sq) && !math.is_inf(len_sq) {
-				inv_len := 1.0 / math.sqrt(len_sq)
-				quat.x *= inv_len
-				quat.y *= inv_len
-				quat.z *= inv_len
-				quat.w *= inv_len
-			} else {
-				quat = engine.QUAT_IDENTITY
-			}
-
-			e := undo.edit_begin(tH, &t.rotation, typeid_of([4]f32), "Change Rotation")
+		if rot_mod do im.PushStyleColorImVec4(.Text, p.accent)
+		if im.Button(fmt.ctprintf("%s##ResRot", icons.ICON_MD_REFRESH), icon_btn_sz) {
+			e := undo.edit_begin(tH, &t.rotation, typeid_of([4]f32), "Reset Rotation")
 			if _vi_world_space {
-				engine.transform_set_world_rotation(tH, quat)
+				engine.transform_set_world_rotation(tH, engine.QUAT_IDENTITY)
 			} else {
-				t.rotation = quat
+				t.rotation = engine.QUAT_IDENTITY
 			}
+			_vi_cached_euler_deg = {0, 0, 0}
 			undo.edit_end(&e)
-
-			rad := engine.quat_to_euler_xyz(quat)
-			_vi_cached_euler_deg = [3]f32{
-				rad.x * (180.0 / math.PI),
-				rad.y * (180.0 / math.PI),
-				rad.z * (180.0 / math.PI),
-			}
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+		}
+		if rot_mod do im.PopStyleColor()
+		widgets.tooltip("Reset Rotation to Identity")
+
+		im.SameLine(X_OFFSET)
+		avail_w := im.GetContentRegionAvail().x
+
+		if !_vi_rot_mode_quat {
+			if avail_w < three_badges_pad + 90.0 * ui_s {
+				im.NewLine()
+				avail_w = im.GetContentRegionAvail().x
+			}
+			item_w := max(25.0, (avail_w - three_badges_pad - 6.0) / 3.0)
+
+			curr_q := _vi_world_space ? tw.rotation : t.rotation
+			if _vi_cached_euler_owner != tH {
+				_vi_cached_euler_owner = tH
+				rad := engine.quat_to_euler_xyz(curr_q)
+				_vi_cached_euler_deg = [3]f32{
+					rad.x * (180.0 / math.PI),
+					rad.y * (180.0 / math.PI),
+					rad.z * (180.0 / math.PI),
+				}
+			}
+
+			euler_deg := _vi_cached_euler_deg
+			rot_specs := [3]_Transform_Axis_Spec{
+				{"X##Rot", "##RotX", p.axis_x, "Click to reset Pitch (X) to 0°", 0},
+				{"Y##Rot", "##RotY", p.axis_y, "Click to reset Yaw (Y) to 0°", 0},
+				{"Z##Rot", "##RotZ", p.axis_z, "Click to reset Roll (Z) to 0°", 0},
+			}
+			if _draw_transform_axes(&euler_deg, rot_specs, item_w, 0.5, -360.0, 360.0, "%.1f°") {
+				_vi_cached_euler_deg = euler_deg
+				rad := [3]f32{
+					euler_deg.x * (math.PI / 180.0),
+					euler_deg.y * (math.PI / 180.0),
+					euler_deg.z * (math.PI / 180.0),
+				}
+				new_q := engine.quat_from_euler_xyz(rad.x, rad.y, rad.z)
+				e := undo.edit_begin(tH, &t.rotation, typeid_of([4]f32), "Change Rotation")
+				if _vi_world_space {
+					engine.transform_set_world_rotation(tH, new_q)
+				} else {
+					t.rotation = new_q
+				}
+				undo.edit_end(&e)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+		} else {
+			if avail_w < four_badges_pad + 100.0 * ui_s {
+				im.NewLine()
+				avail_w = im.GetContentRegionAvail().x
+			}
+			item_w := max(20.0, (avail_w - four_badges_pad - 6.0) / 4.0)
+
+			quat := _vi_world_space ? tw.rotation : t.rotation
+			qarr := [4]f32{quat.x, quat.y, quat.z, quat.w}
+			quat_specs := [4]_Transform_Axis_Spec{
+				{"X##Quat", "##QuatX", p.axis_x, "Quaternion X", 0},
+				{"Y##Quat", "##QuatY", p.axis_y, "Quaternion Y", 0},
+				{"Z##Quat", "##QuatZ", p.axis_z, "Quaternion Z", 0},
+				{"W##Quat", "##QuatW", p.axis_w, "Quaternion W (Scalar)", 1.0},
+			}
+			if _draw_transform_axes(&qarr, quat_specs, item_w, 0.01, -1.0, 1.0, "%.3f") {
+				quat.x, quat.y, quat.z, quat.w = qarr[0], qarr[1], qarr[2], qarr[3]
+				len_sq := quat.x*quat.x + quat.y*quat.y + quat.z*quat.z + quat.w*quat.w
+				if len_sq > 0.000001 && !math.is_nan(len_sq) && !math.is_inf(len_sq) {
+					inv_len := 1.0 / math.sqrt(len_sq)
+					quat.x *= inv_len
+					quat.y *= inv_len
+					quat.z *= inv_len
+					quat.w *= inv_len
+				} else {
+					quat = engine.QUAT_IDENTITY
+				}
+
+				e := undo.edit_begin(tH, &t.rotation, typeid_of([4]f32), "Change Rotation")
+				if _vi_world_space {
+					engine.transform_set_world_rotation(tH, quat)
+				} else {
+					t.rotation = quat
+				}
+				undo.edit_end(&e)
+
+				rad := engine.quat_to_euler_xyz(quat)
+				_vi_cached_euler_deg = [3]f32{
+					rad.x * (180.0 / math.PI),
+					rad.y * (180.0 / math.PI),
+					rad.z * (180.0 / math.PI),
+				}
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
 		}
 	}
 
 	// ── 3. SCALE ─────────────────────────────────────────────
-	// Transform scale in scene graphs is inherently local.
-	scl := t.scale
-	im.AlignTextToFramePadding()
-	im.TextColored(p.text_secondary, "Scale")
-	im.SameLine(lbl_x)
+	if show_scl {
+		scl := t.scale
+		im.AlignTextToFramePadding()
+		im.TextColored(p.text_secondary, "Scale")
+		im.SameLine(lbl_x)
 
-	// Reset button [↺]
-	if im.Button(fmt.ctprintf("%s##ResScl", icons.ICON_MD_REFRESH), icon_btn_sz) {
-		e := undo.edit_begin(tH, &t.scale, typeid_of([3]f32), "Reset Scale")
-		t.scale = {1, 1, 1}
-		undo.edit_end(&e)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	}
-	widgets.tooltip("Reset Scale to (1, 1, 1)")
+		if scl_mod do im.PushStyleColorImVec4(.Text, p.accent)
+		if im.Button(fmt.ctprintf("%s##ResScl", icons.ICON_MD_REFRESH), icon_btn_sz) {
+			e := undo.edit_begin(tH, &t.scale, typeid_of([3]f32), "Reset Scale")
+			t.scale = {1, 1, 1}
+			undo.edit_end(&e)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+		}
+		if scl_mod do im.PopStyleColor()
+		widgets.tooltip("Reset Scale to (1, 1, 1)")
 
-	// Uniform Scale Lock [🔗] in the action column
-	im.SameLine(link_x)
-	if _vi_uniform_scale {
-		im.PushStyleColorImVec4(im.Col.Button, p.accent)
-		im.PushStyleColorImVec4(im.Col.ButtonHovered, p.accent_hover)
-		im.PushStyleColorImVec4(im.Col.Text, {1.0, 1.0, 1.0, 1.0})
-	} else {
-		im.PushStyleColorImVec4(im.Col.Button, p.bg_elevated)
-		im.PushStyleColorImVec4(im.Col.ButtonHovered, p.bg_hover)
-		im.PushStyleColorImVec4(im.Col.Text, p.text_muted)
-	}
-	clicked_link := im.Button(fmt.ctprintf("%s##LinkScl", icons.ICON_MD_LINK), icon_btn_sz)
-	im.PopStyleColor(3)
-	if clicked_link {
-		_vi_uniform_scale = !_vi_uniform_scale
-	}
-	widgets.tooltip(_vi_uniform_scale ? "Uniform Scale: LOCKED (axes scale proportionally)" : "Uniform Scale: UNLOCKED (independent axes)")
-
-	im.SameLine(X_OFFSET)
-	avail_w = im.GetContentRegionAvail().x
-	if avail_w < three_badges_pad + 90.0 * ui_s {
-		im.NewLine()
-		avail_w = im.GetContentRegionAvail().x
-	}
-	item_w = max(25.0, (avail_w - three_badges_pad) / 3.0)
-
-	scale_changed := false
-	old_scl := scl
-
-	// X
-	if _draw_colored_axis_badge("X##Scl", p.axis_x) {
-		scl.x = 1.0
+		im.SameLine(link_x)
 		if _vi_uniform_scale {
-			scl.y = 1.0
-			scl.z = 1.0
+			im.PushStyleColorImVec4(im.Col.Button, p.accent)
+			im.PushStyleColorImVec4(im.Col.ButtonHovered, p.accent_hover)
+			im.PushStyleColorImVec4(im.Col.Text, {1.0, 1.0, 1.0, 1.0})
+		} else {
+			im.PushStyleColorImVec4(im.Col.Button, p.bg_elevated)
+			im.PushStyleColorImVec4(im.Col.ButtonHovered, p.bg_hover)
+			im.PushStyleColorImVec4(im.Col.Text, p.text_muted)
 		}
-		scale_changed = true
-	}
-	widgets.tooltip("Click to reset X scale to 1.0")
-	im.SameLine(0, 2)
-	im.SetNextItemWidth(item_w)
-	if im.DragFloat("##SclX", &scl.x, 0.02, 0.0001, 10000.0, "%.2f") {
-		scl.x = max(0.0001, scl.x)
-		if _vi_uniform_scale && abs(old_scl.x) > 0.0001 {
-			ratio := scl.x / old_scl.x
-			scl.y = max(0.0001, scl.y * ratio)
-			scl.z = max(0.0001, scl.z * ratio)
+		clicked_link := im.Button(fmt.ctprintf("%s##LinkScl", icons.ICON_MD_LINK), icon_btn_sz)
+		im.PopStyleColor(3)
+		if clicked_link {
+			_vi_uniform_scale = !_vi_uniform_scale
 		}
-		scale_changed = true
+		widgets.tooltip(_vi_uniform_scale ? "Uniform Scale: LOCKED (axes scale proportionally)" : "Uniform Scale: UNLOCKED (independent axes)")
+
+		im.SameLine(X_OFFSET)
+		avail_w := im.GetContentRegionAvail().x
+		if avail_w < three_badges_pad + 90.0 * ui_s {
+			im.NewLine()
+			avail_w = im.GetContentRegionAvail().x
+		}
+		item_w := max(25.0, (avail_w - three_badges_pad - 6.0) / 3.0)
+
+		scl_specs := [3]_Transform_Axis_Spec{
+			{"X##Scl", "##SclX", p.axis_x, "Click to reset X scale to 1.0", 1.0},
+			{"Y##Scl", "##SclY", p.axis_y, "Click to reset Y scale to 1.0", 1.0},
+			{"Z##Scl", "##SclZ", p.axis_z, "Click to reset Z scale to 1.0", 1.0},
+		}
+		if _draw_transform_axes(&scl, scl_specs, item_w, 0.02, 0.0001, 10000.0, "%.2f", lock_ratio = _vi_uniform_scale) {
+			if math.is_nan(scl.x) || math.is_inf(scl.x) do scl.x = 1.0
+			if math.is_nan(scl.y) || math.is_inf(scl.y) do scl.y = 1.0
+			if math.is_nan(scl.z) || math.is_inf(scl.z) do scl.z = 1.0
+			e := undo.edit_begin(tH, &t.scale, typeid_of([3]f32), "Change Scale")
+			t.scale = scl
+			undo.edit_end(&e)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+		}
 	}
 
-	// Y
-	im.SameLine(0, 4)
-	if _draw_colored_axis_badge("Y##Scl", p.axis_y) {
-		scl.y = 1.0
-		if _vi_uniform_scale {
-			scl.x = 1.0
-			scl.z = 1.0
-		}
-		scale_changed = true
-	}
-	widgets.tooltip("Click to reset Y scale to 1.0")
-	im.SameLine(0, 2)
-	im.SetNextItemWidth(item_w)
-	if im.DragFloat("##SclY", &scl.y, 0.02, 0.0001, 10000.0, "%.2f") {
-		scl.y = max(0.0001, scl.y)
-		if _vi_uniform_scale && abs(old_scl.y) > 0.0001 {
-			ratio := scl.y / old_scl.y
-			scl.x = max(0.0001, scl.x * ratio)
-			scl.z = max(0.0001, scl.z * ratio)
-		}
-		scale_changed = true
-	}
-
-	// Z
-	im.SameLine(0, 4)
-	if _draw_colored_axis_badge("Z##Scl", p.axis_z) {
-		scl.z = 1.0
-		if _vi_uniform_scale {
-			scl.x = 1.0
-			scl.y = 1.0
-		}
-		scale_changed = true
-	}
-	widgets.tooltip("Click to reset Z scale to 1.0")
-	im.SameLine(0, 2)
-	im.SetNextItemWidth(item_w)
-	if im.DragFloat("##SclZ", &scl.z, 0.02, 0.0001, 10000.0, "%.2f") {
-		scl.z = max(0.0001, scl.z)
-		if _vi_uniform_scale && abs(old_scl.z) > 0.0001 {
-			ratio := scl.z / old_scl.z
-			scl.x = max(0.0001, scl.x * ratio)
-			scl.y = max(0.0001, scl.y * ratio)
-		}
-		scale_changed = true
-	}
-
-	if scale_changed {
-		if math.is_nan(scl.x) || math.is_inf(scl.x) do scl.x = 1.0
-		if math.is_nan(scl.y) || math.is_inf(scl.y) do scl.y = 1.0
-		if math.is_nan(scl.z) || math.is_inf(scl.z) do scl.z = 1.0
-		e := undo.edit_begin(tH, &t.scale, typeid_of([3]f32), "Change Scale")
-		t.scale = scl
-		undo.edit_end(&e)
-		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	}
-
+	im.Unindent(6.0 * ui_s)
 	im.Spacing()
+	_end_inspector_card(dl, card_min, p.accent, true)
+	return true
+}
+
+@(private = "file")
+_Transform_Axis_Spec :: struct {
+	badge:   cstring,
+	drag_id: cstring,
+	color:   im.Vec4,
+	tip:     cstring,
+	def_val: f32,
+}
+
+@(private = "file")
+_draw_transform_axes :: proc(
+	vals:       ^[$N]f32,
+	specs:      [N]_Transform_Axis_Spec,
+	item_w:     f32,
+	speed:      f32,
+	min_v:      f32,
+	max_v:      f32,
+	format:     cstring,
+	lock_ratio: bool = false,
+) -> bool {
+	changed := false
+	old_vals := vals^
+	for i in 0 ..< N {
+		if i > 0 do im.SameLine(0, 4)
+		sp := specs[i]
+		if _draw_colored_axis_badge(sp.badge, sp.color) {
+			vals[i] = sp.def_val
+			if lock_ratio {
+				for j in 0 ..< N do vals[j] = sp.def_val
+			}
+			changed = true
+		}
+		widgets.tooltip(sp.tip)
+		im.SameLine(0, 2)
+		im.SetNextItemWidth(item_w)
+		if im.DragFloat(sp.drag_id, &vals[i], speed, min_v, max_v, format) {
+			if lock_ratio {
+				vals[i] = max(0.0001, vals[i])
+				if abs(old_vals[i]) > 0.0001 {
+					ratio := vals[i] / old_vals[i]
+					for j in 0 ..< N do if j != i do vals[j] = max(0.0001, vals[j] * ratio)
+				}
+			}
+			changed = true
+		}
+	}
+	return changed
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -833,13 +959,51 @@ _draw_transform_widget :: proc(t: ^engine.Transform, tH: engine.Transform_Handle
 // ─────────────────────────────────────────────────────────────
 
 @(private = "file")
-_draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle) {
+_vsr_has_visible_match :: proc(r: ^engine.VisualScriptRunner, type_name: string) -> bool {
+	if !inspector.filter_is_active() do return true
+	if r == nil do return false
+	fs := inspector.filter_state()
+	q := inspector.filter_query()
+	if !fs.modified_only && q != "" {
+		if inspector.filter_matches("Blueprint", r.graph_path, type_name, false) do return true
+	}
+	g := vs.get_live_graph_if_open(r.graph_path)
+	if g == nil {
+		g = engine.visual_script_get_cached_graph(r.graph_path)
+	}
+	if g == nil do return false
+	for v in g.variables {
+		if !v.instance_editable || strings.has_prefix(v.name, "_") do continue
+		hum := widgets.humanize_label(v.name, context.temp_allocator)
+		is_ov := strings.contains(r.instance_overrides, fmt.tprintf("%s=", v.name)) ||
+		         strings.contains(r.instance_overrides, fmt.tprintf("%s.", v.name))
+		if inspector.filter_matches(v.name, hum, "Blueprint", is_ov) do return true
+		if v.pin_type == .Struct_Val {
+			flds, _, _ := engine.vg_struct_layout(g, v.custom_type_name, context.temp_allocator)
+			for fl in flds {
+				if strings.has_prefix(fl.name, "_") do continue
+				dkey := fmt.tprintf("%s.%s", v.name, fl.name)
+				fov := strings.contains(r.instance_overrides, fmt.tprintf("%s=", dkey))
+				fhum := widgets.humanize_label(fl.name, context.temp_allocator)
+				if inspector.filter_matches(fl.name, fhum, "Blueprint", fov) do return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle) -> int {
 	w := engine.ctx_world()
-	if w == nil do return
+	if w == nil do return 0
+
+	prev_ent := inspector.set_current_entity_owner(tH)
+	defer inspector.set_current_entity_owner(prev_ent)
 
 	remove_idx: int = -1
 	move_from: int = -1
 	move_to: int = -1
+	drawn_count := 0
 
 	for idx in 0 ..< len(t.components) {
 		comp := &t.components[idx]
@@ -850,48 +1014,79 @@ _draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle)
 		pComp := engine.world_pool_get(w, comp.handle)
 		if pComp == nil do continue
 
-		// Category badge styling
 		type_name := fmt.tprintf("%v", tid)
 		badge := _get_component_badge(type_name)
 
+		if inspector.filter_is_active() {
+			prev_cf := inspector.set_current_comp_filter_name(type_name)
+			vis := false
+			if comp.handle.type_key == .VisualScriptRunner {
+				vis = _vsr_has_visible_match(cast(^engine.VisualScriptRunner)pComp, type_name)
+			} else {
+				vis = inspector.struct_has_visible_match(pComp, tid, type_name)
+			}
+			inspector.set_current_comp_filter_name(prev_cf)
+			if !vis do continue
+		}
+
+		drawn_count += 1
 		im.PushIDPtr(pComp)
 
-		// Clean Antigravity Card Header: calm tonal surface + crisp 2.5px left category accent bar
+		if _vi_scroll_to_comp == comp.handle {
+			im.SetScrollHereY(0.15)
+			_vi_scroll_to_comp = {}
+			_vi_comp_open[comp.handle] = true
+		}
+
+		dl, card_min := _begin_inspector_card()
+
 		p := thm.palette()
 		im.PushStyleColorImVec4(im.Col.Header, badge.bg_color)
 		im.PushStyleColorImVec4(im.Col.HeaderHovered, p.bg_hover)
 		im.PushStyleColorImVec4(im.Col.HeaderActive, p.bg_active)
 
 		card_title := fmt.ctprintf("%s  %s###Card_%v_%v", badge.icon, type_name, comp.handle.type_key, comp.handle.index)
-		is_open := _vi_comp_open[comp.handle] or_else true
+		bp_script_path := ""
+		if comp.handle.type_key == .VisualScriptRunner {
+			if vsr := cast(^engine.VisualScriptRunner)pComp; vsr != nil && vsr.graph_path != "" {
+				bp_script_path = vsr.graph_path
+				base_nm := bp_script_path
+				if sl := strings.last_index_any(base_nm, "/\\"); sl >= 0 && sl + 1 < len(base_nm) {
+					base_nm = base_nm[sl + 1:]
+				}
+				stem_nm := strings.trim_suffix(strings.trim_suffix(base_nm, ".bodin"), ".mhgraph")
+				if stem_nm != "" {
+					card_title = fmt.ctprintf("%s  Blueprint: %s###Card_%v_%v", badge.icon, stem_nm, comp.handle.type_key, comp.handle.index)
+				}
+			}
+		}
+		is_open := inspector.filter_is_active() ? true : (_vi_comp_open[comp.handle] or_else true)
 		im.SetNextItemOpen(is_open)
 		header_open := im.CollapsingHeader(card_title, {.AllowOverlap})
 		im.PopStyleColor(3)
 
-		// Subtle 2.5px semantic category indicator strip along left edge of header
-		h_min := im.GetItemRectMin()
-		h_max := im.GetItemRectMax()
-		im.DrawList_AddRectFilled(
-			im.GetWindowDrawList(),
-			{h_min.x, h_min.y + 3},
-			{h_min.x + 2.5, h_max.y - 3},
-			im.GetColorU32ImVec4(badge.text_color),
-			1.5,
-		)
-
 		if im.IsItemHovered() && im.IsMouseDoubleClicked(.Left) {
-			inspector.open_component_source(comp.handle.type_key)
+			if bp_script_path != "" {
+				file_exp.open_script_in_ide(bp_script_path, 1)
+			} else {
+				inspector.open_component_source(comp.handle.type_key)
+			}
 		}
 		if im.IsItemHovered() && im.IsMouseClicked(.Right) {
 			im.OpenPopup("##CompMenu")
 		}
 
 		// Button bar on the right side of the card header
-		wall_spacer: f32 = 14.0 // Generous clearance from window wall/scrollbar for easy mouse hovering
+		wall_spacer: f32 = 14.0
 		btn_w: f32 = 22.0
 		gap: f32 = 4.0
 
 		src_path, src_line, has_src := inspector.component_source_location(comp.handle.type_key)
+		if bp_script_path != "" {
+			src_path = bp_script_path
+			src_line = 1
+			has_src = true
+		}
 
 		avail_right := im.GetCursorPosX() + im.GetContentRegionAvail().x
 		menu_btn_x := avail_right - btn_w - wall_spacer
@@ -903,12 +1098,15 @@ _draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle)
 			code_btn_label := fmt.ctprintf("%s##CodeBtn_%v_%v", icons.ICON_MD_CODE, comp.handle.type_key, comp.handle.index)
 			if im.SmallButton(code_btn_label) {
 				code_clicked = true
-				inspector.open_component_source(comp.handle.type_key)
+				if bp_script_path != "" {
+					file_exp.open_script_in_ide(bp_script_path, 1)
+				} else {
+					inspector.open_component_source(comp.handle.type_key)
+				}
 			}
-			widgets.tooltip(fmt.ctprintf("Edit Script: Open %s source code\n%s:%d", type_name, src_path, src_line))
+			widgets.tooltip(bp_script_path != "" ? fmt.ctprintf("Open Blueprint Studio: %s", bp_script_path) : fmt.ctprintf("Edit Script: Open %s source code\n%s:%d", type_name, src_path, src_line))
 		}
 
-		// Context Menu Button on the top-right of the card header
 		im.SameLine(menu_btn_x)
 		ctx_btn_label := fmt.ctprintf("%s##CtxBtn_%v_%v", icons.ICON_MD_MORE_HORIZ, comp.handle.type_key, comp.handle.index)
 		menu_clicked := im.SmallButton(ctx_btn_label)
@@ -916,21 +1114,27 @@ _draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle)
 			im.OpenPopup("##CompMenu")
 		}
 
-		if code_clicked || menu_clicked {
-			header_open = is_open
-			_vi_comp_open[comp.handle] = is_open
-		} else {
-			_vi_comp_open[comp.handle] = header_open
+		if !inspector.filter_is_active() {
+			if code_clicked || menu_clicked {
+				header_open = is_open
+				_vi_comp_open[comp.handle] = is_open
+			} else {
+				_vi_comp_open[comp.handle] = header_open
+			}
 		}
 
 		if im.BeginPopup("##CompMenu") {
-			im.TextColoredUnformatted(badge.text_color, fmt.ctprintf("%s  %s", badge.icon, type_name))
+			im.TextColoredUnformatted(badge.text_color, fmt.ctprintf("%s  %s", badge.icon, bp_script_path != "" ? bp_script_path : type_name))
 			im.Separator()
 
 			if has_src {
 				im.TextDisabledUnformatted(fmt.ctprintf("%s:%d", src_path, src_line))
-				if im.MenuItem(fmt.ctprintf("%s  Inspect Component Script (.odin)...", icons.ICON_MD_CODE)) {
-					inspector.open_component_source(comp.handle.type_key)
+				if im.MenuItem(bp_script_path != "" ? fmt.ctprintf("%s  Open in Blueprint Studio (.bodin)...", icons.ICON_MD_SCHEMA) : fmt.ctprintf("%s  Inspect Component Script (.odin)...", icons.ICON_MD_CODE)) {
+					if bp_script_path != "" {
+						file_exp.open_script_in_ide(bp_script_path, 1)
+					} else {
+						inspector.open_component_source(comp.handle.type_key)
+					}
 				}
 				if im.MenuItem(fmt.ctprintf("%s  Copy Script Path & Line", icons.ICON_MD_CONTENT_COPY)) {
 					im.SetClipboardText(fmt.ctprintf("%s:%d", src_path, src_line))
@@ -975,20 +1179,28 @@ _draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle)
 			im.Indent(8)
 			im.Spacing()
 
-			// Draw reflected fields using Haati's property drawer system
+			prev_comp_changed := inspector.inspector_changed
+			inspector.inspector_changed = false
+			prev_cf := inspector.set_current_comp_filter_name(type_name)
 			undo.push_component_owner(comp.handle)
 			inspector.draw_inspector(any{pComp, tid})
 			undo.pop_owner()
+			inspector.set_current_comp_filter_name(prev_cf)
+			if inspector.inspector_changed {
+				engine.type_on_validate(comp.handle.type_key, pComp)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
+			inspector.inspector_changed |= prev_comp_changed
 
 			im.Spacing()
 			im.Unindent(8)
 		}
 
+		_end_inspector_card(dl, card_min, badge.text_color, header_open)
 		im.PopID()
 		im.Spacing()
 	}
 
-	// Apply deferred removals and reorders
 	if remove_idx >= 0 && remove_idx < len(t.components) {
 		comp_to_remove := t.components[remove_idx]
 		undo.record_remove_component(tH, comp_to_remove.handle)
@@ -998,6 +1210,7 @@ _draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle)
 		t.components[move_from], t.components[move_to] = t.components[move_to], t.components[move_from]
 		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	}
+	return drawn_count
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -1005,17 +1218,9 @@ _draw_components_list :: proc(t: ^engine.Transform, tH: engine.Transform_Handle)
 // ─────────────────────────────────────────────────────────────
 
 @(private = "file")
-_vi_cat_filter: int = 0
-@(private = "file")
-_vi_highlight_idx: int = 0
-@(private = "file")
 _vi_inline_new_script_open: bool = false
 @(private = "file")
 _vi_inline_new_script_focus: bool = false
-@(private = "file")
-_vi_catalog_new_script_mode: bool = false
-@(private = "file")
-_vi_catalog_new_script_focus: bool = false
 @(private = "file")
 _vi_new_script_name_buf: [128]u8
 @(private = "file")
@@ -1037,7 +1242,7 @@ _vi_prefill_new_script_buf :: proc(preferred: string) {
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _vi_record_created_script :: proc(struct_name, norm_path: string) {
 	mem.zero(&_vi_last_created_script_path, len(_vi_last_created_script_path))
 	mem.zero(&_vi_last_created_script_name, len(_vi_last_created_script_name))
@@ -1061,12 +1266,7 @@ _draw_add_component_section :: proc(t: ^engine.Transform, tH: engine.Transform_H
 	im.PushStyleColorImVec4(im.Col.Border, thm.with_alpha(p.accent, 0.55))
 	im.PushStyleVar(.FrameBorderSize, 1.0)
 	if im.Button(fmt.ctprintf("%s   Add Component...", icons.ICON_MD_ADD), {add_btn_w, 32}) {
-		_vi_add_comp_open = true
-		_vi_add_comp_open_pending = true
-		_vi_catalog_new_script_mode = false
-		_vi_search_buf = {}
-		_vi_cat_filter = 0
-		_vi_highlight_idx = 0
+		unified_catalog_open_attach(tH)
 	}
 	im.PopStyleVar()
 	im.PopStyleColor(3)
@@ -1163,231 +1363,6 @@ _draw_add_component_section :: proc(t: ^engine.Transform, tH: engine.Transform_H
 		}
 		im.EndChild()
 		im.PopStyleColor(1)
-	}
-
-	if !_vi_add_comp_open do return
-
-	if _vi_add_comp_open_pending || !im.IsPopupOpen("Add Component Catalog", {}) {
-		im.OpenPopup("Add Component Catalog", {})
-		_vi_add_comp_open_pending = false
-	}
-	widgets.center_next_window_on_active_monitor(.Appearing)
-	im.SetNextWindowSize({480, 520}, .Appearing)
-
-	if im.BeginPopupModal("Add Component Catalog", &_vi_add_comp_open, {}) {
-		if _vi_catalog_new_script_mode {
-			root_label := engine.has_active_project() ? engine.active_project_name() : "assets/scripts"
-			im.TextColoredUnformatted({0.25, 0.95, 0.58, 1.0}, fmt.ctprintf("%s  Create New Odin Gameplay Component (.odin)", icons.ICON_MD_CODE))
-			im.TextDisabled("%s", fmt.ctprintf("Creates a new @(component) struct in %s/ and opens it in your IDE.", root_label))
-			im.Separator()
-			im.Spacing()
-
-			im.Text("Component Struct Name (PascalCase):")
-			if _vi_catalog_new_script_focus {
-				im.SetKeyboardFocusHere()
-				_vi_catalog_new_script_focus = false
-			}
-			im.SetNextItemWidth(456)
-			enter_pressed := im.InputTextWithHint(
-				"##VICatalogNewCompName",
-				"Enter component struct name (e.g. CamPawn)...",
-				cstring(raw_data(_vi_new_script_name_buf[:])),
-				len(_vi_new_script_name_buf),
-				{.EnterReturnsTrue},
-			)
-
-			raw_name := strings.trim_space(string(cstring(raw_data(_vi_new_script_name_buf[:]))))
-			struct_name := _vh_sanitize_odin_identifier(raw_name)
-
-			im.Spacing()
-			clean_sub := _vh_draw_odin_folder_selector_and_preview("VICatalog", &_vi_new_script_folder_buf, struct_name, 456)
-
-			im.Spacing()
-			im.Separator()
-			im.Spacing()
-
-			can_create := len(struct_name) > 0
-			if !can_create do im.BeginDisabled()
-			im.PushStyleColorImVec4(.Button, {0.16, 0.46, 0.32, 0.95})
-			im.PushStyleColorImVec4(.ButtonHovered, {0.22, 0.58, 0.40, 1.0})
-			if im.Button(fmt.ctprintf("%s  Create & Open in IDE", icons.ICON_MD_CHECK), {200, 32}) || (enter_pressed && can_create) {
-				if created_path, ok := _vh_create_and_open_odin_component(struct_name, clean_sub); ok {
-					_vi_record_created_script(struct_name, created_path)
-					_vi_catalog_new_script_mode = false
-					_vi_add_comp_open = false
-					im.CloseCurrentPopup()
-				}
-			}
-			im.PopStyleColor(2)
-			if !can_create do im.EndDisabled()
-
-			im.SameLine(0, 10)
-			if im.Button(fmt.ctprintf("%s  Back to Catalog", icons.ICON_MD_WIDGETS), {150, 32}) {
-				_vi_catalog_new_script_mode = false
-			}
-			im.EndPopup()
-			return
-		}
-
-		im.TextColoredUnformatted(p.accent, fmt.ctprintf("%s  Attach Component to '%s'", icons.ICON_MD_WIDGETS, t.name))
-		im.Separator()
-		im.Spacing()
-
-		sr := widgets.search_bar(_vi_search_buf[:], widgets.Search_Bar_Opts{
-			id         = "##CompFilter",
-			hint       = "Type to search components (e.g. SpringArm, Sphere, Camera, Custom)...",
-			mode       = .Popup,
-			width      = 460,
-			auto_focus = im.IsWindowAppearing(),
-		})
-		if sr.changed || sr.cleared {
-			_vi_highlight_idx = 0
-		}
-		filter_str := sr.query
-
-		// Quick Category Filter Pills
-		cat_labels := []string{"All", "Custom Scripts", "Physics 3D", "3D & Render", "Anim & Rig", "Audio", "2D & UI"}
-		cat_targets := []string{"", "Custom Scripts", "Physics 3D", "3D & Rendering", "Animation & Control Rig", "Audio", "2D"}
-		im.Spacing()
-		for lbl, c_idx in cat_labels {
-			if c_idx > 0 do im.SameLine(0, 4)
-			is_active_cat := _vi_cat_filter == c_idx
-			if is_active_cat {
-				im.PushStyleColorImVec4(.Button, p.accent_soft)
-			} else {
-				im.PushStyleColorImVec4(.Button, p.bg_elevated)
-			}
-			if im.SmallButton(fmt.ctprintf("%s##VICat_%d", lbl, c_idx)) {
-				_vi_cat_filter = c_idx
-				_vi_highlight_idx = 0
-			}
-			im.PopStyleColor(1)
-		}
-
-		im.Spacing()
-
-		filter_terms := widgets.search_terms(filter_str)
-		VI_Comp_Item :: struct {
-			key:         engine.TypeKey,
-			name:        string,
-			category:    string,
-			src_path:    string,
-			icon:        cstring,
-			col:         im.Vec4,
-			already_has: bool,
-		}
-
-		matches := make([dynamic]VI_Comp_Item, 0, 48, context.temp_allocator)
-		for key in engine.TypeKey {
-			if key == engine.INVALID_TYPE_KEY do continue
-			src_path, _, is_comp := inspector.component_source_location(key)
-			if !is_comp do continue
-			comp_name := fmt.tprintf("%v", key)
-			cat, icon, col := _vh_classify_component_key(key, src_path)
-
-			if _vi_cat_filter > 0 && _vi_cat_filter < len(cat_targets) {
-				target_cat := cat_targets[_vi_cat_filter]
-				if target_cat == "2D" {
-					if cat != "2D Nodes" && cat != "UI Controls" do continue
-				} else if cat != target_cat {
-					continue
-				}
-			}
-
-			if len(filter_terms) > 0 {
-				if !widgets.search_match(comp_name, filter_terms) && !widgets.search_match(cat, filter_terms) do continue
-			}
-
-			_, existing_idx := engine.transform_find_comp(t, key)
-			append(&matches, VI_Comp_Item{
-				key         = key,
-				name        = comp_name,
-				category    = cat,
-				src_path    = src_path,
-				icon        = icon,
-				col         = col,
-				already_has = existing_idx >= 0,
-			})
-		}
-
-		// Keyboard navigation (Up / Down / Enter)
-		if len(matches) > 0 {
-			if im.IsKeyPressed(.DownArrow) do _vi_highlight_idx += 1
-			if im.IsKeyPressed(.UpArrow) do _vi_highlight_idx -= 1
-			_vi_highlight_idx = clamp(_vi_highlight_idx, 0, len(matches) - 1)
-			if im.IsKeyPressed(.Enter, false) || im.IsKeyPressed(.KeypadEnter, false) {
-				picked := matches[_vi_highlight_idx]
-				if !picked.already_has {
-					_vh_attach_component_to_node(tH, picked.key)
-					_vi_add_comp_open = false
-					im.CloseCurrentPopup()
-				}
-			}
-		}
-
-		if im.BeginChild("##CompList", {460, 345}, {.Borders}) {
-			if len(matches) == 0 {
-				im.TextDisabled("No matching components found.")
-				if len(filter_str) > 0 {
-					cand := _vh_sanitize_odin_identifier(filter_str)
-					if len(cand) > 0 {
-						im.Spacing()
-						im.PushStyleColorImVec4(.Button, {0.16, 0.44, 0.30, 0.92})
-						if im.Button(fmt.ctprintf("%s  Create New Odin Component '%s' (.odin)...", icons.ICON_MD_CODE, cand), {420, 28}) {
-							_vi_prefill_new_script_buf(cand)
-							_vi_catalog_new_script_mode = true
-							_vi_catalog_new_script_focus = true
-						}
-						im.PopStyleColor(1)
-					}
-				}
-			}
-			for item, idx in matches {
-				im.PushIDInt(i32(item.key))
-				if item.already_has do im.BeginDisabled()
-				im.PushStyleColorImVec4(.Text, thm.adapt_badge_color(item.col))
-				line_lbl := fmt.ctprintf(
-					"%s  %s%s   [%s]",
-					item.icon,
-					item.name,
-					item.already_has ? " (Already Attached)" : "",
-					item.category,
-				)
-				if im.Selectable(line_lbl, idx == _vi_highlight_idx, {}, {438, 22}) {
-					if !item.already_has {
-						_vh_attach_component_to_node(tH, item.key)
-						_vi_add_comp_open = false
-						im.CloseCurrentPopup()
-					}
-				}
-				im.PopStyleColor(1)
-				if item.already_has do im.EndDisabled()
-				if im.IsItemHovered(im.HoveredFlags_AllowWhenDisabled) {
-					widgets.tooltip(fmt.ctprintf("Component: %s\nCategory:  %s\nSource:    %s", item.name, item.category, item.src_path))
-				}
-				im.PopID()
-			}
-		}
-		im.EndChild()
-
-		im.Spacing()
-		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.status_success, 0.20))
-		im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(p.status_success, 0.32))
-		if im.Button(fmt.ctprintf("%s  + Create New Odin Component (.odin)...", icons.ICON_MD_CODE), {280, 30}) {
-			pref := len(filter_str) > 0 ? filter_str : t.name
-			_vi_prefill_new_script_buf(pref)
-			_vi_catalog_new_script_mode = true
-			_vi_catalog_new_script_focus = true
-		}
-		im.PopStyleColor(2)
-
-		im.SameLine(368.0)
-		if im.Button(fmt.ctprintf("%s  Close", icons.ICON_MD_CLOSE), {100, 30}) || im.IsKeyPressed(.Escape, false) {
-			_vi_add_comp_open = false
-			im.CloseCurrentPopup()
-		}
-
-		im.EndPopup()
 	}
 }
 

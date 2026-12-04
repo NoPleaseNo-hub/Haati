@@ -7,7 +7,9 @@ package physics3d
 // world position and rotation (scale ignored, matching the sync: the sizes
 // are scaled already). Drawn through engine/gizmos.
 
+import "core:math"
 import "core:math/linalg"
+import sdf "haati:packages/physics_sdf"
 import "haati:engine"
 import "haati:engine/gizmos"
 
@@ -15,6 +17,112 @@ import "haati:engine/gizmos"
 COLLIDER_GIZMO_COLOR :: [4]f32{0.57, 0.96, 0.55, 1}
 SPRING_ARM_GIZMO_COLOR :: [4]f32{0.25, 0.85, 1.0, 1}
 TIME_DILATION_GIZMO_COLOR :: [4]f32{0.45, 0.82, 1.0, 1}
+ROPE_GIZMO_COLOR :: [4]f32{0.96, 0.78, 0.25, 1}
+GRAVITY_FIELD_GIZMO_COLOR :: [4]f32{0.95, 0.55, 1.0, 1.0}
+
+draw_physics_rope_wires :: proc(rope: ^PhysicsRope3D, color: [4]f32) {
+	if rope == nil || rope.owner == {} do return
+	w := engine.ctx_world()
+	if w == nil do return
+
+	if rope.is_bound && _state.world_ready && _state.world != nil && sdf.sdf_cable_is_valid(_state.world, rope.cable_id) {
+		cb := &_state.world.cables[rope.cable_id]
+		gizmos.with_color(color)
+		for &st in cb.strands {
+			n := len(st.nodes)
+			for i in 0 ..< n - 1 {
+				gizmos.line(st.nodes[i].pos, st.nodes[i + 1].pos)
+			}
+			for i in 0 ..< n {
+				if st.nodes[i].contact_body != sdf.SDF_INVALID_BODY {
+					gizmos.with_color({1.0, 0.42, 0.12, 1.0})
+					gizmos.wire_sphere(st.nodes[i].pos, max(cb.radius * 1.25, f32(0.025)))
+					gizmos.with_color(color)
+				}
+			}
+			if n > 0 {
+				gizmos.with_color({0.25, 0.95, 0.45, 1.0})
+				gizmos.wire_sphere(st.nodes[0].pos, max(cb.radius * 1.5, f32(0.035)))
+				gizmos.with_color({0.25, 0.85, 1.0, 1.0})
+				gizmos.wire_sphere(st.nodes[n - 1].pos, max(cb.radius * 1.5, f32(0.035)))
+				gizmos.with_color(color)
+			}
+		}
+		return
+	}
+
+	start_pos, end_pos, _, _, ok := _resolve_rope_endpoints(w, rope)
+	if !ok do return
+	segs := clamp(int(rope.segments), 4, 48)
+	span := linalg.length(end_pos - start_pos)
+	eff_len := rope.length if rope.length > 1e-4 else span * max(rope.slack_factor, f32(1.0))
+	if !rope.pin_end {
+		end_pos = start_pos - {0, max(eff_len, f32(0.25)), 0}
+	}
+	sag := f32(0.0)
+	if rope.pin_end && eff_len > span + 1e-3 {
+		sag = min(math.sqrt(max(eff_len * eff_len - span * span, 0.0)) * 0.4, eff_len * 0.45)
+	}
+	gizmos.with_color(color)
+	prev_p := start_pos
+	for i in 1 ..= segs {
+		f := f32(i) / f32(segs)
+		p := linalg.lerp(start_pos, end_pos, f)
+		if sag > 0.0 do p.y -= sag * 4.0 * f * (1.0 - f)
+		gizmos.line(prev_p, p)
+		prev_p = p
+	}
+	r_sock := max(rope.thickness * 1.4, f32(0.035))
+	gizmos.with_color({0.25, 0.95, 0.45, 1.0})
+	gizmos.wire_sphere(start_pos, r_sock)
+	gizmos.with_color({0.25, 0.85, 1.0, 1.0})
+	gizmos.wire_sphere(end_pos, r_sock)
+}
+
+draw_gravity_field_wires :: proc(gf: ^GravityField, color: [4]f32) {
+	if gf == nil || gf.owner == {} do return
+	gizmos.with_color(color)
+	gizmos.in_local_space(gf.owner, use_scale = false)
+	s := collider_scale(gf.owner)
+	o := gf.center_offset * s
+	switch gf.shape_mode {
+	case .Sphere_Radius:
+		r := max(gf.sphere_radius * max(s.x, max(s.y, s.z)), 0.05)
+		gizmos.wire_sphere(o, r)
+	case .Box_Or_Collider:
+		sz := [3]f32{
+			max(gf.box_size.x, 0.05) * s.x,
+			max(gf.box_size.y, 0.05) * s.y,
+			max(gf.box_size.z, 0.05) * s.z,
+		}
+		gizmos.wire_box(o, sz)
+	case .Global_Infinite:
+		gizmos.wire_sphere(o, 1.25)
+	}
+	if gf.mode == .Radial_Attractor {
+		sign: f32 = gf.strength >= 0 ? 1.0 : -1.0
+		dirs := [6][3]f32{{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}}
+		for d in dirs {
+			p0 := o + d * (1.2 if sign > 0 else 0.4)
+			p1 := o + d * (0.4 if sign > 0 else 1.2)
+			gizmos.line(p0, p1)
+		}
+	} else {
+		dir := linalg.normalize0(gf.direction)
+		if linalg.length2(dir) < 1e-6 do dir = {0, -1, 0}
+		if gf.mode == .Scale_Only {
+			dir = {0, gf.gravity_scale >= 0 ? -1.0 : 1.0, 0}
+		} else if gf.strength < 0 {
+			dir = -dir
+		}
+		tip := o + dir * 1.35
+		gizmos.line(o - dir * 0.65, tip)
+		side := linalg.cross(dir, abs(dir.y) < 0.9 ? [3]f32{0, 1, 0} : [3]f32{1, 0, 0})
+		side = linalg.normalize0(side) * 0.25
+		gizmos.line(tip, tip - dir * 0.35 + side)
+		gizmos.line(tip, tip - dir * 0.35 - side)
+	}
+}
 
 draw_time_dilation_volume_wires :: proc(vol: ^TimeDilationVolume, color: [4]f32) {
 	if vol == nil || vol.owner == {} do return
@@ -92,6 +200,28 @@ draw_capsule_collider_wires :: proc(c: ^CapsuleCollider, color: [4]f32) {
 	}
 }
 
+draw_cylinder_collider_wires :: proc(c: ^CylinderCollider, color: [4]f32) {
+	gizmos.with_color(color)
+	gizmos.in_local_space(c.owner, use_scale = false)
+	axis: [3]f32
+	switch c.direction {
+	case .X_Axis: axis = {1, 0, 0}
+	case .Y_Axis: axis = {0, 1, 0}
+	case .Z_Axis: axis = {0, 0, 1}
+	}
+	radius, height, o := cylinder_scaled(c, collider_scale(c.owner))
+	half := max(height * 0.5, 0.005)
+	rot := c.rotation
+	if rot == {} do rot = {0, 0, 0, 1}
+	if rot != {0, 0, 0, 1} {
+		m := engine.trs_matrix(o, rot, {1, 1, 1})
+		gizmos.with_matrix(m)
+		gizmos.wire_cylinder(-axis * half, axis * half, radius)
+	} else {
+		gizmos.wire_cylinder(o - axis * half, o + axis * half, radius)
+	}
+}
+
 draw_box_collider_solid :: proc(c: ^BoxCollider, color: [4]f32) {
 	gizmos.with_color(color)
 	gizmos.in_local_space(c.owner, use_scale = false)
@@ -133,6 +263,28 @@ draw_capsule_collider_solid :: proc(c: ^CapsuleCollider, color: [4]f32) {
 		gizmos.solid_capsule(-axis * half, axis * half, radius)
 	} else {
 		gizmos.solid_capsule(o - axis * half, o + axis * half, radius)
+	}
+}
+
+draw_cylinder_collider_solid :: proc(c: ^CylinderCollider, color: [4]f32) {
+	gizmos.with_color(color)
+	gizmos.in_local_space(c.owner, use_scale = false)
+	axis: [3]f32
+	switch c.direction {
+	case .X_Axis: axis = {1, 0, 0}
+	case .Y_Axis: axis = {0, 1, 0}
+	case .Z_Axis: axis = {0, 0, 1}
+	}
+	radius, height, o := cylinder_scaled(c, collider_scale(c.owner))
+	half := max(height * 0.5, 0.005)
+	rot := c.rotation
+	if rot == {} do rot = {0, 0, 0, 1}
+	if rot != {0, 0, 0, 1} {
+		m := engine.trs_matrix(o, rot, {1, 1, 1})
+		gizmos.with_matrix(m)
+		gizmos.solid_cylinder(-axis * half, axis * half, radius)
+	} else {
+		gizmos.solid_cylinder(o - axis * half, o + axis * half, radius)
 	}
 }
 
@@ -194,6 +346,10 @@ debug_draw :: proc() {
 	it3 := engine.pool_iterator(capsule_colliders(w))
 	for c, _ in engine.pool_next(&it3) {
 		if c.enabled do draw_capsule_collider_wires(c, COLLIDER_GIZMO_COLOR)
+	}
+	it3b := engine.pool_iterator(cylinder_colliders(w))
+	for c, _ in engine.pool_next(&it3b) {
+		if c.enabled do draw_cylinder_collider_wires(c, COLLIDER_GIZMO_COLOR)
 	}
 	it4 := engine.pool_iterator(mesh_colliders(w))
 	for c, _ in engine.pool_next(&it4) {

@@ -8,14 +8,37 @@ import "base:runtime"
 import "core:math"
 import "core:slice"
 import sdl "vendor:sdl3"
+import "../crash_journal"
 
 Render_Target :: struct {
-	color, depth:  ^sdl.GPUTexture,
-	hdr_color:     ^sdl.GPUTexture,
-	bloom_mips:    [BLOOM_MIP_COUNT]^sdl.GPUTexture,
-	bloom_mip_w:   [BLOOM_MIP_COUNT]u32,
-	bloom_mip_h:   [BLOOM_MIP_COUNT]u32,
-	width, height: i32,
+	color, depth:         ^sdl.GPUTexture,
+	hdr_color:            ^sdl.GPUTexture,
+	albedo_tex:           ^sdl.GPUTexture,
+	bloom_mips:           [BLOOM_MIP_COUNT]^sdl.GPUTexture,
+	bloom_mip_w:          [BLOOM_MIP_COUNT]u32,
+	bloom_mip_h:          [BLOOM_MIP_COUNT]u32,
+	ao_tex:               ^sdl.GPUTexture,
+	ao_blur_tex:          ^sdl.GPUTexture,
+	bent_norm_tex:        ^sdl.GPUTexture,
+	bent_norm_blur_tex:   ^sdl.GPUTexture,
+	ssgi_tex:             ^sdl.GPUTexture,
+	ssgi_blur_tex:        ^sdl.GPUTexture,
+	lumen_hist_tex:       ^sdl.GPUTexture,
+	lumen_hist_next_tex:  ^sdl.GPUTexture,
+	sp_pos_tex:           ^sdl.GPUTexture,
+	sp_norm_tex:          ^sdl.GPUTexture,
+	sp_rad_tex:           ^sdl.GPUTexture,
+	sp_prev_pos_tex:      ^sdl.GPUTexture,
+	sp_prev_norm_tex:     ^sdl.GPUTexture,
+	sp_prev_rad_tex:      ^sdl.GPUTexture,
+	sp_sh_tex:            ^sdl.GPUTexture,
+	sp_has_prev:          bool,
+	ao_w, ao_h:           u32,
+	sp_cols, sp_rows:     u32,
+	lumen_has_history:    bool,
+	lumen_prev_view_proj: matrix[4, 4]f32,
+	lumen_frame_idx:      u32,
+	width, height:        i32,
 }
 
 MAX_RT_DIM :: i32(8192)
@@ -42,8 +65,10 @@ _Draw :: struct {
 
 // Fragment sampler slots a single draw can bind (mirrors the importer's
 // SHADER_MAX_SAMPLERS — pipelines are created with at most this many).
-MAX_FRAGMENT_SAMPLERS :: 8
-SHADOW_SAMPLER_SLOT :: 7
+MAX_FRAGMENT_SAMPLERS :: 12
+SHADOW_SAMPLER_SLOT   :: 7
+DDGI_IRRADIANCE_SLOT  :: 8
+DDGI_DEPTH_SLOT       :: 9
 
 // Must match the GLSL UBO (std140: mat4, mat4, vec4). Batch draws push
 // model = identity (vertices are pre-transformed to world space).
@@ -99,6 +124,16 @@ _Light_Uniform :: struct {
 	cascade_splits:    [4]f32,              // xyz = cascade max distances, w = spot caster light index (<0 if none)
 	shadow_atlas_info: [4]f32,              // x = 1.0/atlas_dim, y = dir strength, z = spot strength, w = enabled (>0.5)
 	point_shadow_info: [4]f32,              // x = point0 light idx (<0 none), y = point1 light idx (<0 none), z = p0 en, w = p1 en
+	probe_info:        [4]f32,              // x = active count (0..32), y = spec_intensity, z = diffuse_gi_intensity, w = enabled (>0.5)
+	probe_sky_top:     [4]f32,              // rgb = linear sky top color, w = 1.0 / 2048.0
+	probe_sky_horizon: [4]f32,              // rgb = linear sky horizon color, w = unused
+	probes:            [PROBE_UBO_MAX]Gpu_Probe,
+	ddgi_info:            [4]f32,              // x = enabled (>0.5), y = intensity, z = normal_bias, w = view_bias
+	ddgi_origin_step:     [3][4]f32,           // xyz = cascade world origin, w = spacing
+	ddgi_scroll_count:    [3][4]f32,           // xyz = integer toroidal scroll offset, w = capture active (>0.5)
+	sdf_info:             [4]f32,              // x = enabled (>0.5), y = dfao_intensity, z = near_inv_extent, w = far_inv_extent
+	sdf_near_origin_step: [4]f32,              // xyz = near origin, w = near step
+	sdf_far_origin_step:  [4]f32,              // xyz = far origin,  w = far step
 }
 
 // Matches the previously baked-in lit shader constants, so scenes without a
@@ -118,24 +153,31 @@ _LIGHT_DEFAULT :: _Light_Uniform{
 // One view entry per set_view_proj call: the matrix plus the camera world
 // position fragment shaders see as cam_pos.
 _View :: struct {
-	vp:      matrix[4, 4]f32,
-	cam_pos: [3]f32,
+	vp:           matrix[4, 4]f32,
+	cam_pos:      [3]f32,
+	has_viewport: bool,
+	viewport:     sdl.GPUViewport,
 }
 
 _pass: struct {
-	active:       bool,
-	target_rt:    ^Render_Target,
-	target_color: ^sdl.GPUTexture,
-	target_depth: ^sdl.GPUTexture, // nil = depth-less pass (imgui-only)
-	resolve_dst:  ^sdl.GPUTexture,
-	resolve_w:    u32,
-	resolve_h:    u32,
-	clear:        Maybe([4]f32),
-	light:        Maybe(_Light_Uniform), // nil = _LIGHT_DEFAULT; reset each pass_end
-	post_fx:      Post_FX_Config,
-	vps:          [dynamic]_View,
-	vtx:          [dynamic]Vertex,
-	draws:        [dynamic]_Draw,
+	active:              bool,
+	target_rt:           ^Render_Target,
+	target_color:        ^sdl.GPUTexture,
+	target_albedo:       ^sdl.GPUTexture,
+	target_depth:        ^sdl.GPUTexture, // nil = depth-less pass (imgui-only)
+	resolve_dst:         ^sdl.GPUTexture,
+	resolve_w:           u32,
+	resolve_h:           u32,
+	clear:               Maybe([4]f32),
+	viewport:            Maybe(sdl.GPUViewport),
+	depth_load_existing: bool,
+	depth_store:         bool,
+	light:               Maybe(_Light_Uniform), // nil = _LIGHT_DEFAULT; reset each pass_end
+	post_fx:             Post_FX_Config,
+	vps:            [dynamic]_View,
+	vtx:            [dynamic]Vertex,
+	draws:          [dynamic]_Draw,
+	shadow_casters: [dynamic]_Draw,
 	// GPU-side batch storage, grown on demand, reused across passes/frames
 	vbuf:          ^sdl.GPUBuffer,
 	transfer:      ^sdl.GPUTransferBuffer,
@@ -150,24 +192,65 @@ _pass_shutdown :: proc() {
 	delete(_pass.vps)
 	delete(_pass.vtx)
 	delete(_pass.draws)
+	delete(_pass.shadow_casters)
 	_pass = {post_fx = POST_FX_DEFAULT}
 }
 
 @(private = "file")
 _rt_release_textures :: proc(rt: ^Render_Target) {
 	if rt == nil || _gfx.device == nil do return
-	if rt.color != nil do sdl.ReleaseGPUTexture(_gfx.device, rt.color)
-	if rt.hdr_color != nil do sdl.ReleaseGPUTexture(_gfx.device, rt.hdr_color)
-	if rt.depth != nil do sdl.ReleaseGPUTexture(_gfx.device, rt.depth)
+	if rt.color != nil do _defer_release_gpu_texture(rt.color)
+	if rt.hdr_color != nil do _defer_release_gpu_texture(rt.hdr_color)
+	if rt.albedo_tex != nil do _defer_release_gpu_texture(rt.albedo_tex)
+	if rt.depth != nil do _defer_release_gpu_texture(rt.depth)
 	for i in 0 ..< BLOOM_MIP_COUNT {
-		if rt.bloom_mips[i] != nil do sdl.ReleaseGPUTexture(_gfx.device, rt.bloom_mips[i])
+		if rt.bloom_mips[i] != nil do _defer_release_gpu_texture(rt.bloom_mips[i])
 	}
+	if rt.ao_tex != nil do _defer_release_gpu_texture(rt.ao_tex)
+	if rt.ao_blur_tex != nil do _defer_release_gpu_texture(rt.ao_blur_tex)
+	if rt.bent_norm_tex != nil do _defer_release_gpu_texture(rt.bent_norm_tex)
+	if rt.bent_norm_blur_tex != nil do _defer_release_gpu_texture(rt.bent_norm_blur_tex)
+	if rt.ssgi_tex != nil do _defer_release_gpu_texture(rt.ssgi_tex)
+	if rt.ssgi_blur_tex != nil do _defer_release_gpu_texture(rt.ssgi_blur_tex)
+	if rt.lumen_hist_tex != nil do _defer_release_gpu_texture(rt.lumen_hist_tex)
+	if rt.lumen_hist_next_tex != nil do _defer_release_gpu_texture(rt.lumen_hist_next_tex)
+	if rt.sp_pos_tex != nil do _defer_release_gpu_texture(rt.sp_pos_tex)
+	if rt.sp_norm_tex != nil do _defer_release_gpu_texture(rt.sp_norm_tex)
+	if rt.sp_rad_tex != nil do _defer_release_gpu_texture(rt.sp_rad_tex)
+	if rt.sp_prev_pos_tex != nil do _defer_release_gpu_texture(rt.sp_prev_pos_tex)
+	if rt.sp_prev_norm_tex != nil do _defer_release_gpu_texture(rt.sp_prev_norm_tex)
+	if rt.sp_prev_rad_tex != nil do _defer_release_gpu_texture(rt.sp_prev_rad_tex)
+	if rt.sp_sh_tex != nil do _defer_release_gpu_texture(rt.sp_sh_tex)
 	rt.color = nil
 	rt.hdr_color = nil
+	rt.albedo_tex = nil
 	rt.depth = nil
 	rt.bloom_mips = {}
 	rt.bloom_mip_w = {}
 	rt.bloom_mip_h = {}
+	rt.ao_tex = nil
+	rt.ao_blur_tex = nil
+	rt.bent_norm_tex = nil
+	rt.bent_norm_blur_tex = nil
+	rt.ssgi_tex = nil
+	rt.ssgi_blur_tex = nil
+	rt.lumen_hist_tex = nil
+	rt.lumen_hist_next_tex = nil
+	rt.sp_pos_tex = nil
+	rt.sp_norm_tex = nil
+	rt.sp_rad_tex = nil
+	rt.sp_prev_pos_tex = nil
+	rt.sp_prev_norm_tex = nil
+	rt.sp_prev_rad_tex = nil
+	rt.sp_sh_tex = nil
+	rt.sp_has_prev = false
+	rt.ao_w = 0
+	rt.ao_h = 0
+	rt.sp_cols = 0
+	rt.sp_rows = 0
+	rt.lumen_has_history = false
+	rt.lumen_prev_view_proj = {}
+	rt.lumen_frame_idx = 0
 }
 
 @(private = "file")
@@ -197,18 +280,28 @@ _rt_populate :: proc(rt: ^Render_Target, width, height: i32, with_color: bool) -
 		layer_count_or_depth = 1,
 		num_levels           = 1,
 	})
-	depth := sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+	albedo_tex := sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
 		type                 = .D2,
-		format               = _depth_format(),
-		usage                = {.DEPTH_STENCIL_TARGET},
+		format               = .R8G8B8A8_UNORM,
+		usage                = {.COLOR_TARGET, .SAMPLER},
 		width                = u32(w),
 		height               = u32(h),
 		layer_count_or_depth = 1,
 		num_levels           = 1,
 	})
-	if hdr_color == nil || depth == nil || (with_color && color == nil) {
+	depth := sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _shadow_probe_depth_format(),
+		usage                = {.DEPTH_STENCIL_TARGET, .SAMPLER},
+		width                = u32(w),
+		height               = u32(h),
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	if hdr_color == nil || albedo_tex == nil || depth == nil || (with_color && color == nil) {
 		if color != nil do sdl.ReleaseGPUTexture(_gfx.device, color)
 		if hdr_color != nil do sdl.ReleaseGPUTexture(_gfx.device, hdr_color)
+		if albedo_tex != nil do sdl.ReleaseGPUTexture(_gfx.device, albedo_tex)
 		if depth != nil do sdl.ReleaseGPUTexture(_gfx.device, depth)
 		return false
 	}
@@ -217,7 +310,132 @@ _rt_populate :: proc(rt: ^Render_Target, width, height: i32, with_color: bool) -
 	rt.height = h
 	rt.color = color
 	rt.hdr_color = hdr_color
+	rt.albedo_tex = albedo_tex
 	rt.depth = depth
+
+	ao_w := max(u32(w) / 2, 1)
+	ao_h := max(u32(h) / 2, 1)
+	rt.ao_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.ao_blur_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.bent_norm_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.bent_norm_blur_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.ssgi_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.ssgi_blur_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.lumen_hist_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.lumen_hist_next_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = ao_w,
+		height               = ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	sp_cols := max((ao_w + 7) / 8, 1)
+	sp_rows := max((ao_h + 7) / 8, 1)
+	sp_pos_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R16G16B16A16_FLOAT,
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = sp_cols,
+		height               = sp_rows * 2,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	sp_rad_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R16G16B16A16_FLOAT,
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = sp_cols * 8,
+		height               = sp_rows * 16,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	rt.sp_pos_tex       = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	rt.sp_norm_tex      = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	rt.sp_rad_tex       = sdl.CreateGPUTexture(_gfx.device, sp_rad_info)
+	rt.sp_prev_pos_tex  = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	rt.sp_prev_norm_tex = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	rt.sp_prev_rad_tex  = sdl.CreateGPUTexture(_gfx.device, sp_rad_info)
+	rt.sp_sh_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R16G16B16A16_FLOAT,
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = sp_cols * 3,
+		height               = sp_rows * 2,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	})
+	rt.sp_has_prev = false
+	rt.ao_w = ao_w
+	rt.ao_h = ao_h
+	rt.sp_cols = sp_cols
+	rt.sp_rows = sp_rows
+	if rt.ao_tex == nil || rt.ao_blur_tex == nil || rt.bent_norm_tex == nil || rt.bent_norm_blur_tex == nil ||
+	   rt.ssgi_tex == nil || rt.ssgi_blur_tex == nil ||
+	   rt.lumen_hist_tex == nil || rt.lumen_hist_next_tex == nil ||
+	   rt.sp_pos_tex == nil || rt.sp_norm_tex == nil || rt.sp_rad_tex == nil ||
+	   rt.sp_prev_pos_tex == nil || rt.sp_prev_norm_tex == nil || rt.sp_prev_rad_tex == nil ||
+	   rt.sp_sh_tex == nil {
+		_rt_release_textures(rt)
+		return false
+	}
 
 	mw := u32(w)
 	mh := u32(h)
@@ -262,7 +480,7 @@ rt_resize :: proc(rt: ^Render_Target, width, height: i32) {
 	w := clamp(width, 1, MAX_RT_DIM)
 	h := clamp(height, 1, MAX_RT_DIM)
 	need_color := rt.color != nil || rt.hdr_color == nil
-	if rt.width == w && rt.height == h && (!need_color || rt.color != nil) && rt.hdr_color != nil && rt.depth != nil do return
+	if rt.width == w && rt.height == h && (!need_color || rt.color != nil) && rt.hdr_color != nil && rt.albedo_tex != nil && rt.depth != nil do return
 	tmp: Render_Target
 	if !_rt_populate(&tmp, w, h, need_color) do return
 	_rt_release_textures(rt)
@@ -291,7 +509,7 @@ _window_hdr_rt_ensure :: proc(width, height: i32) -> ^Render_Target {
 		return rt
 	}
 	rt := _gfx.window_hdr_rt
-	if rt.width == w && rt.height == h && rt.hdr_color != nil && rt.depth != nil {
+	if rt.width == w && rt.height == h && rt.hdr_color != nil && rt.albedo_tex != nil && rt.depth != nil {
 		return rt
 	}
 	tmp: Render_Target
@@ -443,6 +661,7 @@ pass_begin_target :: proc(rt: ^Render_Target, clear: Maybe([4]f32)) {
 	if rt != nil {
 		_pass.target_rt = rt
 		_pass.target_color = rt.hdr_color != nil ? rt.hdr_color : rt.color
+		_pass.target_albedo = rt.albedo_tex
 		_pass.target_depth = rt.depth
 		_pass.resolve_dst = rt.hdr_color != nil ? rt.color : nil
 		_pass.resolve_w = u32(max(rt.width, 0))
@@ -450,6 +669,7 @@ pass_begin_target :: proc(rt: ^Render_Target, clear: Maybe([4]f32)) {
 	} else {
 		_pass.target_rt = nil
 		_pass.target_color = nil
+		_pass.target_albedo = nil
 		_pass.target_depth = nil
 		_pass.resolve_dst = nil
 		_pass.resolve_w = 0
@@ -520,6 +740,7 @@ pass_begin_swapchain :: proc(clear: Maybe([4]f32), depth := true) -> bool {
 		_pass.active = true
 		_pass.target_rt = nil
 		_pass.target_color = swap_tex
+		_pass.target_albedo = nil
 		_pass.target_depth = nil
 		_pass.resolve_dst = nil
 		_pass.resolve_w = 0
@@ -534,6 +755,7 @@ pass_begin_swapchain :: proc(clear: Maybe([4]f32), depth := true) -> bool {
 	_pass.active = true
 	_pass.target_rt = hdr_rt
 	_pass.target_color = hdr_rt.hdr_color
+	_pass.target_albedo = hdr_rt.albedo_tex
 	_pass.target_depth = hdr_rt.depth
 	_pass.resolve_dst = swap_tex
 	_pass.resolve_w = w
@@ -585,6 +807,25 @@ set_lights_default :: proc() {
 set_view_proj :: proc(vp: matrix[4, 4]f32, cam_pos := [3]f32{0, 0, 0}) {
 	v := _View{vp = vp, cam_pos = cam_pos}
 	if len(_pass.vps) > 0 && _pass.vps[len(_pass.vps)-1] == v do return
+	append(&_pass.vps, v)
+}
+
+// Sets active view-projection matrix together with a per-view hardware sub-viewport
+// inside the current render pass (used for single-pass 6-face 192x32 DDGI strip capture).
+set_view_proj_viewport :: proc(vp: matrix[4, 4]f32, cam_pos: [3]f32, x, y, w, h: f32) {
+	v := _View{
+		vp           = vp,
+		cam_pos      = cam_pos,
+		has_viewport = true,
+		viewport = sdl.GPUViewport{
+			x         = x,
+			y         = y,
+			w         = w,
+			h         = h,
+			min_depth = 0.0,
+			max_depth = 1.0,
+		},
+	}
 	append(&_pass.vps, v)
 }
 
@@ -680,6 +921,30 @@ draw_mesh :: proc(mesh: Mesh, tex: ^Texture, model: matrix[4, 4]f32, color: [4]f
 	})
 }
 
+// Registers an explicit 360-degree shadow caster draw for the active pass
+// (independent of camera frustum culling so off-screen roofs/walls keep blocking light).
+draw_shadow_caster :: proc(
+	mesh:          Mesh,
+	model:         matrix[4, 4]f32,
+	first_index:   u32 = 0,
+	count:         u32 = 0,
+	bounds_center: [3]f32 = {},
+	bounds_radius: f32 = 0,
+	double_sided:  bool = false,
+) {
+	if mesh.index_count == 0 || mesh.vbuf == nil || mesh.ibuf == nil do return
+	append(&_pass.shadow_casters, _Draw{
+		kind          = double_sided ? .Tris_Depth_TwoSided : .Tris_Depth,
+		is_mesh       = true,
+		mesh          = mesh,
+		mesh_first    = first_index,
+		mesh_count    = count > 0 ? count : mesh.index_count,
+		model         = model,
+		bounds_center = bounds_center,
+		bounds_radius = bounds_radius,
+	})
+}
+
 // Draws indexed lines using a mesh's line index buffer and vertex buffer.
 // Used for hardware-accelerated 3D wireframe overlays on skinned or static meshes.
 draw_mesh_lines :: proc(mesh: Mesh, model: matrix[4, 4]f32, color: [4]f32, depth_test := true) {
@@ -739,16 +1004,35 @@ _batch_append :: proc(kind: _Pipeline_Kind, tex: ^Texture, first: u32, count: u3
 _pass_finish_reset :: proc() {
 	clear(&_pass.vtx)
 	clear(&_pass.draws)
+	clear(&_pass.shadow_casters)
 	clear(&_pass.vps)
 	_pass.active = false
 	_pass.target_rt = nil
 	_pass.target_color = nil
+	_pass.target_albedo = nil
 	_pass.target_depth = nil
 	_pass.resolve_dst = nil
 	_pass.resolve_w = 0
 	_pass.resolve_h = 0
+	_pass.viewport = nil
+	_pass.depth_load_existing = false
+	_pass.depth_store = false
 	_pass.light = nil
 	_pass.post_fx = POST_FX_DEFAULT
+	_probe_gpu.capture_active = false
+}
+
+@(private = "file")
+_apply_viewport_scissor :: #force_inline proc(rp: ^sdl.GPURenderPass, vp: sdl.GPUViewport) {
+	v := vp
+	sdl.SetGPUViewport(rp, v)
+	sc := sdl.Rect{
+		x = i32(v.x),
+		y = i32(v.y),
+		w = max(i32(v.w), 1),
+		h = max(i32(v.h), 1),
+	}
+	sdl.SetGPUScissor(rp, sc)
 }
 
 // Encodes the pass: batch upload (copy pass), then the render pass replaying
@@ -760,8 +1044,16 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 		_pass_finish_reset()
 		return
 	}
+	crash_journal.enter_unrecoverable_zone()
+	defer crash_journal.leave_unrecoverable_zone()
+	_flush_pending_mesh_uploads(_gfx.cmd)
+	_flush_pending_deform(_gfx.cmd)
 	_flush_pending_skinning(_gfx.cmd)
 	_upload_batch()
+
+	if !_probe_gpu.capture_active && !_probe_gpu.atlas_cleared {
+		_probe_ensure_atlas_cleared_raw(_gfx.cmd)
+	}
 
 	color_info := sdl.GPUColorTargetInfo{
 		texture  = _pass.target_color,
@@ -779,6 +1071,17 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			}
 		} else {
 			color_info.clear_color = {clear.r, clear.g, clear.b, clear.a}
+		}
+	}
+	color_targets := [2]sdl.GPUColorTargetInfo{color_info, {}}
+	num_color_targets := u32(1)
+	if _pass.target_albedo != nil {
+		num_color_targets = 2
+		color_targets[1] = sdl.GPUColorTargetInfo{
+			texture     = _pass.target_albedo,
+			clear_color = {1.0, 1.0, 1.0, 1.0},
+			load_op     = _pass.clear != nil ? .CLEAR : .LOAD,
+			store_op    = _pass.target_rt != nil ? .STORE : .DONT_CARE,
 		}
 	}
 	// If draws were recorded in a pass started with depth = false (STUB-11),
@@ -802,29 +1105,114 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 		}
 		_pass.target_depth = _gfx.window_depth
 	}
+	_sdf_ensure_fallback_initialized(_gfx.cmd)
 	rp: ^sdl.GPURenderPass
 	if _pass.target_depth != nil {
+		keep_depth := _pass.depth_store || (_pass.target_rt != nil && _pass.resolve_dst != nil && _pass.post_fx.has_inv_proj)
 		depth_info := sdl.GPUDepthStencilTargetInfo{
 			texture          = _pass.target_depth,
 			clear_depth      = 1,
-			load_op          = .CLEAR, // depth is always per-pass scratch
-			store_op         = .DONT_CARE,
+			load_op          = _pass.depth_load_existing ? .LOAD : .CLEAR,
+			store_op         = keep_depth ? .STORE : .DONT_CARE,
 			stencil_load_op  = .DONT_CARE,
 			stencil_store_op = .DONT_CARE,
 		}
-		rp = sdl.BeginGPURenderPass(_gfx.cmd, &color_info, 1, &depth_info)
+		rp = sdl.BeginGPURenderPass(_gfx.cmd, &color_targets[0], num_color_targets, &depth_info)
 	} else {
-		rp = sdl.BeginGPURenderPass(_gfx.cmd, &color_info, 1, nil)
+		rp = sdl.BeginGPURenderPass(_gfx.cmd, &color_targets[0], num_color_targets, nil)
 	}
 	if rp == nil {
 		_pass_finish_reset()
 		return
+	}
+	_gfx.in_gpu_render_pass = true
+	if vp, has_vp := _pass.viewport.?; has_vp {
+		_apply_viewport_scissor(rp, vp)
 	}
 
 	// Light + camera uniforms (fragment slot 0) are re-pushed on view switch —
 	// cam_pos is per-view (multi-camera passes). Only pipelines that declare
 	// the fragment UBO (lit, user shaders) consume them.
 	light := _pass.light.? or_else _LIGHT_DEFAULT
+	capturing_probe := _probe_gpu.capture_active
+	if !capturing_probe {
+		light.probe_info             = _probe_gpu.uniform_data.probe_info
+		light.probe_sky_top          = _probe_gpu.uniform_data.probe_sky_top
+		light.probe_sky_horizon      = _probe_gpu.uniform_data.probe_sky_horizon
+		light.probes                 = _probe_gpu.uniform_data.probes
+		light.ddgi_info              = {}
+		light.ddgi_origin_step       = {}
+		light.ddgi_scroll_count      = {}
+		light.sdf_info               = _sdf_gpu.uniform_data.sdf_info
+		light.sdf_near_origin_step   = _sdf_gpu.uniform_data.sdf_near_origin_step
+		light.sdf_far_origin_step    = _sdf_gpu.uniform_data.sdf_far_origin_step
+	} else {
+		light.sdf_info               = {}
+		light.sdf_near_origin_step   = {}
+		light.sdf_far_origin_step    = {}
+		use_probe_dir := _probe_gpu.capture_use_shadows && _shadow.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
+		if use_probe_dir {
+			light.shadow_mats[0]    = _shadow.probe_dir_mat
+			light.cascade_splits    = {shadow_probe_dir_radius(), 0.0, 0.0, -1.0}
+			light.shadow_atlas_info = {1.0 / f32(SHADOW_DIR_TILE_SIZE), 1.0, 0.0, 1.0}
+			light.point_shadow_info = {-1, -1, 0, 0}
+		} else if _probe_gpu.capture_use_shadows && _shadow.has_valid_atlas {
+			light.shadow_mats       = _shadow.last_shadow_mats
+			light.cascade_splits    = _shadow.last_cascade_splits
+			light.shadow_atlas_info = _shadow.last_shadow_atlas_info
+			light.point_shadow_info = _shadow.last_point_shadow_info
+		} else {
+			light.shadow_atlas_info = {}
+			light.point_shadow_info = {-1, -1, 0, 0}
+		}
+		light.probe_info        = {}
+		light.ddgi_info         = {}
+		light.ddgi_scroll_count = {}
+	}
+
+	// Precompute pass-invariant global sampler bindings (slots 6..11) and UBO defaults outside the draw loop.
+	_sampler_for_texture :: #force_inline proc(t: ^Texture, is_mesh: bool) -> ^sdl.GPUSampler {
+		if t == nil do return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
+		wrap_idx: int
+		switch t.wrap {
+		case .Default: wrap_idx = is_mesh ? 1 : 0
+		case .Repeat:  wrap_idx = 1
+		case .Clamp:   wrap_idx = 0
+		case .Mirror:  wrap_idx = 2
+		}
+		if s := _gfx.samplers[t.filter][wrap_idx]; s != nil do return s
+		return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
+	}
+	white_gpu := _gfx.white_tex.gpu
+	mesh_default_smp := _sampler_for_texture(_gfx.white_tex, true)
+	quad_default_smp := _sampler_for_texture(_gfx.white_tex, false)
+
+	probe_tex := (!capturing_probe && _probe_gpu.atlas != nil) ? _probe_gpu.atlas : white_gpu
+	probe_smp := (!capturing_probe && _probe_gpu.atlas != nil) ? _gfx.sampler_linear : mesh_default_smp
+	probe_binding_mesh := sdl.GPUTextureSamplerBinding{texture = probe_tex, sampler = probe_smp}
+	probe_binding_quad := sdl.GPUTextureSamplerBinding{texture = probe_tex, sampler = (!capturing_probe && _probe_gpu.atlas != nil) ? _gfx.sampler_linear : quad_default_smp}
+
+	use_probe_dir_tex := capturing_probe && _probe_gpu.capture_use_shadows && _shadow.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
+	shadow_tex := use_probe_dir_tex ? _shadow.probe_dir_atlas : (_shadow.atlas != nil ? _shadow.atlas : white_gpu)
+	shadow_smp := _shadow.sampler != nil ? _shadow.sampler : _gfx.sampler_nearest
+	shadow_binding := sdl.GPUTextureSamplerBinding{texture = shadow_tex, sampler = shadow_smp}
+
+	ddgi_irr_binding_mesh := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = mesh_default_smp}
+	ddgi_irr_binding_quad := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = quad_default_smp}
+	ddgi_dep_binding_mesh := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = mesh_default_smp}
+	ddgi_dep_binding_quad := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = quad_default_smp}
+
+	can_sample_sdf := !capturing_probe && _sdf_gpu.uniform_data.sdf_info.x > 0.5 && _sdf_gpu.fallback_cleared
+	sdf_near_tex := (can_sample_sdf && _sdf_gpu.has_baked[0] && _sdf_gpu.tex_near != nil) ? _sdf_gpu.tex_near : _sdf_gpu.fallback_tex
+	sdf_far_tex  := (can_sample_sdf && _sdf_gpu.has_baked[1] && _sdf_gpu.tex_far != nil) ? _sdf_gpu.tex_far : _sdf_gpu.fallback_tex
+	sdf_near_binding := sdl.GPUTextureSamplerBinding{texture = sdf_near_tex != nil ? sdf_near_tex : white_gpu, sampler = _gfx.sampler_linear}
+	sdf_far_binding  := sdl.GPUTextureSamplerBinding{texture = sdf_far_tex != nil ? sdf_far_tex : white_gpu, sampler = _gfx.sampler_linear}
+
+	default_lit_ubo := [3][4]f32{
+		{0, 0, 0, 0},       // u_emission
+		{0, 0.65, 1.0, 1.0}, // u_pbr: metallic=0, roughness=0.65, normal_scale=1, ao_strength=1
+		{0, 0, 0, 0},       // u_flags
+	}
 
 	bound: ^sdl.GPUGraphicsPipeline
 	batch_bound := false
@@ -832,6 +1220,14 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	bound_ibuf: ^sdl.GPUBuffer
 	bound_samplers: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
 	bound_num_samplers: u32
+	last_shader_name: string
+	last_shader_entry: _Shader_Entry
+	has_last_shader := false
+	last_tex: ^Texture
+	last_tex_is_mesh := false
+	last_req_samplers: u32
+	last_extra_ptr: rawptr
+	last_extra_len: int
 	pushed_vp := i32(-1)
 	pushed_light_vp := i32(-1)
 	pushed_mesh := false
@@ -839,83 +1235,105 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	pushed_mat_is_zero := false
 	for &d in _pass.draws {
 		if pushed_light_vp != d.vp_index {
+			if _pass.vps[d.vp_index].has_viewport {
+				_apply_viewport_scissor(rp, _pass.vps[d.vp_index].viewport)
+			}
 			light.cam_pos.xyz = _pass.vps[d.vp_index].cam_pos
 			sdl.PushGPUFragmentUniformData(_gfx.cmd, 0, &light, size_of(_Light_Uniform))
 			pushed_light_vp = d.vp_index
 		}
-		pipeline := _gfx.pipelines[d.kind]
-		if d.shader != "" {
-			if set, ok := _gfx.shader_sets[d.shader]; ok do pipeline = set[d.kind]
+		eff_kind := d.kind
+		if !has_last_shader || d.shader != last_shader_name {
+			last_shader_entry = _lookup_shader_entry(d.shader)
+			last_shader_name = d.shader
+			has_last_shader = true
 		}
+		pipeline := last_shader_entry.set[eff_kind]
 		if pipeline != bound {
 			sdl.BindGPUGraphicsPipeline(rp, pipeline)
 			bound = pipeline
 			batch_bound = false // vertex buffer binding survives, but re-bind cheaply per pipeline switch
 			bound_num_samplers = 0
+			last_tex = nil
+			last_extra_ptr = nil
+			last_extra_len = 0
 			pushed_mat = nil
 			pushed_mat_is_zero = false
 		}
 		tex := d.texture != nil ? d.texture : _gfx.white_tex
-		// Select sampler from the texture's configured filter/wrap modes (`REV-08`),
-		// defaulting wrap to REPEAT for meshes and CLAMP for batch quads when Default.
-		_sampler_for_texture :: #force_inline proc(t: ^Texture, is_mesh: bool) -> ^sdl.GPUSampler {
-			if t == nil do return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
-			wrap_idx: int
-			switch t.wrap {
-			case .Default: wrap_idx = is_mesh ? 1 : 0
-			case .Repeat:  wrap_idx = 1
-			case .Clamp:   wrap_idx = 0
-			case .Mirror:  wrap_idx = 2
-			}
-			if s := _gfx.samplers[t.filter][wrap_idx]; s != nil do return s
-			return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
-		}
-		// Slot 0 = main texture; extra_tex fills 1..N; slot 7 = shared shadow atlas
-		// whenever the pipeline declares > SHADOW_SAMPLER_SLOT fragment samplers.
-		shader_name := d.shader != "" ? d.shader : DEFAULT_SHADER
-		req_samplers := _gfx.shader_samplers[shader_name]
+		req_samplers := last_shader_entry.samplers
 		if req_samplers == 0 do req_samplers = 1
 		req_samplers = min(req_samplers, MAX_FRAGMENT_SAMPLERS)
 
-		bindings: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
-		default_smp := _sampler_for_texture(_gfx.white_tex, d.is_mesh)
-		bindings[0] = {texture = tex.gpu, sampler = _sampler_for_texture(tex, d.is_mesh)}
-		for i in u32(1) ..< MAX_FRAGMENT_SAMPLERS {
-			bindings[i] = {texture = _gfx.white_tex.gpu, sampler = default_smp}
-		}
-		for et, idx in d.extra_tex {
-			slot := u32(idx + 1)
-			if slot >= MAX_FRAGMENT_SAMPLERS do break
-			if slot == SHADOW_SAMPLER_SLOT && req_samplers > SHADOW_SAMPLER_SLOT do continue
-			t := et != nil ? et : _gfx.white_tex
-			bindings[slot] = {texture = t.gpu, sampler = _sampler_for_texture(t, d.is_mesh)}
-		}
-		if req_samplers > SHADOW_SAMPLER_SLOT {
-			shadow_tex := _shadow.atlas != nil ? _shadow.atlas : _gfx.white_tex.gpu
-			shadow_smp := _shadow.sampler != nil ? _shadow.sampler : _gfx.sampler_nearest
-			bindings[SHADOW_SAMPLER_SLOT] = {texture = shadow_tex, sampler = shadow_smp}
-		}
-		num_bindings := max(req_samplers, min(u32(1 + len(d.extra_tex)), MAX_FRAGMENT_SAMPLERS))
-		samplers_changed := num_bindings != bound_num_samplers
-		if !samplers_changed {
-			for si in u32(0) ..< num_bindings {
-				if bindings[si] != bound_samplers[si] {
-					samplers_changed = true
-					break
+		extra_len := len(d.extra_tex)
+		extra_ptr := extra_len > 0 ? rawptr(raw_data(d.extra_tex)) : nil
+		if !(bound_num_samplers > 0 && tex == last_tex && d.is_mesh == last_tex_is_mesh && req_samplers == last_req_samplers && extra_len == last_extra_len && extra_ptr == last_extra_ptr) {
+			bindings: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
+			default_smp := d.is_mesh ? mesh_default_smp : quad_default_smp
+			bindings[0] = {texture = tex.gpu, sampler = _sampler_for_texture(tex, d.is_mesh)}
+			for i in u32(1) ..< MAX_FRAGMENT_SAMPLERS {
+				bindings[i] = {texture = white_gpu, sampler = default_smp}
+			}
+			for et, idx in d.extra_tex {
+				slot := u32(idx + 1)
+				if slot >= MAX_FRAGMENT_SAMPLERS do break
+				if (slot == SHADOW_SAMPLER_SLOT && req_samplers > SHADOW_SAMPLER_SLOT) ||
+				   (slot == PROBE_SAMPLER_SLOT && req_samplers > PROBE_SAMPLER_SLOT) ||
+				   (slot == DDGI_IRRADIANCE_SLOT && req_samplers > DDGI_IRRADIANCE_SLOT) ||
+				   (slot == DDGI_DEPTH_SLOT && req_samplers > DDGI_DEPTH_SLOT) ||
+				   (slot == WORLD_SDF_NEAR_SLOT && req_samplers > WORLD_SDF_NEAR_SLOT) ||
+				   (slot == WORLD_SDF_FAR_SLOT && req_samplers > WORLD_SDF_FAR_SLOT) {
+					continue
+				}
+				t := et != nil ? et : _gfx.white_tex
+				bindings[slot] = {texture = t.gpu, sampler = _sampler_for_texture(t, d.is_mesh)}
+			}
+			if req_samplers > PROBE_SAMPLER_SLOT {
+				bindings[PROBE_SAMPLER_SLOT] = d.is_mesh ? probe_binding_mesh : probe_binding_quad
+			}
+			if req_samplers > SHADOW_SAMPLER_SLOT {
+				bindings[SHADOW_SAMPLER_SLOT] = shadow_binding
+			}
+			if req_samplers > DDGI_IRRADIANCE_SLOT {
+				bindings[DDGI_IRRADIANCE_SLOT] = d.is_mesh ? ddgi_irr_binding_mesh : ddgi_irr_binding_quad
+			}
+			if req_samplers > DDGI_DEPTH_SLOT {
+				bindings[DDGI_DEPTH_SLOT] = d.is_mesh ? ddgi_dep_binding_mesh : ddgi_dep_binding_quad
+			}
+			if req_samplers > WORLD_SDF_NEAR_SLOT {
+				bindings[WORLD_SDF_NEAR_SLOT] = sdf_near_binding
+			}
+			if req_samplers > WORLD_SDF_FAR_SLOT {
+				bindings[WORLD_SDF_FAR_SLOT] = sdf_far_binding
+			}
+			num_bindings := max(req_samplers, min(u32(1 + extra_len), MAX_FRAGMENT_SAMPLERS))
+			samplers_changed := num_bindings != bound_num_samplers
+			if !samplers_changed {
+				for si in u32(0) ..< num_bindings {
+					if bindings[si] != bound_samplers[si] {
+						samplers_changed = true
+						break
+					}
 				}
 			}
-		}
-		if samplers_changed {
-			sdl.BindGPUFragmentSamplers(rp, 0, &bindings[0], num_bindings)
-			for si in u32(0) ..< num_bindings {
-				bound_samplers[si] = bindings[si]
+			if samplers_changed {
+				sdl.BindGPUFragmentSamplers(rp, 0, &bindings[0], num_bindings)
+				for si in u32(0) ..< num_bindings {
+					bound_samplers[si] = bindings[si]
+				}
+				bound_num_samplers = num_bindings
 			}
-			bound_num_samplers = num_bindings
+			last_tex = tex
+			last_tex_is_mesh = d.is_mesh
+			last_req_samplers = req_samplers
+			last_extra_ptr = extra_ptr
+			last_extra_len = extra_len
 		}
 
-		req_ubos := _gfx.shader_ubos[shader_name]
+		req_ubos := last_shader_entry.ubos
 		if len(d.material) > 0 {
-			if pushed_mat_is_zero || !slice.equal(pushed_mat, d.material) {
+			same_mat := !pushed_mat_is_zero && len(pushed_mat) == len(d.material) && (raw_data(pushed_mat) == raw_data(d.material) || slice.equal(pushed_mat, d.material))
+			if !same_mat {
 				// Shader property block (custom shaders' MaterialUBO / LitMaterialUBO, slot 1).
 				sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, raw_data(d.material), u32(len(d.material)))
 				pushed_mat = d.material
@@ -923,8 +1341,7 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			}
 		} else if req_ubos > 1 {
 			if !pushed_mat_is_zero {
-				zero_ubo: [4]f32
-				sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, &zero_ubo, size_of([4]f32))
+				sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, &default_lit_ubo, size_of(default_lit_ubo))
 				pushed_mat = nil
 				pushed_mat_is_zero = true
 			}
@@ -968,6 +1385,7 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 
 	if before_end != nil do before_end(_gfx.cmd, rp)
 	sdl.EndGPURenderPass(rp)
+	_gfx.in_gpu_render_pass = false
 
 	if _pass.target_rt != nil && _pass.resolve_dst != nil {
 		_post_fx_resolve(_gfx.cmd, _pass.target_rt, _pass.resolve_dst, _pass.resolve_w, _pass.resolve_h, _pass.post_fx)

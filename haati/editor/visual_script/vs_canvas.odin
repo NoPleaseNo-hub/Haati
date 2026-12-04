@@ -9,13 +9,17 @@ package visual_script
 import "base:runtime"
 import "core:fmt"
 import "core:math/linalg"
+import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import cs "haati:editor/code_studio"
 import "haati:editor/icons"
 import nc "haati:editor/node_canvas"
 import thm "haati:editor/theme"
 import "haati:editor/widgets"
+import wnd "haati:editor/window"
 import "haati:engine"
+import gfx "haati:engine/gfx"
 import hot "haati:engine/hot_api"
 import im "haati:external/odin-imgui"
 
@@ -929,7 +933,7 @@ _draw_pin_drop_context_popup :: proc() {
 _draw_inline_priority_param :: proc(b: ^nc.Node_Block_Ctx, n: ^engine.VG_Node, widget_id: cstring) {
 	nc.canvas_bp_node_param(b, "Priority")
 	pri_i := n.input_priority
-	pri_ch := im.DragInt(widget_id, &pri_i, 1.0, -100, 1000, "Pri: %d")
+	pri_ch := widgets.drag_int_ue(widget_id, &pri_i, 0.25, true, -100, 1000, "Pri: %d")
 	_record_undo_on_widget_activate()
 	if pri_ch {
 		n.input_priority  = pri_i
@@ -963,9 +967,8 @@ _draw_inline_pin_f32_param :: proc(
 	if len(n.inputs) <= pin_idx do return
 	nc.canvas_bp_node_param(b, label)
 	val := n.inputs[pin_idx].default_f32
-	ch := is_drag \
-		? im.DragFloat(widget_id, &val, speed, min_v, max_v, fmt_str) \
-		: im.SliderFloat(widget_id, &val, min_v, max_v, fmt_str)
+	has_range := max_v > min_v
+	ch := widgets.drag_float_ue(widget_id, &val, min(speed, f32(0.02)), !is_drag && has_range, min_v, max_v, fmt_str)
 	_record_undo_on_widget_activate()
 	if ch {
 		n.inputs[pin_idx].default_f32 = val
@@ -998,10 +1001,10 @@ _draw_embedded_scoped_node_or_proc :: proc(n: ^engine.VG_Node, avail_sz: im.Vec2
 
 	pname := sanitize_odin_ident(n.hot_proc_target != "" ? n.hot_proc_target : n.title, context.temp_allocator)
 	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "mhgraph_%s__proc_%s :: proc \"c\" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, using &_bp, dt: f32", sanitize_odin_ident(_vs.graph.name, context.temp_allocator), pname)
-	for oi in 2 ..< len(n.outputs) {
+	fmt.sbprintf(&sb, "%s :: proc(payload: f32, input_vec2: [2]f32, pressed: bool", pname)
+	for oi in 5 ..< len(n.outputs) {
 		op := n.outputs[oi]
-		if op.pin_type == .Exec || op.pin_type == .Delegate do continue
+		if op.pin_type == .Exec || op.pin_type == .Delegate || op.split_parent_name != "" do continue
 		fmt.sbprintf(&sb, ", %s: %s", sanitize_odin_ident(op.name, context.temp_allocator), engine.vg_pin_odin_type(op.pin_type, op.is_array))
 	}
 	strings.write_byte(&sb, ')')
@@ -1171,6 +1174,157 @@ _draw_subgraph_tab_bar_and_header :: proc() -> ^engine.VG_Node {
 	return nil
 }
 
+@(private = "file")
+_build_bp_studio_default_dock_layout :: proc(dockspace_id: im.ID, size: im.Vec2, code_preset: int = 0) {
+	im.DockBuilderRemoveNode(dockspace_id)
+	im.DockBuilderAddNode(dockspace_id, transmute(im.DockNodeFlags)i32(wnd.DOCK_NODE_FLAG_DOCKSPACE))
+	im.DockBuilderSetNodeSize(dockspace_id, size)
+
+	center := dockspace_id
+	switch code_preset {
+	case 1:
+		// Side-by-Side Coding: Full-height Odin Code on Right, My Blueprint + Details stacked Left, Graph Canvas Center
+		left, left_bot, right: im.ID
+		im.DockBuilderSplitNode(center, .Left,  0.19, &left,  &center)
+		im.DockBuilderSplitNode(center, .Right, 0.38, &right, &center)
+		im.DockBuilderSplitNode(left,   .Down,  0.46, &left_bot, &left)
+		im.DockBuilderDockWindow("My Blueprint###bp_inner_my_graph", left)
+		im.DockBuilderDockWindow("Details###bp_inner_details", left_bot)
+		im.DockBuilderDockWindow("Odin Code###bp_inner_code", right)
+		im.DockBuilderDockWindow("Graph Canvas###bp_inner_graph", center)
+	case 2:
+		// Side-by-Side Coding (Left): Full-height Odin Code on Left, My Blueprint + Details stacked Right, Graph Canvas Center
+		left, right, right_bot: im.ID
+		im.DockBuilderSplitNode(center, .Left,  0.38, &left,  &center)
+		im.DockBuilderSplitNode(center, .Right, 0.22, &right, &center)
+		im.DockBuilderSplitNode(right,  .Down,  0.46, &right_bot, &right)
+		im.DockBuilderDockWindow("Odin Code###bp_inner_code", left)
+		im.DockBuilderDockWindow("My Blueprint###bp_inner_my_graph", right)
+		im.DockBuilderDockWindow("Details###bp_inner_details", right_bot)
+		im.DockBuilderDockWindow("Graph Canvas###bp_inner_graph", center)
+	case:
+		// Classic Layout: My Blueprint Left, Details Right, Odin Code Bottom, Graph Canvas Center
+		left, right, bottom: im.ID
+		im.DockBuilderSplitNode(center, .Left,  0.19, &left,   &center)
+		im.DockBuilderSplitNode(center, .Right, 0.22, &right,  &center)
+		im.DockBuilderSplitNode(center, .Down,  0.30, &bottom, &center)
+		im.DockBuilderDockWindow("My Blueprint###bp_inner_my_graph", left)
+		im.DockBuilderDockWindow("Details###bp_inner_details", right)
+		im.DockBuilderDockWindow("Odin Code###bp_inner_code", bottom)
+		im.DockBuilderDockWindow("Graph Canvas###bp_inner_graph", center)
+	}
+	im.DockBuilderFinish(dockspace_id)
+}
+
+@(private = "file")
+_draw_bp_odin_code_panel :: proc() {
+	p := thm.palette()
+	tab_specs := [3]cstring{"Clean .odin", "Scoped Node", "Inspect ABI"}
+	for lbl, ti in tab_specs {
+		if ti > 0 do im.SameLine(0, 2)
+		act := _vs.code_drawer_tab == ti
+		im.PushStyleColorImVec4(.Button, act ? thm.with_alpha(p.accent, 0.38) : thm.with_alpha(p.text_muted, 0.14))
+		if im.SmallButton(fmt.ctprintf("%s##bp_code_tab_%d", lbl, ti)) {
+			_vs.code_drawer_tab = ti
+		}
+		im.PopStyleColor()
+	}
+	im.SameLine(0, 10)
+	if im.SmallButton(fmt.ctprintf("%s Full Code (F12)##bp_code_max", icons.ICON_MD_OPEN_IN_FULL)) {
+		_enter_full_odin_script_mode()
+	}
+	im.Separator()
+
+	rem := im.GetContentRegionAvail()
+	if rem.y < 32.0 do rem.y = 32.0
+
+	switch _vs.code_drawer_tab {
+	case 0:
+		// Show the clean `.odin` V2 sibling file directly when it exists; otherwise preview live V2 Odin!
+		sib_rel := ""
+		if _vs.graph_rel_path != "" {
+			sib_rel = engine.vg_bodin_sibling_odin_path(_vs.graph_rel_path, context.temp_allocator)
+		}
+		sib_abs := sib_rel != "" ? _vs_resolve_graph_path(sib_rel, context.temp_allocator) : ""
+		if sib_abs != "" && os.exists(sib_abs) {
+			// Auto-scroll `Clean .odin` drawer to the selected node's declaration when node selection changes!
+			if _vs.selected_node_uid > 0 && _vs.selected_node_uid != _vs.last_synced_node_uid {
+				_vs.last_synced_node_uid = _vs.selected_node_uid
+				if sel_n := engine.vg_find_node(&_vs.graph, _vs.selected_node_uid); sel_n != nil {
+					target_sym := ""
+					#partial switch sel_n.kind {
+					case .Event_Init:        target_sym = "on_init"
+					case .Event_Tick:        target_sym = "on_tick"
+					case .Event_Destroy:     target_sym = "on_destroy"
+					case .Event_On_Trigger:  target_sym = "on_trigger"
+					case .Get_Variable, .Set_Variable: target_sym = "State"
+					case .Odin_Function_Node: target_sym = sanitize_odin_ident(sel_n.title, context.temp_allocator)
+					case .Custom_Proc_Entry:  target_sym = sanitize_odin_ident(sel_n.hot_proc_target != "" ? sel_n.hot_proc_target : sel_n.title, context.temp_allocator)
+					}
+					if target_sym != "" {
+						src_for_jump, has_tab := cs.get_open_tab_text(sib_abs, context.temp_allocator)
+						if !has_tab {
+							if raw_j, jerr := os.read_entire_file(sib_abs, context.temp_allocator); jerr == nil {
+								src_for_jump = string(raw_j)
+							}
+						}
+						if src_for_jump != "" {
+							for sy in cs.extract_odin_outline_symbols(src_for_jump, context.temp_allocator) {
+								if sy.name == target_sym && sy.line > 0 {
+									_ = cs.open_file_in_studio(sib_abs, sy.line)
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			req_save, req_hs := cs.draw_embedded_script_panel(sib_rel, rem)
+			if req_save {
+				_ = compile_and_save_v2(false)
+			} else if req_hs {
+				_ = compile_in_ram_only()
+			}
+		} else {
+			im.TextDisabled("Clean .odin V2 Preview (zero ABI glue — click Compile & Save to materialize sibling .odin file)")
+			im.SameLine(0, 8)
+			if im.SmallButton(fmt.ctprintf("%s Save Clean .odin + .bodin V2", icons.ICON_MD_SAVE)) {
+				_ = compile_and_save_v2(false)
+			}
+			preview_dir := sib_abs != "" ? filepath.dir(sib_abs) : _vs_resolve_graph_path("assets/scripts", context.temp_allocator)
+			preview_pkg, _ := engine.expected_odin_package_for_dir(preview_dir, sib_abs, context.temp_allocator)
+			clean_preview := transpile_graph_to_clean_v2_odin(&_vs.graph, "", context.temp_allocator, preview_pkg)
+			widgets.readonly_multiline("##bp_v2_clean_preview", clean_preview, im.GetContentRegionAvail())
+		}
+
+	case 1:
+		target_n: ^engine.VG_Node = nil
+		if _vs.selected_node_uid > 0 {
+			cand := engine.vg_find_node(&_vs.graph, _vs.selected_node_uid)
+			if cand != nil && (cand.kind == .Odin_Function_Node || cand.kind == .Custom_Proc_Entry) {
+				target_n = cand
+			}
+		}
+		if target_n == nil && _active_subgraph_str() != "" {
+			target_n = engine.vg_find_custom_proc_node(&_vs.graph, _active_subgraph_str())
+		}
+		if target_n == nil {
+			for &nd in _vs.graph.nodes {
+				if (nd.kind == .Odin_Function_Node || nd.kind == .Custom_Proc_Entry) && _is_node_visible_in_subgraph(&nd) {
+					target_n = &nd
+					break
+				}
+			}
+		}
+		_draw_embedded_scoped_node_or_proc(target_n, rem)
+
+	case 2:
+		im.TextDisabled("Hidden Generated C-ABI Cartridge Trampoline (single-blob ^State — never written to your .odin source)")
+		abi_src, _ := transpile_graph_to_hidden_abi(&_vs.graph, context.temp_allocator)
+		widgets.readonly_multiline("##bp_v2_abi_inspect", abi_src, im.GetContentRegionAvail())
+	}
+}
+
 draw_visual_script_studio_window :: proc() {
 	ensure_visual_script_init()
 	p  := thm.palette()
@@ -1179,6 +1333,7 @@ draw_visual_script_studio_window :: proc() {
 
 	_vs.window_hovered = im.IsWindowHovered(im.HoveredFlags_RootAndChildWindows)
 	_vs.window_focused = im.IsWindowFocused({.RootWindow, .ChildWindows})
+	_vs.focus_frame    = gfx.frame_index + 1
 
 	if visual_script_has_focus() && !io.WantTextInput && !im.IsAnyItemActive() && !im.IsPopupOpen("", im.PopupFlags_AnyPopupId) && io.KeyCtrl && im.GetFrameCount() != _vs.last_undo_redo_frame {
 		if im.IsKeyPressed(.Z, false) {
@@ -1196,36 +1351,130 @@ draw_visual_script_studio_window :: proc() {
 	_draw_blueprint_top_toolbar()
 	im.Separator()
 	cs.draw_sandbox_fault_banner()
+	if _vs.lift_diag_summary != "" {
+		im.PushStyleColorImVec4(.ChildBg, thm.with_alpha(p.status_warning, 0.14))
+		if im.BeginChild("##vs_lift_hint_banner", {0, 30}, {.Borders}) {
+			im.TextColored(p.status_warning, "%s", fmt.ctprintf("%s %s", icons.ICON_MD_WARNING, _vs.lift_diag_summary))
+			im.SameLine(0, 8)
+			if im.SmallButton("Dismiss##lift_dis") {
+				prev_a := context.allocator
+				context.allocator = runtime.default_allocator()
+				delete(_vs.lift_diag_summary)
+				_vs.lift_diag_summary = ""
+				context.allocator = prev_a
+			}
+		}
+		im.EndChild()
+		im.PopStyleColor()
+	}
+	miss_banner_msg, graph_vars_ok := vg_validate_graph_for_compile(&_vs.graph, context.temp_allocator)
+	if graph_vars_ok && _vs.compile_block_err != "" && !strings.has_prefix(_vs.compile_block_err, "Save blocked") {
+		prev_alloc := context.allocator
+		context.allocator = runtime.default_allocator()
+		delete(_vs.compile_block_err)
+		_vs.compile_block_err = ""
+		context.allocator = prev_alloc
+	}
+	if show_var_err := _vs.compile_block_err != "" ? _vs.compile_block_err : miss_banner_msg; show_var_err != "" {
+		im.PushStyleColorImVec4(.ChildBg, thm.with_alpha(p.status_error, 0.16))
+		if im.BeginChild("##vs_missing_var_banner", {0, 32}, {.Borders}) {
+			im.TextColored(p.status_error, "%s", fmt.ctprintf("%s %s", icons.ICON_MD_ERROR, show_var_err))
+			if strings.has_prefix(show_var_err, "Save blocked") {
+				im.SameLine(0, 8)
+				if im.SmallButton("Save Anyway (Force)") {
+					_ = compile_and_save_v2(true)
+				}
+			}
+			for &bn in _vs.graph.nodes {
+				if _, bmiss := vg_node_missing_var_name(&_vs.graph, &bn); bmiss {
+					im.SameLine(0, 8)
+					if im.SmallButton("Focus Broken Node") {
+						if _vs.view_mode == .Full_Odin_Script {
+							_vs.view_mode = .Blueprint_Graph
+						}
+						_focus_canvas_on_node(&bn)
+					}
+					break
+				}
+			}
+		}
+		im.EndChild()
+		im.PopStyleColor()
+	}
 
-	// Full `.bodin` Script View (`F12`)
+	// Maximized Clean `.odin` Script View (`F12`)
 	if _vs.view_mode == .Full_Odin_Script {
-		if im.Button(fmt.ctprintf("%s <- Return to Blueprint Graph (F12)", icons.ICON_MD_ACCOUNT_TREE)) {
+		if im.Button(fmt.ctprintf("%s <- Return to Blueprint Studio (F12)", icons.ICON_MD_ACCOUNT_TREE)) {
 			_sync_open_bodin_ast_to_graph_on_return()
 			_vs.view_mode = .Blueprint_Graph
 		}
 		im.SameLine(0, 10)
-		im.TextDisabled("%s", fmt.ctprintf("Editing Unified File: %s", _vs.graph_rel_path))
-		req_save, req_hs := cs.draw_embedded_script_panel(_vs.graph_rel_path, im.GetContentRegionAvail())
-		if req_save || req_hs {
-			abs_p := _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)
-			_sync_bodin_file_edits_and_hot_swap(abs_p, req_hs)
+		sib_rel := _vs.graph_rel_path != "" ? engine.vg_bodin_sibling_odin_path(_vs.graph_rel_path, context.temp_allocator) : ""
+		sib_abs := sib_rel != "" ? _vs_resolve_graph_path(sib_rel, context.temp_allocator) : ""
+		edit_target := (sib_abs != "" && os.exists(sib_abs)) ? sib_rel : _vs.graph_rel_path
+		im.TextDisabled("%s", fmt.ctprintf("Editing Clean Odin File: %s", edit_target))
+		req_save, req_hs := cs.draw_embedded_script_panel(edit_target, im.GetContentRegionAvail())
+		if req_save {
+			_ = compile_and_save_v2(false)
+		} else if req_hs {
+			abs_p := _vs_resolve_graph_path(edit_target, context.temp_allocator)
+			_sync_bodin_file_edits_and_hot_swap(abs_p, true)
 		}
 		return
 	}
 
-	avail   := im.GetContentRegionAvail()
-	left_w  := f32(256.0)
-	right_w := f32(276.0)
-	mid_w   := max(avail.x - left_w - right_w - 16.0, 260.0)
+	// INCEPTION NESTED DOCKSPACE:
+	// Freely rip out & dock `My Blueprint`, `Graph Canvas`, `Details`, and `Odin Code`
+	// Left / Right / Top / Bottom inside Blueprint Studio, persisted via `imgui.ini`
+	// with animated 4-edge collapse drawers saved in `editor_settings.bp_dock_drawers`!
+	avail := im.GetContentRegionAvail()
+	host_vp := im.GetWindowViewport()
+	host_vp_id: im.ID = host_vp != nil ? host_vp.ID_ : 0
+	bp_dock_id := im.GetID("##BP_Studio_Inner_DockSpace")
+	bp_class := im.WindowClass{
+		ClassId               = im.GetID("##BP_Studio_Inner_Class"),
+		DockingAllowUnclassed = false,
+	}
+	if im.DockBuilderGetNode(bp_dock_id) == nil || _vs.reset_inner_layout {
+		_vs.reset_inner_layout = false
+		wnd.dock_drawer_reset_states(&wnd.bp_studio_dock_drawers)
+		_build_bp_studio_default_dock_layout(bp_dock_id, avail, _vs.code_dock_preset)
+	}
+	im.DockSpace(bp_dock_id, avail, {}, &bp_class)
 
-	// COLUMN 1: Left Dock (*My Graph*)
-	_draw_left_my_blueprint_dock(avail.y)
+	// Sub-Window 1: My Blueprint (Variables / Structs / Enums / Events)
+	if _vs.show_my_bp_panel {
+		im.SetNextWindowClass(&bp_class)
+		if im.Begin("My Blueprint###bp_inner_my_graph", &_vs.show_my_bp_panel) {
+			pa := im.GetContentRegionAvail()
+			_draw_left_my_blueprint_dock(max(pa.x, 120.0), max(pa.y, 80.0))
+		}
+		im.End()
+	}
 
-	im.SameLine()
+	// Sub-Window 2: Details Inspector
+	if _vs.show_details_panel {
+		im.SetNextWindowClass(&bp_class)
+		if im.Begin("Details###bp_inner_details", &_vs.show_details_panel) {
+			pa := im.GetContentRegionAvail()
+			_draw_right_details_inspector(max(pa.x, 120.0), max(pa.y, 80.0))
+		}
+		im.End()
+	}
 
-	// COLUMN 2: Center Sub-Graph Tabs + Node Block Canvas (+ Optional Split Scoped IDE)
+	// Sub-Window 3: Dockable Odin Code Drawer (Clean `.odin` | Scoped Node | Inspect ABI)
+	if _vs.show_code_panel {
+		im.SetNextWindowClass(&bp_class)
+		if im.Begin("Odin Code###bp_inner_code", &_vs.show_code_panel) {
+			_draw_bp_odin_code_panel()
+		}
+		im.End()
+	}
+
+	// Sub-Window 4: Central Graph Canvas
+	im.SetNextWindowClass(&bp_class)
 	{
-		center_open := im.BeginChild("##bp_center_canvas_host", {mid_w, avail.y})
+		center_open := im.Begin("Graph Canvas###bp_inner_graph", nil, {.NoCollapse})
 		if center_open {
 			pure_proc_entry := _draw_subgraph_tab_bar_and_header()
 			im.Separator()
@@ -1234,7 +1483,7 @@ draw_visual_script_studio_window :: proc() {
 			if pure_proc_entry != nil {
 				_draw_embedded_scoped_node_or_proc(pure_proc_entry, rem_avail)
 			} else {
-				canvas_h := _vs.view_mode == .Split_Graph_And_Fn ? max(rem_avail.y * 0.56, 160.0) : rem_avail.y
+				canvas_h := max(rem_avail.y, 120.0)
 				if im.BeginChild("##bp_canvas_split_top", {0, canvas_h}) {
 					_vs.canvas.wire_style = nc.global_wire_style
 					if nc.canvas_begin(&_vs.canvas, "##mh_visual_script_canvas") {
@@ -1342,6 +1591,7 @@ draw_visual_script_studio_window :: proc() {
 
 						// 2. Draw Visible Graph BP_Nodes as Auto-Sizing Namespace-Styled Module Blocks!
 						delete_node_uid    := 0
+						recreate_var_uid   := 0
 						create_evt_for_uid := 0
 						hovered_doc_uid  := 0
 						hovered_doc_txt  := ""
@@ -1353,13 +1603,18 @@ draw_visual_script_studio_window :: proc() {
 
 							hint := n.hot_proc_target != "" ? n.hot_proc_target : n.title
 							cat, col := _node_category_and_color(n.kind, hint)
+							miss_vn, is_miss_var := vg_node_missing_var_name(&_vs.graph, &n)
+							if is_miss_var {
+								cat = "MISSING VAR"
+								col = p.status_error
+							}
 							npos := im.Vec2{n.pos.x, n.pos.y}
 
 							min_card_w: f32 = 276.0
 							lbl_col_w:  f32 = 96.0
 							ctrl_col_w: f32 = 162.0
 							if n.kind == .Odin_Function_Node do min_card_w = 336.0
-							if n.kind == .Bind_Input_Action || n.kind == .Bind_Input_Vector || n.kind == .Bind_Debug_Key || n.kind == .Delegate_Bind {
+							if n.kind == .Bind_Input_Action || n.kind == .Bind_Input_Vector || n.kind == .Bind_Debug_Key || n.kind == .Delegate_Bind || n.kind == .EQS_Run_Query {
 								min_card_w = 304.0
 							}
 							if n.kind == .Auto_Cast || n.kind == .Reroute_Knot || n.kind == .Break_Loop || n.kind == .Continue_Loop {
@@ -1412,10 +1667,12 @@ draw_visual_script_studio_window :: proc() {
 										} else {
 											ip_ck := engine.vg_pin_container_kind(ip)
 											badge := ip.pin_type == .Exec \
-												? icons.ICON_MD_PLAY_ARROW \
-												: (ip_ck == .Slice ? icons.ICON_MD_VIEW_TIMELINE \
-												: (ip_ck != .Single ? icons.ICON_MD_STACKS \
-												: (ip.pin_type == .Delegate ? icons.ICON_MD_DIAMOND : (ip.pass_mode == .By_Reference ? icons.ICON_MD_DIAMOND : icons.ICON_MD_CIRCLE))))
+												? icons.ICON_MD_LINE_END_ARROW_NOTCH \
+												: (ip_ck == .Slice ? icons.ICON_MD_VIEW_ARRAY \
+												: (ip_ck == .Dynamic_Array ? icons.ICON_MD_STACKS_LAYERS \
+												: (ip_ck != .Single ? icons.ICON_MD_GRID_3X3 \
+												: (ip.pin_type == .Delegate ? icons.ICON_MD_MEDIATION \
+												: (ip.pass_mode == .By_Reference ? icons.ICON_MD_LINE_END_DIAMOND : thm.STUDIO_PIN_TABLE[ip.pin_type].type_icon)))))
 											in_type_nm := ip.custom_type_name != "" ? ip.custom_type_name : engine.vg_pin_odin_type(ip.pin_type, ip.is_array)
 											if ip.pin_type == .Delegate || ip.pin_type == .Exec {
 												in_lbl = fmt.ctprintf("%s %s", badge, clean_in)
@@ -1434,15 +1691,50 @@ draw_visual_script_studio_window :: proc() {
 										} else {
 											op_ck := engine.vg_pin_container_kind(op)
 											badge := op.pin_type == .Exec \
-												? icons.ICON_MD_PLAY_ARROW \
-												: (op_ck == .Slice ? icons.ICON_MD_VIEW_TIMELINE \
-												: (op_ck != .Single ? icons.ICON_MD_STACKS \
-												: (op.pin_type == .Delegate ? icons.ICON_MD_DIAMOND : (op.is_addressable ? icons.ICON_MD_DIAMOND : icons.ICON_MD_CIRCLE))))
+												? icons.ICON_MD_LINE_END_ARROW_NOTCH \
+												: (op_ck == .Slice ? icons.ICON_MD_VIEW_ARRAY \
+												: (op_ck == .Dynamic_Array ? icons.ICON_MD_STACKS_LAYERS \
+												: (op_ck != .Single ? icons.ICON_MD_GRID_3X3 \
+												: (op.pin_type == .Delegate ? icons.ICON_MD_MEDIATION \
+												: (op.is_addressable ? icons.ICON_MD_LINE_END_DIAMOND : thm.STUDIO_PIN_TABLE[op.pin_type].type_icon)))))
 											out_lbl = fmt.ctprintf("%s %s", badge, clean_out)
 										}
 										out_c = _pin_color(op)
 									}
-									nc.canvas_bp_node_kv(&b, in_lbl, out_lbl, out_c)
+									if n.kind == .Odin_Function_Node && pi < len(n.inputs) && n.inputs[pi].pin_type != .Exec && n.inputs[pi].pin_type != .Delegate && !n.inputs[pi].split_expanded {
+										ip_ptr := &n.inputs[pi]
+										is_ref := ip_ptr.pass_mode == .By_Reference
+										sw_id  := fmt.ctprintf("##pm_sw_%d_%d", n.uid, pi)
+										sw_col := thm.studio_pin_color(.Delegate)
+										toggled, sw_hov := nc.canvas_bp_node_kv_with_switch(&b, in_lbl, sw_id, is_ref, sw_col, out_lbl, out_c)
+										if sw_hov {
+											widgets.tooltip(is_ref ? "Pass Mode: Mutable Reference (`^T`) — click switch for Value Copy (`T`)" : "Pass Mode: Value Copy (`T`) — click switch for Mutable Reference (`^T`)")
+										}
+										if toggled {
+											vs_push_undo()
+											ip_ptr.pass_mode = is_ref ? .Copy_Value : .By_Reference
+											if ip_ptr.pass_mode == .By_Reference {
+												// Pure Odin nodes cannot carry mutable `^Ref` pins; auto-restore Exec if needed
+												wire_pin := pi
+												if n.is_pure {
+													engine.vg_set_odin_node_pure(&_vs.graph, &n, false)
+													wire_pin += 1
+												}
+												for wi := len(_vs.graph.wires) - 1; wi >= 0; wi -= 1 {
+													w := _vs.graph.wires[wi]
+													if w.to_uid == n.uid && w.to_pin == wire_pin {
+														src_n := engine.vg_find_node(&_vs.graph, w.from_uid)
+														if src_n == nil || !src_n.outputs[w.from_pin].is_addressable {
+															ordered_remove(&_vs.graph.wires, wi)
+														}
+													}
+												}
+											}
+											_vs.dirty_unbaked = true
+										}
+									} else {
+										nc.canvas_bp_node_kv(&b, in_lbl, out_lbl, out_c)
+									}
 								}
 
 								// Zero-Spaghetti Compact Inline Unwired Input Widgets
@@ -1451,7 +1743,7 @@ draw_visual_script_studio_window :: proc() {
 								   n.kind != .Event_Init && n.kind != .Event_Tick && n.kind != .Event_Destroy && n.kind != .Event_On_Trigger {
 									inl_cnt := 0
 									for &ip, ipi in n.inputs {
-										if inl_cnt >= 3 do break
+										if inl_cnt >= 8 do break
 										if ip.split_expanded || ip.pin_type == .Exec || ip.pin_type == .Delegate ||
 										   ip.pin_type == .Entity || ip.pin_type == .Struct_Val ||
 										   ip.pass_mode == .By_Reference || ip.is_array {
@@ -1468,12 +1760,16 @@ draw_visual_script_studio_window :: proc() {
 											&_vs.graph, fmt.tprintf("inl_%d_%d", n.uid, ipi), ip.pin_type, ip.custom_type_name,
 											&ip.default_bool, &ip.default_int, &ip.default_i64, &ip.default_u64,
 											&ip.default_f32, &ip.default_f64, &ip.default_vec2, &ip.default_vec3, &ip.default_vec4,
-											&ip.default_str, "", 138.0 * zm, compact = true,
+											&ip.default_str, "", 138.0 * zm, compact = true, is_color = widgets.is_color_field_name(ip.name),
 										) {
 											_vs.dirty_unbaked = true
 										}
 										inl_cnt += 1
 									}
+								}
+
+								if is_miss_var {
+									nc.canvas_bp_node_text(&b, fmt.ctprintf("%s Missing var: '%s'", icons.ICON_MD_ERROR, miss_vn != "" ? miss_vn : "<none>"), p.status_error)
 								}
 
 								// Inline Interactive BP_Node Controls (using zoom-safe `nc.canvas_bp_node_text`)
@@ -1626,32 +1922,50 @@ draw_visual_script_studio_window :: proc() {
 										nc.canvas_bp_node_text(&b, fmt.ctprintf("  Target: %s", n.target_var_or_type), st.node_meta_fg)
 									}
 
-								case .Odin_Function_Node:
-									nc.canvas_bp_node_section(&b, "PIN PASSING MODE (COPY vs ^REF)")
-									for &ip, ipi in n.inputs {
-										if ip.pin_type == .Exec || ip.pin_type == .Delegate do continue
-										is_ref := ip.pass_mode == .By_Reference
-										mode_lbl := is_ref \
-											? fmt.ctprintf("%s %s: ^%s (Ref)##pm_%d", icons.ICON_MD_DIAMOND, ip.name, engine.vg_pin_odin_type(ip.pin_type, ip.is_array), ipi) \
-											: fmt.ctprintf("%s %s: %s (Copy)##pm_%d", icons.ICON_MD_CIRCLE, ip.name, engine.vg_pin_odin_type(ip.pin_type, ip.is_array), ipi)
-										if im.SmallButton(mode_lbl) {
-											vs_push_undo()
-											ip.pass_mode = is_ref ? .Copy_Value : .By_Reference
-											if ip.pass_mode == .By_Reference {
-												for wi := len(_vs.graph.wires) - 1; wi >= 0; wi -= 1 {
-													w := _vs.graph.wires[wi]
-													if w.to_uid == n.uid && w.to_pin == ipi {
-														src_n := engine.vg_find_node(&_vs.graph, w.from_uid)
-														if src_n == nil || !src_n.outputs[w.from_pin].is_addressable {
-															ordered_remove(&_vs.graph.wires, wi)
-														}
-													}
-												}
-											}
-											_vs.dirty_unbaked = true
-										}
-										widgets.tooltip("Toggle input pin between Copy Value (`T`) and Mutable Reference (`^T`)")
+								case .Math_Expr:
+									expr_buf: [256]byte
+									cur_expr := n.math_expr != "" ? n.math_expr : "a + b"
+									ncp := min(len(cur_expr), len(expr_buf) - 1)
+									if ncp > 0 do copy(expr_buf[:ncp], cur_expr[:ncp])
+									expr_buf[ncp] = 0
+									nc.canvas_bp_node_param(&b, "Expr")
+									im.SetNextItemWidth(max(148.0 * zm, b.visual_inner_w - 46.0 * zm))
+									if im.InputText(fmt.ctprintf("##mexpr_%d", n.uid), cstring(&expr_buf[0]), len(expr_buf)) {
+										vs_push_undo()
+										prev_a := context.allocator
+										context.allocator = runtime.default_allocator()
+										if n.math_expr != "" do delete(n.math_expr)
+										n.math_expr = strings.clone(string(cstring(&expr_buf[0])))
+										engine.vg_sync_math_expr_pins(&_vs.graph, &n)
+										context.allocator = prev_a
+										_vs.dirty_unbaked = true
 									}
+									widgets.tooltip("Inline Odin math expression (`x * 2 + sin(t)`, `clamp(a, 0, 1)`, `lerp(a, b, t)`). Free identifiers become input pins automatically!")
+
+								case .Odin_Function_Node:
+									can_be_pure := engine.vg_infer_odin_body_is_pure(n.odin_body, n.inputs[:], n.outputs[:])
+									pure_lbl := n.is_pure \
+										? fmt.ctprintf("%s Pure (No Exec)##pure_tog_%d", icons.ICON_MD_FUNCTIONS, n.uid) \
+										: fmt.ctprintf("%s Exec Mode##pure_tog_%d", icons.ICON_MD_PLAY_ARROW, n.uid)
+									if n.is_pure {
+										im.PushStyleColorImVec4(.Button, thm.with_alpha(p.status_success, 0.28))
+									}
+									if im.SmallButton(pure_lbl) {
+										vs_push_undo()
+										prev_a := context.allocator
+										context.allocator = runtime.default_allocator()
+										engine.vg_set_odin_node_pure(&_vs.graph, &n, !n.is_pure)
+										context.allocator = prev_a
+										_vs.dirty_unbaked = true
+									}
+									if n.is_pure {
+										im.PopStyleColor()
+									}
+									widgets.tooltip(n.is_pure \
+										? "Pure Function (exec-less, evaluated on-demand on the Bytecode VM). Click to restore Exec pins." \
+										: (can_be_pure \
+											? "Side-effect-free body detected! Click to switch to Pure Function (removes white Exec pins)." \
+											: "Exec Mode (runs in execution flow). Remove `^Ref` pins & side effects to enable Pure mode."))
 
 									nc.canvas_bp_node_section(&b, "SCOPED ODIN BODY PREVIEW")
 									lines := strings.split_lines(n.odin_body, context.temp_allocator)
@@ -1694,10 +2008,11 @@ draw_visual_script_studio_window :: proc() {
 									}
 								} else if n.kind == .Custom_Proc_Entry && n.hot_proc_target != "" {
 									_navigate_to_subgraph(n.hot_proc_target)
-								} else if n.kind == .Bind_Input_Action || n.kind == .Bind_Input_Vector || n.kind == .Bind_Debug_Key || n.kind == .Delegate_Bind || n.kind == .Call_Blueprint_Proc {
+								} else if n.kind == .Bind_Input_Action || n.kind == .Bind_Input_Vector || n.kind == .Bind_Debug_Key || n.kind == .Delegate_Bind || n.kind == .Call_Blueprint_Proc || n.kind == .EQS_Run_Query {
 									tgt := n.hot_proc_target
+									del_pin := n.kind == .EQS_Run_Query ? 5 : 1
 									for w in _vs.graph.wires {
-										if w.to_uid == n.uid && w.to_pin == 1 {
+										if w.to_uid == n.uid && w.to_pin == del_pin {
 											if sp := engine.vg_find_node(&_vs.graph, w.from_uid); sp != nil && sp.kind == .Custom_Proc_Entry {
 												tgt = sp.hot_proc_target
 											}
@@ -2083,6 +2398,23 @@ draw_visual_script_studio_window :: proc() {
 										_jump_to_bodin_line(_find_bodin_proc_line(fmt.tprintf("_node_%s_%d_body", clean_nm, cn.uid)))
 									}
 								}
+								if miss_vn, is_miss := vg_node_missing_var_name(&_vs.graph, cn); is_miss && miss_vn != "" {
+									im.PushStyleColorImVec4(.Text, p.status_warning)
+									if im.MenuItem(fmt.ctprintf("%s Create Missing Variable '%s'", icons.ICON_MD_ADD_CIRCLE_OUTLINE, miss_vn)) {
+										recreate_var_uid = cn.uid
+									}
+									im.PopStyleColor()
+								}
+								if cn.kind != .Custom_Proc_Entry {
+									if im.MenuItem("Duplicate Selected BP_Node(s) (Ctrl+D)") {
+										if !nc.canvas_is_selected(&_vs.canvas, ctx_ni) && _vs.selected_node_uid != cn.uid {
+											nc.canvas_clear_selection(&_vs.canvas)
+											nc.canvas_set_selected(&_vs.canvas, ctx_ni, true)
+											_vs.selected_node_uid = cn.uid
+										}
+										_ = vs_duplicate_selected_nodes()
+									}
+								}
 								if im.MenuItem("Collapse Selected to Scoped Odin BP_Node") {
 									_collapse_selected_to_odin_node()
 								}
@@ -2091,6 +2423,11 @@ draw_visual_script_studio_window :: proc() {
 								}
 								im.Separator()
 							} else if nc.canvas_selected_count(&_vs.canvas) >= 1 {
+								if vs_has_duplicable_selection() {
+									if im.MenuItem("Duplicate Selected BP_Node(s) (Ctrl+D)") {
+										_ = vs_duplicate_selected_nodes()
+									}
+								}
 								if im.MenuItem("Collapse Selected to Scoped Odin BP_Node") {
 									_collapse_selected_to_odin_node()
 								}
@@ -2127,6 +2464,11 @@ draw_visual_script_studio_window :: proc() {
 
 						if delete_node_uid != 0 {
 							_delete_node_by_uid(delete_node_uid)
+						}
+						if recreate_var_uid != 0 {
+							if rn := engine.vg_find_node(&_vs.graph, recreate_var_uid); rn != nil {
+								_ = _recreate_missing_var_from_node(rn)
+							}
 						}
 
 						// 6. Unreal-Style `"MH_BP_VAR"` Drag-Drop onto Inner Canvas (`Ctrl`=Get, `Alt`=Set, plain=menu)
@@ -2167,37 +2509,12 @@ draw_visual_script_studio_window :: proc() {
 					nc.canvas_end(&_vs.canvas, nil, 0)
 				}
 				im.EndChild()
-
-				// Bottom Pane when in `Split: Graph + Fn` View Mode
-				if _vs.view_mode == .Split_Graph_And_Fn {
-					split_h := max(avail.y - canvas_h - 36.0, 120.0)
-					target_n: ^engine.VG_Node = nil
-					if _vs.selected_node_uid > 0 {
-						cand := engine.vg_find_node(&_vs.graph, _vs.selected_node_uid)
-						if cand != nil && (cand.kind == .Odin_Function_Node || cand.kind == .Custom_Proc_Entry) {
-							target_n = cand
-						}
-					}
-					if target_n == nil && _active_subgraph_str() != "" {
-						target_n = engine.vg_find_custom_proc_node(&_vs.graph, _active_subgraph_str())
-					}
-					if target_n == nil {
-						for &nd in _vs.graph.nodes {
-							if (nd.kind == .Odin_Function_Node || nd.kind == .Custom_Proc_Entry) && _is_node_visible_in_subgraph(&nd) {
-								target_n = &nd
-								break
-							}
-						}
-					}
-					_draw_embedded_scoped_node_or_proc(target_n, {0, split_h})
-				}
 			}
 		}
-		im.EndChild()
+		im.End()
 	}
 
-	im.SameLine()
-
-	// COLUMN 3: Right Dock (*Details Inspector*)
-	_draw_right_details_inspector(avail.y)
+	// Shared animated 4-edge collapsible drawer handles for Blueprint Studio's nested DockSpace!
+	// `bring_to_front = true` keeps pull-tabs crisply above Blueprint Studio's focused inner panels (yielding automatically to popups).
+	wnd.dock_draw_drawer_handles(bp_dock_id, avail, &wnd.bp_studio_dock_drawers, "bp_studio", host_vp_id, bring_to_front = true)
 }

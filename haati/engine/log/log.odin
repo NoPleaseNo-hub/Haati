@@ -2,7 +2,7 @@ package mh_log
 
 import "base:builtin"
 import "base:runtime"
-//import "core:c"
+@(require) import "core:c"
 import "core:fmt"
 import "core:strings"
 import "core:sync"
@@ -221,8 +221,12 @@ _entry_destroy :: proc(e: Entry) {
 // the binary's unwind info, so it walks the full chain regardless.
 // Gated on ODIN_DEBUG: only debug builds have symbols worth showing; the
 // console's detail pane explains that in release builds.
-when ODIN_OS == .Darwin {
-	foreign import _libsystem "system:c"
+when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+	when ODIN_OS == .Darwin {
+		foreign import _libsystem "system:System"
+	} else {
+		foreign import _libsystem "system:c"
+	}
 
 	_Unwind_Context :: struct {}
 
@@ -256,7 +260,7 @@ when ODIN_OS == .Darwin {
 
 _capture_stack :: proc(a: runtime.Allocator) -> []string {
 	if !ODIN_DEBUG do return nil
-	when ODIN_OS == .Darwin {
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
 		b: _Unwind_Buf
 		_Unwind_Backtrace(_unwind_collect, &b)
 		if b.n == 0 do return nil

@@ -36,7 +36,7 @@ Rect_Offset :: struct {
 @(component={menu="UI/LayoutGroup"})
 @(typ_guid={guid = "de2516a6-7a94-4f67-9c0b-fc2d4c78dbdd"})
 LayoutGroup :: struct {
-	using base:       engine.CompData `inspect:"-"`,
+	using base:       engine.CompData,
 	direction:        Layout_Direction,
 	padding:          Rect_Offset,
 	spacing:          [2]f32, // x between columns / row items, y between rows / column items

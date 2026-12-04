@@ -18,6 +18,31 @@ import "../engine"
 import "haati:editor/handles"
 import "haati:engine/gizmos"
 
+@(private = "file", optimization_mode = "favor_size")
+_ray_pick_mesh_triangles :: proc(local_ray: engine.Ray, mesh: ^engine.Mesh) -> (best_t: f32, hit: bool) #no_bounds_check {
+	best_t = max(f32)
+	idxs  := mesh.bind_indices[:]
+	verts := mesh.bind_vertices[:]
+	vlen  := u32(len(verts))
+	tri_count := len(idxs) / 3
+	for ti in 0 ..< tri_count {
+		base := ti * 3
+		i0 := idxs[base + 0]
+		i1 := idxs[base + 1]
+		i2 := idxs[base + 2]
+		if i0 < vlen && i1 < vlen && i2 < vlen {
+			v0 := verts[i0].position
+			v1 := verts[i1].position
+			v2 := verts[i2].position
+			if tt, th := engine.ray_hit_triangle(local_ray, v0, v1, v2); th && tt > 0 && tt < best_t {
+				best_t = tt
+				hit = true
+			}
+		}
+	}
+	return
+}
+
 // Every quad `view` draws (temp): what the package renderers registered with
 // engine.render_register_collector draw, and UI graphics. Meshes are left
 // out: the callers test those from their components, and collecting a skinned
@@ -29,7 +54,7 @@ Drawn_Quads :: struct {
 
 drawn_quads :: proc(view: engine.Render_View) -> Drawn_Quads {
 	cmds := make([dynamic]engine.Render_Command, 0, 64, context.temp_allocator)
-	engine.render_collect_commands(view, &cmds, meshes = false)
+	engine.render_collect_commands(view, &cmds, meshes = false, collectors = false)
 	out := Drawn_Quads{by_owner = make(map[engine.Transform_Handle][dynamic]int, context.temp_allocator)}
 	n := 0
 	for c in cmds {
@@ -105,24 +130,7 @@ scene_view_pick_all :: proc(view: engine.Render_View, px, py: f32) -> []Scene_Hi
 
 		if t_aabb, hit := engine.ray_hit_aabb(local_ray, mesh.aabb_min, mesh.aabb_max); hit {
 			if len(mesh.bind_indices) >= 3 && len(mesh.joint_names) == 0 {
-				best_t := max(f32)
-				tri_hit := false
-				tri_count := len(mesh.bind_indices) / 3
-				for ti in 0 ..< tri_count {
-					i0 := mesh.bind_indices[ti * 3 + 0]
-					i1 := mesh.bind_indices[ti * 3 + 1]
-					i2 := mesh.bind_indices[ti * 3 + 2]
-					if int(i0) < len(mesh.bind_vertices) && int(i1) < len(mesh.bind_vertices) && int(i2) < len(mesh.bind_vertices) {
-						v0 := mesh.bind_vertices[i0].position
-						v1 := mesh.bind_vertices[i1].position
-						v2 := mesh.bind_vertices[i2].position
-						if tt, th := engine.ray_hit_triangle(local_ray, v0, v1, v2); th && tt > 0 && tt < best_t {
-							best_t = tt
-							tri_hit = true
-						}
-					}
-				}
-				if tri_hit {
+				if best_t, tri_hit := _ray_pick_mesh_triangles(local_ray, mesh); tri_hit {
 					append(&geo, Scene_Hit{engine.Transform_Handle(mr.owner), best_t})
 				}
 			} else {
@@ -199,7 +207,7 @@ _collect_world_canvas_quads :: proc(w: ^engine.World) -> []_World_UI_Quad {
 	return out[:]
 }
 
-@(private = "file")
+@(private)
 _aabb_corners :: proc(lo, hi: [3]f32) -> [8][3]f32 {
 	corners: [8][3]f32
 	for k in 0 ..< 8 {

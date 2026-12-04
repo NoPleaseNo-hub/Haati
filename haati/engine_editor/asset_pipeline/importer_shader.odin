@@ -25,14 +25,26 @@ _FALLBACK_FRAG_MSL := #load("../../engine/gfx/shaders/compiled/world.frag.msl")
 @(private = "file")
 _warned_missing_toolchain := false
 
-_resolve_shader_tool :: proc(tool: string) -> (string, bool) {
-	return engine.resolve_host_tool(tool, "tools/shader_tools", "MH_SHADER_TOOLS_DIR", false, context.temp_allocator)
+_resolve_shader_tool :: proc(tool: string, alloc := context.temp_allocator) -> (string, bool) {
+	return engine.resolve_host_tool(tool, "tools/shader_tools", "MH_SHADER_TOOLS_DIR", false, alloc)
 }
 
 _have_shader_toolchain :: proc() -> bool {
 	_, ok_g := _resolve_shader_tool("glslc")
 	_, ok_s := _resolve_shader_tool("spirv-cross")
 	return ok_g && ok_s
+}
+
+// Resolves host shader compiler paths (`glslc` and `spirv-cross`) using the centralized Asset Pipeline toolchain lookup.
+shader_resolve_toolchain_paths :: proc(alloc := context.temp_allocator) -> (glslc_bin: string, spvc_bin: string, ok: bool) {
+	g, ok_g := _resolve_shader_tool("glslc", alloc)
+	s, ok_s := _resolve_shader_tool("spirv-cross", alloc)
+	return g, s, ok_g && ok_s
+}
+
+// Resolves the engine shader `#include` directory (`engine/gfx/shaders` or `haati/engine/gfx/shaders`).
+shader_resolve_include_dir_path :: proc(alloc := context.temp_allocator) -> string {
+	return _resolve_shader_include_dir(alloc)
 }
 
 _write_fallback_shader_artifact :: proc(source_path: string, artifact_path: string) -> bool {
@@ -166,16 +178,20 @@ _blob_append_u32 :: proc(blob: ^[dynamic]u8, v: u32) {
     append(blob, ..bytes[:])
 }
 
-_resolve_shader_include_dir :: proc() -> string {
+_resolve_shader_include_dir :: proc(alloc := context.temp_allocator) -> string {
+    if hd := engine.engine_haati_dir(alloc); hd != "" {
+        inc, jerr := filepath.join({hd, "engine", "gfx", "shaders"}, alloc)
+        if jerr == nil && os.is_dir(inc) do return inc
+    }
     cwd, err := os.get_working_directory(context.temp_allocator)
     if err == nil {
         if root, ok := engine.project_root_find(cwd, context.temp_allocator); ok {
-            inc, jerr := filepath.join({root, "engine", "gfx", "shaders"}, context.temp_allocator)
+            inc, jerr := filepath.join({root, "engine", "gfx", "shaders"}, alloc)
             if jerr == nil && os.is_dir(inc) do return inc
         }
     }
-    if os.is_dir("engine/gfx/shaders") do return "engine/gfx/shaders"
-    return "haati/engine/gfx/shaders"
+    if os.is_dir("engine/gfx/shaders") do return strings.clone("engine/gfx/shaders", alloc)
+    return strings.clone("haati/engine/gfx/shaders", alloc)
 }
 
 @(private = "file")
@@ -242,7 +258,14 @@ _shader_reflect :: proc(data: []u8) -> (result: _Shader_Reflect, ok: bool) {
             binding := u32(0)
             if b, b_ok := tex["binding"].(json.Float); b_ok do binding = u32(b)
             result.num_samplers = max(result.num_samplers, binding + 1)
-            if binding == engine.SHADER_SHADOW_SAMPLER_BINDING do continue
+            if binding == engine.SHADER_SHADOW_SAMPLER_BINDING ||
+               binding == engine.SHADER_PROBE_SAMPLER_BINDING ||
+               binding == engine.SHADER_DDGI_IRRADIANCE_BINDING ||
+               binding == engine.SHADER_DDGI_DEPTH_BINDING ||
+               binding == engine.SHADER_WORLD_SDF_NEAR_BINDING ||
+               binding == engine.SHADER_WORLD_SDF_FAR_BINDING {
+                continue
+            }
             append(&result.textures, engine.Shader_Texture{name = name, binding = binding})
         }
     }

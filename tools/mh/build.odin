@@ -58,15 +58,24 @@ build_overwatch :: proc(allow_skip_if_locked: bool = false) -> bool {
 		fmt.printfln("haati: %s is currently active/recording — keeping live recorder binary", OVERWATCH_BIN)
 		return true
 	}
+	when ODIN_OS != .Windows {
+		if !ensure_odin_imgui_archive(false) do return false
+	}
 	cmd := make([dynamic]string, context.temp_allocator)
-	append(&cmd, odin_bin(), "build", "tools/overwatch", IGNORE_ATTRS, COLLECTION_HAATI, COLLECTION_COMPAT, fmt.tprintf("-out:%s", OVERWATCH_BIN), "-o:minimal")
+	append(&cmd, odin_bin(), "build", "tools/overwatch", IGNORE_ATTRS, COLLECTION_HAATI, COLLECTION_COMPAT, VET, "-debug", fmt.tprintf("-out:%s", OVERWATCH_BIN), "-o:minimal")
 	when ODIN_OS == .Windows {
 		append(&cmd, "-subsystem:windows")
 		if os.exists(WIN_ICON_RC) {
 			append(&cmd, fmt.tprintf("-resource:%s", WIN_ICON_RC))
 		}
+	} else {
+		if lf := host_extra_linker_flags(false); lf != "" {
+			append(&cmd, lf)
+		}
 	}
-	return step("overwatch build", ..cmd[:])
+	if !step("overwatch build", ..cmd[:]) do return false
+	adhoc_codesign_darwin(OVERWATCH_BIN)
+	return true
 }
 
 cmd_overwatch :: proc(args: []string) -> int {
@@ -93,7 +102,9 @@ build_root_launcher :: proc() -> bool {
 			append(&cmd, fmt.tprintf("-resource:%s", WIN_ICON_RC))
 		}
 	}
-	return step("root launcher build", ..cmd[:])
+	if !step("root launcher build", ..cmd[:]) do return false
+	adhoc_codesign_darwin(ROOT_LAUNCHER_BIN)
+	return true
 }
 
 // build_editor: generate, shaders, compile. `out` is named Haati so the OS
@@ -103,10 +114,17 @@ build_editor :: proc(debug: bool, out_bin: string = EDITOR_BIN, want_console: bo
 	mount := mount_project_for_compile(cli)
 	defer unmount_project_for_compile(&mount)
 
+	if !ensure_odin_imgui_archive(false) do return false
 	if !prebuild_for_project(mount.compiled_project_dir) do return false
 	if !shaders_if_available() do return false
 	if !build_overwatch(allow_skip_if_locked = true) do return false
 	os.make_directory_all("builds")
+	for ext in ([?]string{".dll", ".pdb", ".lib", ".exp", ".rdi", ".dylib", ".so"}) {
+		stale := fmt.tprintf("builds/hot_cartridge_latest%s", ext)
+		if os.exists(stale) && !file_is_write_locked(stale) {
+			_ = os.remove(stale)
+		}
+	}
 	sync_runtime_dlls("builds", false)
 	cmd := make([dynamic]string, context.temp_allocator)
 	append(&cmd, odin_bin(), "build", "haati/editor", IGNORE_ATTRS, COLLECTION_HAATI, COLLECTION_COMPAT)
@@ -122,9 +140,15 @@ build_editor :: proc(debug: bool, out_bin: string = EDITOR_BIN, want_console: bo
 		if os.exists(WIN_ICON_RC) {
 			append(&cmd, fmt.tprintf("-resource:%s", WIN_ICON_RC))
 		}
+	} else {
+		_ = want_console
+		if lf := host_extra_linker_flags(false); lf != "" {
+			append(&cmd, lf)
+		}
 	}
 	append(&cmd, fmt.tprintf("-out:%s", out_bin))
 	if !step("editor build", ..cmd[:]) do return false
+	adhoc_codesign_darwin(out_bin)
 	_ = build_root_launcher()
 	return true
 }
@@ -152,6 +176,31 @@ RELAUNCH_MARKER :: "builds/relaunch_ready"
 // relaunch compiles to RELAUNCH_STAGE_BIN first. On a successful build this
 // writes RELAUNCH_MARKER, waits for the old editor to exit, swaps the staged
 // binary into EDITOR_BIN, removes the marker and launches the new one.
+@(private = "file")
+_build_relaunch_env_and_cmd :: proc(mode, bin, shm_name: string, pinned_shm: SHM_Pin) -> ([]string, []string) {
+	env := make([dynamic]string, context.temp_allocator)
+	if cur, err := os.environ(context.temp_allocator); err == nil {
+		for kv in cur {
+			// Never inherit the handshake pid: the new editor is not relaunching.
+			if strings.has_prefix(kv, "MH_RELAUNCH_PID=") || strings.has_prefix(kv, "MH_RELAUNCH_SEQ=") || strings.has_prefix(kv, "MH_LAUNCH=") || strings.has_prefix(kv, "MH_SHM_NAME=") || strings.has_prefix(kv, "MH_SHM_HANDOFF=") do continue
+			append(&env, kv)
+		}
+	}
+	append(&env, fmt.tprintf("MH_LAUNCH=%s", mode))
+	if pinned_shm != nil && shm_name != "" {
+		append(&env, fmt.tprintf("MH_SHM_HANDOFF=%s", shm_name))
+		shm_bridge_release_when_consumed(pinned_shm)
+	}
+	launch_cmd := make([dynamic]string, context.temp_allocator)
+	append(&launch_cmd, bin)
+	if proj_arg := flag_value(g_cli_args, "--project"); proj_arg != "" {
+		append(&launch_cmd, fmt.tprintf("--project=%s", proj_arg))
+	} else if has_flag(g_cli_args, "--project-hub") {
+		append(&launch_cmd, "--project-hub")
+	}
+	return env[:], launch_cmd[:]
+}
+
 launch_editor :: proc(mode: string, with_debug: bool = true) -> int {
 	pid_str, relaunching := os.lookup_env("MH_RELAUNCH_PID", context.temp_allocator)
 	seq_str, _ := os.lookup_env("MH_RELAUNCH_SEQ", context.temp_allocator)
@@ -209,53 +258,33 @@ launch_editor :: proc(mode: string, with_debug: bool = true) -> int {
 			}
 		}
 		launch_bin := EDITOR_BIN if swapped else stage_bin
+		adhoc_codesign_darwin(launch_bin)
+		when ODIN_OS == .Windows {
+			stage_pdb := fmt.tprintf("builds/Haati_relaunch_%s.pdb", stage_tag)
+			editor_pdb :: "builds/Haati.pdb"
+			if swapped && os.exists(stage_pdb) {
+				if os.exists(editor_pdb) {
+					_ = os.remove(editor_pdb)
+				}
+				if os.rename(stage_pdb, editor_pdb) != nil {
+					if pdb_data, perr := os.read_entire_file(stage_pdb, context.temp_allocator); perr == nil {
+						if os.write_entire_file(editor_pdb, pdb_data) == nil {
+							_ = os.remove(stage_pdb)
+						}
+					}
+				}
+			}
+		}
 		if !swapped {
 			fmt.eprintfln("mh: could not replace %s with %s; launching staged binary directly", EDITOR_BIN, stage_bin)
 		}
-		env := make([dynamic]string, context.temp_allocator)
-		if cur, err := os.environ(context.temp_allocator); err == nil {
-			for kv in cur {
-				if strings.has_prefix(kv, "MH_RELAUNCH_PID=") || strings.has_prefix(kv, "MH_RELAUNCH_SEQ=") || strings.has_prefix(kv, "MH_LAUNCH=") || strings.has_prefix(kv, "MH_SHM_NAME=") || strings.has_prefix(kv, "MH_SHM_HANDOFF=") do continue
-				append(&env, kv)
-			}
-		}
-		append(&env, fmt.tprintf("MH_LAUNCH=%s", mode))
-		if pinned_shm != nil && shm_name != "" {
-			append(&env, fmt.tprintf("MH_SHM_HANDOFF=%s", shm_name))
-			shm_bridge_release_when_consumed(pinned_shm)
-		}
-		launch_cmd := make([dynamic]string, context.temp_allocator)
-		append(&launch_cmd, launch_bin)
-		if proj_arg := flag_value(g_cli_args, "--project"); proj_arg != "" {
-			append(&launch_cmd, fmt.tprintf("--project=%s", proj_arg))
-		} else if has_flag(g_cli_args, "--project-hub") {
-			append(&launch_cmd, "--project-hub")
-		}
+		env, launch_cmd := _build_relaunch_env_and_cmd(mode, launch_bin, shm_name, pinned_shm)
 		// Spawn replacement editor detached so `mh_relaunch` exits as soon as `shm_bridge_join()` finishes!
-		return 0 if spawn_detached_env(env[:], ..launch_cmd[:]) else 1
+		return 0 if spawn_detached_env(env, ..launch_cmd) else 1
 	}
 
-	env := make([dynamic]string, context.temp_allocator)
-	if cur, err := os.environ(context.temp_allocator); err == nil {
-		for kv in cur {
-			// Never inherit the handshake pid: the new editor is not relaunching.
-			if strings.has_prefix(kv, "MH_RELAUNCH_PID=") || strings.has_prefix(kv, "MH_RELAUNCH_SEQ=") || strings.has_prefix(kv, "MH_LAUNCH=") || strings.has_prefix(kv, "MH_SHM_NAME=") || strings.has_prefix(kv, "MH_SHM_HANDOFF=") do continue
-			append(&env, kv)
-		}
-	}
-	append(&env, fmt.tprintf("MH_LAUNCH=%s", mode))
-	if pinned_shm != nil && shm_name != "" {
-		append(&env, fmt.tprintf("MH_SHM_HANDOFF=%s", shm_name))
-		shm_bridge_release_when_consumed(pinned_shm)
-	}
-	launch_cmd := make([dynamic]string, context.temp_allocator)
-	append(&launch_cmd, target_bin)
-	if proj_arg := flag_value(g_cli_args, "--project"); proj_arg != "" {
-		append(&launch_cmd, fmt.tprintf("--project=%s", proj_arg))
-	} else if has_flag(g_cli_args, "--project-hub") {
-		append(&launch_cmd, "--project-hub")
-	}
-	return run_env(env[:], ..launch_cmd[:])
+	env, launch_cmd := _build_relaunch_env_and_cmd(mode, target_bin, shm_name, pinned_shm)
+	return run_env(env, ..launch_cmd)
 }
 
 cmd_build :: proc(args: []string) -> int {
@@ -327,6 +356,12 @@ hot_build_internal :: proc(args: []string, manage_mount: bool = true) -> int {
 	if out_path == "" {
 		out_path = fmt.tprintf("builds/hot_cartridge_latest%s", dll_ext)
 	}
+	when ODIN_OS != .Windows {
+		// Always unlink previous shared object before writing so active mmap'd pages never SIGBUS!
+		if os.exists(out_path) {
+			_ = os.remove(out_path)
+		}
+	}
 	cmd := make([dynamic]string, context.temp_allocator)
 	append(&cmd, odin_bin(), "build", "builds/hot_cartridge_src", "-build-mode:dll", IGNORE_ATTRS, COLLECTION_HAATI, COLLECTION_COMPAT)
 	if mount.collection_flag != "" do append(&cmd, mount.collection_flag)
@@ -334,8 +369,12 @@ hot_build_internal :: proc(args: []string, manage_mount: bool = true) -> int {
 	if has_flag(args, "--release") {
 		append(&cmd, "-o:speed")
 	}
+	if lf := host_extra_linker_flags(true); lf != "" {
+		append(&cmd, lf)
+	}
 	append(&cmd, fmt.tprintf("-out:%s", out_path))
 	if !step("hot cartridge build", ..cmd[:]) do return 1
+	adhoc_codesign_darwin(out_path)
 	fmt.printfln("haati: built %s", out_path)
 	return 0
 }
@@ -378,13 +417,22 @@ cmd_test :: proc(args: []string) -> int {
 	mount := mount_project_for_compile(args, explicit_only = true)
 	defer unmount_project_for_compile(&mount)
 
+	if !ensure_odin_imgui_archive(false) do return 1
 	if !prebuild_for_project(mount.compiled_project_dir) do return 1
+	_ = build_overwatch(allow_skip_if_locked = true)
 	os.make_directory_all("builds")
 	sync_runtime_dlls("builds", false)
 	stress := has_flag(args, "--stress")
+	adversarial := has_flag(args, "--adversarial")
 	pkg := flag_value(args, "--pkg")
 	if pkg == "" {
-		pkg = "haati/tests/stress" if stress else "haati/tests"
+		if adversarial {
+			pkg = "haati/tests/adversarial"
+		} else if stress {
+			pkg = "haati/tests/stress"
+		} else {
+			pkg = "haati/tests"
+		}
 	}
 	cmd := make([dynamic]string, context.temp_allocator)
 	append(&cmd, odin_bin(), "test", pkg)
@@ -393,12 +441,15 @@ cmd_test :: proc(args: []string) -> int {
 	}
 	append(&cmd, IGNORE_ATTRS, COLLECTION_HAATI, COLLECTION_COMPAT)
 	if mount.collection_flag != "" do append(&cmd, mount.collection_flag)
-	out_bin := "builds/stress_runner" if stress else "builds/test_runner"
+	out_bin := "builds/adversarial_runner" if adversarial else ("builds/stress_runner" if stress else "builds/test_runner")
 	append(&cmd, VET, "-define:ODIN_TEST_THREADS=1", fmt.tprintf("-out:%s%s", out_bin, EXE))
+	if lf := host_extra_linker_flags(false); lf != "" {
+		append(&cmd, lf)
+	}
 	if name := flag_value(args, "--name"); name != "" {
 		append(&cmd, fmt.tprintf("-define:ODIN_TEST_NAMES=%s", name))
 	}
-	timeout := (300 * time.Second) if stress else (120 * time.Second)
+	timeout := (300 * time.Second) if (stress || adversarial) else (120 * time.Second)
 	return run_test_checked(timeout, ..cmd[:])
 }
 
@@ -418,7 +469,7 @@ cmd_mcp :: proc(args: []string) -> int {
 cmd_clean :: proc(args: []string) -> int {
 	_ = sweep_stale_compile_mount()
 	// Safely remove isolated Code Studio checker junctions before removing builds/ (Hard Invariant #4).
-	for sub in ([]string{"builds/_studio_check_env/haati_col/packages", "builds/_studio_check_env/haati_col"}) {
+	for sub in ([]string{"builds/_studio_check_env/haati_col/packages", "builds/_studio_check_env/haati_col", "builds/_studio_check_env/pkg_sandbox"}) {
 		if dh, derr := os.open(sub); derr == nil {
 			if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
 				for e in entries {

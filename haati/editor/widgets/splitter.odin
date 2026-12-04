@@ -7,12 +7,12 @@ package widgets
 import im "haati:external/odin-imgui"
 
 // Gap between two panes.
-SPLITTER_SIZE :: f32(4)
+SPLITTER_SIZE :: f32(6)
 
 // The drag hit area reaches this far past the gap on both sides, into the
-// panes (imgui's own window-edge grab padding), so a 4px gap is still easy
-// to grab.
-@(private = "file") _HOVER_EXTEND :: f32(4)
+// panes (imgui's own window-edge grab padding), so splitters are easy
+// to grab comfortably with a mouse.
+@(private = "file") _HOVER_EXTEND :: f32(6)
 
 // Highlight only after the pointer rests on the gap this long, so passing
 // over it does not flash (imgui's window-edge feedback timer).
@@ -44,7 +44,7 @@ splitter :: proc(id: cstring, vertical: bool, size1, size2: ^f32, min1, min2: f3
 		pos.y -= style.ItemSpacing.y
 		im.SetCursorScreenPos(pos)
 	}
-	size := im.Vec2{SPLITTER_SIZE, avail.y} if vertical else im.Vec2{avail.x, SPLITTER_SIZE}
+	size := im.Vec2{max(SPLITTER_SIZE, 0), max(avail.y, 0)} if vertical else im.Vec2{max(avail.x, 0), max(SPLITTER_SIZE, 0)}
 	im.PushStyleVarImVec2(.ItemSpacing, im.Vec2{0, 0})
 	im.Dummy(size)
 	im.PopStyleVar()

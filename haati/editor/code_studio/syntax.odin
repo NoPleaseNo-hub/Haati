@@ -168,122 +168,7 @@ Proc_Slice_Result :: struct {
 	body_first_line:  int,    // 1-based file line of first body line
 }
 
-@(private = "file")
-_sanitize_partial_for_headers :: proc(src: string, alloc: mem.Allocator, err_cb: parser.Error_Handler = nil) -> string {
-	if len(src) == 0 || !strings.contains(src, "for") do return src
-
-	tok: tokenizer.Tokenizer
-	tokenizer.init(&tok, src, "buffer.odin", _silent_tok_err)
-	tok.flags = {.Insert_Semicolon}
-
-	buf: []byte = nil
-	in_for       := false
-	semi_count   := 0
-	clause_start := false
-	paren_d      := 0
-	brack_d      := 0
-
-	t := tokenizer.scan(&tok)
-	for t.kind != .EOF {
-		if t.kind == .Comment {
-			t = tokenizer.scan(&tok)
-			continue
-		}
-		if !in_for {
-			if t.kind == .For {
-				in_for       = true
-				semi_count   = 0
-				clause_start = false
-				paren_d      = 0
-				brack_d      = 0
-			}
-			t = tokenizer.scan(&tok)
-			continue
-		}
-
-		#partial switch t.kind {
-		case .Open_Paren:
-			paren_d += 1
-			clause_start = false
-		case .Close_Paren:
-			if paren_d > 0 do paren_d -= 1
-			clause_start = false
-		case .Open_Bracket:
-			brack_d += 1
-			clause_start = false
-		case .Close_Bracket:
-			if brack_d > 0 do brack_d -= 1
-			clause_start = false
-		case .Open_Brace, .Do, .Close_Brace:
-			if paren_d == 0 && brack_d == 0 {
-				in_for = false
-			}
-		case .Semicolon:
-			if paren_d == 0 && brack_d == 0 {
-				semi_count  += 1
-				clause_start = true
-				if semi_count > 2 {
-					in_for = false
-				}
-			}
-		case .Ident:
-			// Guard bundled `core:odin/parser/parser.odin:938` (`assert(as.op.kind == .In)`):
-			// after a semicolon inside a `for` header, `<Ident> , ... = ...` triggers `parse_simple_stmt`
-			// returning an Assign_Stmt whose `op != .In`. Neutralizing `,` -> `' '` prevents the panic cleanly.
-			if clause_start && semi_count == 1 && paren_d == 0 && brack_d == 0 {
-				t_next := tokenizer.scan(&tok)
-				if t_next.kind == .Comma {
-					comma_pos := t_next.pos
-					scan_t := tokenizer.scan(&tok)
-					pd := 0
-					bd := 0
-					saw_in := false
-					for scan_t.kind != .EOF {
-						if pd == 0 && bd == 0 {
-							if scan_t.kind == .In {
-								saw_in = true
-								break
-							}
-							if scan_t.kind == .Open_Brace || scan_t.kind == .Do || scan_t.kind == .Semicolon {
-								break
-							}
-						}
-						if scan_t.kind == .Open_Paren do pd += 1
-						else if scan_t.kind == .Close_Paren && pd > 0 do pd -= 1
-						else if scan_t.kind == .Open_Bracket do bd += 1
-						else if scan_t.kind == .Close_Bracket && bd > 0 do bd -= 1
-						else if scan_t.kind == .Open_Brace && pd == 0 && bd == 0 do break
-						scan_t = tokenizer.scan(&tok)
-					}
-					if !saw_in && comma_pos.offset >= 0 && comma_pos.offset < len(src) {
-						if buf == nil {
-							buf = make([]byte, len(src), alloc)
-							copy(buf, src)
-						}
-						buf[comma_pos.offset] = ' '
-						if err_cb != nil {
-							err_cb(comma_pos, "expected 'in' after comma in 'for' condition header")
-						}
-					}
-					if scan_t.kind == .Open_Brace || scan_t.kind == .Do {
-						in_for = false
-					}
-					t = scan_t
-					clause_start = (t.kind == .Semicolon)
-					continue
-				}
-				clause_start = false
-				t = t_next
-				continue
-			}
-			clause_start = false
-		case:
-			clause_start = false
-		}
-		t = tokenizer.scan(&tok)
-	}
-	return buf != nil ? string(buf) : src
-}
+MAX_ODIN_PARSE_NESTING_DEPTH :: engine.MAX_ODIN_PARSE_NESTING_DEPTH
 
 // Parses `code` into `ast.File` inside `arena`, optionally wrapping a scoped node body
 // in a 2-line stub procedure with `(api, self, dt)` in scope.
@@ -296,20 +181,17 @@ parse_odin_in_arena :: proc(
 	warn_cb:        parser.Error_Handler = nil,
 ) -> (file: ast.File, parsed_ok: bool, used_src: string) {
 	arena_alloc := mem.dynamic_arena_allocator(arena)
-	used_src = is_scoped_body \
+	raw_src := is_scoped_body \
 		? strings.concatenate({"package _mh_scoped\n_mh_body :: proc(api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32) {\n", code, "\n}\n"}, arena_alloc) \
 		: code
-	if strings.index_byte(used_src, 0) >= 0 {
-		clean_buf := make([]byte, len(used_src), arena_alloc)
-		for i in 0 ..< len(used_src) {
-			clean_buf[i] = used_src[i] == 0 ? ' ' : used_src[i]
-		}
-		used_src = string(clean_buf)
-	}
-	used_src = _sanitize_partial_for_headers(used_src, arena_alloc, err_cb)
+	depth_ok := true
+	used_src, depth_ok = engine.odin_prepare_src_for_safe_parse(raw_src, fullpath, arena_alloc, err_cb)
 	file = ast.File{
 		src      = used_src,
 		fullpath = fullpath,
+	}
+	if !depth_ok {
+		return file, false, used_src
 	}
 	p := parser.Parser{
 		err   = err_cb != nil ? err_cb : _silent_tok_err,

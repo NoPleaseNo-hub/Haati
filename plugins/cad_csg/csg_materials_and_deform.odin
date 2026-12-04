@@ -26,19 +26,17 @@ package cad_csg
 // 3. Soft Deformer Bodies via Coordinate-Offset Texture & Field Math (`CSG_Soft_Deform_Stamp`):
 //    - Simulates soft/plastic/elastic mesh & surface deformation via vertex coordinate offsets
 //      `p' = p + Δp(x, t)` and a 2D UV Deformation Offset Texture (`RGBA8` encoding `(Δx, Δy, Δz, strain)`)
-//      while the underlying Jolt CSG collision bodies stay 100% unchanged!
+//      while the underlying SDF CSG collision bodies stay 100% unchanged!
 
 import "base:runtime"
-import "core:c"
 import "core:encoding/json"
-import "core:fmt"
 import "core:math"
 import "core:math/linalg"
 import "core:os"
 import "core:strings"
-import stbi "vendor:stb/image"
 import engine "haati:engine"
 import gfx "haati:engine/gfx"
+import sdf "haati:packages/physics_sdf"
 
 // ============================================================================
 // 1. PHYSICAL & DESTRUCTIBLE MATERIAL PROPERTIES DATATABLE
@@ -439,8 +437,8 @@ CSG_Proc_Texture_Params :: struct {
 csg_default_proc_texture_params :: proc(pattern: CSG_Proc_Texture_Pattern = .Glass_Frosted_Streaks) -> CSG_Proc_Texture_Params {
 	p := CSG_Proc_Texture_Params{
 		pattern         = pattern,
-		width           = 128,
-		height          = 128,
+		width           = 256,
+		height          = 256,
 		scale           = 4.0,
 		octaves         = 4,
 		roughness_frost = 0.25,
@@ -449,10 +447,10 @@ csg_default_proc_texture_params :: proc(pattern: CSG_Proc_Texture_Pattern = .Gla
 	}
 	switch pattern {
 	case .Glass_Frosted_Streaks:
-		p.primary_color   = {0.62, 0.90, 0.98, 0.28} // Translucent cyan-blue glass interior
-		p.secondary_color = {0.96, 0.99, 1.00, 0.88} // Crisp bright specular diagonal sheen & frame rim
-		p.roughness_frost = 0.18
-		p.line_thickness  = 0.05
+		p.primary_color   = {0.82, 0.91, 0.94, 0.14} // Clear architectural glass interior
+		p.secondary_color = {0.96, 0.99, 1.00, 0.42} // Subtle diagonal reflection sheen
+		p.roughness_frost = 0.08
+		p.line_thickness  = 0.035
 	case .Glass_Wired_Reinforced:
 		p.primary_color   = {0.50, 0.82, 0.86, 0.35}
 		p.secondary_color = {0.22, 0.26, 0.30, 0.92} // Embedded steel wire mesh
@@ -584,37 +582,35 @@ csg_generate_procedural_texture_rgba :: proc(
 
 			switch params.pattern {
 			case .Glass_Frosted_Streaks:
-				// 1. Smooth double-glazed architectural glass reflection ribbons + secondary refracted echo streak
-				diag1 := u * 0.72 + v * 0.68 // Smooth non-wrapping diagonal coordinate across [0..1.4]
-				// Primary wide sky reflection band + sharp specular core
-				band_main := 0.55 * math.exp(-math.pow((diag1 - 0.52) / max(thick * 2.2, 0.08), 2.0))
-				core_main := 0.90 * math.exp(-math.pow((diag1 - 0.49) / max(thick * 0.55, 0.018), 2.0))
-				// Secondary double-pane refracted reflection band
-				band_sec  := 0.65 * math.exp(-math.pow((diag1 - 0.68) / max(thick * 0.75, 0.025), 2.0))
-				band_far  := 0.38 * math.exp(-math.pow((diag1 - 1.02) / max(thick * 1.4, 0.045), 2.0))
+				// 1. Subtle clear architectural glass reflection ribbons + secondary faint echo
+				diag1 := u * 0.72 + v * 0.68
+				band_main := 0.22 * math.exp(-math.pow((diag1 - 0.52) / max(thick * 2.2, 0.08), 2.0))
+				core_main := 0.30 * math.exp(-math.pow((diag1 - 0.49) / max(thick * 0.55, 0.018), 2.0))
+				band_sec  := 0.18 * math.exp(-math.pow((diag1 - 0.68) / max(thick * 0.75, 0.025), 2.0))
+				band_far  := 0.10 * math.exp(-math.pow((diag1 - 1.02) / max(thick * 1.4, 0.045), 2.0))
 				sheen := clamp(band_main + core_main + band_sec + band_far, 0.0, 1.0)
 
-				// 2. Subtle vertical sky-to-ground environment gradient (cooler cyan at top, deeper sea-green at bottom)
+				// 2. Subtle vertical sky-to-ground gradient
 				sky_grad := clamp(1.0 - v * 0.65, 0.0, 1.0)
 
-				// 3. Sea-green / cyan internal cut-glass refraction glow near the perimeter [0..1]
+				// 3. Soft sea-green cut-glass refraction near perimeter edges [0..1]
 				border_d := min(min(u, 1.0 - u), min(v, 1.0 - v))
 				edge_refract := clamp(1.0 - border_d / max(thick * 1.15, 0.045), 0.0, 1.0)
 				edge_refract = edge_refract * edge_refract
 
-				// 4. Optional subtle frost only when roughness_frost > 0.25
+				// 4. Optional subtle frost only when roughness_frost > 0.22
 				frost_term: f32 = 0.0
 				if frost > 0.22 {
 					n_val := _fbm_noise2d(u * scale * 3.0, v * scale * 3.0, params.octaves, params.seed)
 					frost_term = (n_val - 0.5) * (frost - 0.20) * 0.35
 				}
 
-				sea_green := [3]f32{0.22, 0.88, 0.82}
-				base_rgb  := linalg.lerp(c1.rgb, sea_green, edge_refract * 0.55 + (1.0 - sky_grad) * 0.18)
-				mix_t     := clamp(sheen * 0.82 + edge_refract * 0.38 + frost_term, 0.0, 1.0)
+				sea_green := [3]f32{0.42, 0.84, 0.80}
+				base_rgb  := linalg.lerp(c1.rgb, sea_green, edge_refract * 0.28 + (1.0 - sky_grad) * 0.06)
+				mix_t     := clamp(sheen * 0.55 + edge_refract * 0.45 + frost_term, 0.0, 1.0)
 				out_col.rgb = linalg.clamp(linalg.lerp(base_rgb, c2.rgb, mix_t), [3]f32{0, 0, 0}, [3]f32{1, 1, 1})
-				// Crystal-clear see-through interior (`c1.a ~ 0.22..0.30`), while specular streaks & refractive rim glint!
-				out_col.a   = clamp(c1.a + sheen * 0.52 + edge_refract * 0.42 + abs(frost_term) * 0.15, 0.10, 0.94)
+				// Clear see-through interior while sharp 1px cut-glass border & reflections catch light
+				out_col.a   = clamp(c1.a + sheen * 0.18 + edge_refract * 0.90 + abs(frost_term) * 0.10, 0.08, 0.78)
 
 			case .Glass_Wired_Reinforced:
 				// Georgian diamond wire mesh embedded inside translucent security glass
@@ -769,79 +765,6 @@ csg_ensure_glass_material_ready :: proc(
 	return mat_guid
 }
 
-@(private = "file")
-_png_write_cb :: proc "c" (ctx: rawptr, data: rawptr, size: c.int) {
-	buf := cast(^[dynamic]u8)ctx
-	context = runtime.default_context()
-	slice_bytes := ([^]u8)(data)[:int(size)]
-	append(buf, ..slice_bytes)
-}
-
-// Writes an RGBA8 pixel buffer to disk as a `.png` file and paired `.mat` file under `assets/textures/` & `assets/materials/`,
-// refreshes `asset_db_refresh()`, and upserts both into the runtime caches!
-csg_export_procedural_texture_and_material :: proc(
-	asset_name: string,
-	params:     CSG_Proc_Texture_Params,
-	unlit:      bool = false,
-) -> (
-	tex_guid: engine.Asset_GUID,
-	mat_guid: engine.Asset_GUID,
-	status:   string,
-	ok:       bool,
-) {
-	clean_name := strings.trim_space(asset_name)
-	if len(clean_name) == 0 do clean_name = "Proc_Texture"
-
-	_ = os.make_directory("assets")
-	_ = os.make_directory("assets/textures")
-	_ = os.make_directory("assets/materials")
-
-	rel_png := fmt.tprintf("assets/textures/%s.png", clean_name)
-	rel_mat := fmt.tprintf("assets/materials/%s.mat", clean_name)
-	full_png := rel_png
-	full_mat := rel_mat
-
-	w := clamp(params.width, 16, 1024)
-	h := clamp(params.height, 16, 1024)
-	pixels := csg_generate_procedural_texture_rgba(params, context.temp_allocator)
-
-	png_bytes := make([dynamic]u8, 0, int(w * h), context.temp_allocator)
-	if stbi.write_png_to_func(_png_write_cb, &png_bytes, c.int(w), c.int(h), 4, raw_data(pixels), c.int(w * 4)) == 0 {
-		return {}, {}, "Failed to encode PNG", false
-	}
-	if os.write_entire_file(full_png, png_bytes[:]) != nil {
-		return {}, {}, "Failed to write PNG file", false
-	}
-
-	engine.asset_db_request_refresh()
-	if id, found := engine.asset_db_get_guid(rel_png); found {
-		tex_guid = engine.Asset_GUID(id)
-		_, _ = engine.texture_upsert_procedural(tex_guid, pixels, w, h)
-	}
-
-	// Write paired `.mat` file referencing `tex_guid`
-	shader_int := 0 if unlit else 1
-	mat_json := fmt.tprintf(
-		"{{\n  \"shader\": %d,\n  \"texture\": \"%v\",\n  \"color\": [1.0, 1.0, 1.0, 1.0]\n}}\n",
-		shader_int,
-		tex_guid,
-	)
-	_ = os.write_entire_file(full_mat, transmute([]u8)mat_json)
-	engine.asset_db_request_refresh()
-	if mid, mfound := engine.asset_db_get_guid(rel_mat); mfound {
-		mat_guid = engine.Asset_GUID(mid)
-		mat_val := engine.Material{
-			shader  = .Unlit if unlit else .Lit,
-			texture = tex_guid,
-			color   = {1, 1, 1, 1},
-		}
-		engine.material_preview(mat_guid, mat_val)
-	}
-
-	status = fmt.tprintf("Saved %s (%dx%d) & %s", rel_png, w, h, rel_mat)
-	return tex_guid, mat_guid, status, true
-}
-
 // ============================================================================
 // 3. SOFT DEFORMER BODIES VIA TEXTURE & VERTEX COORDINATE OFFSET
 //    (`p' = p + Δp(x, t)` while CSG Collision stays 100% unchanged!)
@@ -849,7 +772,7 @@ csg_export_procedural_texture_and_material :: proc(
 
 // Applies a Soft Deformer coordinate-offset impulse (`Dent_Inward`, `Bulge_Outward`, `Shockwave_Ripple`, or `Twist_Shear`)
 // at `world_pos` across any `CSGVolume` within `radius` (or specifically on `target_vol` if non-nil).
-// Does NOT modify or re-cook Jolt CSG colliders — only the visual mesh & 2D Deformation Offset Texture deform!
+// Does NOT modify or re-cook SDF CSG colliders — only the visual mesh & 2D Deformation Offset Texture deform!
 csg_apply_soft_deform_impulse :: proc(
 	world_pos:    [3]f32,
 	world_normal: [3]f32,
@@ -931,6 +854,13 @@ csg_apply_soft_deform_impulse :: proc(
 		}
 		context.allocator = prev_alloc
 
+		if merged && gfx.device() != nil && _csg_gpu_deform_has_volume(vol.owner) {
+			vol.deform_gpu_dirty = true
+			csg_volume_update_deform_colliders_fast(vol)
+			applied += 1
+			continue
+		}
+
 		vol.gpu_dirty = true
 		for _, ch in vol.chunks {
 			if ch != nil {
@@ -939,17 +869,20 @@ csg_apply_soft_deform_impulse :: proc(
 			}
 		}
 		csg_volume_repack_gpu_mesh(vol)
+		csg_volume_update_deform_colliders_fast(vol)
 		applied += 1
 	}
 	return applied
 }
 
-// Clears all runtime Soft Deformer coordinate-offset stamps on `vol`, restores undeformed CSG hulls, and re-syncs Jolt colliders.
+// Clears all runtime Soft Deformer coordinate-offset stamps on `vol`, restores undeformed CSG hulls, and re-syncs physics colliders.
 csg_volume_reset_soft_deform :: proc(vol: ^CSGVolume) {
 	if vol == nil do return
 	if vol.soft_deform_stamps != nil {
 		clear(&vol.soft_deform_stamps)
 	}
+	vol.deform_gpu_dirty = false
+	csg_gpu_deform_free_volume(vol.owner)
 	csg_volume_rebuild(vol)
 	csg_volume_sync_colliders_only(vol)
 }
@@ -980,15 +913,92 @@ csg_tick_soft_deform_stamps :: proc(dt: f32) {
 			}
 		}
 		if any_elastic_active {
-			vol.gpu_dirty = true
+			if gfx.device() != nil {
+				vol.deform_gpu_dirty = true
+				if !_csg_gpu_deform_has_volume(vol.owner) {
+					vol.gpu_dirty = true
+				}
+			} else {
+				vol.gpu_dirty = true
+			}
+			csg_volume_update_deform_colliders_fast(vol)
 		}
 	}
+}
+
+csg_deform_stamp_to_bend_warp :: proc(
+	st:    CSG_Soft_Deform_Stamp,
+	scale: [3]f32 = {1, 1, 1},
+) -> (
+	warp: sdf.SDF_Bend_Warp,
+	ok:   bool,
+) {
+	if st.mode != .Bend_Beam do return
+	total_d := st.plastic_depth + st.elastic_depth
+	R := max(st.radius, f32(0.15))
+	max_angle := clamp(total_d / R, f32(-1.35), f32(1.35))
+	if abs(max_angle) < 1e-5 do return
+
+	abs_s := [3]f32{
+		scale.x if abs(scale.x) > 1e-4 else 1.0,
+		scale.y if abs(scale.y) > 1e-4 else 1.0,
+		scale.z if abs(scale.z) > 1e-4 else 1.0,
+	}
+
+	b_ax := st.bend_axis * abs_s
+	if linalg.length2(b_ax) < 1e-6 {
+		b_ax = [3]f32{0, 1, 0} if abs(st.local_normal.y) < 0.9 else [3]f32{1, 0, 0}
+	}
+	b_ax = linalg.normalize0(b_ax)
+
+	b_dir := (-st.local_normal) * abs_s
+	b_dir -= b_ax * linalg.dot(b_dir, b_ax)
+	if linalg.length2(b_dir) < 1e-6 {
+		b_dir = linalg.cross(b_ax, [3]f32{0, 0, 1} if abs(b_ax.z) < 0.9 else [3]f32{1, 0, 0})
+	}
+	b_dir = linalg.normalize0(b_dir)
+
+	h_rot := linalg.normalize0(linalg.cross(b_ax, b_dir))
+	if linalg.length2(h_rot) < 0.25 do return
+
+	span := max(R * max(abs_s.x, max(abs_s.y, abs_s.z)), f32(0.15))
+	return sdf.SDF_Bend_Warp{
+		pivot     = st.local_pos * abs_s,
+		beam_axis = b_ax,
+		bend_dir  = b_dir,
+		hinge_rot = h_rot,
+		half_span = span,
+		max_angle = max_angle,
+	}, true
+}
+
+@(private = "package")
+_csg_has_non_bend_deform_stamps :: proc(vol: ^CSGVolume) -> bool {
+	if vol == nil || !vol.soft_deform_enabled do return false
+	for st in vol.soft_deform_stamps {
+		if st.mode != .Bend_Beam && (abs(st.plastic_depth) + abs(st.elastic_depth) > 1e-5) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package")
+_csg_has_bend_deform_stamps :: proc(vol: ^CSGVolume) -> bool {
+	if vol == nil || !vol.soft_deform_enabled do return false
+	for st in vol.soft_deform_stamps {
+		if st.mode == .Bend_Beam && (abs(st.plastic_depth) + abs(st.elastic_depth) > 1e-5) {
+			return true
+		}
+	}
+	return false
 }
 
 // Evaluates the net 3D coordinate offset `Δp(local_pos)` and normalized strain `strain_01` in `[0, 1]`
 // at volume-local point `local_pos` from `stamps`.
 // Mathematical formulation:
 //   w(r) = (1 - (r / R)^2)^2  for r < R  (C^2 smooth Wendland-like radial basis kernel)
+//   Bend_Beam: non-linear cantilevered C^2 Hermite hinge bend around cross(beam_axis, bend_dir)
 csg_eval_soft_deform_offset :: proc(
 	stamps:    []CSG_Soft_Deform_Stamp,
 	local_pos: [3]f32,
@@ -998,9 +1008,28 @@ csg_eval_soft_deform_offset :: proc(
 	strain_01: f32,
 ) {
 	if len(stamps) == 0 do return {0, 0, 0}, 0.0
+	cur_pos := local_pos
 	for st in stamps {
 		total_d := st.plastic_depth + st.elastic_depth
 		if abs(total_d) < 1e-5 do continue
+
+		if st.mode == .Bend_Beam {
+			if warp, wok := csg_deform_stamp_to_bend_warp(st); wok {
+				bent_p, _, u := sdf.sdf_bend_point_forward(warp, cur_pos)
+				cur_pos = bent_p
+				if u > 0.0 && u < 1.0 {
+					hinge_bell := 4.0 * u * (1.0 - u)
+					s_val := clamp(hinge_bell * (abs(warp.max_angle) / 0.55), f32(0.0), f32(1.0))
+					strain_01 = max(strain_01, s_val)
+				} else if u >= 1.0 && abs(warp.max_angle) > 0.55 {
+					// Keep modest stress tail near tip exit
+					s_tip := clamp(abs(warp.max_angle) * 0.25, f32(0.0), f32(0.30))
+					strain_01 = max(strain_01, s_tip)
+				}
+			}
+			continue
+		}
+
 		rel := local_pos - st.local_pos
 		r2  := linalg.length2(rel)
 		R   := max(st.radius, 0.15)
@@ -1012,27 +1041,28 @@ csg_eval_soft_deform_offset :: proc(
 		w := one_minus_q2 * one_minus_q2 // Smooth C^2 radial weight in [0..1]
 
 		n := st.local_normal
-		switch st.mode {
+		#partial switch st.mode {
 		case .Dent_Inward:
 			// Push inward along -normal at center + subtle outward volume-preserving rim bulge near q ~ 0.65
 			rim_bulge := 0.22 * math.sin(q * math.PI) * w
-			 tangent := rel - n * linalg.dot(rel, n)
+			tangent := rel - n * linalg.dot(rel, n)
 			t_dir := linalg.normalize0(tangent) if linalg.length2(tangent) > 1e-5 else [3]f32{0, 0, 0}
-			delta_pos += (-n * (total_d * w)) + t_dir * (total_d * rim_bulge)
+			cur_pos += (-n * (total_d * w)) + t_dir * (total_d * rim_bulge)
 
 		case .Bulge_Outward:
-			delta_pos += n * (total_d * w)
+			cur_pos += n * (total_d * w)
 
 		case .Shockwave_Ripple:
 			wave := math.cos(q * math.PI * 3.0 - st.age * 8.0) * w
-			delta_pos += n * (total_d * wave)
+			cur_pos += n * (total_d * wave)
 
 		case .Twist_Shear:
 			swirl_dir := linalg.cross(n, rel)
-			delta_pos += swirl_dir * (total_d * w * 1.35 / R)
+			cur_pos += swirl_dir * (total_d * w * 1.35 / R)
 		}
 		strain_01 = max(strain_01, clamp((abs(total_d) * w) / max(R * 0.35, 0.08), 0.0, 1.0))
 	}
+	delta_pos = cur_pos - local_pos
 	return delta_pos, strain_01
 }
 
@@ -1064,39 +1094,119 @@ csg_strain_to_heatmap_color :: proc(s: f32) -> [4]u8 {
 
 // Applies the Soft Deformer Coordinate-Offset math (`p' = p0 + Δp(p0, t)`) and finite-difference
 // Jacobian normal perturbation (`n' = normalize(n0 - ∂Δp/∂u × t_v - t_u × ∂Δp/∂v)`) to a slice of `gfx.Vertex`!
-// Returns a newly allocated slice on `alloc` (leaving the original chunk `ch.verts` untouched so Jolt physics
+// Returns a newly allocated slice on `alloc` (leaving the original chunk `ch.verts` untouched so SDF physics
 // and repeated elastic ticks always evaluate from the clean undeformed rest positions `p0`!).
-csg_build_deformed_vertex_buffer :: proc(
+// Computes an 8x8x8 spatial brick bitmask (`[8]u64`, 512 bits) over `[b_min, b_max]` covering all
+// active deformation regions so untouched rest vertices skip deform math in O(1).
+csg_deform_stamps_u64_mask :: proc(stamps: []CSG_Soft_Deform_Stamp, b_min, b_max: [3]f32) -> (mask: [8]u64, cell_size: [3]f32) {
+	span := linalg.max(b_max - b_min, [3]f32{1e-4, 1e-4, 1e-4})
+	cell_size = span / 8.0
+	for st in stamps {
+		if abs(st.plastic_depth) + abs(st.elastic_depth) < 1e-5 do continue
+		if st.mode == .Bend_Beam {
+			warp, ok := csg_deform_stamp_to_bend_warp(st)
+			if !ok do continue
+			for bz in 0 ..< 8 {
+				for by in 0 ..< 8 {
+					for bx in 0 ..< 8 {
+						c_lo := b_min + [3]f32{f32(bx), f32(by), f32(bz)} * cell_size
+						c_hi := c_lo + cell_size
+						// Mark brick if ANY corner lies past the bend hinge (`s > -0.05`)
+						max_s: f32 = -1e30
+						for cz in 0 ..< 2 {
+							for cy in 0 ..< 2 {
+								for cx in 0 ..< 2 {
+									cp := [3]f32{c_lo.x if cx == 0 else c_hi.x, c_lo.y if cy == 0 else c_hi.y, c_lo.z if cz == 0 else c_hi.z}
+									s := linalg.dot(cp - warp.pivot, warp.beam_axis)
+									if s > max_s do max_s = s
+								}
+							}
+						}
+						if max_s > -0.05 {
+							bidx := bx | (by << 3) | (bz << 6)
+							mask[bidx >> 6] |= (u64(1) << u32(bidx & 63))
+						}
+					}
+				}
+			}
+			continue
+		}
+
+		r := max(st.radius, f32(0.15)) + 0.02
+		s_lo := st.local_pos - [3]f32{r, r, r}
+		s_hi := st.local_pos + [3]f32{r, r, r}
+		gx0 := clamp(int(math.floor((s_lo.x - b_min.x) / cell_size.x)), 0, 7)
+		gy0 := clamp(int(math.floor((s_lo.y - b_min.y) / cell_size.y)), 0, 7)
+		gz0 := clamp(int(math.floor((s_lo.z - b_min.z) / cell_size.z)), 0, 7)
+		gx1 := clamp(int(math.floor((s_hi.x - b_min.x) / cell_size.x)), 0, 7)
+		gy1 := clamp(int(math.floor((s_hi.y - b_min.y) / cell_size.y)), 0, 7)
+		gz1 := clamp(int(math.floor((s_hi.z - b_min.z) / cell_size.z)), 0, 7)
+		for bz in gz0 ..= gz1 {
+			for by in gy0 ..= gy1 {
+				for bx in gx0 ..= gx1 {
+					bidx := bx | (by << 3) | (bz << 6)
+					mask[bidx >> 6] |= (u64(1) << u32(bidx & 63))
+				}
+			}
+		}
+	}
+	return mask, cell_size
+}
+
+csg_build_deformed_vertex_buffer_with_strain :: proc(
 	vol:        ^CSGVolume,
 	rest_verts: []gfx.Vertex,
 	alloc       := context.temp_allocator,
 ) -> (
-	out_verts:  []gfx.Vertex,
-	max_disp_m: f32,
-	rms_strain: f32,
+	out_verts:   []gfx.Vertex,
+	out_strains: []f32,
+	max_disp_m:  f32,
+	rms_strain:  f32,
 ) {
 	out_verts = make([]gfx.Vertex, len(rest_verts), alloc)
 	copy(out_verts, rest_verts)
+	out_strains = make([]f32, len(rest_verts), alloc)
 	if vol == nil || (!vol.soft_deform_enabled && !vol.deform_debug_heatmap) do return
 	if len(vol.soft_deform_stamps) == 0 && !vol.deform_debug_heatmap do return
+	if len(rest_verts) == 0 do return
 
 	stamps := vol.soft_deform_stamps[:]
+	b_min := rest_verts[0].position
+	b_max := rest_verts[0].position
+	for v in rest_verts {
+		b_min = linalg.min(b_min, v.position)
+		b_max = linalg.max(b_max, v.position)
+	}
+	dirty_mask, cell_sz := csg_deform_stamps_u64_mask(stamps, b_min, b_max)
+
 	eps :: f32(0.04)
 	strain_sum_sq: f32 = 0.0
 
 	for &v, i in out_verts {
 		p0 := rest_verts[i].position
+		bx := clamp(int(math.floor((p0.x - b_min.x) / cell_sz.x)), 0, 7)
+		by := clamp(int(math.floor((p0.y - b_min.y) / cell_sz.y)), 0, 7)
+		bz := clamp(int(math.floor((p0.z - b_min.z) / cell_sz.z)), 0, 7)
+		bidx := bx | (by << 3) | (bz << 6)
+		if (dirty_mask[bidx >> 6] & (u64(1) << u32(bidx & 63))) == 0 {
+			if vol.deform_debug_heatmap {
+				v.color = csg_strain_to_heatmap_color(0.0)
+			}
+			continue
+		}
+
 		n0 := linalg.normalize0(rest_verts[i].normal)
 		if linalg.length2(n0) < 1e-4 do n0 = {0, 1, 0}
 
 		dp, strain := csg_eval_soft_deform_offset(stamps, p0, n0)
+		out_strains[i] = strain
 		disp_len := linalg.length(dp)
 		if disp_len > max_disp_m do max_disp_m = disp_len
 		strain_sum_sq += strain * strain
 
 		if disp_len > 1e-5 {
 			v.position = p0 + dp
-			// Finite-difference tangent Jacobian to perturb normal `n'` for accurate dent shading!
+			// Finite-difference tangent Jacobian to perturb normal `n'` for accurate dent/bend shading!
 			tu, tv := plane_tangent_basis(n0)
 			dp_u, _ := csg_eval_soft_deform_offset(stamps, p0 + tu * eps, n0)
 			dp_v, _ := csg_eval_soft_deform_offset(stamps, p0 + tv * eps, n0)
@@ -1124,6 +1234,73 @@ csg_build_deformed_vertex_buffer :: proc(
 		rms_strain = math.sqrt(strain_sum_sq / f32(len(rest_verts)))
 	}
 	return
+}
+
+csg_build_deformed_vertex_buffer :: proc(
+	vol:        ^CSGVolume,
+	rest_verts: []gfx.Vertex,
+	alloc       := context.temp_allocator,
+) -> (
+	out_verts:  []gfx.Vertex,
+	max_disp_m: f32,
+	rms_strain: f32,
+) {
+	out_verts, _, max_disp_m, rms_strain = csg_build_deformed_vertex_buffer_with_strain(vol, rest_verts, alloc)
+	return
+}
+
+// Partitions triangles whose max vertex strain exceeds `vol.damage_strain_threshold` into submesh slot `1`
+// so bent hinges, dents, and scarred areas can render a distinct `vol.damage_material_guid`.
+csg_split_deformed_submeshes_by_strain :: proc(
+	vol:          ^CSGVolume,
+	vert_strains: []f32,
+	in_indices:   []u32,
+	in_submeshes: []engine.Mesh_Submesh = nil,
+	alloc         := context.temp_allocator,
+) -> (
+	out_indices:   []u32,
+	out_submeshes: []engine.Mesh_Submesh,
+) {
+	if vol == nil || engine.asset_guid_is_empty(vol.damage_material_guid) || len(in_indices) < 3 || len(vert_strains) == 0 {
+		return in_indices, in_submeshes
+	}
+	thresh := clamp(vol.damage_strain_threshold if vol.damage_strain_threshold > 1e-4 else f32(0.35), f32(0.05), f32(0.99))
+
+	intact_inds  := make([dynamic]u32, 0, len(in_indices), alloc)
+	damaged_inds := make([dynamic]u32, 0, len(in_indices) / 4, alloc)
+
+	tri_n := len(in_indices) / 3
+	for ti in 0 ..< tri_n {
+		i0, i1, i2 := in_indices[ti * 3 + 0], in_indices[ti * 3 + 1], in_indices[ti * 3 + 2]
+		if int(i0) >= len(vert_strains) || int(i1) >= len(vert_strains) || int(i2) >= len(vert_strains) {
+			append(&intact_inds, i0, i1, i2)
+			continue
+		}
+		tri_strain := max(vert_strains[i0], max(vert_strains[i1], vert_strains[i2]))
+		if tri_strain >= thresh {
+			append(&damaged_inds, i0, i1, i2)
+		} else {
+			append(&intact_inds, i0, i1, i2)
+		}
+	}
+
+	if len(damaged_inds) == 0 {
+		delete(intact_inds)
+		delete(damaged_inds)
+		return in_indices, in_submeshes
+	}
+
+	out_ind_dyn := make([dynamic]u32, 0, len(intact_inds) + len(damaged_inds), alloc)
+	append(&out_ind_dyn, ..intact_inds[:])
+	dmg_first := u32(len(out_ind_dyn))
+	append(&out_ind_dyn, ..damaged_inds[:])
+	delete(intact_inds)
+	delete(damaged_inds)
+
+	subs := make([dynamic]engine.Mesh_Submesh, 2, alloc)
+	subs[0] = engine.Mesh_Submesh{first_index = 0, index_count = dmg_first}
+	subs[1] = engine.Mesh_Submesh{first_index = dmg_first, index_count = u32(len(out_ind_dyn)) - dmg_first}
+	return out_ind_dyn[:], subs[:]
 }
 
 @(private = "package")
@@ -1159,6 +1336,22 @@ csg_tessellate_and_deform_mesh :: proc(
 	out_indices:   []u32,
 	out_submeshes: []engine.Mesh_Submesh,
 ) {
+	return _csg_tessellate_and_split_impl(vol, rest_verts, rest_indices, rest_submeshes, true, alloc)
+}
+
+@(private = "file")
+_csg_tessellate_and_split_impl :: proc(
+	vol:            ^CSGVolume,
+	rest_verts:     []gfx.Vertex,
+	rest_indices:   []u32,
+	rest_submeshes: []engine.Mesh_Submesh,
+	deform_cpu:     bool,
+	alloc           := context.temp_allocator,
+) -> (
+	out_verts:     []gfx.Vertex,
+	out_indices:   []u32,
+	out_submeshes: []engine.Mesh_Submesh,
+) {
 	if vol == nil || len(rest_verts) == 0 || len(rest_indices) < 3 {
 		return rest_verts, rest_indices, rest_submeshes
 	}
@@ -1167,8 +1360,11 @@ csg_tessellate_and_deform_mesh :: proc(
 		return rest_verts, rest_indices, rest_submeshes
 	}
 	if !has_stamps {
-		def_v, _, _ := csg_build_deformed_vertex_buffer(vol, rest_verts, alloc)
-		return def_v, rest_indices, rest_submeshes
+		if deform_cpu {
+			def_v, _, _ := csg_build_deformed_vertex_buffer(vol, rest_verts, alloc)
+			return def_v, rest_indices, rest_submeshes
+		}
+		return rest_verts, rest_indices, rest_submeshes
 	}
 
 	stamps := vol.soft_deform_stamps[:]
@@ -1184,6 +1380,19 @@ csg_tessellate_and_deform_mesh :: proc(
 		t_min := linalg.min(p0, linalg.min(p1, p2))
 		t_max := linalg.max(p0, linalg.max(p1, p2))
 		for st in stamps {
+			if st.mode == .Bend_Beam {
+				if warp, wok := csg_deform_stamp_to_bend_warp(st); wok {
+					s0 := linalg.dot(p0 - warp.pivot, warp.beam_axis)
+					s1 := linalg.dot(p1 - warp.pivot, warp.beam_axis)
+					s2 := linalg.dot(p2 - warp.pivot, warp.beam_axis)
+					s_min := min(s0, min(s1, s2))
+					s_max := max(s0, max(s1, s2))
+					if s_max >= -0.15 && s_min <= warp.half_span + 0.15 {
+						return true
+					}
+				}
+				continue
+			}
 			r := max(st.radius, 0.15) * 1.15
 			if max_e <= max(r * 0.28, 0.18) do continue
 			s_min := st.local_pos - [3]f32{r, r, r}
@@ -1253,11 +1462,176 @@ csg_tessellate_and_deform_mesh :: proc(
 		if !any_split do break
 	}
 
-	def_v, _, _ := csg_build_deformed_vertex_buffer(vol, curr_v[:], alloc)
-	if has_subs {
-		return def_v, curr_i[:], curr_subs[:]
+	if deform_cpu {
+		def_v, strains, _, _ := csg_build_deformed_vertex_buffer_with_strain(vol, curr_v[:], alloc)
+		base_subs := curr_subs[:] if has_subs else nil
+		if !engine.asset_guid_is_empty(vol.damage_material_guid) {
+			split_i, split_s := csg_split_deformed_submeshes_by_strain(vol, strains, curr_i[:], base_subs, alloc)
+			return def_v, split_i, split_s
+		}
+		return def_v, curr_i[:], base_subs
 	}
-	return def_v, curr_i[:], nil
+
+	base_subs := curr_subs[:] if has_subs else nil
+	if !engine.asset_guid_is_empty(vol.damage_material_guid) {
+		_, strains, _, _ := csg_build_deformed_vertex_buffer_with_strain(vol, curr_v[:], context.temp_allocator)
+		split_i, split_s := csg_split_deformed_submeshes_by_strain(vol, strains, curr_i[:], base_subs, alloc)
+		return curr_v[:], split_i, split_s
+	}
+	return curr_v[:], curr_i[:], base_subs
+}
+
+// ============================================================================
+// GPU COMPUTE SOFT DEFORMER CACHE & DISPATCH
+// ============================================================================
+
+@(private = "file")
+_CSG_GPU_Deform_Entry :: struct {
+	vol_owner: engine.Transform_Handle,
+	dm:        gfx.Deform_Mesh_GPU,
+}
+
+@(private = "file")
+_gpu_deform_cache: map[engine.Asset_GUID]^_CSG_GPU_Deform_Entry
+
+@(private = "package")
+_csg_gpu_deform_has_volume :: proc(owner: engine.Transform_Handle) -> bool {
+	if owner == {} || _gpu_deform_cache == nil do return false
+	for _, entry in _gpu_deform_cache {
+		if entry != nil && entry.vol_owner == owner do return true
+	}
+	return false
+}
+
+@(private = "package")
+_pack_deform_stamps_gpu :: proc(vol: ^CSGVolume, out: []gfx.Deform_Stamp_GPU) -> int {
+	if vol == nil || !vol.soft_deform_enabled || len(vol.soft_deform_stamps) == 0 do return 0
+	n := min(len(vol.soft_deform_stamps), min(len(out), gfx.DEFORM_MAX_STAMPS))
+	for i in 0 ..< n {
+		st := vol.soft_deform_stamps[i]
+		total_d := st.plastic_depth + st.elastic_depth
+		out[i] = gfx.Deform_Stamp_GPU{
+			pos_radius     = {st.local_pos.x, st.local_pos.y, st.local_pos.z, max(st.radius, 0.05)},
+			normal_depth   = {st.local_normal.x, st.local_normal.y, st.local_normal.z, total_d},
+			bend_axis_mode = {st.bend_axis.x, st.bend_axis.y, st.bend_axis.z, f32(int(st.mode))},
+			age_pad        = {st.age, 0, 0, 0},
+		}
+	}
+	return n
+}
+
+csg_gpu_deform_free_guid :: proc(guid: engine.Asset_GUID) {
+	if engine.asset_guid_is_empty(guid) || _gpu_deform_cache == nil do return
+	if entry, ok := _gpu_deform_cache[guid]; ok {
+		if entry != nil {
+			gfx.deform_mesh_destroy(&entry.dm)
+			free(entry, runtime.default_allocator())
+		}
+		delete_key(&_gpu_deform_cache, guid)
+	}
+}
+
+csg_gpu_deform_free_volume :: proc(owner: engine.Transform_Handle) {
+	if owner == {} || _gpu_deform_cache == nil do return
+	dead := make([dynamic]engine.Asset_GUID, 0, 4, context.temp_allocator)
+	for guid, entry in _gpu_deform_cache {
+		if entry != nil && entry.vol_owner == owner {
+			append(&dead, guid)
+		}
+	}
+	for guid in dead {
+		csg_gpu_deform_free_guid(guid)
+	}
+}
+
+csg_gpu_deform_shutdown :: proc() {
+	if _gpu_deform_cache == nil do return
+	alloc := runtime.default_allocator()
+	for _, entry in _gpu_deform_cache {
+		if entry != nil {
+			gfx.deform_mesh_destroy(&entry.dm)
+			free(entry, alloc)
+		}
+	}
+	delete(_gpu_deform_cache)
+	_gpu_deform_cache = nil
+}
+
+// Builds rest vertex/index buffers with adaptive 1-to-4 subdivision and transfers
+// deformation evaluation to the `deform.comp` GPU compute pipeline.
+csg_gpu_deform_upload_and_dispatch :: proc(
+	vol:            ^CSGVolume,
+	target_guid:    engine.Asset_GUID,
+	rest_verts:     []gfx.Vertex,
+	rest_indices:   []u32,
+	rest_submeshes: []engine.Mesh_Submesh = nil,
+	mark_sdf_dirty: bool = false,
+) -> bool {
+	if gfx.device() == nil || vol == nil || engine.asset_guid_is_empty(target_guid) do return false
+	if len(rest_verts) == 0 || len(rest_indices) < 3 do return false
+
+	tess_v, tess_i, tess_s := _csg_tessellate_and_split_impl(vol, rest_verts, rest_indices, rest_submeshes, false, context.temp_allocator)
+	if len(tess_v) == 0 || len(tess_i) < 3 do return false
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	if _gpu_deform_cache == nil {
+		_gpu_deform_cache = make(map[engine.Asset_GUID]^_CSG_GPU_Deform_Entry)
+	}
+	csg_gpu_deform_free_guid(target_guid)
+
+	dm := gfx.deform_mesh_create(tess_v, tess_i)
+	if dm.vbuf == nil || dm.ibuf == nil {
+		return false
+	}
+
+	bmin := tess_v[0].position
+	bmax := tess_v[0].position
+	for v in tess_v[1:] {
+		bmin = linalg.min(bmin, v.position)
+		bmax = linalg.max(bmax, v.position)
+	}
+	pad: f32 = 0.25
+	for st in vol.soft_deform_stamps {
+		pad = max(pad, abs(st.plastic_depth) + abs(st.elastic_depth) + 0.15)
+	}
+	bmin -= [3]f32{pad, pad, pad}
+	bmax += [3]f32{pad, pad, pad}
+
+	_, up_ok := engine.mesh_upsert_external_gpu(target_guid, dm.mesh, bmin, bmax, tess_s, mark_sdf_dirty)
+	if !up_ok {
+		gfx.deform_mesh_destroy(&dm)
+		return false
+	}
+
+	entry := new(_CSG_GPU_Deform_Entry, runtime.default_allocator())
+	entry^ = _CSG_GPU_Deform_Entry{
+		vol_owner = vol.owner,
+		dm        = dm,
+	}
+	_gpu_deform_cache[target_guid] = entry
+	stamps_buf: [gfx.DEFORM_MAX_STAMPS]gfx.Deform_Stamp_GPU
+	cnt := _pack_deform_stamps_gpu(vol, stamps_buf[:])
+	gfx.deform_mesh_dispatch(&entry.dm, stamps_buf[:cnt], vol.deform_debug_heatmap)
+	return true
+}
+
+csg_gpu_deform_dispatch_volume :: proc(vol: ^CSGVolume) -> bool {
+	if gfx.device() == nil || vol == nil || vol.owner == {} || _gpu_deform_cache == nil do return false
+	stamps_buf: [gfx.DEFORM_MAX_STAMPS]gfx.Deform_Stamp_GPU
+	cnt := _pack_deform_stamps_gpu(vol, stamps_buf[:])
+	dispatched := false
+	for _, entry in _gpu_deform_cache {
+		if entry != nil && entry.vol_owner == vol.owner {
+			gfx.deform_mesh_dispatch(&entry.dm, stamps_buf[:cnt], vol.deform_debug_heatmap)
+			dispatched = true
+		}
+	}
+	if dispatched {
+		vol.deform_gpu_dirty = false
+	}
+	return dispatched
 }
 
 // Encodes a `CSGVolume`'s Soft Deformer Coordinate-Offset Field into a 2D `width x height` RGBA8

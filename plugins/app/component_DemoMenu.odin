@@ -8,7 +8,7 @@ import "haati:engine"
 @(component={max=10, menu="Demo/DemoMenu"})
 @(typ_guid={guid = "7cbf2edf-0283-43b3-930e-ef9546d8eed9"})
 DemoMenu :: struct {
-    using base: engine.CompData `inspect:"-"`,
+    using base: engine.CompData,
     demos: [dynamic]engine.Asset_GUID,
     list:  engine.Ref_Local `ref:"Transform"`, // the LayoutGroup node the scene rows are created under
 }

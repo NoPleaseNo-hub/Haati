@@ -1112,27 +1112,6 @@ transform_nested_enclosing_host :: proc(tH: Transform_Handle) -> Transform_Handl
     return {}
 }
 
-// Single pass over transform slots: returns (first matching handle, count).
-// Replaces the previous _count + _first pair which scanned the same slots twice.
-_nested_scene_find_outer_non_nested :: proc(s: ^Scene, id: Local_ID) -> (Transform_Handle, int) {
-	if s == nil || id == 0 do return {}, 0
-	w := ctx_world()
-	first: Transform_Handle = {}
-	n := 0
-	it := pool_iterator(&w.transforms)
-	for tt, h in pool_next(&it) {
-		if tt.scene != s || tt.local_id != id do continue
-		if tt.nested_owned do continue
-		if n == 0 {
-			h := h
-			h.type_key = .Transform
-			first = Transform_Handle(h)
-		}
-		n += 1
-	}
-	return first, n
-}
-
 @(private = "file")
 _transform_is_descendant_or_self :: proc(tH, ancestorH: Transform_Handle) -> bool {
 	w := ctx_world()

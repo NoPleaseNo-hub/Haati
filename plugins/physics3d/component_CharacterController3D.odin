@@ -1,12 +1,11 @@
 package physics3d
 
-// CharacterController3D: Jolt CharacterVirtual capsule controller supporting
-// slopes, stair-stepping, floor-sticking, and external transform teleports.
+// CharacterController3D: SDF swept capsule controller supporting slopes,
+// stair-stepping, floor-sticking, and external transform teleports.
 
 import "base:runtime"
-import "core:math"
 import "core:math/linalg"
-import jolt "haati:external/jolt"
+import sdf "haati:packages/physics_sdf"
 import "haati:engine"
 
 @(init)
@@ -28,7 +27,7 @@ _nav_move_character_controller :: proc(owner: engine.Transform_Handle, desired_h
 @(component={menu="Physics/CharacterController3D"})
 @(typ_guid={guid = "d3e4f5a6-1122-4c3d-8e9f-001122334455"})
 CharacterController3D :: struct {
-	using base:          engine.CompData `inspect:"-"`,
+	using base:          engine.CompData,
 	radius:              f32 `decor:min(0.05)`,
 	height:              f32 `decor:min(0.2)`,
 	max_slope_deg:       f32 `decor:range(1,89)`,
@@ -44,12 +43,11 @@ CharacterController3D :: struct {
 	is_grounded:         bool   `json:"-"`,
 	ground_normal:       [3]f32 `json:"-"`,
 
-	character:           ^jolt.CharacterVirtual `json:"-" inspect:"-"`,
-	shape:               ^jolt.Shape            `json:"-" inspect:"-"`,
-	last_synced_pos:     [3]f32                 `json:"-" inspect:"-"`,
-	has_synced:          bool                   `json:"-" inspect:"-"`,
-	built_radius:        f32                    `json:"-" inspect:"-"`,
-	built_height:        f32                    `json:"-" inspect:"-"`,
+	character:           ^sdf.SDF_Character `json:"-" inspect:"-"`,
+	last_synced_pos:     [3]f32             `json:"-" inspect:"-"`,
+	has_synced:          bool               `json:"-" inspect:"-"`,
+	built_radius:        f32                `json:"-" inspect:"-"`,
+	built_height:        f32                `json:"-" inspect:"-"`,
 }
 
 reset_CharacterController3D :: proc(cc: ^CharacterController3D) {
@@ -69,24 +67,23 @@ reset_CharacterController3D :: proc(cc: ^CharacterController3D) {
 _destroy_character_runtime :: proc(cc: ^CharacterController3D) {
 	if cc == nil do return
 	if cc.character != nil {
-		if _state.world_ready && _state.system != nil {
-			inner_id := jolt.CharacterVirtual_GetInnerBodyID(cc.character)
+		if _state.world_ready && _state.world != nil {
+			inner_id := body_id_from_sdf(cc.character.inner_body_id)
 			if is_body_valid(inner_id) {
-				delete_key(&_state.char_inner_bodies, inner_id)
+				delete_key(&_state.body_owner, inner_id)
 			}
-			if _state.char_vs_char != nil {
-				jolt.CharacterVsCharacterCollisionSimple_RemoveCharacter(_state.char_vs_char, cc.character)
+			for existing, idx in _state.characters {
+				if existing == cc.character {
+					unordered_remove(&_state.characters, idx)
+					break
+				}
 			}
 		}
-		jolt.CharacterBase_Destroy(auto_cast cc.character)
+		sdf.sdf_character_destroy(_state.world, cc.character, runtime.default_allocator())
 		cc.character = nil
 	}
 	delete_key(&_state.char_prev_pos, cc.owner)
 	delete_key(&_state.char_curr_pos, cc.owner)
-	if cc.shape != nil {
-		jolt.Shape_Destroy(cc.shape)
-		cc.shape = nil
-	}
 	cc.has_synced = false
 }
 
@@ -105,16 +102,22 @@ character_move :: proc(cc: ^CharacterController3D, horizontal_vel: [3]f32) {
 	cc.desired_velocity = horizontal_vel
 }
 
-// Applies an upward jump impulse if currently grounded.
-character_jump :: proc(cc: ^CharacterController3D, jump_speed: f32) {
-	if cc == nil || !cc.is_grounded do return
+// Applies an upward jump impulse if currently grounded, returning true when applied.
+character_try_jump :: proc(cc: ^CharacterController3D, jump_speed: f32) -> bool {
+	if cc == nil || !cc.is_grounded do return false
 	cc.velocity.y = max(jump_speed, 0.0)
 	cc.is_grounded = false
+	return true
+}
+
+// Applies an upward jump impulse if currently grounded.
+character_jump :: proc(cc: ^CharacterController3D, jump_speed: f32) {
+	_ = character_try_jump(cc, jump_speed)
 }
 
 _step_character_controllers :: proc(w: ^engine.World, dt: f32) {
 	pool := character_controller3_ds(w)
-	if pool == nil || !_state.world_ready || _state.system == nil do return
+	if pool == nil || !_state.world_ready || _state.world == nil do return
 
 	it := engine.pool_iterator(pool)
 	for cc, _ in engine.pool_next(&it) {
@@ -123,7 +126,6 @@ _step_character_controllers :: proc(w: ^engine.World, dt: f32) {
 
 		r := max(cc.radius, f32(0.05))
 		h := max(cc.height, r * 2.0 + 0.1)
-		half_cyl := max((h - 2.0 * r) * 0.5, f32(0.05))
 
 		if cc.character != nil && (abs(cc.built_radius - r) > 1e-4 || abs(cc.built_height - h) > 1e-4) {
 			_destroy_character_runtime(cc)
@@ -131,57 +133,42 @@ _step_character_controllers :: proc(w: ^engine.World, dt: f32) {
 
 		tw := engine.transform_world(cc.owner)
 		if cc.character == nil {
-			cap_shape := jolt.CapsuleShape_Create(half_cyl, r)
-			if cap_shape == nil do continue
-			cc.shape = auto_cast cap_shape
+			alloc := runtime.default_allocator()
+			slope_deg := clamp(cc.max_slope_deg > 0 ? cc.max_slope_deg : 45.0, f32(1.0), f32(89.0))
+			skin := clamp(cc.skin_width > 0 ? cc.skin_width : f32(0.02), f32(0.005), f32(0.25))
+			cc.character = sdf.sdf_character_create(
+				_state.world,
+				cc.owner,
+				tw.position,
+				r,
+				h,
+				slope_deg,
+				max(cc.step_offset, f32(0.0)),
+				skin,
+				max(cc.stick_to_floor_step, f32(0.0)),
+				max(cc.mass, f32(1.0)),
+				max(cc.max_strength, f32(0.0)),
+				max(cc.gravity, f32(0.0)),
+				alloc,
+			)
+			if cc.character == nil do continue
 
-			settings: jolt.CharacterVirtualSettings
-			jolt.CharacterVirtualSettings_Init(&settings)
-			settings.base.up = {0, 1, 0}
-			settings.base.maxSlopeAngle = math.to_radians(clamp(cc.max_slope_deg > 0 ? cc.max_slope_deg : 45.0, f32(1.0), f32(89.0)))
-			settings.base.enhancedInternalEdgeRemoval = true
-			settings.base.shape = cc.shape
-			settings.innerBodyShape = cc.shape
-			settings.innerBodyLayer = LAYER_CHARACTER
-			settings.mass = max(cc.mass, f32(1.0))
-			settings.maxStrength = max(cc.max_strength, f32(0.0))
-			settings.characterPadding = clamp(cc.skin_width > 0 ? cc.skin_width : f32(0.02), f32(0.005), f32(0.25))
-
-			pos := tw.position
-			rot := _world_quat(tw.rotation)
-			cc.character = jolt.CharacterVirtual_Create(&settings, &pos, &rot, transmute(u64)engine.Handle(cc.owner), _state.system)
-			if cc.character == nil {
-				jolt.Shape_Destroy(cc.shape)
-				cc.shape = nil
-				continue
+			append(&_state.characters, cc.character)
+			inner_id := body_id_from_sdf(cc.character.inner_body_id)
+			if is_body_valid(inner_id) {
+				_state.body_owner[inner_id] = cc.owner
 			}
-			if _state.char_vs_char != nil {
-				jolt.CharacterVsCharacterCollisionSimple_AddCharacter(_state.char_vs_char, cc.character)
-				jolt.CharacterVirtual_SetCharacterVsCharacterCollision(cc.character, _state.char_vs_char)
-			}
-			prev_alloc := context.allocator
-			context.allocator = runtime.default_allocator()
-			inner_id := jolt.CharacterVirtual_GetInnerBodyID(cc.character)
-			if is_body_valid(inner_id) && _state.body_interface != nil {
-				jolt.BodyInterface_SetUserData(_state.body_interface, inner_id, transmute(u64)engine.Handle(cc.owner))
-				_state.char_inner_bodies[inner_id] = cc.owner
-			}
-			_state.char_prev_pos[cc.owner] = pos
-			_state.char_curr_pos[cc.owner] = pos
-			context.allocator = prev_alloc
+			_state.char_prev_pos[cc.owner] = tw.position
+			_state.char_curr_pos[cc.owner] = tw.position
 			cc.built_radius = r
 			cc.built_height = h
-			cc.last_synced_pos = pos
+			cc.last_synced_pos = tw.position
 			cc.has_synced = true
 		} else if cc.has_synced && linalg.length2(tw.position - cc.last_synced_pos) > 1e-6 {
-			pos := tw.position
-			jolt.CharacterVirtual_SetPosition(cc.character, &pos)
-			prev_alloc := context.allocator
-			context.allocator = runtime.default_allocator()
-			_state.char_prev_pos[cc.owner] = pos
-			_state.char_curr_pos[cc.owner] = pos
-			context.allocator = prev_alloc
-			cc.last_synced_pos = pos
+			sdf.sdf_character_set_pos(_state.world, cc.character, tw.position)
+			_state.char_prev_pos[cc.owner] = tw.position
+			_state.char_curr_pos[cc.owner] = tw.position
+			cc.last_synced_pos = tw.position
 		}
 
 		time_scale := max(engine.transform_hierarchy_time_scale(cc.owner), f32(0.0))
@@ -190,45 +177,36 @@ _step_character_controllers :: proc(w: ^engine.World, dt: f32) {
 			continue
 		}
 
-		if cc.is_grounded && cc.velocity.y < 0.0 {
-			cc.velocity.y = 0.0
+		gf_g, gf_ov := physics_sample_gravity_at(w, tw.position, for_rigidbody = false, for_character = true)
+		if gf_ov {
+			if cc.is_grounded && linalg.dot(cc.velocity, gf_g) > 0.0 {
+				gn := linalg.normalize0(gf_g)
+				cc.velocity -= gn * linalg.dot(cc.velocity, gn)
+			} else {
+				cc.velocity += gf_g * char_dt
+			}
 		} else {
-			cc.velocity.y -= max(cc.gravity, f32(0.0)) * char_dt
+			if cc.is_grounded && cc.velocity.y < 0.0 {
+				cc.velocity.y = 0.0
+			} else {
+				cc.velocity.y -= max(cc.gravity, f32(0.0)) * char_dt
+			}
 		}
 
 		move_vel := [3]f32{cc.desired_velocity.x, cc.velocity.y, cc.desired_velocity.z}
-		jolt.CharacterVirtual_SetLinearVelocity(cc.character, &move_vel)
+		sdf.sdf_character_update(_state.world, cc.character, move_vel, char_dt, _state.characters[:])
 
-		stick_down := max(cc.stick_to_floor_step, f32(0.0)) * clamp(time_scale, 0.05, 1.0)
-		ext := jolt.ExtendedUpdateSettings{
-			stickToFloorStepDown             = {0, -stick_down, 0},
-			walkStairsStepUp                 = {0, max(cc.step_offset, f32(0.0)), 0},
-			walkStairsMinStepForward         = 0.02,
-			walkStairsStepForwardTest        = 0.15,
-			walkStairsCosAngleForwardContact = math.cos(math.to_radians(f32(75.0))),
-		}
-		jolt.CharacterVirtual_ExtendedUpdate(cc.character, char_dt, &ext, LAYER_CHARACTER, _state.system, _state.char_body_filter, nil)
+		out_pos := cc.character.pos
+		cc.velocity = cc.character.velocity
+		cc.is_grounded = cc.character.is_grounded
+		cc.ground_normal = cc.character.ground_normal
 
-		out_pos: jolt.RVec3
-		out_vel: jolt.Vec3
-		out_n: jolt.Vec3
-		jolt.CharacterVirtual_GetPosition(cc.character, &out_pos)
-		jolt.CharacterVirtual_GetLinearVelocity(cc.character, &out_vel)
-		jolt.CharacterBase_GetGroundNormal(auto_cast cc.character, &out_n)
-
-		cc.velocity = out_vel
-		cc.is_grounded = jolt.CharacterBase_IsSupported(auto_cast cc.character)
-		cc.ground_normal = linalg.length2(out_n) > 1e-6 ? out_n : [3]f32{0, 1, 0}
-
-		prev_alloc := context.allocator
-		context.allocator = runtime.default_allocator()
 		prev_p := out_pos
 		if cur_p, has_cur := _state.char_curr_pos[cc.owner]; has_cur && linalg.length2(out_pos - cur_p) <= 25.0 {
 			prev_p = cur_p
 		}
 		_state.char_prev_pos[cc.owner] = prev_p
 		_state.char_curr_pos[cc.owner] = out_pos
-		context.allocator = prev_alloc
 
 		engine.transform_set_world_position(cc.owner, out_pos)
 		cc.last_synced_pos = out_pos

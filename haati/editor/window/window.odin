@@ -18,13 +18,19 @@ import "core:mem"
 import "core:strings"
 import "core:fmt"
 import "core:math"
+import "core:path/filepath"
+import "core:time"
 import im "haati:external/odin-imgui"
+import crash_journal "haati:engine/crash_journal"
 import "haati:engine/log"
 import icons "haati:editor/icons"
 import thm "haati:editor/theme"
 import widgets "haati:editor/widgets"
 
 Draw_Proc :: proc()
+
+// Optional callback wired by editor root to jump to a faulted panel's Odin source.
+on_jump_to_fault_hook: proc(file: string, line: int)
 
 _Registered :: struct {
 	id:           string,  // stable handle from the attribute
@@ -33,6 +39,8 @@ _Registered :: struct {
 	title:        cstring, // the imgui window name: "<icon> <title>###<id>"
 	draw:         Draw_Proc,
 	default_size: im.Vec2, // {} = imgui's default
+	faulted:      bool,
+	last_fault:   crash_journal.Sandbox_Fault_Info,
 	// The @(editor_window) that declared it, with its file and line, as
 	// rendered by the generator. Shown on the tab's menu button with debug tooltips on.
 	origin:       string,
@@ -49,8 +57,9 @@ _closed_window_ids: [dynamic]string // LIFO stack for Ctrl+Shift+T reopen closed
 _focus_request: int = -1 // registry index to focus next frame
 main_dockspace_id: im.ID
 main_central_dock_id: im.ID
-// Extendable telemetry hook (nil when Overwatch recorder is stopped -> 0ns overhead).
-on_window_event_hook: proc(action: string, id: string)
+// Extendable telemetry hooks (nil when Overwatch recorder is stopped -> 0ns overhead).
+on_window_event_hook:     proc(action: string, id: string)
+on_window_slow_draw_hook: proc(id: string, duration_ms: f32)
 
 // Records a closed window ID so Ctrl+Shift+T can reopen it in LIFO order.
 push_closed :: proc(id: string) {
@@ -188,11 +197,14 @@ open :: proc(id: string) {
 			if e.reg == ri {
 				e.open = true
 				_focus_request = ri
+				request_focus_by_title(r.title)
 				if on_window_event_hook != nil do on_window_event_hook("Focus Window", resolved_id)
 				return
 			}
 		}
 		append(&_open_windows, _Open{reg = ri, open = true})
+		_focus_request = ri
+		request_focus_by_title(r.title)
 		if on_window_event_hook != nil do on_window_event_hook("Open Window", resolved_id)
 		return
 	}
@@ -432,13 +444,405 @@ _rename_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 	return 0
 }
 
+// ─────────────────────────────────────────────────────────────
+// GLOBAL CTRL + MOUSEWHEEL ZOOM ROUTER & PER-WINDOW CUSTOMIZATION
+// ─────────────────────────────────────────────────────────────
+// Every window in the editor participates in one centralized `Ctrl + MouseWheel`
+// (plus `Ctrl + 0` reset and `Ctrl + =/-`) zoom contract:
+//   1. Windows that zoom a custom canvas/timeline/grid (`uses_independent_pane_zoom(id)`
+//      or `register_window_zoom_handler(id, fn)`) adjust their own domain zoom while
+//      keeping toolbars/chrome at 100% crispness.
+//   2. All other editor & plugin windows (`Inspector`, `Hierarchy`, `Console`, `Output`,
+//      `History`, `Settings`, `CAD & CSG`, etc.) automatically scale their font & widget
+//      metrics via `scoped_window_zoom`, suppressing vertical scroll bleed while `Ctrl`
+//      is held and flashing a crisp `"Zoom: 125% (Ctrl+0)"` HUD pill.
+
+Window_Zoom_Handler :: proc(wheel_delta: f32, reset_to_default: bool)
+
+@(private = "file") _custom_zoom_handlers: map[string]Window_Zoom_Handler
+@(private = "file") _zoom_hud_window_id:   string
+@(private = "file") _zoom_hud_label_buf:   [64]u8
+@(private = "file") _zoom_hud_until_sec:   f64
+
+register_window_zoom_handler :: proc(id: string, handler: Window_Zoom_Handler) {
+	if id == "" do return
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+	if _custom_zoom_handlers == nil {
+		_custom_zoom_handlers = make(map[string]Window_Zoom_Handler)
+	}
+	if id in _custom_zoom_handlers {
+		_custom_zoom_handlers[id] = handler
+	} else {
+		_custom_zoom_handlers[strings.clone(id)] = handler
+	}
+}
+
+notify_zoom_hud :: proc(id: string, scale: f32, custom_label := "") {
+	_zoom_hud_window_id = id
+	lbl := custom_label != "" ? custom_label : fmt.tprintf("Zoom: %.0f%%  (Ctrl+0)", math.round(scale * 100.0))
+	widgets.buf_set(_zoom_hud_label_buf[:], lbl)
+	if im.GetCurrentContext() != nil {
+		_zoom_hud_until_sec = im.GetTime() + 1.15
+	}
+}
+
+// Polls and consumes `Ctrl + MouseWheel` (and `Ctrl + =/- / 0` when focused) for any hovered custom pane/canvas.
+consume_ctrl_wheel :: proc(hovered: bool, focused: bool = false, step: f32 = 0.10) -> (delta: f32, reset: bool) {
+	io := im.GetIO()
+	if !io.KeyCtrl do return 0, false
+	if hovered && io.MouseWheel != 0 {
+		w := io.MouseWheel
+		io.MouseWheel = 0
+		return w * step, false
+	}
+	if (hovered || focused) && !io.WantTextInput {
+		if im.IsKeyPressed(._0, false) || im.IsKeyPressed(.Keypad0, false) {
+			return 0, true
+		}
+		if im.IsKeyPressed(.Equal, false) || im.IsKeyPressed(.KeypadAdd, false) {
+			return step, false
+		}
+		if im.IsKeyPressed(.Minus, false) || im.IsKeyPressed(.KeypadSubtract, false) {
+			return -step, false
+		}
+	}
+	return 0, false
+}
+
 uses_independent_pane_zoom :: proc(id: string) -> bool {
-	// Studio workspaces & content browsers implement independent per-pane Ctrl+MouseWheel zoom
-	// so toolbars, headers, trees & buttons never distort or clip!
+	// Studio workspaces, timeline/sprite/UV canvases, 3D/2D viewports & content browsers
+	// apply Ctrl+MouseWheel to their own canvas/camera/tiles so toolbars & headers never distort!
+	if _custom_zoom_handlers != nil && id in _custom_zoom_handlers {
+		return true
+	}
 	return id == "odin_micro_studio" ||
 	       id == "mh_visual_script" ||
 	       id == "file_explorer" ||
-	       id == "material_editor"
+	       id == "material_editor" ||
+	       id == "sequencer" ||
+	       id == "sprite_editor" ||
+	       id == "uv_editor" ||
+	       id == "tween_graph" ||
+	       id == "Scene" ||
+	       id == "Scene 2D" ||
+	       id == "Game"
+}
+
+Window_Zoom_Scope :: struct {
+	id:            string,
+	has_per_scale: bool,
+	has_eff_scale: bool,
+}
+
+@(private = "file")
+_draw_zoom_hud_if_active :: proc(id: string) {
+	if id == "" || _zoom_hud_window_id != id do return
+	now := im.GetTime()
+	rem := _zoom_hud_until_sec - now
+	if rem <= 0 do return
+	txt := widgets.buf_str(_zoom_hud_label_buf[:])
+	if txt == "" do return
+
+	alpha := f32(clamp(rem / 0.35, 0.0, 1.0))
+	if alpha <= 0.004 do return
+	p     := thm.palette()
+	dl    := im.GetWindowDrawList()
+	if dl == nil do return
+	wpos  := im.GetWindowPos()
+	wsz   := im.GetWindowSize()
+	if wsz.x < 8.0 || wsz.y < 8.0 do return
+	cstr  := widgets.temp_cstr(txt)
+	tsz   := im.CalcTextSize(cstr)
+	if tsz.x <= 0.0 || tsz.y <= 0.0 do return
+	pad   := im.Vec2{8.0, 4.0}
+	rmax  := im.Vec2{wpos.x + wsz.x - 14.0, wpos.y + 32.0 + tsz.y + pad.y * 2.0}
+	rmin  := im.Vec2{rmax.x - tsz.x - pad.x * 2.0, wpos.y + 32.0}
+	if rmin.x >= rmax.x || rmin.y >= rmax.y do return
+	if math.is_nan(rmin.x) || math.is_nan(rmin.y) || math.is_nan(rmax.x) || math.is_nan(rmax.y) do return
+	im.DrawList_AddRectFilled(dl, rmin, rmax, im.GetColorU32ImVec4(thm.with_alpha(p.bg_elevated, 0.94 * alpha)), 5.0)
+	im.DrawList_AddRect(dl, rmin, rmax, im.GetColorU32ImVec4(thm.with_alpha(p.accent, 0.85 * alpha)), 5.0, 1.0)
+	im.DrawList_AddText(dl, rmin + pad, im.GetColorU32ImVec4(thm.with_alpha(p.text_primary, alpha)), cstr)
+}
+
+end_window_zoom :: proc(scope: Window_Zoom_Scope) {
+	if scope.has_eff_scale {
+		im.PopStyleVar(5)
+	}
+	if scope.has_per_scale {
+		im.PopFont()
+	}
+	if scope.id != "" {
+		_draw_zoom_hud_if_active(scope.id)
+	}
+}
+
+@(deferred_out = end_window_zoom)
+scoped_window_zoom :: proc(title_or_id: cstring) -> Window_Zoom_Scope {
+	id := _key(title_or_id)
+	hovered := im.IsWindowHovered(im.HoveredFlags_RootWindow | im.HoveredFlags_ChildWindows | im.HoveredFlags_AllowWhenBlockedByActiveItem)
+	focused := im.IsWindowFocused(im.FocusedFlags_RootAndChildWindows)
+
+	if _custom_zoom_handlers != nil {
+		if handler, ok := _custom_zoom_handlers[id]; ok && handler != nil {
+			delta, reset := consume_ctrl_wheel(hovered, focused, 1.0)
+			if reset || delta != 0 {
+				handler(delta, reset)
+			}
+			return Window_Zoom_Scope{id = id}
+		}
+	}
+
+	indep_zoom := uses_independent_pane_zoom(id)
+	if !indep_zoom {
+		delta, reset := consume_ctrl_wheel(hovered, focused, 0.06)
+		if reset {
+			reset_window_scale(id)
+			notify_zoom_hud(id, 1.0)
+		} else if delta != 0 {
+			curr := get_window_scale(id)
+			new_scale := math.clamp(curr + delta, 0.6, 2.5)
+			set_window_scale(id, new_scale)
+			notify_zoom_hud(id, new_scale)
+		}
+	}
+
+	per_scale := indep_zoom ? f32(1.0) : get_window_scale(id)
+	eff_scale := indep_zoom ? get_main_scale() : get_effective_scale(id)
+	has_per_scale := abs(per_scale - 1.0) > 0.01
+	has_eff_scale := abs(eff_scale - 1.0) > 0.01
+
+	st := im.GetStyle()
+	if has_per_scale {
+		im.PushFontFloat(nil, st.FontSizeBase * per_scale)
+	}
+	if has_eff_scale {
+		im.PushStyleVarImVec2(.FramePadding, {st.FramePadding.x * eff_scale, st.FramePadding.y * eff_scale})
+		im.PushStyleVarImVec2(.ItemSpacing, {st.ItemSpacing.x * eff_scale, st.ItemSpacing.y * eff_scale})
+		im.PushStyleVarImVec2(.ItemInnerSpacing, {st.ItemInnerSpacing.x * eff_scale, st.ItemInnerSpacing.y * eff_scale})
+		im.PushStyleVarImVec2(.CellPadding, {st.CellPadding.x * eff_scale, st.CellPadding.y * eff_scale})
+		im.PushStyleVar(.IndentSpacing, st.IndentSpacing * eff_scale)
+	}
+	return Window_Zoom_Scope{
+		id            = id,
+		has_per_scale = has_per_scale,
+		has_eff_scale = has_eff_scale,
+	}
+}
+
+@(private = "file")
+_Win_Draw_Thunk :: struct {
+	ctx:      runtime.Context,
+	fn:       Draw_Proc,
+	zoom_key: cstring,
+}
+
+@(private = "file")
+_win_draw_thunk_proc :: proc "c" (arg: rawptr) {
+	th := (^_Win_Draw_Thunk)(arg)
+	c := th.ctx
+	c.assertion_failure_proc = crash_journal.sandbox_assertion_failure_proc
+	context = c
+	if th.zoom_key != nil {
+		scoped_window_zoom(th.zoom_key)
+		if th.fn != nil do th.fn()
+	} else {
+		if th.fn != nil do th.fn()
+	}
+}
+
+MAX_GUARDED_SURFACES :: 32
+
+@(private = "file")
+_Guarded_Surface :: struct {
+	id:         string,
+	label:      string,
+	faulted:    bool,
+	fault_hits: u32,
+	last_fault: crash_journal.Sandbox_Fault_Info,
+}
+
+@(private = "file")
+_guarded_surfaces: [MAX_GUARDED_SURFACES]_Guarded_Surface
+@(private = "file")
+_guarded_surface_count: int
+
+@(private = "file")
+_find_or_add_guarded_surface :: proc(id: string, label: string) -> ^_Guarded_Surface {
+	for i in 0 ..< _guarded_surface_count {
+		if _guarded_surfaces[i].id == id {
+			return &_guarded_surfaces[i]
+		}
+	}
+	if _guarded_surface_count >= MAX_GUARDED_SURFACES do return nil
+	s := &_guarded_surfaces[_guarded_surface_count]
+	_guarded_surface_count += 1
+	s^ = _Guarded_Surface{
+		id    = id,
+		label = label != "" ? label : id,
+	}
+	return s
+}
+
+@(private = "file")
+_recover_imgui_error_state :: proc(err_state: ^im.ErrorRecoveryState) {
+	if im.GetCurrentContext() == nil || err_state == nil do return
+	io_rec := im.GetIO()
+	prev_assert  := io_rec.ConfigErrorRecoveryEnableAssert
+	prev_tooltip := io_rec.ConfigErrorRecoveryEnableTooltip
+	io_rec.ConfigErrorRecoveryEnableAssert  = false
+	io_rec.ConfigErrorRecoveryEnableTooltip = false
+	im.ErrorRecoveryTryToRecoverState(err_state)
+	io_rec.ConfigErrorRecoveryEnableAssert  = prev_assert
+	io_rec.ConfigErrorRecoveryEnableTooltip = prev_tooltip
+}
+
+@(private = "file")
+_draw_fault_card_common :: proc(label: string, fallback_proc: string, fault: ^crash_journal.Sandbox_Fault_Info, faulted: ^bool, is_open: ^bool) {
+	p := thm.palette()
+	widgets.wolf_guard_draw(28.0, p.status_warning)
+	im.SameLine(0, 10)
+	im.BeginGroup()
+	widgets.text_coloredf(p.status_error, "%s WolfGuard Isolated Faulted Surface '%s'", icons.ICON_MD_WARNING, label)
+	reason := crash_journal.sandbox_fault_reason(fault)
+	ffile  := crash_journal.sandbox_fault_file(fault)
+	fproc  := crash_journal.sandbox_fault_proc(fault)
+	widgets.textf("%s (%s:%d in %s)",
+		reason != "" ? reason : "Runtime fault",
+		ffile != "" ? filepath.base(ffile) : "<surface>",
+		fault.line,
+		fproc != "" ? fproc : fallback_proc)
+	im.EndGroup()
+	im.Spacing()
+	if ffile != "" && on_jump_to_fault_hook != nil {
+		if im.Button("Jump to Fault") {
+			on_jump_to_fault_hook(ffile, int(fault.line))
+		}
+		im.SameLine(0, 8)
+	}
+	if im.Button("Retry Surface") {
+		faulted^ = false
+		fault^   = {}
+	}
+	if is_open != nil {
+		im.SameLine(0, 8)
+		if im.Button("Close Tab") {
+			is_open^ = false
+		}
+	}
+}
+
+@(private = "file")
+_draw_amputated_panel_card :: proc(r: ^_Registered, is_open: ^bool) {
+	_draw_fault_card_common(r.plain_title, r.id, &r.last_fault, &r.faulted, is_open)
+}
+
+// Runs a built-in editor view or UI pass behind WolfGuard's in-process sandbox
+// (catching Odin panics, bounds traps, Win64 VEH read/null faults, and C/C++
+// ImGui SIGABRT assertions) with automatic Dear ImGui stack recovery.
+run_guarded_surface :: proc(id: string, title: cstring, fn: Draw_Proc, draw_recovery_window := true) -> bool {
+	if fn == nil do return true
+	label := title != nil ? _key(title) : id
+	surf := _find_or_add_guarded_surface(id, label)
+
+	if surf != nil && surf.faulted {
+		if draw_recovery_window && title != nil && im.GetCurrentContext() != nil {
+			if begin(title, nil, {.NoCollapse}) {
+				_draw_fault_card_common(surf.label, surf.id, &surf.last_fault, &surf.faulted, nil)
+			}
+			im.End()
+		}
+		return false
+	}
+
+	im_ctx := im.GetCurrentContext()
+	err_state: im.ErrorRecoveryState
+	if im_ctx != nil {
+		im.ErrorRecoveryStoreState(&err_state)
+	}
+
+	thunk := _Win_Draw_Thunk{ctx = context, fn = fn}
+	has_slow_hook := on_window_slow_draw_hook != nil
+	t_draw_0 := time.tick_now() if has_slow_hook else time.Tick{}
+	fault, draw_ok := crash_journal.sandbox_exec(_win_draw_thunk_proc, &thunk)
+	if has_slow_hook {
+		draw_ms := time.duration_milliseconds(time.tick_since(t_draw_0))
+		if draw_ms >= 16.7 {
+			on_window_slow_draw_hook(id, f32(draw_ms))
+		}
+	}
+	if !draw_ok {
+		_recover_imgui_error_state(&err_state)
+		if surf != nil {
+			surf.faulted    = true
+			surf.fault_hits += 1
+			surf.last_fault = fault
+		}
+		log.error(fmt.tprintf("[WolfGuard] Isolated editor surface '%s' (%s:%d): %s",
+			id,
+			crash_journal.sandbox_fault_file(&fault),
+			fault.line,
+			crash_journal.sandbox_fault_reason(&fault)))
+		return false
+	}
+	return true
+}
+
+// Total count of currently isolated plugin windows + built-in editor surfaces.
+faulted_surface_count :: proc() -> int {
+	n := 0
+	for &r in _registry {
+		if r.faulted do n += 1
+	}
+	for i in 0 ..< _guarded_surface_count {
+		if _guarded_surfaces[i].faulted do n += 1
+	}
+	return n
+}
+
+// First currently isolated panel or built-in surface for HUD display / Jump-to-Fault.
+first_faulted_surface_info :: proc() -> (label: string, fault: crash_journal.Sandbox_Fault_Info, has: bool) {
+	for i in 0 ..< _guarded_surface_count {
+		s := &_guarded_surfaces[i]
+		if s.faulted {
+			return s.label, s.last_fault, true
+		}
+	}
+	for &r in _registry {
+		if r.faulted {
+			return r.plain_title, r.last_fault, true
+		}
+	}
+	return "", {}, false
+}
+
+// Clears fault isolation on all plugin panels and built-in guarded surfaces.
+retry_all_faulted_surfaces :: proc() -> int {
+	cleared := 0
+	for &r in _registry {
+		if r.faulted {
+			r.faulted    = false
+			r.last_fault = {}
+			cleared += 1
+		}
+	}
+	for i in 0 ..< _guarded_surface_count {
+		s := &_guarded_surfaces[i]
+		if s.faulted {
+			s.faulted    = false
+			s.last_fault = {}
+			cleared += 1
+		}
+	}
+	return cleared
+}
+
+// Invokes the registered Code Studio jump hook for a faulted file:line.
+jump_to_fault :: proc(file: string, line: int) {
+	if file != "" && on_jump_to_fault_hook != nil {
+		on_jump_to_fault_hook(file, line)
+	}
 }
 
 // One call per editor frame, after the built-in views. Removal happens here,
@@ -469,39 +873,37 @@ draw_all :: proc() {
 			win_flags += {.HorizontalScrollbar}
 		}
 		if begin(r.title, &e.open, win_flags) {
-			// Real-time Ctrl + Mouse Wheel zoom when hovering over this window
-			io := im.GetIO()
-			if !indep_zoom && io.KeyCtrl && io.MouseWheel != 0 && im.IsWindowHovered(im.HoveredFlags_RootWindow | im.HoveredFlags_ChildWindows) {
-				curr := get_window_scale(r.id)
-				new_scale := math.clamp(curr + io.MouseWheel * 0.05, 0.6, 2.5)
-				set_window_scale(r.id, new_scale)
-				io.MouseWheel = 0
-			}
+			if r.faulted {
+				_draw_amputated_panel_card(r, &e.open)
+			} else {
+				im_ctx := im.GetCurrentContext()
+				err_state: im.ErrorRecoveryState
+				if im_ctx != nil {
+					im.ErrorRecoveryStoreState(&err_state)
+				}
 
-			per_scale := indep_zoom ? f32(1.0) : get_window_scale(r.id)
-			eff_scale := indep_zoom ? get_main_scale() : get_effective_scale(r.id)
-			has_per_scale := abs(per_scale - 1.0) > 0.01
-			has_eff_scale := abs(eff_scale - 1.0) > 0.01
-
-			st := im.GetStyle()
-			if has_per_scale {
-				im.PushFontFloat(nil, st.FontSizeBase * per_scale)
-			}
-			if has_eff_scale {
-				im.PushStyleVarImVec2(.FramePadding, {st.FramePadding.x * eff_scale, st.FramePadding.y * eff_scale})
-				im.PushStyleVarImVec2(.ItemSpacing, {st.ItemSpacing.x * eff_scale, st.ItemSpacing.y * eff_scale})
-				im.PushStyleVarImVec2(.ItemInnerSpacing, {st.ItemInnerSpacing.x * eff_scale, st.ItemInnerSpacing.y * eff_scale})
-				im.PushStyleVarImVec2(.CellPadding, {st.CellPadding.x * eff_scale, st.CellPadding.y * eff_scale})
-				im.PushStyleVar(.IndentSpacing, st.IndentSpacing * eff_scale)
-			}
-
-			r.draw()
-
-			if has_eff_scale {
-				im.PopStyleVar(5)
-			}
-			if has_per_scale {
-				im.PopFont()
+				// Run BOTH scoped_window_zoom (including its zoom HUD draw!) and panel draw
+				// inside the WolfGuard sandbox so C++ ImGui asserts can never escape.
+				thunk := _Win_Draw_Thunk{ctx = context, fn = r.draw, zoom_key = r.title}
+				has_slow_hook := on_window_slow_draw_hook != nil
+				t_draw_0 := time.tick_now() if has_slow_hook else time.Tick{}
+				fault, draw_ok := crash_journal.sandbox_exec(_win_draw_thunk_proc, &thunk)
+				if has_slow_hook {
+					draw_ms := time.duration_milliseconds(time.tick_since(t_draw_0))
+					if draw_ms >= 16.7 {
+						on_window_slow_draw_hook(r.id, f32(draw_ms))
+					}
+				}
+				if !draw_ok {
+					_recover_imgui_error_state(&err_state)
+					r.faulted    = true
+					r.last_fault = fault
+					log.error(fmt.tprintf("[WolfGuard] Isolated editor panel '%s' (%s:%d): %s",
+						r.id,
+						crash_journal.sandbox_fault_file(&fault),
+						fault.line,
+						crash_journal.sandbox_fault_reason(&fault)))
+				}
 			}
 
 			// Title bar decorations for floating/undocked windows
@@ -637,6 +1039,8 @@ decorate_floating_window :: proc(title: cstring, p_open: ^bool = nil) {
 	// recorded every frame so reunite knows where the panel came from.
 	_track_current(title)
 	if im.IsWindowDocked() do return
+	cur_win := im.GetCurrentWindow()
+	if cur_win == nil do return
 
 	win_pos := im.GetWindowPos()
 	win_size := im.GetWindowSize()
@@ -653,36 +1057,49 @@ decorate_floating_window :: proc(title: cstring, p_open: ^bool = nil) {
 	max_min := im.Vec2{close_min.x - btn_w - 2.0, win_pos.y + style.WindowBorderSize}
 	max_max := im.Vec2{close_min.x - 2.0, win_pos.y + title_h}
 
-	mouse_pos := im.GetMousePos()
-	in_close := mouse_pos.x >= close_min.x && mouse_pos.x <= close_max.x && mouse_pos.y >= close_min.y && mouse_pos.y <= close_max.y
-	in_max   := mouse_pos.x >= max_min.x   && mouse_pos.x <= max_max.x   && mouse_pos.y >= max_min.y   && mouse_pos.y <= max_max.y
+	// Register real ImGui items onto the title bar (with AllowOverlap and without advancing
+	// layout cursor) so clicking [□] / [X] holds ActiveId across press->release instead of
+	// falling through to Dear ImGui's UpdateMouseMovingWindowEndFrame() title-bar drag!
+	max_bb   := im.Rect{Min = max_min, Max = max_max}
+	close_bb := im.Rect{Min = close_min, Max = close_max}
+	im.PushClipRect(win_pos, win_pos + {win_size.x, title_h + 2.0}, false)
 
-	// AllowWhenBlockedByActiveItem allows hover and clicks to register even while the title bar dragging handler is active
-	is_win_hovered := im.IsWindowHovered(im.HoveredFlags_AllowWhenBlockedByActiveItem | im.HoveredFlags_RootAndChildWindows)
-	close_hovered := in_close && is_win_hovered
-	max_hovered   := in_max   && is_win_hovered
+	max_id   := im.Window_GetIDStr(cur_win, "##haati_title_max")
+	close_id := im.Window_GetIDStr(cur_win, "##haati_title_close")
+	im.KeepAliveID(max_id)
+	im.KeepAliveID(close_id)
 
-	close_active := close_hovered && im.IsMouseDown(.Left)
-	max_active   := max_hovered   && im.IsMouseDown(.Left)
+	im.SetNextItemAllowOverlap()
+	_ = im.ItemAdd(max_bb, max_id)
+	max_hovered, max_active: bool
+	max_clicked := im.ButtonBehavior(max_bb, max_id, &max_hovered, &max_active, {})
 
-	if close_hovered || max_hovered {
+	im.SetNextItemAllowOverlap()
+	_ = im.ItemAdd(close_bb, close_id)
+	close_hovered, close_active: bool
+	close_clicked := im.ButtonBehavior(close_bb, close_id, &close_hovered, &close_active, {})
+
+	im.PopClipRect()
+
+	if close_hovered || max_hovered || close_active || max_active {
 		im.SetMouseCursor(.Arrow)
-		if im.IsMouseDown(.Left) || im.IsMouseClicked(.Left) {
-			im.StopMouseMovingWindow()
-		}
+		im.StopMouseMovingWindow()
 	}
 
 	outside := viewports_enabled() && in_own_os_window(title)
 	is_max  := is_window_maximized(title)
 
+	mouse_pos := im.GetMousePos()
+	is_win_hovered := im.IsWindowHovered(im.HoveredFlags_AllowWhenBlockedByActiveItem | im.HoveredFlags_RootAndChildWindows)
 	in_title_bar := mouse_pos.x >= win_pos.x && mouse_pos.x < max_min.x && mouse_pos.y >= win_pos.y && mouse_pos.y <= win_pos.y + title_h
-	if (max_hovered && im.IsMouseClicked(.Left)) || (in_title_bar && is_win_hovered && im.IsMouseDoubleClicked(.Left)) {
+	if max_clicked || (in_title_bar && is_win_hovered && im.IsMouseDoubleClicked(.Left)) {
 		im.StopMouseMovingWindow()
 		im.ClearActiveID()
 		toggle_maximize_window(title, win_pos, win_size, outside)
+		is_max = is_window_maximized(title)
 	}
 
-	if close_hovered && im.IsMouseClicked(.Left) {
+	if close_clicked {
 		im.StopMouseMovingWindow()
 		im.ClearActiveID()
 		if p_open != nil {

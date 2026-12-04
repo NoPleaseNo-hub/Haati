@@ -220,6 +220,34 @@ _scrub_non_finite_json_tokens :: proc(raw: []byte, allocator := context.temp_all
 	return strings.to_string(b)
 }
 
+// Recursively removes runtime-local (`_`-prefixed) JSON object keys while preserving metadata keys like `__type`.
+@(private = "file")
+_json_strip_runtime_local_keys :: proc(v: ^json.Value) {
+	if v == nil do return
+	#partial switch &tv in v^ {
+	case json.Object:
+		to_del := make([dynamic]string, 0, 4, context.temp_allocator)
+		for k, &sub in tv {
+			if len(k) > 0 && k[0] == '_' && !strings.has_prefix(k, "__") {
+				append(&to_del, k)
+			} else {
+				_json_strip_runtime_local_keys(&sub)
+			}
+		}
+		for k in to_del {
+			if sub, exists := tv[k]; exists {
+				json.destroy_value(sub)
+			}
+			delete_key(&tv, k)
+			delete(k)
+		}
+	case json.Array:
+		for &elem in tv {
+			_json_strip_runtime_local_keys(&elem)
+		}
+	}
+}
+
 // typed component memory -> fresh json.Value.
 _ext_value_from :: proc(desc: Component_Desc, ptr: rawptr) -> (json.Value, bool) {
 	bytes, merr := json.marshal(any{ptr, desc.tid}, {spec = .JSON}, context.temp_allocator)
@@ -232,9 +260,11 @@ _ext_value_from :: proc(desc: Component_Desc, ptr: rawptr) -> (json.Value, bool)
 			log.errorf("[Scene] Failed to serialize component %s: %v", desc.tid, perr)
 			return nil, false
 		}
-		log.warningf("[Watchdog Scrubber] Sanitized NaN/Inf float in component %s before save", desc.tid)
+		log.warningf("[Wolf Guard] Sanitized NaN/Inf float in component %s before save", desc.tid)
+		_json_strip_runtime_local_keys(&v2)
 		return v2, true
 	}
+	_json_strip_runtime_local_keys(&v)
 	return v, true
 }
 

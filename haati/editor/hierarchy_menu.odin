@@ -9,12 +9,14 @@ package editor
 // clicked row is the target.
 
 import engine "../engine"
+import im "haati:external/odin-imgui"
 import clip "clipboard"
 import "undo"
 import cs "haati:editor/code_studio"
 import vs "haati:editor/visual_script"
 import cad_csg_editor "haati:packages/cad_csg/editor"
 import file_explorer_editor "haati:editor/file_explorer/editor"
+import mat_studio "haati:editor/material_studio"
 
 @(private)
 _studio_or_graph_owns_shortcuts :: proc() -> bool {
@@ -70,6 +72,15 @@ _hierarchy_selection_mutable :: proc() -> bool {
 		if _hierarchy_handle_is_root(h) || _hierarchy_handle_is_nested(h) do continue
 		return true
 	}
+	for h in engine.inspector_selection_all() {
+		if !_hierarchy_handle_valid(h) do continue
+		if _hierarchy_handle_is_root(h) || _hierarchy_handle_is_nested(h) do continue
+		return true
+	}
+	act := engine.inspector_active_selection()
+	if _hierarchy_handle_valid(act) && !_hierarchy_handle_is_root(act) && !_hierarchy_handle_is_nested(act) {
+		return true
+	}
 	return false
 }
 
@@ -85,7 +96,11 @@ _hierarchy_has_selection :: proc() -> bool {
 _edit_can_undo :: proc() -> bool {
 	if cs.code_studio_has_focus() do return cs.code_studio_can_undo()
 	if vs.visual_script_has_focus() do return vs.vs_can_undo()
-	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_undo() do return true
+	if mat_studio.mat_editor_has_focus() do return mat_studio.mat_editor_can_undo()
+	if cad_csg_editor.is_in_cad_mode() {
+		if cad_csg_editor.cad_sketch_can_undo() do return true
+		if cad_csg_editor.mesh_editor_can_undo() do return true
+	}
 	s := undo.get()
 	return s != nil && undo.can_undo(s)
 }
@@ -94,7 +109,11 @@ _edit_can_undo :: proc() -> bool {
 _edit_can_redo :: proc() -> bool {
 	if cs.code_studio_has_focus() do return cs.code_studio_can_redo()
 	if vs.visual_script_has_focus() do return vs.vs_can_redo()
-	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_redo() do return true
+	if mat_studio.mat_editor_has_focus() do return mat_studio.mat_editor_can_redo()
+	if cad_csg_editor.is_in_cad_mode() {
+		if cad_csg_editor.cad_sketch_can_redo() do return true
+		if cad_csg_editor.mesh_editor_can_redo() do return true
+	}
 	s := undo.get()
 	return s != nil && undo.can_redo(s)
 }
@@ -109,11 +128,27 @@ edit_undo_menu :: proc() {
 		vs.vs_undo()
 		return
 	}
-	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_undo() {
-		cad_csg_editor.mesh_editor_undo()
+	if mat_studio.mat_editor_has_focus() {
+		mat_studio.mat_editor_undo()
 		return
 	}
-	if s := undo.get(); s != nil do undo.apply_undo(s)
+	if cad_csg_editor.is_in_cad_mode() {
+		if cad_csg_editor.cad_sketch_can_undo() {
+			cad_csg_editor.cad_sketch_undo()
+			return
+		}
+		if cad_csg_editor.mesh_editor_owns_viewport() && cad_csg_editor.mesh_editor_can_undo() {
+			cad_csg_editor.mesh_editor_undo()
+			return
+		}
+	}
+	if s := undo.get(); s != nil && undo.can_undo(s) {
+		undo.apply_undo(s)
+		return
+	}
+	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_undo() {
+		cad_csg_editor.mesh_editor_undo()
+	}
 }
 
 @(menu_item={path="Edit/Redo", order=-99, shortcut="Ctrl+Shift+Z", enabled=_edit_can_redo})
@@ -126,11 +161,27 @@ edit_redo_menu :: proc() {
 		vs.vs_redo()
 		return
 	}
-	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_redo() {
-		cad_csg_editor.mesh_editor_redo()
+	if mat_studio.mat_editor_has_focus() {
+		mat_studio.mat_editor_redo()
 		return
 	}
-	if s := undo.get(); s != nil do undo.apply_redo(s)
+	if cad_csg_editor.is_in_cad_mode() {
+		if cad_csg_editor.cad_sketch_can_redo() {
+			cad_csg_editor.cad_sketch_redo()
+			return
+		}
+		if cad_csg_editor.mesh_editor_owns_viewport() && cad_csg_editor.mesh_editor_can_redo() {
+			cad_csg_editor.mesh_editor_redo()
+			return
+		}
+	}
+	if s := undo.get(); s != nil && undo.can_redo(s) {
+		undo.apply_redo(s)
+		return
+	}
+	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_redo() {
+		cad_csg_editor.mesh_editor_redo()
+	}
 }
 
 // --- Edit: selection ops (Cut..Delete band, mirrored to hierarchy popup) -----
@@ -170,9 +221,58 @@ _edit_can_paste :: proc() -> bool {
 	return sel_in_project() ? project_ops_can_paste() : _hierarchy_can_paste()
 }
 @(private)
+_Duplicate_Target :: enum u8 {
+	None = 0,
+	Scene,
+	File_Explorer,
+	Legacy_Project,
+	Material_Graph,
+	Visual_Script,
+}
+
+@(private)
+_duplicate_handled_frame: i32 = -1
+
+@(private)
+_resolve_duplicate_target :: proc() -> _Duplicate_Target {
+	if im.GetCurrentContext() != nil {
+		if im.GetIO().WantTextInput do return .None
+		if im.GetTopMostPopupModal() != nil do return .None
+	}
+	if cs.owns_keyboard_shortcuts() do return .None
+
+	// Pass 1: Hovered panel takes precedence so Ctrl+D acts on what the cursor points at.
+	if mat_studio.mat_editor_is_hovered_now() {
+		return mat_studio.mat_editor_can_duplicate() ? .Material_Graph : .None
+	}
+	if vs.visual_script_is_hovered_now() {
+		return vs.vs_can_duplicate_selected() ? .Visual_Script : .None
+	}
+	if file_explorer_editor.explorer_is_hovered_now() {
+		return file_explorer_editor.explorer_can_duplicate() ? .File_Explorer : .None
+	}
+	if _scene_view_is_hovered_now() || _scene_2d_is_hovered_now() || file_explorer_editor.hierarchy_is_hovered_now() {
+		return _hierarchy_selection_mutable() ? .Scene : .None
+	}
+
+	// Pass 2: Focus / menu-click fallback.
+	if mat_studio.mat_editor_has_focus() {
+		return mat_studio.mat_editor_can_duplicate() ? .Material_Graph : .None
+	}
+	if vs.visual_script_has_focus() {
+		return vs.vs_can_duplicate_selected() ? .Visual_Script : .None
+	}
+	if file_explorer_editor.explorer_is_active_for_shortcuts() {
+		return file_explorer_editor.explorer_can_duplicate() ? .File_Explorer : .None
+	}
+	if sel_in_project() do return .Legacy_Project
+	if _hierarchy_selection_mutable() do return .Scene
+	return .None
+}
+
+@(private)
 _edit_can_duplicate :: proc() -> bool {
-	if _studio_or_graph_owns_shortcuts() do return false
-	return sel_in_project() || _hierarchy_selection_mutable()
+	return _resolve_duplicate_target() != .None
 }
 @(private)
 _edit_can_rename :: proc() -> bool {
@@ -245,11 +345,22 @@ hierarchy_paste_menu :: proc() {
 
 @(menu_item={path="Edit/Duplicate", order=-47, shortcut="Ctrl+D", enabled=_edit_can_duplicate})
 hierarchy_duplicate_menu :: proc() {
-	if sel_in_project() {
-		project_ops_duplicate()
-		return
+	if im.GetCurrentContext() != nil {
+		_duplicate_handled_frame = im.GetFrameCount()
 	}
-	_duplicate_selected()
+	switch _resolve_duplicate_target() {
+	case .Scene:
+		_duplicate_selected()
+	case .File_Explorer:
+		_ = file_explorer_editor.explorer_duplicate_selected()
+	case .Legacy_Project:
+		project_ops_duplicate()
+	case .Material_Graph:
+		_ = mat_studio.mat_editor_duplicate_selected()
+	case .Visual_Script:
+		_ = vs.vs_duplicate_selected_nodes()
+	case .None:
+	}
 }
 
 @(private)

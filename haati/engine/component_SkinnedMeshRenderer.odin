@@ -25,7 +25,7 @@ import "log"
 @(component={menu="Mesh/SkinnedMeshRenderer"})
 @(typ_guid={guid = "5f2e77c4-8a3b-4d19-9e06-1c7b4a2f3d85"})
 SkinnedMeshRenderer :: struct {
-    using base: CompData `inspect:"-"`,
+    using base: CompData,
 
     // One material per submesh, like MeshRenderer.
     materials: [dynamic]Asset_GUID `ext:"mat" expand`,

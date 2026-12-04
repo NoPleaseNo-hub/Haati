@@ -54,6 +54,13 @@ asset_catalog_flush_deferred :: proc() {
 // instance marshaled — an exported data dir ships no .meta files).
 asset_catalog_write :: proc(path: string = ASSET_CATALOG_PATH) -> bool {
 	cf := catalog.File{version = catalog.VERSION}
+	if asset_db.boot_scene != {} {
+		cf.boot_scene = uuid.to_string(uuid.Identifier(asset_db.boot_scene), context.temp_allocator)
+	} else if main_sc := project_read_main_scene("", context.temp_allocator); main_sc != "" {
+		if g, gok := asset_db_get_guid(main_sc); gok && g != {} {
+			cf.boot_scene = uuid.to_string(g, context.temp_allocator)
+		}
+	}
 	cf.assets = make(map[string]catalog.Entry, len(asset_db.guid_to_path), context.temp_allocator)
 	for guid, asset_path in asset_db.guid_to_path {
 		entry := catalog.Entry{path = asset_path}

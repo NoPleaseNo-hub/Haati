@@ -19,7 +19,7 @@ Timeline_Wrap :: enum u8 {
 @(component={menu="Playables/PlayableDirector"})
 @(typ_guid={guid = "b7aaabb5-aaee-4aa9-af14-fdc8e2254d6c"})
 PlayableDirector :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	wrap:         Timeline_Wrap,
 	speed:        f32,  // playback speed, 0 runs at 1

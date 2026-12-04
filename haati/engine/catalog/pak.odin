@@ -89,9 +89,12 @@ _normalize_rel_path :: proc(p: string, allocator := context.temp_allocator) -> s
 _is_safe_rel_path :: proc(p: string) -> bool {
 	if len(p) == 0 do return false
 	if p[0] == '/' || p[0] == '\\' do return false
-	if strings.contains_rune(p, ':') do return false
+	for i in 0 ..< len(p) {
+		b := p[i]
+		if b == 0 || b < 0x20 || b == '\\' || b == ':' do return false
+	}
 	for seg in strings.split(p, "/", context.temp_allocator) {
-		if seg == ".." do return false
+		if seg == "" || seg == "." || seg == ".." do return false
 	}
 	return true
 }

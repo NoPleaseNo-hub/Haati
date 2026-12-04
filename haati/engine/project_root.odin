@@ -48,7 +48,7 @@ _norm_slashes :: proc(p: string, allocator := context.temp_allocator) -> string 
 }
 
 // paths_equal compares two filesystem paths after cleaning/normalizing slashes
-// (case-insensitive on Windows).
+// (case-insensitive on Windows and default macOS APFS/HFS+; exact on Linux).
 paths_equal :: proc(a, b: string) -> bool {
     if a == "" && b == "" do return true
     if a == "" || b == "" do return false
@@ -60,7 +60,7 @@ paths_equal :: proc(a, b: string) -> bool {
     }
     na := _norm_slashes(ca, context.temp_allocator)
     nb := _norm_slashes(cb, context.temp_allocator)
-    when ODIN_OS == .Windows {
+    when ODIN_OS == .Windows || ODIN_OS == .Darwin {
         return strings.equal_fold(na, nb)
     } else {
         return na == nb
@@ -321,19 +321,27 @@ project_roots_shutdown :: proc() {
 // --- Safe Directory Link Helpers (NTFS Junction on Windows) -----------------
 
 os_create_dir_link :: proc(link_path, target_dir: string) -> bool {
+    abs_target := target_dir
+    if resolved, aerr := filepath.abs(target_dir, context.temp_allocator); aerr == nil {
+        abs_target = resolved
+    }
     when ODIN_OS == .Windows {
-        abs_target := target_dir
-        if resolved, aerr := filepath.abs(target_dir, context.temp_allocator); aerr == nil {
-            abs_target = resolved
-        }
         win_link, _ := strings.replace_all(link_path, "/", "\\", context.temp_allocator)
         win_target, _ := strings.replace_all(abs_target, "/", "\\", context.temp_allocator)
-        p, started := bg_process_start_to_file(".", {"cmd", "/C", "mklink", "/J", win_link, win_target}, nil, "")
-        if !started do return false
-        exited, code := bg_process_wait(&p, 5000)
-        return exited && code == 0
+        return bg_process_create_ntfs_junction(win_link, win_target)
     } else {
-        return os.symlink(target_dir, link_path) == nil
+        parent: string
+        {
+            context.allocator = context.temp_allocator
+            parent = filepath.dir(link_path)
+        }
+        if parent != "" && parent != "." {
+            _ = os.make_directory_all(parent)
+        }
+        if linfo, lerr := os.lstat(link_path, context.temp_allocator); lerr == nil && linfo.type == .Symlink {
+            _ = os.remove(link_path)
+        }
+        return os.symlink(abs_target, link_path) == nil
     }
 }
 
@@ -341,10 +349,7 @@ os_create_dir_link :: proc(link_path, target_dir: string) -> bool {
 os_remove_dir_link :: proc(link_path: string) -> bool {
     when ODIN_OS == .Windows {
         win_link, _ := strings.replace_all(link_path, "/", "\\", context.temp_allocator)
-        p, started := bg_process_start_to_file(".", {"cmd", "/C", "rmdir", win_link}, nil, "")
-        if !started do return false
-        exited, code := bg_process_wait(&p, 5000)
-        return exited && code == 0
+        return bg_process_remove_ntfs_junction(win_link)
     } else {
         return os.remove(link_path) == nil
     }
@@ -359,8 +364,14 @@ Launcher_Recent_Entry :: struct {
 }
 
 Launcher_Config :: struct {
-    last_project_path: string,
-    recent_projects:   [dynamic]Launcher_Recent_Entry,
+    last_project_path:    string,
+    custom_workspace_dir: string,
+    hub_zoom:             f32,
+    hub_nav_width:        f32,
+    hub_left_ratio:       f32,
+    hub_lists_ratio:      f32,
+    hub_right_top_ratio:  f32,
+    recent_projects:      [dynamic]Launcher_Recent_Entry,
 }
 
 @(private = "file")
@@ -374,6 +385,9 @@ launcher_free_config :: proc(cfg: ^Launcher_Config, allocator := context.allocat
     if cfg.last_project_path != "" {
         delete(cfg.last_project_path, allocator)
     }
+    if cfg.custom_workspace_dir != "" {
+        delete(cfg.custom_workspace_dir, allocator)
+    }
     for e in cfg.recent_projects {
         if e.name != "" do delete(e.name, allocator)
         if e.path != "" do delete(e.path, allocator)
@@ -383,6 +397,7 @@ launcher_free_config :: proc(cfg: ^Launcher_Config, allocator := context.allocat
 }
 
 launcher_load_config :: proc(custom_config_path := "", allocator := context.allocator) -> Launcher_Config {
+    _ = async_io_flush()
     cfg: Launcher_Config
     cfg.recent_projects = make([dynamic]Launcher_Recent_Entry, allocator)
     path := _launcher_config_path(custom_config_path)
@@ -396,6 +411,14 @@ launcher_load_config :: proc(custom_config_path := "", allocator := context.allo
     if parsed.last_project_path != "" {
         cfg.last_project_path = _norm_slashes(parsed.last_project_path, allocator)
     }
+    if parsed.custom_workspace_dir != "" {
+        cfg.custom_workspace_dir = _norm_slashes(parsed.custom_workspace_dir, allocator)
+    }
+    cfg.hub_zoom            = parsed.hub_zoom
+    cfg.hub_nav_width       = parsed.hub_nav_width
+    cfg.hub_left_ratio      = parsed.hub_left_ratio
+    cfg.hub_lists_ratio     = parsed.hub_lists_ratio
+    cfg.hub_right_top_ratio = parsed.hub_right_top_ratio
     for entry in parsed.recent_projects {
         if entry.path == "" do continue
         norm_p := _norm_slashes(entry.path, context.temp_allocator)
@@ -426,14 +449,6 @@ launcher_load_config :: proc(custom_config_path := "", allocator := context.allo
 launcher_save_config :: proc(cfg: ^Launcher_Config, custom_config_path := "") -> bool {
     if cfg == nil do return false
     path := _launcher_config_path(custom_config_path)
-    dir: string
-    {
-        context.allocator = context.temp_allocator
-        dir = filepath.dir(path)
-    }
-    if dir != "" && dir != "." {
-        _ = os.make_directory_all(dir)
-    }
     opts := json.Marshal_Options{
         spec       = .JSON,
         pretty     = true,
@@ -442,7 +457,7 @@ launcher_save_config :: proc(cfg: ^Launcher_Config, custom_config_path := "") ->
     }
     data, merr := json.marshal(cfg^, opts, context.temp_allocator)
     if merr != nil do return false
-    return os.write_entire_file(path, data) == nil
+    return async_io_write_file(path, data, ensure_dir = true, atomic = true)
 }
 
 launcher_record_open_project :: proc(project_dir: string, project_name := "", custom_config_path := "") -> bool {
@@ -526,14 +541,52 @@ launcher_clear_last_project :: proc(custom_config_path := "") -> bool {
     return launcher_save_config(&cfg, custom_config_path)
 }
 
+launcher_save_hub_preferences :: proc(
+    zoom:             f32,
+    nav_width:        f32,
+    left_ratio:       f32,
+    lists_ratio:      f32,
+    right_top_ratio:  f32,
+    custom_ws_dir:    string = "",
+    update_ws_dir:    bool = false,
+    custom_config_path := "",
+) -> bool {
+    alloc := runtime.default_allocator()
+    cfg := launcher_load_config(custom_config_path, alloc)
+    defer launcher_free_config(&cfg, alloc)
+    cfg.hub_zoom            = zoom
+    cfg.hub_nav_width       = nav_width
+    cfg.hub_left_ratio      = left_ratio
+    cfg.hub_lists_ratio     = lists_ratio
+    cfg.hub_right_top_ratio = right_top_ratio
+    if update_ws_dir {
+        if cfg.custom_workspace_dir != "" {
+            delete(cfg.custom_workspace_dir, alloc)
+            cfg.custom_workspace_dir = ""
+        }
+        if custom_ws_dir != "" {
+            cfg.custom_workspace_dir = _norm_slashes(custom_ws_dir, alloc)
+        }
+    }
+    return launcher_save_config(&cfg, custom_config_path)
+}
+
 // --- Project Manifest (`haati.project`), Validation & Scaffolding ----------
 
 PROJECT_MANIFEST_FILE :: "haati.project"
+
+Project_Template_Kind :: enum u8 {
+    Standard_3D         = 0,
+    Destructible_CSG_3D = 1,
+    Starter_2D          = 2,
+    Odin_Gameplay_3D    = 3,
+}
 
 Project_Manifest :: struct {
     name:           string,
     engine_version: string,
     main_scene:     string,
+    template:       string,
     created_unix:   i64,
 }
 
@@ -564,7 +617,7 @@ project_read_display_name :: proc(dir: string, allocator := context.temp_allocat
 project_dir_has_odin_code :: proc(dir: string) -> bool {
     if dir == "" || !os.is_dir(dir) do return false
     _walk_odin :: proc(cur: string, depth: int) -> bool {
-        if depth > 2 do return false
+        if depth > 4 do return false
         h, err := os.open(cur)
         if err != nil do return false
         defer os.close(h)
@@ -574,18 +627,37 @@ project_dir_has_odin_code :: proc(dir: string) -> bool {
         for e in entries {
             if strings.has_prefix(e.name, ".") do continue
             if e.type == .Directory {
-                if e.name == "library" || e.name == "UserSettings" || e.name == "assets" || e.name == "builds" || e.name == "logs" {
+                if e.name == "library" || e.name == "UserSettings" || e.name == "ProjectSettings" ||
+                   e.name == "builds" || e.name == "logs" || e.name == "external" ||
+                   e.name == "samples" || e.name == "cache" || e.name == "Temp" {
                     continue
                 }
                 sub, jerr := filepath.join({cur, e.name}, context.temp_allocator)
                 if jerr == nil && _walk_odin(sub, depth + 1) do return true
-            } else if strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") {
-                return true
+            } else if e.type == .Regular {
+                lo := strings.to_lower(e.name, context.temp_allocator)
+                if strings.has_suffix(lo, ".odin") && !strings.has_suffix(lo, "_mhgraph_generated.odin") {
+                    return true
+                }
             }
         }
         return false
     }
     return _walk_odin(dir, 0)
+}
+
+project_read_main_scene :: proc(project_dir := "", allocator := context.temp_allocator) -> string {
+    dir := project_dir != "" ? project_dir : _active_project_root
+    if dir == "" do dir = "."
+    m_path, jerr := filepath.join({dir, PROJECT_MANIFEST_FILE}, context.temp_allocator)
+    if jerr != nil do return ""
+    if raw, err := os.read_entire_file(m_path, context.temp_allocator); err == nil {
+        manifest: Project_Manifest
+        if json.unmarshal(raw, &manifest, allocator = context.temp_allocator) == nil && manifest.main_scene != "" {
+            return _norm_slashes(manifest.main_scene, allocator)
+        }
+    }
+    return ""
 }
 
 project_is_valid_dir :: proc(dir: string) -> bool {
@@ -629,8 +701,13 @@ project_validate_new_name :: proc(name: string) -> (trimmed: string, err_msg: st
 }
 
 // project_scaffold_new creates `<parent_dir>/<project_name>` with `haati.project`,
-// starter `assets/scenes/main.scene` (+ `.meta` UUID), folders, and initial `editor_settings.json`.
-project_scaffold_new :: proc(parent_dir: string, project_name: string, allocator := context.temp_allocator) -> (created_dir: string, err_msg: string, ok: bool) {
+// starter `assets/scenes/main.scene` (+ `.meta` UUID), folders, optional template Odin code, and initial `editor_settings.json`.
+project_scaffold_new :: proc(
+    parent_dir: string,
+    project_name: string,
+    allocator := context.temp_allocator,
+    template: Project_Template_Kind = .Standard_3D,
+) -> (created_dir: string, err_msg: string, ok: bool) {
     clean_name, v_err, v_ok := project_validate_new_name(project_name)
     if !v_ok {
         return "", v_err, false
@@ -664,14 +741,7 @@ project_scaffold_new :: proc(parent_dir: string, project_name: string, allocator
         "",
         "assets",
         "assets/scenes",
-        "assets/materials",
-        "assets/textures",
-        "assets/models",
-        "assets/audio",
-        "assets/scripts",
-        "ProjectSettings",
         "UserSettings",
-        "library",
     }
     for sub in subdirs {
         dir_p := target
@@ -693,97 +763,70 @@ project_scaffold_new :: proc(parent_dir: string, project_name: string, allocator
         return "", "Failed to write main.scene.meta", false
     }
 
-    starter_scene := `{
-  "schema_version": 2,
-  "root": 1,
-  "transforms": [
-    {
-      "local_id": 1,
-      "name": "Root",
-      "is_active": true,
-      "position": [0.0, 0.0, 0.0],
-      "rotation": [0.0, 0.0, 0.0, 1.0],
-      "scale": [1.0, 1.0, 1.0],
-      "render_layer": 1,
-      "parent": {"pptr": {"local_id": 0, "guid": "00000000-0000-0000-0000-000000000000"}},
-      "children": [
-        {"pptr": {"local_id": 2, "guid": "00000000-0000-0000-0000-000000000000"}},
-        {"pptr": {"local_id": 4, "guid": "00000000-0000-0000-0000-000000000000"}}
-      ],
-      "components": []
-    },
-    {
-      "local_id": 2,
-      "name": "Main Camera",
-      "is_active": true,
-      "position": [0.0, 2.0, 8.0],
-      "rotation": [0.0, 0.0, 0.0, 1.0],
-      "scale": [1.0, 1.0, 1.0],
-      "render_layer": 1,
-      "parent": {"pptr": {"local_id": 1, "guid": "00000000-0000-0000-0000-000000000000"}},
-      "children": [],
-      "components": [{"local_id": 3}]
-    },
-    {
-      "local_id": 4,
-      "name": "Directional Light",
-      "is_active": true,
-      "position": [0.0, 6.0, 0.0],
-      "rotation": [-0.38268343, 0.0, 0.0, 0.92387953],
-      "scale": [1.0, 1.0, 1.0],
-      "render_layer": 1,
-      "parent": {"pptr": {"local_id": 1, "guid": "00000000-0000-0000-0000-000000000000"}},
-      "children": [],
-      "components": [{"local_id": 5}]
-    }
-  ],
-  "nested_scenes": [],
-  "breadcrumbs": [],
-  "components": [
-    {
-      "__type": "7a3b9c1d-2e4f-5a6b-8c7d-9e0f1a2b3c4d",
-      "base": {"enabled": true, "local_id": 3},
-      "order": 0,
-      "projection": 0,
-      "fov": 60.0,
-      "orthographic_size": 5.0,
-      "near_clip": 0.3,
-      "far_clip": 1000.0,
-      "clear_color": [0.19, 0.3, 0.47, 1.0],
-      "render_layer_mask": 4294967295
-    },
-    {
-      "__type": "9f36ee91-34b6-4636-a360-ee872af0436b",
-      "base": {"enabled": true, "local_id": 5},
-      "type": 0,
-      "color": [1.0, 0.98, 0.92, 1.0],
-      "intensity": 1.2,
-      "range": 10.0,
-      "spot_angle": 30.0,
-      "inner_spot_angle": 21.8,
-      "ambient": 0.15,
-      "cast_shadows": true,
-      "shadow_strength": 0.72,
-      "shadow_ground_y": 0.0,
-      "shadow_bias": 0.0015
-    }
-  ]
-}
-`
+    cam_proj_line := template == .Starter_2D ? "      \"projection\": 1,\n" : "      \"projection\": 0,\n"
+    starter_scene := strings.concatenate({
+        "{\n  \"schema_version\": 2,\n  \"root\": 1,\n  \"transforms\": [\n",
+        "    {\n      \"local_id\": 1,\n      \"name\": \"Root\",\n      \"is_active\": true,\n      \"position\": [0.0, 0.0, 0.0],\n      \"rotation\": [0.0, 0.0, 0.0, 1.0],\n      \"scale\": [1.0, 1.0, 1.0],\n      \"render_layer\": 1,\n      \"parent\": {\"pptr\": {\"local_id\": 0, \"guid\": \"00000000-0000-0000-0000-000000000000\"}},\n      \"children\": [\n        {\"pptr\": {\"local_id\": 2, \"guid\": \"00000000-0000-0000-0000-000000000000\"}},\n        {\"pptr\": {\"local_id\": 4, \"guid\": \"00000000-0000-0000-0000-000000000000\"}}\n      ],\n      \"components\": []\n    },\n",
+        "    {\n      \"local_id\": 2,\n      \"name\": \"Main Camera\",\n      \"is_active\": true,\n      \"position\": [0.0, 2.0, 8.0],\n      \"rotation\": [0.0, 0.0, 0.0, 1.0],\n      \"scale\": [1.0, 1.0, 1.0],\n      \"render_layer\": 1,\n      \"parent\": {\"pptr\": {\"local_id\": 1, \"guid\": \"00000000-0000-0000-0000-000000000000\"}},\n      \"children\": [],\n      \"components\": [{\"local_id\": 3}]\n    },\n",
+        "    {\n      \"local_id\": 4,\n      \"name\": \"Directional Light\",\n      \"is_active\": true,\n      \"position\": [0.0, 6.0, 0.0],\n      \"rotation\": [-0.38268343, 0.0, 0.0, 0.92387953],\n      \"scale\": [1.0, 1.0, 1.0],\n      \"render_layer\": 1,\n      \"parent\": {\"pptr\": {\"local_id\": 1, \"guid\": \"00000000-0000-0000-0000-000000000000\"}},\n      \"children\": [],\n      \"components\": [{\"local_id\": 5}]\n    }\n",
+        "  ],\n  \"nested_scenes\": [],\n  \"breadcrumbs\": [],\n  \"components\": [\n",
+        "    {\n      \"__type\": \"7a3b9c1d-2e4f-5a6b-8c7d-9e0f1a2b3c4d\",\n      \"base\": {\"enabled\": true, \"local_id\": 3},\n      \"order\": 0,\n",
+        cam_proj_line,
+        "      \"fov\": 60.0,\n      \"orthographic_size\": 6.0,\n      \"near_clip\": 0.3,\n      \"far_clip\": 1000.0,\n      \"clear_color\": [0.14, 0.20, 0.30, 1.0],\n      \"render_layer_mask\": 4294967295\n    },\n",
+        "    {\n      \"__type\": \"9f36ee91-34b6-4636-a360-ee872af0436b\",\n      \"base\": {\"enabled\": true, \"local_id\": 5},\n      \"type\": 0,\n      \"color\": [1.0, 0.98, 0.92, 1.0],\n      \"intensity\": 1.2,\n      \"range\": 10.0,\n      \"spot_angle\": 30.0,\n      \"inner_spot_angle\": 21.8,\n      \"ambient\": 0.15,\n      \"cast_shadows\": true,\n      \"shadow_strength\": 0.72,\n      \"shadow_ground_y\": 0.0,\n      \"shadow_bias\": 0.0015\n    }\n  ]\n}\n",
+    }, context.temp_allocator)
     scene_path, _ := filepath.join({target, "assets", "scenes", "main.scene"}, context.temp_allocator)
     if os.write_entire_file(scene_path, transmute([]u8)starter_scene) != nil {
         return "", "Failed to write starter assets/scenes/main.scene", false
     }
 
-    init_ed_settings := fmt.tprintf("{\n  \"open_scene_guids\": [%q],\n  \"open_scene_paths\": [\"assets/scenes/main.scene\"]\n}\n", scene_guid_str)
+    is_2d := template == .Starter_2D
+    init_ed_settings := strings.concatenate({
+        "{\n  \"open_scene_guids\": [\"", scene_guid_str, "\"],\n",
+        "  \"open_scene_paths\": [\"assets/scenes/main.scene\"],\n",
+        "  \"has_view_state\": true,\n",
+        "  \"show_scene\": ", is_2d ? "false" : "true", ",\n",
+        "  \"show_scene_2d\": ", is_2d ? "true" : "false", ",\n",
+        "  \"show_game\": false,\n",
+        "  \"show_console\": true,\n",
+        "  \"show_output\": true\n}\n",
+    }, context.temp_allocator)
     ed_settings_path, _ := filepath.join({target, "UserSettings", "editor_settings.json"}, context.temp_allocator)
     _ = os.write_entire_file(ed_settings_path, transmute([]u8)init_ed_settings)
+
+    // Optional plugin manifest & starter Odin gameplay script for Destructible CSG / Odin Gameplay templates
+    if template == .Destructible_CSG_3D {
+        mh_plug := "{\n  \"deps\": [\"cad_csg\", \"physics3d\", \"physics_sdf\"]\n}\n"
+        plug_p, _ := filepath.join({target, "mh_plugin.json"}, context.temp_allocator)
+        _ = os.write_entire_file(plug_p, transmute([]u8)mh_plug)
+    } else if template == .Odin_Gameplay_3D {
+        slug := project_slug_from_name(clean_name, context.temp_allocator)
+        mh_plug := "{\n  \"deps\": [\"physics3d\", \"physics_sdf\"]\n}\n"
+        plug_p, _ := filepath.join({target, "mh_plugin.json"}, context.temp_allocator)
+        _ = os.write_entire_file(plug_p, transmute([]u8)mh_plug)
+
+        starter_odin := fmt.tprintf(
+            "package %s\n\nimport \"haati:engine\"\n\n// Attach `%s_Controller` to any GameObject in Inspector -> Add Component.\n@(component={{menu=\"Gameplay/StarterController\"}})\nStarterController :: struct {{\n\tusing base: engine.CompData,\n\tspeed:      f32,\n}}\n\nreset_StarterController :: proc(c: ^StarterController) {{\n\tif c == nil do return\n\tc.speed = 5.0\n}}\n",
+            slug, clean_name,
+        )
+        odin_p, _ := filepath.join({target, "game_starter.odin"}, context.temp_allocator)
+        _ = os.write_entire_file(odin_p, transmute([]u8)starter_odin)
+    }
+
+    tmpl_name := "standard_3d"
+    switch template {
+    case .Standard_3D:         tmpl_name = "standard_3d"
+    case .Destructible_CSG_3D: tmpl_name = "destructible_csg_3d"
+    case .Starter_2D:          tmpl_name = "starter_2d"
+    case .Odin_Gameplay_3D:    tmpl_name = "odin_gameplay_3d"
+    }
 
     now_unix := time.now()._nsec / 1_000_000_000
     manifest := Project_Manifest{
         name           = clean_name,
         engine_version = "1.0.0",
         main_scene     = "assets/scenes/main.scene",
+        template       = tmpl_name,
         created_unix   = now_unix,
     }
     m_opts := json.Marshal_Options{spec = .JSON, pretty = true, use_spaces = true, spaces = 2}
@@ -874,7 +917,7 @@ resolve_host_tool :: proc(
     repo_root := resolve_repo_root(context.temp_allocator)
     if repo_root != "" && bundled_rel_dir != "" {
         bundled, berr := filepath.join({repo_root, bundled_rel_dir, bin_name}, context.temp_allocator)
-        if berr == nil && os.exists(bundled) {
+        if berr == nil && os.exists(bundled) && !os.is_dir(bundled) {
             r, _ := strings.clone(bundled, allocator)
             return r, true
         }
@@ -882,7 +925,7 @@ resolve_host_tool :: proc(
     if env_var != "" {
         if custom_dir, custom_ok := os.lookup_env(env_var, context.temp_allocator); custom_ok && custom_dir != "" {
             cand, cerr := filepath.join({custom_dir, bin_name}, context.temp_allocator)
-            if cerr == nil && os.exists(cand) {
+            if cerr == nil && os.exists(cand) && !os.is_dir(cand) {
                 r, _ := strings.clone(cand, allocator)
                 return r, true
             }
@@ -890,7 +933,7 @@ resolve_host_tool :: proc(
     }
     if name == "odin" {
         root_odin, rerr := filepath.join({ODIN_ROOT, bin_name}, context.temp_allocator)
-        if rerr == nil && os.exists(root_odin) {
+        if rerr == nil && os.exists(root_odin) && !os.is_dir(root_odin) {
             r, _ := strings.clone(root_odin, allocator)
             return r, true
         }
@@ -900,7 +943,7 @@ resolve_host_tool :: proc(
         for dir in strings.split(path_env, sep, context.temp_allocator) {
             if dir == "" do continue
             p, perr := filepath.join({dir, bin_name}, context.temp_allocator)
-            if perr == nil && os.exists(p) {
+            if perr == nil && os.exists(p) && !os.is_dir(p) {
                 r, _ := strings.clone(p, allocator)
                 return r, true
             }
@@ -911,4 +954,321 @@ resolve_host_tool :: proc(
         return r, false
     }
     return "", false
+}
+
+// =============================================================================
+// Shared Folder-Aware Odin Package Resolution & Script Naming Helpers
+// =============================================================================
+
+// Sanitizes a folder or asset name into a valid Odin `package` identifier.
+// When `preserve_case == false` (default): `"My Scripts"` -> `"my_scripts"`, `"3d-props"` -> `"pkg_3d_props"`, `"struct"` -> `"pkg_struct"`.
+// When `preserve_case == true`: keeps exact letter casing (`"test_Scripts"` -> `"test_Scripts"`) to match `prebuild/packages_gen`.
+sanitize_odin_package_ident :: proc(raw: string, allocator := context.temp_allocator, preserve_case := false) -> string {
+    t := strings.trim_space(raw)
+    if t == "" do return ""
+    b := strings.builder_make(0, len(t) + 4, context.temp_allocator)
+    prev_us := false
+    for r in t {
+        if r >= 'A' && r <= 'Z' {
+            strings.write_byte(&b, preserve_case ? byte(r) : byte(r - 'A' + 'a'))
+            prev_us = false
+        } else if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+            strings.write_byte(&b, byte(r))
+            prev_us = false
+        } else if r == '_' || r == '-' || r == ' ' || r == '.' || r == '/' || r == '\\' {
+            if strings.builder_len(b) > 0 && !prev_us {
+                strings.write_byte(&b, '_')
+                prev_us = true
+            }
+        }
+    }
+    s := strings.trim(strings.to_string(b), "_")
+    if s == "" do return ""
+    if s[0] >= '0' && s[0] <= '9' {
+        s = fmt.tprintf("pkg_%s", s)
+    }
+    lo := preserve_case ? strings.to_lower(s, context.temp_allocator) : s
+    switch lo {
+    case "package", "import", "foreign", "when", "if", "else", "for", "switch", "in",
+         "not_in", "do", "case", "break", "continue", "fallthrough", "defer", "return",
+         "proc", "struct", "union", "enum", "bit_set", "bit_field", "map", "dynamic",
+         "auto_cast", "cast", "transmute", "distinct", "opaque", "using", "inline",
+         "no_inline", "size_of", "align_of", "offset_of", "type_of", "typeid", "context",
+         "or_else", "or_return", "or_break", "or_continue", "nil", "true", "false":
+        s = fmt.tprintf("pkg_%s", s)
+    }
+    res, _ := strings.clone(s, allocator)
+    return res
+}
+
+// Extracts the `package <name>` identifier from raw Odin source (ignoring leading comments & `#+` build tags).
+extract_odin_package_name :: proc(src: string, allocator := context.temp_allocator) -> (pkg_name: string, line_1based: int, found: bool) {
+    if len(src) == 0 do return "", 0, false
+    in_block_comment := false
+    line_no := 0
+    for raw_ln in strings.split_lines(src, context.temp_allocator) {
+        line_no += 1
+        ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
+        if in_block_comment {
+            if idx := strings.index(ln, "*/"); idx >= 0 {
+                in_block_comment = false
+                ln = strings.trim_space(ln[idx + 2:])
+            } else {
+                continue
+            }
+        }
+        if strings.has_prefix(ln, "/*") {
+            if idx := strings.index(ln[2:], "*/"); idx >= 0 {
+                ln = strings.trim_space(ln[idx + 4:])
+            } else {
+                in_block_comment = true
+                continue
+            }
+        }
+        if ln == "" || strings.has_prefix(ln, "//") || strings.has_prefix(ln, "#+") do continue
+        if strings.has_prefix(ln, "package") && (len(ln) == 7 || ln[7] == ' ' || ln[7] == '\t') {
+            rest := strings.trim_space(ln[7:])
+            if cm := strings.index(rest, "//"); cm >= 0 do rest = strings.trim_space(rest[:cm])
+            if cm := strings.index(rest, "/*"); cm >= 0 do rest = strings.trim_space(rest[:cm])
+            end := 0
+            for end < len(rest) {
+                c := rest[end]
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            if end > 0 {
+                res, _ := strings.clone(rest[:end], allocator)
+                return res, line_no, true
+            }
+            return "", line_no, true
+        }
+        // First non-comment code line is not `package` -> file is missing a package declaration
+        break
+    }
+    return "", 0, false
+}
+
+// Resolves the canonical Odin `package <name>` for `dir` matching `prebuild/packages_gen` 1:1:
+// 1. Inside an active Haati game project (or any ancestor folder with `ProjectSettings/`), OR
+//    under `packages/<root>[/<sub>]` / `plugins/<root>[/<sub>]`:
+//    returns `<root>` for the root directory, or `<root>_<sub_with_slashes_underscored>` (exact
+//    folder casing, e.g. `Test/Scripts` -> `test_Scripts`), with `strict_rule = true`.
+// 2. Otherwise, if sibling `.odin` files already exist in `dir` (excluding `exclude_file`),
+//    matches their majority `package <name>` with `strict_rule = true`.
+// 3. Otherwise derives cleanly from the sanitized folder basename (`strict_rule = false`).
+expected_odin_package_for_dir :: proc(
+    dir:          string,
+    exclude_file: string = "",
+    allocator := context.temp_allocator,
+) -> (pkg_name: string, strict_rule: bool) {
+    clean_dir, _ := filepath.clean(dir, context.temp_allocator)
+    norm_dir := _norm_slashes(clean_dir, context.temp_allocator)
+    norm_trim := strings.trim_right(norm_dir, "/")
+    exclude_base := filepath.base(exclude_file) if len(exclude_file) > 0 else ""
+
+    // Helper: format `<slug>` or `<slug>_<sub>` preserving sub-folder casing exactly like `prebuild/packages_gen`
+    _format_pkg_with_sub :: proc(slug, sub_rel: string, alloc: runtime.Allocator) -> string {
+        clean_slug := sanitize_odin_package_ident(slug, context.temp_allocator, preserve_case = false)
+        if clean_slug == "" do return ""
+        sub_t := strings.trim(sub_rel, "/")
+        if sub_t == "" {
+            r, _ := strings.clone(clean_slug, alloc)
+            return r
+        }
+        flat_sub := sanitize_odin_package_ident(sub_t, context.temp_allocator, preserve_case = true)
+        if flat_sub == "" {
+            r, _ := strings.clone(clean_slug, alloc)
+            return r
+        }
+        return fmt.aprintf("%s_%s", clean_slug, flat_sub, allocator = alloc)
+    }
+
+    // 1a. Active external project root (`<proj_root>[/<sub>]` -> `<slug>` or `<slug>_<sub>`)
+    if has_active_project() {
+        proj_root := strings.trim_right(_norm_slashes(active_project_root(), context.temp_allocator), "/")
+        slug := active_project_slug(context.temp_allocator)
+        if slug != "" && proj_root != "" {
+            if norm_trim == "." || norm_trim == "" || paths_equal(norm_trim, proj_root) {
+                return _format_pkg_with_sub(slug, "", allocator), true
+            }
+            proj_pref := strings.concatenate({proj_root, "/"}, context.temp_allocator)
+            if len(norm_trim) > len(proj_pref) && paths_equal(norm_trim[:len(proj_pref)], proj_pref) {
+                return _format_pkg_with_sub(slug, norm_trim[len(proj_pref):], allocator), true
+            }
+        }
+    }
+
+    // 1b. Installed `packages/<root>[/<sub>]` or `plugins/<root>[/<sub>]` path (matches `packages_gen.odin`!)
+    low_norm := strings.to_lower(norm_trim, context.temp_allocator)
+    for marker in ([?]string{"/packages/", "/plugins/", "packages/", "plugins/"}) {
+        if idx := strings.index(low_norm, marker); idx >= 0 {
+            if (marker == "packages/" || marker == "plugins/") && idx > 0 do continue
+            rest := strings.trim(norm_trim[idx + len(marker):], "/")
+            if rest != "" {
+                if sl := strings.index_byte(rest, '/'); sl >= 0 {
+                    root_seg := rest[:sl]
+                    sub_seg  := rest[sl + 1:]
+                    if pkg := _format_pkg_with_sub(root_seg, sub_seg, allocator); pkg != "" {
+                        return pkg, true
+                    }
+                } else {
+                    if pkg := _format_pkg_with_sub(rest, "", allocator); pkg != "" {
+                        return pkg, true
+                    }
+                }
+            }
+        }
+    }
+
+    // 1c. Ancestor walk for standalone external project directory containing `ProjectSettings/` (e.g. `Test/Scripts` -> `test_Scripts`)
+    // Skip engine root itself (`haati/` lives inside `Haati_Engine`, which is not a user package!)
+    eng_r := strings.trim_right(_norm_slashes(engine_root(context.temp_allocator), context.temp_allocator), "/")
+    if norm_trim != "" && norm_trim != "." && (eng_r == "" || !strings.has_prefix(low_norm, strings.to_lower(eng_r, context.temp_allocator))) {
+        probe := norm_trim
+        sub_acc := ""
+        for step := 0; step < 8 && probe != "" && probe != "."; step += 1 {
+            ps_dir, _ := filepath.join({probe, "ProjectSettings"}, context.temp_allocator)
+            if os.is_dir(ps_dir) {
+                proj_base := filepath.base(probe)
+                if pkg := _format_pkg_with_sub(proj_base, sub_acc, allocator); pkg != "" {
+                    return pkg, true
+                }
+                break
+            }
+            parent := strings.trim_right(_norm_slashes(filepath.dir(probe), context.temp_allocator), "/")
+            if parent == "" || parent == probe do break
+            seg := filepath.base(probe)
+            sub_acc = sub_acc == "" ? seg : fmt.tprintf("%s/%s", seg, sub_acc)
+            probe = parent
+        }
+    }
+
+    // 2. Non-project folder: match existing sibling `.odin` files first (majority vote)
+    if clean_dir != "" {
+        if h, err := os.open(clean_dir); err == nil {
+            defer os.close(h)
+            if entries, rerr := os.read_dir(h, -1, context.temp_allocator); rerr == nil {
+                defer os.file_info_slice_delete(entries, context.temp_allocator)
+                votes := make(map[string]int, 4, context.temp_allocator)
+                first_pkg := ""
+                for e in entries {
+                    if e.type == .Directory do continue
+                    if len(exclude_base) > 0 && paths_equal(e.name, exclude_base) do continue
+                    if !strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") do continue
+                    sib_path, _ := filepath.join({clean_dir, e.name}, context.temp_allocator)
+                    if raw, ferr := os.read_entire_file(sib_path, context.temp_allocator); ferr == nil {
+                        if pn, _, ok_p := extract_odin_package_name(string(raw), context.temp_allocator); ok_p && pn != "" {
+                            if first_pkg == "" do first_pkg = pn
+                            votes[pn] = votes[pn] + 1
+                        }
+                    }
+                }
+                best_pkg := ""
+                best_cnt := 0
+                for k, v in votes {
+                    if v > best_cnt || (v == best_cnt && k == first_pkg) {
+                        best_pkg = k
+                        best_cnt = v
+                    }
+                }
+                if best_pkg != "" {
+                    res, _ := strings.clone(best_pkg, allocator)
+                    return res, true
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: sanitized folder basename
+    base := filepath.base(strings.trim(norm_trim, "/"))
+    if len(base) > 0 && base != "." && base != ".." {
+        if clean_base := sanitize_odin_package_ident(base, allocator, preserve_case = false); clean_base != "" {
+            return clean_base, false
+        }
+    }
+    if slug := active_project_slug(allocator); slug != "" {
+        return slug, false
+    }
+    res, _ := strings.clone("game", allocator)
+    return res, false
+}
+
+// Suggests a clean folder-matched filename (e.g. `player.odin` or `player_2.odin`) inside `dir`
+// so newly created `.odin` and `.bodin` scripts naturally reflect their folder/package name.
+suggest_new_script_filename :: proc(dir: string, ext: string, allocator := context.temp_allocator) -> string {
+    clean_ext := ext
+    if clean_ext != "" && !strings.has_prefix(clean_ext, ".") {
+        clean_ext = fmt.tprintf(".%s", clean_ext)
+    }
+    clean_dir, _ := filepath.clean(dir, context.temp_allocator)
+    norm_trim := strings.trim(_norm_slashes(clean_dir, context.temp_allocator), "/")
+    base := sanitize_odin_package_ident(filepath.base(norm_trim), context.temp_allocator)
+    if base == "" || base == "assets" {
+        if pkg, _ := expected_odin_package_for_dir(dir, "", context.temp_allocator); pkg != "" && pkg != "assets" {
+            base = pkg
+        }
+    }
+    if base == "" {
+        base = clean_ext == ".bodin" ? "new_blueprint" : "new_script"
+    }
+
+    cand := fmt.tprintf("%s%s", base, clean_ext)
+    if clean_dir != "" {
+        check_p, _ := filepath.join({clean_dir, cand}, context.temp_allocator)
+        // For `.bodin` pairs, also avoid colliding with an existing sibling `.odin` of the same stem
+        check_odin := clean_ext == ".bodin" ? fmt.tprintf("%s.odin", strings.trim_suffix(check_p, ".bodin")) : ""
+        if os.exists(check_p) || (check_odin != "" && os.exists(check_odin)) {
+            for idx := 2; idx <= 99; idx += 1 {
+                cand_i := fmt.tprintf("%s_%d%s", base, idx, clean_ext)
+                cp, _ := filepath.join({clean_dir, cand_i}, context.temp_allocator)
+                co := clean_ext == ".bodin" ? fmt.tprintf("%s.odin", strings.trim_suffix(cp, ".bodin")) : ""
+                if !os.exists(cp) && (co == "" || !os.exists(co)) {
+                    cand = cand_i
+                    break
+                }
+            }
+        }
+    }
+    res, _ := strings.clone(cand, allocator)
+    return res
+}
+
+// Returns true if another `.odin` file in `dir` (excluding `exclude_file`) declares any of `decl_names`
+// at package scope (`<name> :: ...`), used to prevent duplicate `State`/`on_init`/`on_tick` redeclarations
+// when multiple Blueprint `.odin` files live in the same Odin package directory.
+dir_has_sibling_odin_decl :: proc(dir: string, exclude_file: string, decl_names: []string) -> bool {
+    if dir == "" || len(decl_names) == 0 do return false
+    clean_dir, _ := filepath.clean(dir, context.temp_allocator)
+    exclude_base := filepath.base(exclude_file) if len(exclude_file) > 0 else ""
+    h, err := os.open(clean_dir)
+    if err != nil do return false
+    defer os.close(h)
+    entries, rerr := os.read_dir(h, -1, context.temp_allocator)
+    if rerr != nil do return false
+    defer os.file_info_slice_delete(entries, context.temp_allocator)
+
+    for e in entries {
+        if e.type == .Directory do continue
+        if len(exclude_base) > 0 && paths_equal(e.name, exclude_base) do continue
+        if !strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") do continue
+        sib_path, _ := filepath.join({clean_dir, e.name}, context.temp_allocator)
+        raw, ferr := os.read_entire_file(sib_path, context.temp_allocator)
+        if ferr != nil do continue
+        for raw_ln in strings.split_lines(string(raw), context.temp_allocator) {
+            ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
+            if ln == "" || strings.has_prefix(ln, "//") do continue
+            for dn in decl_names {
+                if strings.has_prefix(ln, dn) && len(ln) > len(dn) {
+                    rest := strings.trim_left_space(ln[len(dn):])
+                    if strings.has_prefix(rest, "::") {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
 }

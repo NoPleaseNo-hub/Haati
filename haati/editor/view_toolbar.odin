@@ -17,6 +17,7 @@ import "../engine"
 import "../engine/log"
 import "haati:editor/icons"
 import "haati:editor/widgets"
+import "haati:engine_editor/asset_pipeline"
 import thm "haati:editor/theme"
 import wnd "haati:editor/window"
 import "menu"
@@ -48,10 +49,77 @@ _play_shutting_down: bool
 Play_Phase :: enum i32 {
     Idle,
     Compiling,
+    Packaging,
     Running,
 }
 
 _play_phase: Play_Phase
+_pkg_last_result: i32 // 0 = none, 1 = ok, -1 = failed
+_pkg_open_requested: bool
+_pkg_initialized: bool
+_pkg_save_scene_before_build: bool = true
+_pkg_launch_after_build: bool = true
+_pkg_include_console: bool = false
+_pkg_name_buf:  [128]u8
+_pkg_scene_buf: [260]u8
+_pkg_out_buf:   [260]u8
+_pkg_last_summary_buf: [320]u8
+
+@(private = "file")
+_sanitize_exe_stem :: proc(raw: string, allocator := context.temp_allocator) -> string {
+    trimmed := strings.trim_space(raw)
+    if trimmed == "" do return strings.clone("HaatiGame", allocator)
+    b := strings.builder_make(context.temp_allocator)
+    for r in trimmed {
+        if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+            strings.write_rune(&b, r)
+        } else if r == ' ' {
+            strings.write_byte(&b, '_')
+        }
+    }
+    res := strings.trim(strings.to_string(b), "_-")
+    if res == "" do return strings.clone("HaatiGame", allocator)
+    out, _ := strings.clone(res, allocator)
+    return out
+}
+
+@(private = "file")
+_sync_packager_defaults :: proc(force_scene := false) {
+    need_scene := force_scene
+    if !_pkg_initialized {
+        _pkg_initialized = true
+        def_name := "HaatiGame"
+        if engine.has_active_project() {
+            def_name = _sanitize_exe_stem(engine.active_project_name(), context.temp_allocator)
+        }
+        widgets.buf_set(_pkg_name_buf[:], def_name)
+
+        if engine.has_active_project() {
+            proj := engine.active_project_root()
+            out_default, _ := filepath.join({proj, "builds", "dist"}, context.temp_allocator)
+            out_norm, _ := strings.replace_all(out_default, "\\", "/", context.temp_allocator)
+            widgets.buf_set(_pkg_out_buf[:], out_norm)
+        } else {
+            widgets.buf_set(_pkg_out_buf[:], "builds/dist")
+        }
+        need_scene = true
+    }
+
+    if need_scene || widgets.buf_str(_pkg_scene_buf[:]) == "" {
+        if scene := engine.sm_scene_get_active(); scene != nil && len(scene.path) > 0 {
+            norm, _ := strings.replace_all(scene.path, "\\", "/", context.temp_allocator)
+            widgets.buf_set(_pkg_scene_buf[:], norm)
+        } else {
+            widgets.buf_set(_pkg_scene_buf[:], "assets/packaged_startup.scene")
+        }
+    }
+}
+
+@(menu_item={path="File/Package Standalone Game...", order=50, shortcut=""})
+package_standalone_game_menu :: proc() {
+    _sync_packager_defaults()
+    _pkg_open_requested = true
+}
 
 // A run configuration = one Odin PROGRAM in a package's run_configs/ folder
 // (docs/Plugins.md). The Play button compiles the selected one and runs it from
@@ -223,7 +291,7 @@ draw_tool_bar :: proc() {
     im.PushStyleVarImVec2(.WindowPadding, im.Vec2{im.GetStyle().WindowPadding.x, TOOLBAR_PAD_Y})
     im.PushStyleVar(.WindowBorderSize, 0)
     im.PushStyleColorImVec4(.WindowBg, p.bg_canvas)
-    open := im.Begin("##ToolBar", nil, {.NoTitleBar, .NoResize, .NoMove, .NoScrollbar, .NoDocking})
+    open := im.Begin("##ToolBar", nil, {.NoTitleBar, .NoResize, .NoMove, .NoScrollbar, .NoCollapse, .NoBringToFrontOnFocus, .NoNavFocus, .NoDocking})
     im.PopStyleColor()
     im.PopStyleVar(2)
     if !open {
@@ -240,8 +308,6 @@ draw_tool_bar :: proc() {
         im.DrawList_AddLine(dl, {wpos.x, wpos.y + wsz.y - 1}, {wpos.x + wsz.x, wpos.y + wsz.y - 1}, im.GetColorU32ImVec4(seam_col), seam_h)
         im.End()
     }
-
-    if len(_run_configs) == 0 do _scan_run_configs()
 
     style := im.GetStyle()
     avail := im.GetContentRegionAvail().x
@@ -302,80 +368,130 @@ _toolbar_button_size :: proc(label: cstring) -> im.Vec2 {
     return size
 }
 
-@(private = "file")
-_run_with_current_scene: bool = true
-
 @(toolbar={zone="left", order=0})
 _toolbar_inline_menus :: proc() {
     menu.draw_inline_menus(_toolbar_measuring)
 }
 
-// Unified Build & Launch Target selector + action in the single right cluster.
-// The phase label sits LEFT of the target selector so "(compiling)" grows inward.
-@(toolbar={zone="right", order=0})
-_toolbar_run_config :: proc() {
-    phase_text: cstring = nil
-    switch sync.atomic_load(&_play_phase) {
-    case .Compiling: phase_text = "(compiling)"
-    case .Running:   phase_text = "(running)"
+// Standalone Game Packager (.exe + .pak + runtime DLLs) in the right toolbar cluster.
+// Replaces the legacy internal `packages/*/run_configs/*.odin` selector.
+@(toolbar={zone="right", order=5})
+_toolbar_package_game :: proc() {
+    p := thm.palette()
+    phase := sync.atomic_load(&_play_phase)
+    last_res := sync.atomic_load(&_pkg_last_result)
+
+    phase_text := ""
+    phase_col := p.text_muted
+    switch phase {
+    case .Packaging:
+        phase_text = "(packaging...)"
+        phase_col  = p.accent
+    case .Compiling:
+        phase_text = "(compiling...)"
+        phase_col  = p.accent
+    case .Running:
+        phase_text = "(running...)"
+        phase_col  = p.sim_running
     case .Idle:
+        if last_res < 0 {
+            phase_text = "(package failed)"
+            phase_col  = im.Vec4{0.96, 0.36, 0.34, 1.0}
+        }
     }
-    if phase_text != nil {
+    if phase_text != "" {
         im.AlignTextToFramePadding()
-        im.TextDisabledUnformatted(phase_text)
+        widgets.text_colored(phase_col, phase_text)
         im.SameLine(0, im.GetStyle().ItemSpacing.x)
     }
 
-    style := im.GetStyle()
-    sel := _selected_run_config()
-    preview := NO_CONFIGS
-    if sel != nil do preview = sel.label
-
-    // Sized to the WIDEST config, not the selected one, so switching configs
-    // never shifts the toolbar. GetFrameHeight is the combo's square arrow box.
-    combo_w := im.CalcTextSize(NO_CONFIGS, nil, false, -1).x
-    for &rc in _run_configs {
-        combo_w = max(combo_w, im.CalcTextSize(rc.label, nil, false, -1).x)
+    if _pkg_open_requested && !_toolbar_measuring {
+        _pkg_open_requested = false
+        _sync_packager_defaults()
+        im.OpenPopup("##toolbar_package_popup")
     }
-    combo_w += style.FramePadding.x * 2 + im.GetFrameHeight()
 
-    im.SetNextItemWidth(combo_w)
-    if im.BeginCombo("##run_config", preview, {}) {
+    is_busy := phase != .Idle
+    popup_open := !_toolbar_measuring && im.IsPopupOpen("##toolbar_package_popup", {})
+    if widgets.toggle_button(
+        icons.ICON_MD_DEPLOYED_CODE + " Package###ToolbarPackageBtn",
+        is_busy || popup_open,
+        {0, 0},
+        p.accent_soft,
+    ) {
+        _sync_packager_defaults()
+        im.OpenPopup("##toolbar_package_popup")
+    }
+    widgets.tooltip("Package Standalone Game (.exe + .pak + runtime DLLs)\nAlso available in File -> Package Standalone Game...")
+
+    im.SetNextWindowSizeConstraints({420, 0}, {560, 640}, nil, nil)
+    if im.BeginPopup("##toolbar_package_popup") {
         if im.IsWindowAppearing() {
-            _scan_run_configs()
-            sel = _selected_run_config()
+            _sync_packager_defaults()
         }
-        im.TextDisabled("Build & Launch Target")
-        im.Separator()
-        for &rc in _run_configs {
-            if im.Selectable(rc.label, sel != nil && sel.id == rc.id) {
-                _select_run_config(rc.id)
-            }
+        widgets.popup_header(icons.ICON_MD_DEPLOYED_CODE, "Package Standalone Game")
+        im.TextDisabled("Builds an optimized standalone executable + packed .pak archive via mh package.")
+        im.Spacing()
+
+        im.AlignTextToFramePadding()
+        im.TextUnformatted("Executable Name")
+        im.SetNextItemWidth(-1)
+        widgets.input_text_buf("##pkg_name", _pkg_name_buf[:])
+
+        im.Spacing()
+        im.AlignTextToFramePadding()
+        im.TextUnformatted("Startup Scene")
+        im.SameLine(im.GetContentRegionAvail().x - 102)
+        if im.SmallButton("Use Active Scene") {
+            _sync_packager_defaults(force_scene = true)
         }
+        im.SetNextItemWidth(-1)
+        widgets.input_text_buf("##pkg_scene", _pkg_scene_buf[:])
+
+        im.Spacing()
+        im.AlignTextToFramePadding()
+        im.TextUnformatted("Output Folder")
+        im.SetNextItemWidth(-1)
+        widgets.input_text_buf("##pkg_out", _pkg_out_buf[:])
+
         im.Spacing()
         im.Separator()
-        im.Checkbox("Forward Live Scene State", &_run_with_current_scene)
-        widgets.tooltip("When checked, launches the standalone build using your current live-edited scene state instead of only the config's pinned disk scene.")
-        im.EndCombo()
-    }
-    widgets.tooltip("Build & Launch Target Configuration")
-}
+        im.Checkbox("Save Active Scene Before Packaging", &_pkg_save_scene_before_build)
+        widgets.tooltip("Saves your current live scene edits and refreshes library/catalog.json before packing the .pak archive.")
+        im.Checkbox("Launch Standalone Game After Build", &_pkg_launch_after_build)
+        im.Checkbox("Include Debug Console Window", &_pkg_include_console)
+        widgets.tooltip("Keep standard stdout/stderr console attached on Windows instead of -subsystem:windows.")
 
-@(toolbar={zone="right", order=10})
-_toolbar_play :: proc() {
-    sel := _selected_run_config()
-    if im.Button(BUTTON_PLAY_TEXT) && sel != nil {
-        run_app_play(sel.id, sel.source, with_current_scene = _run_with_current_scene, mode = _run_mode_from_modifiers())
-    }
-    tip: cstring = "No run configs found (packages/*/run_configs/*.odin)"
-    if sel != nil {
-        if _run_with_current_scene {
-            tip = fmt.ctprintf("Build & Launch with Live Scene (%s)" + MOD_HINT, sel.label)
-        } else {
-            tip = fmt.ctprintf("Build & Launch Pinned Config (%s)" + MOD_HINT, sel.label)
+        summary := widgets.buf_str(_pkg_last_summary_buf[:])
+        if summary != "" || is_busy {
+            im.Spacing()
+            im.Separator()
+            if is_busy {
+                widgets.text_coloredf(p.accent, "%s  Packaging / running standalone build... (see Output log)", icons.ICON_MD_DEPLOYED_CODE)
+            } else if last_res > 0 {
+                widgets.text_coloredf({0.25, 0.90, 0.52, 1.0}, "Built: %s", summary)
+            } else if last_res < 0 {
+                widgets.text_coloredf({0.96, 0.36, 0.34, 1.0}, "%s  %s", icons.ICON_MD_ERROR, summary)
+            }
         }
+
+        im.Spacing()
+        im.Separator()
+        im.BeginDisabled(is_busy)
+        btn_lbl: cstring = _pkg_launch_after_build \
+            ? icons.ICON_MD_ROCKET_LAUNCH + "  Build & Launch Standalone" \
+            : icons.ICON_MD_DEPLOYED_CODE + "  Build Standalone (.exe + .pak)"
+        if widgets.button_colored(btn_lbl, p.accent, {260, 0}) {
+            start_standalone_package_build(_pkg_launch_after_build)
+        }
+        im.EndDisabled()
+        im.SameLine()
+        if im.Button("Output Log", {-1, 0}) {
+            menu.show_output = true
+            wnd.open(icons.TITLE_OUTPUT)
+        }
+        im.EndPopup()
     }
-    widgets.tooltip(tip)
 }
 
 // Quick Antigravity Theme & Density Switcher in the main toolbar.
@@ -430,15 +546,18 @@ _toolbar_relaunch :: proc() {
 }
 
 RunPlayData :: struct {
-    alloc:         mem.Allocator,
-    run_dir:       string,
-    build_command: []string, // compile the run config
-    run_command:   []string, // then execute it, with the scene snapshot appended
+    alloc:          mem.Allocator,
+    run_dir:        string,
+    launch_dir:     string,
+    is_package_job: bool,
+    build_command:  []string, // compile the run config or run `mh package`
+    run_command:    []string, // then execute it (or launch packaged standalone exe)
 }
 
 _destroy_run_play_data :: proc(data: ^RunPlayData) {
     a := data.alloc
     delete(data.run_dir, a)
+    if data.launch_dir != "" do delete(data.launch_dir, a)
     _delete_command(data.build_command, a)
     _delete_command(data.run_command, a)
     free(data, a)
@@ -518,10 +637,13 @@ _run_play_thread_proc :: proc(user_data: rawptr) {
     data := (^RunPlayData)(user_data)
     a := data.alloc
     run_dir := data.run_dir
+    launch_dir := data.launch_dir
+    is_package_job := data.is_package_job
     build_command := data.build_command
     run_command := data.run_command
     free(data, a)
     defer delete(run_dir, a)
+    defer if launch_dir != "" do delete(launch_dir, a)
     defer _delete_command(build_command, a)
     defer _delete_command(run_command, a)
     // Every exit path clears the phase, including the pipe failures below.
@@ -530,13 +652,9 @@ _run_play_thread_proc :: proc(user_data: rawptr) {
     context.allocator = runtime.default_allocator()
     defer free_all(context.temp_allocator)
 
-    // The config binary is a build artifact of this one launch, so it is removed
-    // at both ends: before the build so a crashed editor can never leave one
-    // behind, and after the run so builds/ does not collect one per config
-    // forever. Removing it first also means a build that reports success without
-    // writing its output fails loudly at spawn instead of silently re-running the
-    // previous binary. run_command[0] is that path.
-    config_exe := run_command[0] if len(run_command) > 0 else ""
+    // Ephemeral run_config_* binaries are removed before & after launch;
+    // packaged standalone executables (`is_package_job`) are shipping artifacts and must persist!
+    config_exe := (!is_package_job && len(run_command) > 0) ? run_command[0] : ""
     if config_exe != "" do os.remove(config_exe)
     defer if config_exe != "" do os.remove(config_exe)
 
@@ -622,9 +740,16 @@ _run_play_thread_proc :: proc(user_data: rawptr) {
     // other begins without the config reporting it.
     code := _run_child(run_dir, build_command, stdout_w, stderr_w)
     build_ok := code == 0
-    if build_ok {
+    if is_package_job {
+        sync.atomic_store(&_pkg_last_result, build_ok ? 1 : -1)
+        if !build_ok {
+            widgets.buf_set(_pkg_last_summary_buf[:], fmt.tprintf("Packaging failed (exit code %d) — check Output Log", code))
+        }
+    }
+    if build_ok && len(run_command) > 0 {
         sync.atomic_store(&_play_phase, Play_Phase.Running)
-        code = _run_child(run_dir, run_command, stdout_w, stderr_w)
+        child_dir := launch_dir if launch_dir != "" else run_dir
+        code = _run_child(child_dir, run_command, stdout_w, stderr_w)
     }
 
     // Dropping the parent's write ends is what gives the readers EOF. Join
@@ -637,7 +762,13 @@ _run_play_thread_proc :: proc(user_data: rawptr) {
     thread.destroy(stderr_thread)
 
     if build_ok {
-        output_view_append_line(fmt.tprintf("--- exit code %d ---", code))
+        if is_package_job && len(run_command) == 0 {
+            output_view_append_line("--- standalone game packaged successfully ---")
+        } else {
+            output_view_append_line(fmt.tprintf("--- exit code %d ---", code))
+        }
+    } else if is_package_job {
+        output_view_append_line(fmt.tprintf("--- standalone packaging failed (exit code %d) ---", code))
     } else {
         output_view_append_line(fmt.tprintf("--- run config failed to build (exit code %d) ---", code))
     }
@@ -795,6 +926,129 @@ run_app_play :: proc(id: string, source: string, with_current_scene := false, mo
     // Set before the spawn, not inside the thread, so there is no frame where the
     // thread is alive but the toolbar still reads Idle.
     sync.atomic_store(&_play_phase, Play_Phase.Compiling)
+    _play_thread = thread.create_and_start_with_data(data, _run_play_thread_proc)
+    if _play_thread == nil {
+        sync.atomic_store(&_play_phase, Play_Phase.Idle)
+        _destroy_run_play_data(data)
+    }
+}
+
+start_standalone_package_build :: proc(launch_after := true) {
+    if _play_thread != nil && !thread.is_done(_play_thread) {
+        return
+    }
+    if _play_thread != nil {
+        thread.join(_play_thread)
+        thread.destroy(_play_thread)
+        _play_thread = nil
+    }
+    _sync_packager_defaults()
+    console_clear_on_play()
+    output_view_clear()
+
+    repo_root := engine.resolve_repo_root(context.temp_allocator)
+    odin_exe  := engine.resolve_odin_binary(context.temp_allocator)
+
+    app_name := _sanitize_exe_stem(widgets.buf_str(_pkg_name_buf[:]), context.temp_allocator)
+    widgets.buf_set(_pkg_name_buf[:], app_name)
+
+    scene_rel := strings.trim_space(widgets.buf_str(_pkg_scene_buf[:]))
+    if scene_rel == "" {
+        scene_rel = "assets/packaged_startup.scene"
+        widgets.buf_set(_pkg_scene_buf[:], scene_rel)
+    }
+
+    if _pkg_save_scene_before_build {
+        if scene := engine.sm_scene_get_active(); scene != nil {
+            save_target := scene.path
+            if len(save_target) == 0 {
+                save_target = scene_rel
+            }
+            if len(save_target) > 0 {
+                {
+                    prev_a := context.allocator
+                    context.allocator = context.temp_allocator
+                    dir := filepath.dir(save_target)
+                    context.allocator = prev_a
+                    if len(dir) > 0 && dir != "." {
+                        os.make_directory_all(dir)
+                    }
+                }
+                engine.scene_save(scene, save_target)
+                asset_pipeline.asset_db_refresh()
+                if widgets.buf_str(_pkg_scene_buf[:]) == "" || scene.path == save_target {
+                    norm_s, _ := strings.replace_all(save_target, "\\", "/", context.temp_allocator)
+                    scene_rel = norm_s
+                    widgets.buf_set(_pkg_scene_buf[:], norm_s)
+                }
+            }
+        }
+    }
+
+    out_raw := strings.trim_space(widgets.buf_str(_pkg_out_buf[:]))
+    if out_raw == "" {
+        out_raw = "builds/dist"
+        widgets.buf_set(_pkg_out_buf[:], out_raw)
+    }
+    out_abs := out_raw
+    if !filepath.is_abs(out_abs) {
+        base_dir := engine.active_project_root() if engine.has_active_project() else repo_root
+        out_abs, _ = filepath.join({base_dir, out_raw}, context.temp_allocator)
+    }
+    out_abs_norm, _ := strings.replace_all(out_abs, "\\", "/", context.temp_allocator)
+
+    pkg_cmd := make([dynamic]string, context.temp_allocator)
+    append(&pkg_cmd,
+        odin_exe, "run", "tools/mh", "--", "package",
+        fmt.tprintf("--out=%s", out_abs_norm),
+        fmt.tprintf("--name=%s", app_name),
+        fmt.tprintf("--scene=%s", scene_rel),
+    )
+    if engine.has_active_project() {
+        proj_norm, _ := strings.replace_all(engine.active_project_root(), "\\", "/", context.temp_allocator)
+        append(&pkg_cmd, fmt.tprintf("--project=%s", proj_norm))
+    }
+    if _pkg_include_console {
+        append(&pkg_cmd, "--console")
+    }
+
+    exe_abs, _ := filepath.join({out_abs, fmt.tprintf("%s%s", app_name, runconfig.EXE_SUFFIX)}, context.temp_allocator)
+    exe_disp, _ := strings.replace_all(exe_abs, "\\", "/", context.temp_allocator)
+    widgets.buf_set(_pkg_last_summary_buf[:], fmt.tprintf("%s + %s.pak", exe_disp, app_name))
+    output_view_append_line(fmt.tprintf("[Packager] Building standalone game -> %s", exe_disp))
+
+    run_parts := make([dynamic]string, context.temp_allocator)
+    if launch_after {
+        append(&run_parts, exe_abs)
+    }
+
+    pa := runtime.default_allocator()
+    data, derr := new(RunPlayData, pa)
+    if derr != nil do return
+    data.alloc = pa
+    data.is_package_job = true
+    rd, cerr := strings.clone(repo_root, pa)
+    if cerr != nil {
+        free(data, pa)
+        return
+    }
+    ld, lerr := strings.clone(out_abs, pa)
+    if lerr != nil {
+        delete(rd, pa)
+        free(data, pa)
+        return
+    }
+    data.run_dir = rd
+    data.launch_dir = ld
+    data.build_command = _clone_command(pkg_cmd[:], pa)
+    data.run_command = _clone_command(run_parts[:], pa)
+    if data.build_command == nil || data.run_command == nil {
+        _destroy_run_play_data(data)
+        return
+    }
+
+    sync.atomic_store(&_pkg_last_result, 0)
+    sync.atomic_store(&_play_phase, Play_Phase.Packaging)
     _play_thread = thread.create_and_start_with_data(data, _run_play_thread_proc)
     if _play_thread == nil {
         sync.atomic_store(&_play_phase, Play_Phase.Idle)

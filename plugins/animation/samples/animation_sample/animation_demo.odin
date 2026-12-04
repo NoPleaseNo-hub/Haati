@@ -1,11 +1,9 @@
 package animation_sample
 
-// Sample gameplay for the Animation component (docs/AnimationComponent.md).
-//
-// assets/animation_demo.scene is the imported character: a skinned mesh posed by
-// SkinnedMeshRenderer, its armature, and an Animation component whose layer holds
-// the states this script plays — Idle, Jump and Death as single clips, and
-// Locomotion as a Blend1D over walk and run.
+// Sample gameplay driver for the `Animation` component.
+// Assumes the owning character entity carries a sibling `Animation` component whose
+// layers define named states — Idle, Jump, Death as single clips, and Locomotion
+// as a Blend1D over walk and run (authored with e.g. UAL1_Standard / Mannequin_F).
 //
 // States are played BY NAME, so the scene decides what each button means and a
 // clip can be repointed in the inspector without touching this file.
@@ -17,7 +15,7 @@ import anim "haati:packages/animation"
 @(component={menu="Demo/AnimationDemo"})
 @(typ_guid={guid = "b1d4c0ae-3f57-4a62-9d18-6c0e5a79f284"})
 AnimationDemo :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	// Cross-fade duration the buttons ask for, in seconds. 0 cuts.
 	fade: f32,

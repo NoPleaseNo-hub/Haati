@@ -10,6 +10,7 @@ import "core:path/filepath"
 import "core:encoding/uuid"
 import im "haati:external/odin-imgui"
 import engine "haati:engine"
+import gfx "haati:engine/gfx"
 import wnd "haati:editor/window"
 import icons "haati:editor/icons"
 import thm "haati:editor/theme"
@@ -17,12 +18,13 @@ import undo "haati:editor/undo"
 import clip "haati:editor/clipboard"
 import editor_visuals "haati:editor/editor_visuals"
 import widgets "haati:editor/widgets"
+import mat_studio "haati:editor/material_studio"
 import inspector "haati:editor/inspector"
 import file_exp "haati:editor/file_explorer"
+import vs "haati:editor/visual_script"
 import cad_csg "haati:packages/cad_csg"
 import cad_csg_editor "haati:packages/cad_csg/editor"
 import control_rig "haati:packages/control_rig"
-import physics3d "haati:packages/physics3d"
 
 // ─────────────────────────────────────────────────────────────
 // HIERARCHY — SCENE TREE DOCK
@@ -42,7 +44,13 @@ import physics3d "haati:packages/physics3d"
 @(private = "file") _vh_ping_flash_tH:       engine.Transform_Handle = {}
 @(private = "file") _vh_ping_flash_timer:    f32 = 0.0
 @(private = "file") _vh_scroll_to_ping_tH:   engine.Transform_Handle = {}
-@(private = "file") _vh_scroll_to_selected:  bool = false
+@(private = "file") _vh_window_hovered:      bool = false
+@(private = "file") _vh_hover_frame:         u64  = 0
+
+hierarchy_is_hovered_now :: proc() -> bool {
+	return _vh_hover_frame > 0 && _vh_hover_frame >= gfx.frame_index && _vh_window_hovered
+}
+@(private = "package") _vh_scroll_to_selected: bool = false
 @(private = "file") _vh_force_close_all:     bool = false
 
 // Navigation and multi-selection lists (dynamic, unbounded entity count)
@@ -73,6 +81,17 @@ hierarchy_prefs: Hierarchy_Prefs
 @(private = "file") _vh_open_nodes:            map[engine.Local_ID]bool
 @(private = "file") _vh_pending_open_nodes:    map[engine.Transform_Handle]bool
 @(private = "file") _vh_pending_close_nodes: map[engine.Transform_Handle]bool
+@(private = "file") _vh_ctx_open_tH:           engine.Transform_Handle = {}
+
+_VH_Flat_Row :: struct {
+	tH:           engine.Transform_Handle,
+	sc:           ^engine.Scene,
+	depth:        int,
+	has_children: bool,
+	is_open:      bool,
+	matches_self: bool,
+}
+@(private = "file") _vh_flat_rows: [dynamic]_VH_Flat_Row
 // Recursively marks `tH` and all of its descendants to collapse:
 @(private = "file")
 _vh_collapse_node_recursive :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene) {
@@ -145,9 +164,7 @@ _vh_collapse_node_recursive :: proc(tH: engine.Transform_Handle, sc: ^engine.Sce
 @(private = "file") _vh_recent_scenes_len:              [12]int
 @(private = "file") _vh_recent_scenes_count:            int = 0
 
-// Searchable Add Node / Add Component & New Odin Component Script Modal state
-@(private = "file") _vh_add_node_search_buf:            [128]u8
-@(private = "file") _vh_attach_comp_search_buf:         [128]u8
+// New Odin Component Script Modal state
 @(private = "file") _vh_show_new_comp_modal:            bool = false
 @(private = "file") _vh_new_comp_modal_open_pending:    bool = false
 @(private = "file") _vh_new_comp_name_buf:              [128]u8
@@ -180,6 +197,33 @@ Node_Badge :: struct {
 	icon:      cstring,
 	color:     [4]f32,
 	type_name: string,
+}
+
+resolve_hierarchy_code_jump_target :: proc(t: ^engine.Transform) -> (
+	is_blueprint: bool,
+	bp_path:      string,
+	comp_key:     engine.TypeKey,
+	display_name: string,
+	ok:           bool,
+) {
+	if t == nil do return false, "", {}, "", false
+	if w := engine.ctx_world(); w != nil {
+		for c in t.components {
+			if c.handle.type_key == .VisualScriptRunner {
+				if vsr := cast(^engine.VisualScriptRunner)engine.world_pool_get(w, c.handle); vsr != nil && vsr.graph_path != "" {
+					base := vsr.graph_path
+					if sl := strings.last_index_any(base, "/\\"); sl >= 0 && sl + 1 < len(base) {
+						base = base[sl + 1:]
+					}
+					return true, vsr.graph_path, .VisualScriptRunner, base, true
+				}
+			}
+		}
+	}
+	if ck, ct, has := _vh_node_find_code_key(t); has {
+		return false, "", ck, ct, true
+	}
+	return false, "", {}, "", false
 }
 
 @(private = "file")
@@ -373,6 +417,11 @@ _vh_reveal_ancestors :: proc(target_h: engine.Transform_Handle) {
 @(private = "file")
 _vh_restore_scene_state :: proc(scene: ^engine.Scene) {
 	if scene == nil do return
+	path_key := _vh_scene_key(scene)
+	if _vh_restored_scene_ptr == scene && _vh_restored_scene_path == path_key {
+		return
+	}
+
 	if len(scene.path) > 0 {
 		sc_disk := _vh_normalize_scene_disk_path(scene.path, context.temp_allocator)
 		if len(sc_disk) > 0 && !os.exists(sc_disk) {
@@ -394,16 +443,12 @@ _vh_restore_scene_state :: proc(scene: ^engine.Scene) {
 						if scene_count == 1 && len(scene_cand) > 0 {
 							delete(scene.path)
 							scene.path = strings.clone(scene_cand)
+							path_key = _vh_scene_key(scene)
 						}
 					}
 				}
 			}
 		}
-	}
-	path_key := _vh_scene_key(scene)
-
-	if _vh_restored_scene_ptr == scene && _vh_restored_scene_path == path_key {
-		return
 	}
 	if len(_vh_restored_scene_path) > 0 do delete(_vh_restored_scene_path)
 	_vh_restored_scene_path = strings.clone(path_key)
@@ -845,128 +890,9 @@ _vh_duplicate_selected :: proc() {
 	}
 }
 
-@(private = "file")
-_vh_create_node_with_components :: proc(name: string, comp_keys: []engine.TypeKey = nil, force_root: bool = false) {
-	parentH := _vh_selected_tH
-	w := engine.ctx_world()
-	scene := engine.sm_scene_get_active()
-	if scene == nil do return
-
-	if force_root || parentH == {} || !engine.pool_valid(&w.transforms, engine.Handle(parentH)) {
-		parentH = engine.Transform_Handle(scene.root.handle)
-	}
-
-	g := undo.group_begin(fmt.tprintf("Create %s", name))
-	defer undo.group_end(&g)
-	undo.record_selection_snapshot()
-
-	newH := engine.transform_new(name, parentH)
-	undo.record_create(newH, parentH)
-	engine.transform_ensure_unique_name(newH)
-
-	// If parenting under a scaled parent, normalize local scale so world scale is [1, 1, 1]
-	t := engine.pool_get(&w.transforms, engine.Handle(newH))
-	if t != nil && parentH != engine.Transform_Handle(scene.root.handle) {
-		pw := engine.transform_world(parentH)
-		safe_scale := [3]f32{
-			pw.scale.x != 0 ? pw.scale.x : 1,
-			pw.scale.y != 0 ? pw.scale.y : 1,
-			pw.scale.z != 0 ? pw.scale.z : 1,
-		}
-		t.scale = [3]f32{1, 1, 1} / safe_scale
-		// If parenting directly under a SpringArm3D, place the new child right at the tip of the SpringArm!
-		if _, arm := physics3d.get_comp(parentH, physics3d.SpringArm3D); arm != nil {
-			t.position = physics3d.spring_arm_tip_local(arm, arm.spring_length)
-		}
-	}
-
-	for key in comp_keys {
-		owned, ptr := engine.transform_add_comp(newH, key)
-		if ptr != nil {
-			if key == .MeshFilter {
-				if mf := cast(^engine.MeshFilter)ptr; mf != nil {
-					if guid, err := uuid.read("9b978885-12f8-4d30-be4d-d9c2c2074477"); err == nil {
-						mf.mesh = engine.PPtr{guid = engine.Asset_GUID(guid)}
-					}
-				}
-			} else if key == .MeshRenderer {
-				if mr := cast(^engine.MeshRenderer)ptr; mr != nil {
-					if guid, err := uuid.read("86518465-b823-4eb9-b3f5-c0deef450fc6"); err == nil {
-						append(&mr.materials, engine.Asset_GUID(guid))
-					}
-				}
-			} else if key == .Light {
-				if l := cast(^engine.Light)ptr; l != nil {
-					engine.reset_Light(l)
-					if strings.contains(name, "Point") {
-						l.type = .Point
-						l.intensity = 1.6
-						l.range = 14.0
-					} else if strings.contains(name, "Spot") {
-						l.type = .Spot
-						l.intensity = 2.0
-						l.range = 16.0
-						l.spot_angle = 42.0
-						l.inner_spot_angle = 28.0
-					}
-				}
-				if t_light := engine.pool_get(&w.transforms, engine.Handle(newH)); t_light != nil {
-					if t_light.position == {} {
-						t_light.position = {0, 6.0, 0}
-					}
-					if t_light.rotation == engine.QUAT_IDENTITY {
-						// Default downward sun/spot angle (-50 deg pitch, +35 deg yaw) so shadows work immediately
-						t_light.rotation = {-0.402641, 0.272532, 0.127084, 0.864361}
-					}
-				}
-			} else if key == .Camera {
-				if c := cast(^engine.Camera)ptr; c != nil {
-					c.fov = 60.0
-					c.near_clip = 0.3
-					c.far_clip = 1000.0
-				}
-			}
-			t_curr := engine.pool_get(&w.transforms, engine.Handle(newH))
-			if t_curr != nil {
-				undo.record_add_component(newH, owned.handle, len(t_curr.components) - 1)
-			}
-		}
-	}
-
-	scene.dirty = true
-	undo.group_commit(&g)
-	_vh_select_node(newH, ping = true)
-	_vh_scroll_to_selected = true
-}
-
-@(private = "file")
-_vh_create_empty_child :: proc(name: string = "Node") {
-	_vh_create_node_with_components(name, nil, force_root = false)
-}
-
 @(private = "package")
 _vh_attach_component_to_node :: proc(tH: engine.Transform_Handle, key: engine.TypeKey) -> bool {
-	w := engine.ctx_world()
-	if w == nil || tH == {} || !engine.pool_valid(&w.transforms, engine.Handle(tH)) do return false
-	t := engine.pool_get(&w.transforms, engine.Handle(tH))
-	if t == nil do return false
-	_, existing_idx := engine.transform_find_comp(t, key)
-	if existing_idx >= 0 do return false
-
-	g := undo.group_begin(fmt.tprintf("Add %v", key))
-	defer undo.group_end(&g)
-
-	owned, ptr := engine.transform_add_comp(tH, key)
-	if ptr == nil do return false
-	t_curr := engine.pool_get(&w.transforms, engine.Handle(tH))
-	if t_curr != nil {
-		undo.record_add_component(tH, owned.handle, len(t_curr.components) - 1)
-		if t_curr.scene != nil do t_curr.scene.dirty = true
-	}
-	if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true
-	undo.group_commit(&g)
-	_vh_select_node(tH, ping = false)
-	return true
+	return catalog_attach_component_with_companions(tH, key)
 }
 
 @(private = "package")
@@ -988,41 +914,9 @@ _vh_is_custom_script_path :: proc(src_path: string) -> bool {
 
 @(private = "package")
 _vh_classify_component_key :: proc(key: engine.TypeKey, src_path: string) -> (category: string, icon: cstring, col: im.Vec4) {
-	p_lower := strings.to_lower(src_path, context.temp_allocator)
-	if _vh_is_custom_script_path(src_path) {
-		return "Custom Scripts", icons.ICON_MD_CODE, {0.20, 0.95, 0.55, 1.0}
-	}
-	if key == .SpringArm3D {
-		return "Physics 3D", icons.ICON_MD_OPEN_WITH, {1.0, 0.72, 0.18, 1.0}
-	}
-	if strings.contains(p_lower, "physics3d") || key == .SpringBone {
-		return "Physics 3D", icons.ICON_MD_WIDGETS, {0.95, 0.58, 0.18, 1.0}
-	}
-	if (strings.contains(p_lower, "control_rig") || strings.contains(p_lower, "animation")) && !strings.contains(p_lower, "sequencer/track") && !strings.contains(p_lower, "animation_sample") {
-		return "Animation & Control Rig", icons.ICON_MD_ANIMATION, {0.78, 0.48, 0.98, 1.0}
-	}
-	if key == .Camera {
-		return "3D & Rendering", icons.ICON_MD_VISIBILITY, {0.20, 0.85, 0.95, 1.0}
-	}
-	if key == .Light {
-		return "3D & Rendering", icons.ICON_MD_RECORD, {1.0, 0.82, 0.20, 1.0}
-	}
-	if key == .MeshFilter || key == .MeshRenderer || key == .SkinnedMeshRenderer || key == .ParticleSystem || key == .CSGVolume {
-		return "3D & Rendering", icons.ICON_MD_DEPLOYED_CODE, {0.30, 0.72, 0.98, 1.0}
-	}
-	if strings.contains(p_lower, "audio") && !strings.contains(p_lower, "sequencer") {
-		return "Audio", icons.ICON_MD_VOLUME_UP, {0.95, 0.42, 0.70, 1.0}
-	}
-	if strings.contains(p_lower, "physics2d") || strings.contains(p_lower, "sprites") {
-		return "2D Nodes", icons.ICON_MD_IMAGE, {0.25, 0.85, 0.55, 1.0}
-	}
-	if strings.contains(p_lower, "ui_canvas") || strings.contains(p_lower, "mhgui") || strings.contains(p_lower, "text") {
-		return "UI Controls", icons.ICON_MD_LAYERS, {0.85, 0.85, 0.92, 1.0}
-	}
-	if strings.contains(p_lower, "sequencer") || strings.contains(p_lower, "tween") {
-		return "Timeline & Tween", icons.ICON_MD_PLAY_CIRCLE, {0.55, 0.75, 0.95, 1.0}
-	}
-	return "Gameplay & Misc", icons.ICON_MD_CODE, {0.55, 0.85, 0.65, 1.0}
+	cat, ic, c := catalog_classify_component(key, src_path)
+	lbl, _, _ := catalog_category_meta(cat)
+	return lbl, ic, c
 }
 
 @(private = "package")
@@ -1091,17 +985,19 @@ _vh_default_odin_component_folder :: proc() -> string {
 	if scene := engine.sm_scene_get_active(); scene != nil && len(scene.path) > 0 {
 		norm_path, _ := strings.replace_all(scene.path, "\\", "/", context.temp_allocator)
 		dir_norm, _ := strings.replace_all(filepath.dir(norm_path), "\\", "/", context.temp_allocator)
-		if engine.has_active_project() {
-			if sub := _vh_sanitize_odin_subfolder(dir_norm); len(sub) > 0 {
-				return sub
-			}
-		}
-		for marker in ([?]string{"assets/scripts", "custom_scripts"}) {
+		for marker in ([?]string{"assets/scripts", "custom_scripts", "scripts"}) {
 			if idx := strings.index(dir_norm, marker); idx >= 0 {
 				sub := strings.trim(dir_norm[idx + len(marker):], "/")
-				return _vh_sanitize_odin_subfolder(sub)
+				san := _vh_sanitize_odin_subfolder(sub)
+				if engine.has_active_project() {
+					return san != "" ? fmt.tprintf("scripts/%s", san) : "scripts"
+				}
+				return san
 			}
 		}
+	}
+	if engine.has_active_project() {
+		return "scripts"
 	}
 	return ""
 }
@@ -1206,387 +1102,6 @@ _vh_open_new_odin_component_modal :: proc(preferred_node_name: string = "") {
 	}
 	_vh_show_new_comp_modal = true
 	_vh_new_comp_modal_open_pending = true
-}
-
-@(private = "file")
-_vh_draw_add_node_menu_items :: proc(force_root: bool = false) {
-	if im.IsWindowAppearing() {
-		mem.zero(&_vh_add_node_search_buf, len(_vh_add_node_search_buf))
-		im.SetKeyboardFocusHere()
-	}
-
-	q_str := strings.trim_space(string(cstring(raw_data(_vh_add_node_search_buf[:]))))
-	im.SetNextItemWidth(len(q_str) > 0 ? 386.0 : 290.0)
-	enter_pressed := im.InputTextWithHint(
-		"##VHAddNodeSearch",
-		fmt.ctprintf("%s  Search nodes or components...", icons.ICON_MD_SEARCH),
-		cstring(raw_data(_vh_add_node_search_buf[:])),
-		len(_vh_add_node_search_buf),
-		{.EnterReturnsTrue},
-	)
-	if len(q_str) > 0 {
-		im.SameLine(0, 4)
-		if im.Button(fmt.ctprintf("%s##VHClearAddNodeSearch", icons.ICON_MD_CLOSE), {26, 0}) {
-			mem.zero(&_vh_add_node_search_buf, len(_vh_add_node_search_buf))
-			q_str = ""
-		}
-	}
-	im.Separator()
-
-	// ── SEARCH FILTER MODE: Unified color-coded list (no duplicate single-component presets) ──
-	if len(q_str) > 0 {
-		VH_Node_Preset :: struct {
-			label:     string,
-			node_name: string,
-			keys:      []engine.TypeKey,
-			icon:      cstring,
-			col:       im.Vec4,
-		}
-		// Only multi-component bundles / configured presets here; single-component nodes
-		// (Camera, SpringArm3D, SphereCollider, BoxCollider, CapsuleCollider, AudioSource, etc.)
-		// are listed once by the component loop below so nothing ever duplicates!
-		presets := []VH_Node_Preset{
-			{"Node (Empty Transform)", "Node", nil, icons.ICON_MD_ACCOUNT_TREE, {0.75, 0.82, 0.92, 1.0}},
-			{"RigidBody3D (Rigidbody + BoxCollider)", "RigidBody3D", {.Rigidbody, .BoxCollider}, icons.ICON_MD_WIDGETS, {0.95, 0.58, 0.18, 1.0}},
-			{"Mesh (MeshFilter + MeshRenderer)", "Mesh", {.MeshFilter, .MeshRenderer}, icons.ICON_MD_DEPLOYED_CODE, {0.30, 0.72, 0.98, 1.0}},
-			{"SkinnedMesh (MeshFilter + SkinnedMeshRenderer)", "SkinnedMesh", {.MeshFilter, .SkinnedMeshRenderer}, icons.ICON_MD_ANIMATION, {0.78, 0.48, 0.98, 1.0}},
-			{"ArmatureDeformedMesh (ControlRig + ArmatureDeformedMesh)", "ArmatureDeformedMesh", {.ControlRig, .ArmatureDeformedMesh}, icons.ICON_MD_ANIMATION, {0.78, 0.48, 0.98, 1.0}},
-			{"Directional Light (Sun + Shadows)", "DirectionalLight3D", {.Light}, icons.ICON_MD_RECORD, {1.0, 0.82, 0.20, 1.0}},
-			{"Point Light (Omni + Shadows)", "PointLight3D", {.Light}, icons.ICON_MD_RECORD, {1.0, 0.82, 0.20, 1.0}},
-			{"Spot Light (Cone + Shadows)", "SpotLight3D", {.Light}, icons.ICON_MD_RECORD, {1.0, 0.82, 0.20, 1.0}},
-			{"RigidBody2D (Rigidbody2D + BoxCollider2D)", "RigidBody2D", {.Rigidbody2D, .BoxCollider2D}, icons.ICON_MD_WIDGETS, {0.25, 0.85, 0.55, 1.0}},
-			{"Canvas (Root UI)", "Canvas", {.Canvas, .CanvasScaler, .GraphicRaycaster}, icons.ICON_MD_LAYERS, {0.85, 0.85, 0.92, 1.0}},
-		}
-
-		w := engine.ctx_world()
-		has_sel := _vh_selected_tH != {} && w != nil && engine.pool_valid(&w.transforms, engine.Handle(_vh_selected_tH))
-
-		if im.BeginChild("##VHAddNodeSearchList", {420, 260}, {.Borders}) {
-			match_count := 0
-
-			// 1. Multi-Component Node Bundles
-			for p, idx in presets {
-				if !_vh_matches_filter(p.label, q_str) && !_vh_matches_filter(p.node_name, q_str) do continue
-				match_count += 1
-				im.PushIDInt(i32(idx))
-				im.PushStyleColorImVec4(.Text, p.col)
-				clicked := im.Selectable(fmt.ctprintf("%s  %s  [Preset]", p.icon, p.label), match_count == 1)
-				im.PopStyleColor(1)
-				if clicked || (enter_pressed && match_count == 1) {
-					_vh_create_node_with_components(p.node_name, p.keys, force_root)
-					im.CloseCurrentPopup()
-				}
-				im.PopID()
-			}
-
-			// 2. All Registered Engine & Plugin Components (color-coded)
-			for key in engine.TypeKey {
-				if key == engine.INVALID_TYPE_KEY do continue
-				src_path, _, is_comp := inspector.component_source_location(key)
-				if !is_comp do continue
-				comp_name := fmt.tprintf("%v", key)
-				cat, icon, col := _vh_classify_component_key(key, src_path)
-				if !_vh_matches_filter(comp_name, q_str) && !_vh_matches_filter(cat, q_str) do continue
-
-				match_count += 1
-				im.PushIDInt(1000 + i32(key))
-				row_w: f32 = has_sel ? 328.0 : 400.0
-				im.PushStyleColorImVec4(.Text, col)
-				clicked := im.Selectable(fmt.ctprintf("%s  %s  (%s)", icon, comp_name, cat), match_count == 1, {}, {row_w, 20})
-				im.PopStyleColor(1)
-				if clicked || (enter_pressed && match_count == 1) {
-					keys := [1]engine.TypeKey{key}
-					_vh_create_node_with_components(comp_name, keys[:], force_root)
-					im.CloseCurrentPopup()
-				}
-				widgets.tooltip(fmt.ctprintf("Create a new child Node named '%s' with %s attached", comp_name, comp_name))
-
-				if has_sel {
-					im.SameLine(336.0)
-					if im.SmallButton("+Attach##Att") {
-						_vh_attach_component_to_node(_vh_selected_tH, key)
-						im.CloseCurrentPopup()
-					}
-					widgets.tooltip(fmt.ctprintf("Attach %s directly onto the currently selected node", comp_name))
-				}
-				im.PopID()
-			}
-
-			if match_count == 0 {
-				im.TextDisabled("No matching nodes or components found.")
-			}
-		}
-		im.EndChild()
-		return
-	}
-
-	if im.MenuItem(fmt.ctprintf("%s  Node (Empty)", icons.ICON_MD_ACCOUNT_TREE)) {
-		_vh_create_node_with_components("Node", nil, force_root)
-	}
-	if im.MenuItem(fmt.ctprintf("%s  Instantiate Child Scene... (Nested Scene)", icons.ICON_MD_PLAY_CIRCLE)) {
-		_vh_open_instantiate_modal(force_root)
-	}
-	im.Separator()
-
-	// 3D & Rendering Nodes
-	if im.BeginMenu(fmt.ctprintf("%s  3D & Rendering", icons.ICON_MD_DEPLOYED_CODE)) {
-		im.PushStyleColorImVec4(.Text, {0.20, 0.85, 0.95, 1.0})
-		if im.MenuItem(fmt.ctprintf("%s  Camera", icons.ICON_MD_VISIBILITY)) {
-			_vh_create_node_with_components("Camera", {.Camera}, force_root)
-		}
-		im.PopStyleColor(1)
-		im.Separator()
-		im.PushStyleColorImVec4(.Text, {0.30, 0.72, 0.98, 1.0})
-		if im.MenuItem(fmt.ctprintf("%s  Mesh (MeshFilter + MeshRenderer)", icons.ICON_MD_DEPLOYED_CODE)) {
-			_vh_create_node_with_components("Mesh", {.MeshFilter, .MeshRenderer}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  SkinnedMesh (MeshFilter + SkinnedMeshRenderer)", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("SkinnedMesh", {.MeshFilter, .SkinnedMeshRenderer}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  ArmatureDeformedMesh (ControlRig + ArmatureDeformedMesh)", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("ArmatureDeformedMesh", {.ControlRig, .ArmatureDeformedMesh}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  ParticleSystem", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("ParticleSystem", {.ParticleSystem}, force_root)
-		}
-		im.PopStyleColor(1)
-		im.Separator()
-		im.PushStyleColorImVec4(.Text, {1.0, 0.82, 0.20, 1.0})
-		if im.MenuItem(fmt.ctprintf("%s  Directional Light (Sun + Shadows)", icons.ICON_MD_RECORD)) {
-			_vh_create_node_with_components("DirectionalLight3D", {.Light}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Point Light (Omni + Shadows)", icons.ICON_MD_RECORD)) {
-			_vh_create_node_with_components("PointLight3D", {.Light}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Spot Light (Cone + Shadows)", icons.ICON_MD_RECORD)) {
-			_vh_create_node_with_components("SpotLight3D", {.Light}, force_root)
-		}
-		im.PopStyleColor(1)
-		im.EndMenu()
-	}
-
-	// Physics & Colliders 3D
-	if im.BeginMenu(fmt.ctprintf("%s  Physics & Colliders 3D", icons.ICON_MD_WIDGETS)) {
-		im.PushStyleColorImVec4(.Text, {1.0, 0.72, 0.18, 1.0})
-		if im.MenuItem(fmt.ctprintf("%s  SpringArm3D (Camera Boom)", icons.ICON_MD_OPEN_WITH)) {
-			_vh_create_node_with_components("SpringArm3D", {.SpringArm3D}, force_root)
-		}
-		im.PopStyleColor(1)
-		im.Separator()
-		im.PushStyleColorImVec4(.Text, {0.95, 0.58, 0.18, 1.0})
-		if im.MenuItem(fmt.ctprintf("%s  SphereCollider", icons.ICON_MD_WIDGETS)) {
-			_vh_create_node_with_components("SphereCollider", {.SphereCollider}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  BoxCollider", icons.ICON_MD_WIDGETS)) {
-			_vh_create_node_with_components("BoxCollider", {.BoxCollider}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  CapsuleCollider", icons.ICON_MD_WIDGETS)) {
-			_vh_create_node_with_components("CapsuleCollider", {.CapsuleCollider}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  RigidBody3D (Rigidbody + BoxCollider)", icons.ICON_MD_WIDGETS)) {
-			_vh_create_node_with_components("RigidBody3D", {.Rigidbody, .BoxCollider}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  SpringBone", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("SpringBone", {.SpringBone}, force_root)
-		}
-		im.PopStyleColor(1)
-		im.EndMenu()
-	}
-
-	// Custom Gameplay Scripts (components inside the active project or custom script directories)
-	if im.BeginMenu(fmt.ctprintf("%s  Custom Scripts", icons.ICON_MD_CODE)) {
-		im.PushStyleColorImVec4(.Text, {0.20, 0.95, 0.55, 1.0})
-		for key in engine.TypeKey {
-			if key == engine.INVALID_TYPE_KEY do continue
-			src_path, _, is_comp := inspector.component_source_location(key)
-			if !is_comp || !_vh_is_custom_script_path(src_path) do continue
-			cname := fmt.tprintf("%v", key)
-			if im.MenuItem(fmt.ctprintf("%s  %s", icons.ICON_MD_CODE, cname)) {
-				keys := [1]engine.TypeKey{key}
-				_vh_create_node_with_components(cname, keys[:], force_root)
-			}
-		}
-		im.PopStyleColor(1)
-		im.Separator()
-		if im.MenuItem(fmt.ctprintf("%s  Create New Odin Component (.odin)...", icons.ICON_MD_ADD)) {
-			_vh_open_new_odin_component_modal()
-		}
-		im.EndMenu()
-	}
-
-	// Control Rig & Animation
-	if im.BeginMenu(fmt.ctprintf("%s  Control Rig & Animation", icons.ICON_MD_ANIMATION)) {
-		im.PushStyleColorImVec4(.Text, {0.78, 0.48, 0.98, 1.0})
-		if im.MenuItem(fmt.ctprintf("%s  ControlRig", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("ControlRig", {.ControlRig}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  HumanoidIkSolver", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("HumanoidIkSolver", {.HumanoidIkSolver}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  ProceduralLocomotion", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("ProceduralLocomotion", {.ProceduralLocomotion}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  HandPoseDriver", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("HandPoseDriver", {.HandPoseDriver}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Animation (Clip Player)", icons.ICON_MD_ANIMATION)) {
-			_vh_create_node_with_components("Animation", {.Animation}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  TimelineAnimator", icons.ICON_MD_PLAY_CIRCLE)) {
-			_vh_create_node_with_components("TimelineAnimator", {.TimelineAnimator}, force_root)
-		}
-		im.PopStyleColor(1)
-		im.EndMenu()
-	}
-
-	// 2D Nodes (Godot Node2D style)
-	if im.BeginMenu(fmt.ctprintf("%s  2D Nodes (Node2D)", icons.ICON_MD_IMAGE)) {
-		if im.MenuItem(fmt.ctprintf("%s  Sprite2D (SpriteRenderer)", icons.ICON_MD_IMAGE)) {
-			_vh_create_node_with_components("Sprite2D", {.SpriteRenderer}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  RigidBody2D (Rigidbody2D + BoxCollider2D)", icons.ICON_MD_WIDGETS)) {
-			_vh_create_node_with_components("RigidBody2D", {.Rigidbody2D, .BoxCollider2D}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  SpriteSortingGroup", icons.ICON_MD_LAYERS)) {
-			_vh_create_node_with_components("SpriteSortingGroup", {.SpriteSortingGroup}, force_root)
-		}
-		im.EndMenu()
-	}
-
-	// UI Elements (Godot Control style)
-	if im.BeginMenu(fmt.ctprintf("%s  UI Elements (Control)", icons.ICON_MD_DESCRIPTION)) {
-		if im.MenuItem(fmt.ctprintf("%s  Canvas (Root UI)", icons.ICON_MD_LAYERS)) {
-			_vh_create_node_with_components("Canvas", {.Canvas, .CanvasScaler, .GraphicRaycaster}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Text (Label)", icons.ICON_MD_DESCRIPTION)) {
-			_vh_create_node_with_components("Text", {.RectTransform, .Text}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Button", icons.ICON_MD_WIDGETS)) {
-			_vh_create_node_with_components("Button", {.RectTransform, .Image, .Button}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Image (TextureRect)", icons.ICON_MD_IMAGE)) {
-			_vh_create_node_with_components("Image", {.RectTransform, .Image}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  LayoutGroup (Container)", icons.ICON_MD_ACCOUNT_TREE)) {
-			_vh_create_node_with_components("LayoutGroup", {.RectTransform, .LayoutGroup}, force_root)
-		}
-		im.EndMenu()
-	}
-
-	// Audio
-	if im.BeginMenu(fmt.ctprintf("%s  Audio", icons.ICON_MD_VOLUME_UP)) {
-		if im.MenuItem(fmt.ctprintf("%s  AudioSource", icons.ICON_MD_VOLUME_UP)) {
-			_vh_create_node_with_components("AudioSource", {.AudioSource}, force_root)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  AudioListener", icons.ICON_MD_VOLUME_UP)) {
-			_vh_create_node_with_components("AudioListener", {.AudioListener}, force_root)
-		}
-		im.EndMenu()
-	}
-}
-
-@(private = "file")
-_vh_draw_attach_component_menu :: proc(tH: engine.Transform_Handle, t: ^engine.Transform) {
-	if im.IsWindowAppearing() {
-		mem.zero(&_vh_attach_comp_search_buf, len(_vh_attach_comp_search_buf))
-		im.SetKeyboardFocusHere()
-	}
-
-	q_str := strings.trim_space(string(cstring(raw_data(_vh_attach_comp_search_buf[:]))))
-	im.SetNextItemWidth(len(q_str) > 0 ? 245.0 : 280.0)
-	enter_pressed := im.InputTextWithHint(
-		"##VHAttachCompSearch",
-		fmt.ctprintf("%s  Search components to attach...", icons.ICON_MD_SEARCH),
-		cstring(raw_data(_vh_attach_comp_search_buf[:])),
-		len(_vh_attach_comp_search_buf),
-		{.EnterReturnsTrue},
-	)
-	if len(q_str) > 0 {
-		im.SameLine(0, 4)
-		if im.Button(fmt.ctprintf("%s##VHClearAttachSearch", icons.ICON_MD_CLOSE), {26, 0}) {
-			mem.zero(&_vh_attach_comp_search_buf, len(_vh_attach_comp_search_buf))
-			q_str = ""
-		}
-	}
-	im.Separator()
-
-	categories := []string{
-		"Custom Scripts",
-		"Physics 3D",
-		"3D & Rendering",
-		"Animation & Control Rig",
-		"Audio",
-		"2D Nodes",
-		"UI Controls",
-		"Timeline & Tween",
-		"Gameplay & Misc",
-	}
-
-	if len(q_str) > 0 {
-		if im.BeginChild("##VHAttachCompList", {310, 240}, {.Borders}) {
-			match_count := 0
-			for key in engine.TypeKey {
-				if key == engine.INVALID_TYPE_KEY do continue
-				src_path, _, is_comp := inspector.component_source_location(key)
-				if !is_comp do continue
-				comp_name := fmt.tprintf("%v", key)
-				cat, icon, col := _vh_classify_component_key(key, src_path)
-				if !_vh_matches_filter(comp_name, q_str) && !_vh_matches_filter(cat, q_str) do continue
-
-				_, existing_idx := engine.transform_find_comp(t, key)
-				already_has := existing_idx >= 0
-				match_count += 1
-
-				im.PushIDInt(i32(key))
-				if already_has do im.BeginDisabled()
-				im.PushStyleColorImVec4(.Text, col)
-				clicked := im.Selectable(
-					fmt.ctprintf("%s  %s%s  (%s)", icon, comp_name, already_has ? " [Attached]" : "", cat),
-					match_count == 1 && !already_has,
-				)
-				im.PopStyleColor(1)
-				if (clicked || (enter_pressed && match_count == 1)) && !already_has {
-					_vh_attach_component_to_node(tH, key)
-					im.CloseCurrentPopup()
-				}
-				if already_has do im.EndDisabled()
-				im.PopID()
-			}
-			if match_count == 0 {
-				im.TextDisabled("No matching components.")
-			}
-		}
-		im.EndChild()
-		return
-	}
-
-	for cat in categories {
-		if im.BeginMenu(fmt.ctprintf("%s  %s", icons.ICON_MD_WIDGETS, cat)) {
-			for key in engine.TypeKey {
-				if key == engine.INVALID_TYPE_KEY do continue
-				src_path, _, is_comp := inspector.component_source_location(key)
-				if !is_comp do continue
-				k_cat, icon, col := _vh_classify_component_key(key, src_path)
-				if k_cat != cat do continue
-
-				comp_name := fmt.tprintf("%v", key)
-				_, existing_idx := engine.transform_find_comp(t, key)
-				already_has := existing_idx >= 0
-
-				im.PushStyleColorImVec4(.Text, col)
-				if im.MenuItem(fmt.ctprintf("%s  %s%s", icon, comp_name, already_has ? " (Attached)" : ""), nil, false, !already_has) {
-					_vh_attach_component_to_node(tH, key)
-				}
-				im.PopStyleColor(1)
-			}
-			im.EndMenu()
-		}
-	}
-
-	im.Separator()
-	if im.MenuItem(fmt.ctprintf("%s  Create New Odin Component (.odin)...", icons.ICON_MD_ADD)) {
-		_vh_open_new_odin_component_modal()
-	}
 }
 
 @(private = "file")
@@ -1726,10 +1241,16 @@ _vh_draw_context_menu :: proc(tH: engine.Transform_Handle, t: ^engine.Transform,
 	im.TextColoredUnformatted(badge.color, fmt.ctprintf("%s  %s  (%s)", badge.icon, t.name, badge.type_name))
 	im.Separator()
 
-	// 0. Jump to Code (if node or ancestor armature has code)
-	if code_key, code_type, has_code := _vh_node_find_code_key(t); has_code {
-		if im.MenuItem(fmt.ctprintf("%s  Jump to Script Code (%s)...", icons.ICON_MD_CODE, code_type)) {
-			inspector.open_component_source(code_key)
+	// 0. Jump to Code (Blueprint Studio for `.bodin`, or Odin source / ancestor armature code)
+	if is_bp, bp_path, code_key, code_type, has_code := resolve_hierarchy_code_jump_target(t); has_code {
+		if is_bp {
+			if im.MenuItem(fmt.ctprintf("%s  Open Blueprint Studio (%s)...", icons.ICON_MD_ACCOUNT_TREE, code_type)) {
+				file_exp.open_script_in_ide(bp_path, 1)
+			}
+		} else {
+			if im.MenuItem(fmt.ctprintf("%s  Jump to Script Code (%s)...", icons.ICON_MD_CODE, code_type)) {
+				inspector.open_component_source(code_key)
+			}
 		}
 		im.Separator()
 	} else if arm_key, arm_type, has_arm := _vh_node_find_ancestor_armature_code_key(tH); has_arm {
@@ -1772,13 +1293,13 @@ _vh_draw_context_menu :: proc(tH: engine.Transform_Handle, t: ^engine.Transform,
 	im.Separator()
 
 	// 3. Add Child Node & Attach Component
-	if im.BeginMenu(fmt.ctprintf("%s  Add Child Node", icons.ICON_MD_ADD)) {
-		_vh_draw_add_node_menu_items()
-		im.EndMenu()
+	if im.MenuItem(fmt.ctprintf("%s  Add Child Node...", icons.ICON_MD_ADD)) {
+		unified_catalog_open_add_node(tH, force_root = false)
+		im.CloseCurrentPopup()
 	}
-	if im.BeginMenu(fmt.ctprintf("%s  Add Component to '%s'", icons.ICON_MD_WIDGETS, t.name)) {
-		_vh_draw_attach_component_menu(tH, t)
-		im.EndMenu()
+	if im.MenuItem(fmt.ctprintf("%s  Add Component to '%s'...", icons.ICON_MD_WIDGETS, t.name)) {
+		unified_catalog_open_attach(tH)
+		im.CloseCurrentPopup()
 	}
 	if im.MenuItem(fmt.ctprintf("%s  Instantiate Child Scene...", icons.ICON_MD_PLAY_CIRCLE)) {
 		_vh_open_instantiate_modal(force_root = false)
@@ -1907,10 +1428,119 @@ _vh_to_asset_db_path :: proc(path: string, alloc := context.temp_allocator) -> s
 	return rel_p
 }
 
+// Attaches a `.bodin`/`.mhgraph` Blueprint or compiled `.odin` `@(component)` to `tH`,
+// or spawns a named scene node if dropped on empty space / scene root.
+vh_attach_script_asset :: proc(
+	tH:             engine.Transform_Handle,
+	asset_path:     string,
+	spawn_if_empty: bool = true,
+	spawn_pos:      [3]f32 = {},
+) -> (out_tH: engine.Transform_Handle, ok: bool) {
+	if asset_path == "" do return {}, false
+	clean_p, _ := filepath.clean(asset_path, context.temp_allocator)
+	norm_p, _ := strings.replace_all(clean_p, "\\", "/", context.temp_allocator)
+	lower_p := strings.to_lower(norm_p, context.temp_allocator)
+	sc := engine.sm_scene_get_active()
+	root_tH := sc != nil ? engine.Transform_Handle(sc.root.handle) : {}
+
+	if strings.has_suffix(lower_p, ".bodin") || strings.has_suffix(lower_p, ".mhgraph") {
+		rel_p := _vh_to_asset_db_path(norm_p, context.temp_allocator)
+		if rel_p == "" do rel_p = norm_p
+		base := filepath.base(rel_p)
+		stem := strings.trim_suffix(strings.trim_suffix(base, ".bodin"), ".mhgraph")
+		if stem == "" do stem = "Blueprint"
+
+		w := engine.ctx_world()
+		if w == nil do return {}, false
+		dest := tH
+		created := false
+		g := undo.group_begin("Attach Blueprint Script")
+		defer undo.group_end(&g)
+		undo.record_selection_snapshot()
+
+		if dest == {} || (root_tH != {} && dest == root_tH) {
+			if !spawn_if_empty && dest == {} do return {}, false
+			parent := root_tH != {} ? root_tH : dest
+			dest = undo.record_create_child(stem, parent)
+			if dest == {} do return {}, false
+			created = true
+			if spawn_pos != {} {
+				engine.transform_set_world_position(dest, spawn_pos)
+			}
+		}
+
+		_, r := engine.transform_get_comp(dest, engine.VisualScriptRunner)
+		if r == nil {
+			owned, raw := engine.transform_add_comp(dest, .VisualScriptRunner)
+			if raw == nil do return {}, false
+			r = cast(^engine.VisualScriptRunner)raw
+			if tc := engine.pool_get(&w.transforms, engine.Handle(dest)); tc != nil {
+				undo.record_add_component(dest, owned.handle, len(tc.components) - 1)
+			}
+		}
+		if r.graph_path != "" do delete(r.graph_path)
+		if r.compiled_proc_name != "" do delete(r.compiled_proc_name)
+		r.graph_path = strings.clone(rel_p)
+		r.compiled_proc_name = strings.clone(fmt.tprintf("mhgraph_%s", vs.sanitize_odin_ident(stem, context.temp_allocator)))
+		r.init_fired = false
+		_ = engine.visual_script_get_cached_graph(r.graph_path)
+		if sc != nil do sc.dirty = true
+		undo.group_commit(&g)
+		_vh_select_node(dest, ping = created)
+		return dest, true
+	}
+
+	if strings.has_suffix(lower_p, ".odin") {
+		drop_base := filepath.base(norm_p)
+		drop_stem := filepath.stem(drop_base)
+		matched_key := engine.INVALID_TYPE_KEY
+		for key in engine.TypeKey {
+			if key == engine.INVALID_TYPE_KEY do continue
+			src_p, _, is_comp := inspector.component_source_location(key)
+			if !is_comp do continue
+			if strings.equal_fold(filepath.base(src_p), drop_base) || strings.equal_fold(fmt.tprintf("%v", key), drop_stem) {
+				matched_key = key
+				break
+			}
+		}
+		if matched_key != engine.INVALID_TYPE_KEY {
+			if tH == {} || (root_tH != {} && tH == root_tH) {
+				if !spawn_if_empty && tH == {} do return {}, false
+				comp_nm := fmt.tprintf("%v", matched_key)
+				parent := root_tH != {} ? root_tH : tH
+				g := undo.group_begin("Spawn Component Script Node")
+				defer undo.group_end(&g)
+				undo.record_selection_snapshot()
+				dest := undo.record_create_child(comp_nm, parent)
+				if dest == {} do return {}, false
+				if spawn_pos != {} do engine.transform_set_world_position(dest, spawn_pos)
+				owned, ptr := engine.transform_add_comp(dest, matched_key)
+				if ptr != nil {
+					if w := engine.ctx_world(); w != nil {
+						if tc := engine.pool_get(&w.transforms, engine.Handle(dest)); tc != nil {
+							undo.record_add_component(dest, owned.handle, len(tc.components) - 1)
+						}
+					}
+				}
+				if sc != nil do sc.dirty = true
+				undo.group_commit(&g)
+				_vh_select_node(dest, ping = true)
+				return dest, true
+			}
+			return tH, _vh_attach_component_to_node(tH, matched_key)
+		}
+	}
+	return {}, false
+}
+
 @(private = "file")
 _vh_handle_asset_drop_on_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, asset_path: string) {
 	lower_path := strings.to_lower(asset_path, context.temp_allocator)
 	db_path    := _vh_to_asset_db_path(asset_path, context.temp_allocator)
+	if strings.has_suffix(lower_path, ".bodin") || strings.has_suffix(lower_path, ".mhgraph") || strings.has_suffix(lower_path, ".odin") {
+		_, _ = vh_attach_script_asset(tH, asset_path, true)
+		return
+	}
 	if strings.has_suffix(lower_path, ".scene") {
 		guid_id, ok := engine.asset_db_get_guid(db_path)
 		if !ok do guid_id, ok = engine.asset_db_get_guid(asset_path)
@@ -1996,10 +1626,13 @@ _vh_draw_root_empty_space_menu :: proc(root_tH: engine.Transform_Handle, root_t:
 		_vh_select_node(root_tH)
 	}
 	root_name := root_t != nil ? root_t.name : "Scene Root"
-	im.TextColoredUnformatted({0.35, 0.85, 1.0, 1.0}, fmt.ctprintf("%s  Add Node to Root (%s)", icons.ICON_MD_ACCOUNT_TREE, root_name))
+	im.TextColoredUnformatted({0.35, 0.85, 1.0, 1.0}, fmt.ctprintf("%s  Scene Root (%s)", icons.ICON_MD_ACCOUNT_TREE, root_name))
 	im.Separator()
 
-	_vh_draw_add_node_menu_items(force_root = true)
+	if im.MenuItem(fmt.ctprintf("%s  Add Node to Root...", icons.ICON_MD_ADD)) {
+		unified_catalog_open_add_node(root_tH, force_root = true)
+		im.CloseCurrentPopup()
+	}
 
 	im.Separator()
 	if im.MenuItem(fmt.ctprintf("%s  Paste into Root (Ctrl+V)", icons.ICON_MD_CONTENT_PASTE), nil, false, clip.has_hierarchy()) {
@@ -2013,26 +1646,82 @@ _vh_draw_root_empty_space_menu :: proc(root_tH: engine.Transform_Handle, root_t:
 }
 
 @(private = "file")
-_vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: string, depth: int = 0) {
+_vh_collect_flat_rows :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: string, depth: int = 0) {
 	w := engine.ctx_world()
 	t := engine.pool_get(&w.transforms, engine.Handle(tH))
 	if t == nil do return
 
 	curr_sc := t.scene if t.scene != nil else sc
-
 	has_filter := len(filter) > 0
 	matches_self := !has_filter || _vh_matches_filter(t.name, filter)
 	has_matching_child := has_filter && _vh_has_matching_descendant(tH, curr_sc, filter)
-
-	// Pruning: if filter is active and neither this node nor any descendant matches, hide it!
 	if has_filter && !matches_self && !has_matching_child {
 		return
 	}
 
 	has_children := len(t.children) > 0
-
-	// Register in navigation list (dynamic capacity, grows cleanly past 1024 entities)
 	append(&_vh_nav_list, tH)
+
+	node_open := false
+	if has_children {
+		if _vh_open_nodes == nil {
+			_vh_open_nodes = make(map[engine.Local_ID]bool)
+		}
+		if has_filter && has_matching_child {
+			node_open = true
+		} else if (_vh_force_close_all || (tH in _vh_pending_close_nodes)) && !has_filter {
+			node_open = false
+			delete_key(&_vh_pending_close_nodes, tH)
+			_vh_open_nodes[t.local_id] = false
+			if _vh_force_close_all do _vh_mark_prefs_dirty()
+		} else if tH in _vh_pending_open_nodes {
+			node_open = true
+			delete_key(&_vh_pending_open_nodes, tH)
+			_vh_open_nodes[t.local_id] = true
+		} else if open_state, has_saved := _vh_open_nodes[t.local_id]; has_saved {
+			node_open = open_state
+		} else {
+			node_open = (t.parent.handle == {})
+			_vh_open_nodes[t.local_id] = node_open
+		}
+	}
+
+	append(&_vh_flat_rows, _VH_Flat_Row{
+		tH           = tH,
+		sc           = curr_sc,
+		depth        = depth,
+		has_children = has_children,
+		is_open      = node_open,
+		matches_self = matches_self,
+	})
+
+	if node_open && has_children {
+		children_copy := make([]engine.Ref, len(t.children), context.temp_allocator)
+		copy(children_copy, t.children[:])
+		for child in children_copy {
+			ch, ok := engine.scene_ref_resolve_transform(curr_sc, child, tH)
+			if !ok && engine.pool_valid(&w.transforms, child.handle) {
+				ch = engine.Transform_Handle(child.handle)
+				ok = true
+			}
+			if !ok do continue
+			_vh_collect_flat_rows(ch, curr_sc, filter, depth + 1)
+		}
+	}
+}
+
+@(private = "file")
+_vh_draw_flat_row :: proc(row: ^_VH_Flat_Row, filter: string, row_h: f32) {
+	w := engine.ctx_world()
+	tH := row.tH
+	t := engine.pool_get(&w.transforms, engine.Handle(tH))
+	if t == nil do return
+
+	curr_sc := row.sc
+	depth := row.depth
+	has_children := row.has_children
+	has_filter := len(filter) > 0
+	matches_self := row.matches_self
 
 	p := thm.palette()
 	is_sel := engine.inspector_selection_contains(tH) || (tH == _vh_selected_tH) || (engine.inspector_active_selection() == tH)
@@ -2052,7 +1741,6 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 	}
 
 	ui_s := max(im.GetFontSize() / 14.0, 0.6)
-	row_h := max(im.GetFrameHeight(), math.ceil(23.0 * ui_s))
 
 	im.PushIDInt(i32(engine.Handle(tH).index))
 	im.TableNextRow({}, row_h)
@@ -2060,14 +1748,19 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 	// ── COL 0: TREE NODE, BADGE, AND NAME (LEFT STRETCH COLUMN) ───
 	im.TableNextColumn()
 
+	indent_step := im.GetStyle().IndentSpacing
+	indent_px := f32(depth) * indent_step
+	if indent_px > 0 {
+		im.Indent(indent_px)
+	}
+
 	row_cursor := im.GetCursorScreenPos()
 	col0_max_x := row_cursor.x + im.GetContentRegionAvail().x
 	dl := im.GetWindowDrawList()
 
 	// Draw subtle vertical tree hierarchy guide lines for child levels
 	if depth > 0 {
-		indent_step := im.GetStyle().IndentSpacing
-		base_x := row_cursor.x - f32(depth) * indent_step + 8.0 * ui_s
+		base_x := row_cursor.x - indent_px + 8.0 * ui_s
 		guide_col := im.GetColorU32ImVec4(thm.with_alpha(p.border_strong, p.is_light ? 0.55 : 0.42))
 		mid_y := row_cursor.y + row_h * 0.48
 		for d in 0 ..< depth {
@@ -2101,21 +1794,11 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 		)
 	}
 
-	flags := im.TreeNodeFlags{.OpenOnArrow, .SpanAllColumns, .AllowOverlap, .FramePadding}
-	if !has_children do flags += {.Leaf, .NoTreePushOnOpen}
+	flags := im.TreeNodeFlags{.OpenOnArrow, .SpanAllColumns, .AllowOverlap, .FramePadding, .NoTreePushOnOpen}
+	if !has_children do flags += {.Leaf}
 	if is_sel do flags += {.Selected}
-	if has_filter && has_matching_child {
-		im.SetNextItemOpen(true)
-	} else if (_vh_force_close_all || (tH in _vh_pending_close_nodes)) && !has_filter {
-		im.SetNextItemOpen(false)
-		delete_key(&_vh_pending_close_nodes, tH)
-	} else if tH in _vh_pending_open_nodes {
-		im.SetNextItemOpen(true)
-		delete_key(&_vh_pending_open_nodes, tH)
-	} else if open_state, has_saved := _vh_open_nodes[t.local_id]; has_saved {
-		im.SetNextItemOpen(open_state, .Once)
-	} else if t.parent.handle == {} {
-		im.SetNextItemOpen(true, .Once)
+	if has_children {
+		im.SetNextItemOpen(row.is_open)
 	}
 
 	// Dimmed appearance if inactive, warning hue if search match, or adapted tag color
@@ -2129,7 +1812,7 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 
 	im.PushStyleVarImVec2(.FramePadding, {3.0 * ui_s, 2.0 * ui_s})
 	node_label := fmt.ctprintf("%s  %s###TN_%d", badge.icon, t.name, engine.Handle(tH).index)
-	node_open := im.TreeNodeEx(node_label, flags)
+	_ = im.TreeNodeEx(node_label, flags)
 	im.PopStyleVar()
 	im.PopStyleColor()
 
@@ -2137,19 +1820,13 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 		_vh_node_right_clicked_or_hovered = true
 	}
 
-	if has_children {
+	node_toggled := has_children && im.IsItemToggledOpen()
+	if node_toggled {
 		if _vh_open_nodes == nil {
 			_vh_open_nodes = make(map[engine.Local_ID]bool)
 		}
-		 if _vh_force_close_all && !has_filter {
-			_vh_open_nodes[t.local_id] = false
-			_vh_mark_prefs_dirty()
-		} else if im.IsItemToggledOpen() {
-			_vh_open_nodes[t.local_id] = node_open
-			_vh_mark_prefs_dirty()
-		} else if _, exists := _vh_open_nodes[t.local_id]; !exists {
-			_vh_open_nodes[t.local_id] = node_open
-		}
+		_vh_open_nodes[t.local_id] = !row.is_open
+		_vh_mark_prefs_dirty()
 	}
 
 	if _vh_scroll_to_ping_tH == tH {
@@ -2161,7 +1838,6 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 	}
 
 	// Click to select (Single, Ctrl+Toggle, Shift+Range, Drag-safe)
-	node_toggled := has_children && im.IsItemToggledOpen()
 	io := im.GetIO()
 
 	if !node_toggled {
@@ -2201,6 +1877,7 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 	// Right-click context menu (preserve multi-selection if right-clicking already selected item)
 	if im.BeginPopupContextItem(fmt.ctprintf("##Ctx_%d", engine.Handle(tH).index)) {
 		_vh_node_right_clicked_or_hovered = true
+		_vh_ctx_open_tH = tH
 		if !engine.inspector_selection_contains(tH) {
 			_vh_select_node(tH)
 		}
@@ -2258,7 +1935,7 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 				}
 			}
 			if reparented > 0 {
-				if sc != nil do sc.dirty = true
+				if curr_sc != nil do curr_sc.dirty = true
 				undo.group_commit(&g)
 				engine.inspector_request_selection_batch(reparented_handles[:])
 				_vh_selected_tH = reparented_handles[len(reparented_handles) - 1]
@@ -2271,7 +1948,7 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 				undo.record_selection_snapshot()
 				undo.record_reparent_to(dragged_tH, tH)
 				engine.transform_set_parent(dragged_tH, tH, -1, keep_world = true)
-				if sc != nil do sc.dirty = true
+				if curr_sc != nil do curr_sc.dirty = true
 				undo.group_commit(&g)
 				_vh_select_node(dragged_tH, ping = true)
 			}
@@ -2280,7 +1957,7 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 		// 2. Drop asset from File Explorer (.scene, .mat, .png/.jpg, .fmesh, .glb/.gltf)
 		if p_asset := im.AcceptDragDropPayload("ASSET_PATH", {}); p_asset != nil && p_asset.Data != nil {
 			asset_path := string(([^]byte)(p_asset.Data)[:p_asset.DataSize])
-			_vh_handle_asset_drop_on_node(tH, sc, asset_path)
+			_vh_handle_asset_drop_on_node(tH, curr_sc, asset_path)
 		}
 		im.EndDragDropTarget()
 	}
@@ -2304,24 +1981,42 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 		}
 	}
 
+	if indent_px > 0 {
+		im.Unindent(indent_px)
+	}
+
 	// ── COL 1: GODOT SCRIPT CODE BUTTON (</>) ─────────────────────
 	im.TableNextColumn()
-	if code_key, code_type, has_code := _vh_node_find_code_key(t); has_code {
+	if is_bp, bp_path, code_key, code_type, has_code := resolve_hierarchy_code_jump_target(t); has_code {
+		btn_icon := icons.ICON_MD_ACCOUNT_TREE if is_bp else icons.ICON_MD_CODE
+		btn_col  := im.Vec4{0.18, 0.88, 0.96, 1.0} if is_bp else im.Vec4{0.35, 0.85, 0.95, 1.0}
 		im.PushStyleColorImVec4(.Button, {0, 0, 0, 0})
 		im.PushStyleColorImVec4(.ButtonHovered, {0.20, 0.50, 0.85, 0.45})
 		im.PushStyleColorImVec4(.ButtonActive, {0.30, 0.60, 0.95, 0.65})
-		im.PushStyleColorImVec4(.Text, {0.35, 0.85, 0.95, 1.0})
+		im.PushStyleColorImVec4(.Text, btn_col)
 
-		if im.SmallButton(fmt.ctprintf("%s##Code_%d", icons.ICON_MD_CODE, engine.Handle(tH).index)) {
-			inspector.open_component_source(code_key)
+		if im.SmallButton(fmt.ctprintf("%s##Code_%d", btn_icon, engine.Handle(tH).index)) {
+			if is_bp {
+				file_exp.open_script_in_ide(bp_path, 1)
+			} else {
+				inspector.open_component_source(code_key)
+			}
 		}
 		if im.IsItemHovered(im.HoveredFlags_AllowWhenBlockedByPopup) do _vh_node_right_clicked_or_hovered = true
 		im.PopStyleColor(4)
 
-		path, line, _ := inspector.component_source_location(code_key)
-		res_p, _ := file_exp.resolve_source_file_path(path)
-		disp_p := res_p if res_p != "" else path
-		widgets.tooltip(fmt.ctprintf("Jump to Code: %s\n%s:%d", code_type, disp_p, line))
+		if im.IsItemHovered() {
+			if is_bp {
+				res_p, _ := file_exp.resolve_source_file_path(bp_path)
+				disp_p := res_p if res_p != "" else bp_path
+				widgets.tooltip(fmt.ctprintf("Open Blueprint Studio: %s\n%s", code_type, disp_p))
+			} else {
+				path, line, _ := inspector.component_source_location(code_key)
+				res_p, _ := file_exp.resolve_source_file_path(path)
+				disp_p := res_p if res_p != "" else path
+				widgets.tooltip(fmt.ctprintf("Jump to Code: %s\n%s:%d", code_type, disp_p, line))
+			}
+		}
 	} else if arm_key, arm_type, has_arm := _vh_node_find_ancestor_armature_code_key(tH); has_arm {
 		im.PushStyleColorImVec4(.Button, {0, 0, 0, 0})
 		im.PushStyleColorImVec4(.ButtonHovered, {0.20, 0.50, 0.85, 0.35})
@@ -2334,10 +2029,12 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 		if im.IsItemHovered(im.HoveredFlags_AllowWhenBlockedByPopup) do _vh_node_right_clicked_or_hovered = true
 		im.PopStyleColor(4)
 
-		path, line, _ := inspector.component_source_location(arm_key)
-		res_p, _ := file_exp.resolve_source_file_path(path)
-		disp_p := res_p if res_p != "" else path
-		widgets.tooltip(fmt.ctprintf("Jump to Armature Code: %s\n%s:%d", arm_type, disp_p, line))
+		if im.IsItemHovered() {
+			path, line, _ := inspector.component_source_location(arm_key)
+			res_p, _ := file_exp.resolve_source_file_path(path)
+			disp_p := res_p if res_p != "" else path
+			widgets.tooltip(fmt.ctprintf("Jump to Armature Code: %s\n%s:%d", arm_type, disp_p, line))
+		}
 	}
 
 	// ── COL 2: GODOT LOCK TOGGLE (RIGHT-ALIGNED, NEVER INDENTS) ────
@@ -2387,22 +2084,6 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 
 	widgets.tooltip(t.is_active ? "Visible in Scene (Click to Hide)" : "Hidden in Scene (Click to Show)")
 
-	// Recursively draw children
-	if node_open && has_children {
-		children_copy := make([]engine.Ref, len(t.children), context.temp_allocator)
-		copy(children_copy, t.children[:])
-		for child in children_copy {
-			ch, ok := engine.scene_ref_resolve_transform(curr_sc, child, tH)
-			if !ok && engine.pool_valid(&w.transforms, child.handle) {
-				ch = engine.Transform_Handle(child.handle)
-				ok = true
-			}
-			if !ok do continue
-			_vh_draw_node(ch, curr_sc, filter, depth + 1)
-		}
-		im.TreePop()
-	}
-
 	im.PopID()
 }
 
@@ -2412,6 +2093,9 @@ _vh_draw_node :: proc(tH: engine.Transform_Handle, sc: ^engine.Scene, filter: st
 
 @(editor_window={id="hierarchy", title="Hierarchy", icon="LAYERS", width=380, height=620})
 hierarchy_window_draw :: proc() {
+	_vh_window_hovered = im.IsWindowHovered(im.HoveredFlags_RootAndChildWindows)
+	_vh_hover_frame    = gfx.frame_index + 1
+
 	if _vh_ping_flash_timer > 0.0 {
 		_vh_ping_flash_timer = max(0.0, _vh_ping_flash_timer - im.GetIO().DeltaTime)
 		if _vh_ping_flash_timer <= 0.0 {
@@ -2599,11 +2283,11 @@ hierarchy_window_draw :: proc() {
 		im.PushStyleVar(.FrameRounding, 4.0)
 		if im.Button(fmt.ctprintf("%s##VHQuickRootAdd", root_vis), {min(btn_w, max(48.0, card_max.x - root_btn_x - pad_x)), btn_h}) {
 			_vh_select_node(root_tH)
-			im.OpenPopup("##VHRootEmptySpacePopup")
+			unified_catalog_open_add_node(root_tH, force_root = true)
 		}
 		im.PopStyleVar()
 		im.PopStyleColor(3)
-		widgets.tooltip("Add a new child node directly under the Scene Root")
+		widgets.tooltip("Open Unified Node & Component Catalog to add under Scene Root")
 
 		im.SetCursorScreenPos({card_pos.x, card_max.y + 5.0 * ui_s})
 	}
@@ -2611,34 +2295,18 @@ hierarchy_window_draw :: proc() {
 	im.PushStyleVarImVec2(.ItemSpacing, {5.0 * ui_s, 6.0 * ui_s})
 	im.PushStyleVar(.FrameRounding, 5.0)
 
-	// [+ Add Node] Primary Button with dropdown
+	// [+ Add Node] Primary Button -> opens Unified Catalog directly
 	im.PushStyleColorImVec4(.Button, p.accent_soft)
 	im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(p.accent, 0.26))
 	im.PushStyleColorImVec4(.ButtonActive, thm.with_alpha(p.accent, 0.34))
 	im.PushStyleColorImVec4(.Border, thm.with_alpha(p.accent, 0.55))
 	im.PushStyleVar(.FrameBorderSize, 1.0)
 	if im.Button(fmt.ctprintf("%s  Add Node", icons.ICON_MD_ADD)) {
-		im.OpenPopup("##VHAddNodePopup")
+		unified_catalog_open_add_node(_vh_selected_tH, force_root = false)
 	}
 	im.PopStyleVar()
 	im.PopStyleColor(4)
-	if im.BeginPopup("##VHAddNodePopup") {
-		if _vh_selected_tH != {} && w != nil && engine.pool_valid(&w.transforms, engine.Handle(_vh_selected_tH)) {
-			sel_t := engine.pool_get(&w.transforms, engine.Handle(_vh_selected_tH))
-			sel_name := sel_t != nil ? sel_t.name : "Selected"
-			if im.BeginMenu(fmt.ctprintf("%s  Add as Child of '%s'", icons.ICON_MD_ADD, sel_name)) {
-				_vh_draw_add_node_menu_items(force_root = false)
-				im.EndMenu()
-			}
-			if im.BeginMenu(fmt.ctprintf("%s  Add at Scene Root", icons.ICON_MD_ACCOUNT_TREE)) {
-				_vh_draw_add_node_menu_items(force_root = true)
-				im.EndMenu()
-			}
-		} else {
-			_vh_draw_add_node_menu_items(force_root = true)
-		}
-		im.EndPopup()
-	}
+	widgets.tooltip("Open Unified Node & Component Catalog (bundles, components, testing levels & scripts)")
 	im.SameLine()
 	can_sep_toolbar := _vh_selected_tH != {} && _vh_selected_tH != root_tH
 	if !can_sep_toolbar do im.BeginDisabled()
@@ -2725,8 +2393,31 @@ hierarchy_window_draw :: proc() {
 
 		filter_trimmed := strings.trim_space(filter_str)
 
-		// Draw root and recursive tree
-		_vh_draw_node(root_tH, scene, filter_trimmed, 0)
+		// Flatten expanded/matching rows once and draw only visible viewport rows via ImGuiListClipper
+		clear(&_vh_flat_rows)
+		_vh_collect_flat_rows(root_tH, scene, filter_trimmed, 0)
+		prev_ctx_tH := _vh_ctx_open_tH
+		_vh_ctx_open_tH = {}
+
+		row_h := max(im.GetFrameHeight(), math.ceil(23.0 * ui_s))
+		clipper := im.ListClipper{ItemsCount = -1}
+		im.ListClipper_Begin(&clipper, i32(len(_vh_flat_rows)), row_h)
+		if len(_vh_flat_rows) > 0 && (_vh_scroll_to_ping_tH != {} || _vh_scroll_to_selected || prev_ctx_tH != {}) {
+			for &row, ri in _vh_flat_rows {
+				include := (row.tH == _vh_scroll_to_ping_tH) || (row.tH == prev_ctx_tH)
+				if !include && _vh_scroll_to_selected {
+					include = engine.inspector_selection_contains(row.tH) || (row.tH == _vh_selected_tH) || (engine.inspector_active_selection() == row.tH)
+				}
+				if include {
+					im.ListClipper_IncludeItemByIndex(&clipper, i32(ri))
+				}
+			}
+		}
+		for im.ListClipper_Step(&clipper) {
+			for idx in clipper.DisplayStart ..< clipper.DisplayEnd {
+				_vh_draw_flat_row(&_vh_flat_rows[idx], filter_trimmed, row_h)
+			}
+		}
 
 		// Empty-space right-click inside the scrollable table child window
 		if im.BeginPopupContextWindow("##VHTableEmptyCtx", im.PopupFlags_NoOpenOverItems) {
@@ -2929,7 +2620,7 @@ _vh_fast_display_scene_path :: proc(path: string, alloc := context.temp_allocato
 _vh_normalize_scene_disk_path :: proc(path: string, alloc := context.temp_allocator) -> string {
 	trimmed := strings.trim_space(path)
 	if len(trimmed) == 0 do return ""
-	resolved := _resolve_disk_path_from_db_path(trimmed, alloc)
+	resolved := mat_studio.resolve_disk_path(trimmed, alloc)
 	norm, _ := strings.replace_all(resolved, "\\", "/", alloc)
 	return norm
 }
@@ -3888,7 +3579,7 @@ _draw_separate_to_new_scene_modal :: proc() {
 	}
 }
 
-@(private = "file")
+@(private = "package")
 _vh_open_instantiate_modal :: proc(force_root: bool = false) {
 	_vh_show_instantiate_modal = true
 	_vh_instantiate_modal_open_pending = true

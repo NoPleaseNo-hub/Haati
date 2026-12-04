@@ -11,7 +11,7 @@ import "haati:engine"
 @(component={max=1, menu="Demo/SceneRefs"})
 @(typ_guid={guid = "b1d7c74d-4e52-4088-a118-85059cf80149"})
 SceneRefs :: struct {
-    using base: engine.CompData `inspect:"-"`,
+    using base: engine.CompData,
     tank: engine.Ref_Local `ref:"Transform"`,
 }
 

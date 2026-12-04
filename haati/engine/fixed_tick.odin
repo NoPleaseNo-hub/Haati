@@ -23,7 +23,7 @@ FIXED_RATE_DEFAULT :: f32(60)
 // Spiral-of-death guard: after a stall (window drag, debugger pause) at most
 // this many catch-up ticks run and the REST OF THE BACKLOG IS DROPPED — the
 // sim jumps rather than freezing the frame loop trying to catch up.
-FIXED_MAX_CATCHUP_TICKS :: 5
+FIXED_MAX_CATCHUP_TICKS :: 2
 
 _fixed: struct {
 	rate:        f32,

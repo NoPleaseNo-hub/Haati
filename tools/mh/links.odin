@@ -158,6 +158,7 @@ _create_dir_link :: proc(dst_path: string, win_src_rel: string, unix_target: str
 		win_src, _ := strings.replace_all(target_src, "/", "\\", context.temp_allocator)
 		return run("cmd", "/C", "mklink", "/J", win_dst, win_src) == 0
 	} else {
+		_ = filepath.SEPARATOR
 		return run("ln", "-s", unix_target, dst_path) == 0
 	}
 }

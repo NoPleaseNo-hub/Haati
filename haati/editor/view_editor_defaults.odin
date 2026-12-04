@@ -21,6 +21,7 @@ import vs "haati:editor/visual_script"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
 import "../engine"
+import gfx "../engine/gfx"
 
 Editor_Defaults_Data :: struct {
 	ui_scale:                  f32,
@@ -31,11 +32,13 @@ Editor_Defaults_Data :: struct {
 	ide_show_breadcrumbs:      bool,
 	ide_show_error_lens:       bool,
 	graph_electronic_wires:    bool,
-	graph_wire_style:          i32, // 0 = Smooth Bezier, 1 = Electronic 45°, 2 = Electric Jagged
+	graph_wire_style:          i32, // 0 = Smooth Bezier, 1 = Electronic 45°, 2 = Electric Jagged, 3 = Orthogonal 90°
 	graph_wire_style_v2_set:   bool,
 	graph_auto_bake_on_save:   bool,
 	keep_secondary_alive_min:  bool,
 	background_fps_cap:        i32,
+	present_mode:              i32,
+	foreground_fps_cap:        i32,
 }
 
 EDITOR_DEFAULTS_PATH :: "UserSettings/editor_defaults.json"
@@ -54,6 +57,8 @@ editor_defaults := Editor_Defaults_Data{
 	graph_auto_bake_on_save  = true,
 	keep_secondary_alive_min = true,
 	background_fps_cap       = 60,
+	present_mode             = 0,
+	foreground_fps_cap       = 240,
 }
 
 editor_defaults_reset_struct :: proc(d: ^Editor_Defaults_Data) {
@@ -71,6 +76,8 @@ editor_defaults_reset_struct :: proc(d: ^Editor_Defaults_Data) {
 		graph_auto_bake_on_save  = true,
 		keep_secondary_alive_min = true,
 		background_fps_cap       = 60,
+		present_mode             = 0,
+		foreground_fps_cap       = 240,
 	}
 }
 
@@ -84,9 +91,20 @@ _on_ide_sandbox_toggled :: proc(enabled: bool) {
 	)
 }
 
+// Clamps and synchronizes the global wire style across settings, cache, and `node_canvas`.
+editor_defaults_apply_wire_style :: proc(style: nc.Canvas_Wire_Style) {
+	clamped := clamp(int(style), 0, 3)
+	editor_visuals.code_ide_settings.graph_wire_style = editor_visuals.Graph_Wire_Style_Choice(clamped)
+	editor_defaults.graph_wire_style                  = i32(clamped)
+	editor_defaults.graph_wire_style_v2_set           = true
+	editor_defaults.graph_electronic_wires            = (clamped == int(editor_visuals.Graph_Wire_Style_Choice.Electronic_45))
+	nc.set_global_wire_style(nc.Canvas_Wire_Style(clamped), false)
+}
+
+// Updates and persists the global wire style choice across graph editors.
 @(private = "file")
 _on_global_wire_style_changed :: proc(style: nc.Canvas_Wire_Style) {
-	editor_visuals.code_ide_settings.graph_wire_style = editor_visuals.Graph_Wire_Style_Choice(clamp(int(style), 0, 2))
+	editor_defaults_apply_wire_style(style)
 	editor_defaults_sync_from_settings(false)
 	_ = engine.project_settings_save(
 		"Code & Script IDE",
@@ -133,7 +151,7 @@ editor_defaults_migrate_legacy :: proc() {
 	mig_app.keep_secondary_alive_min = leg.keep_secondary_alive_min
 	mig_app.background_fps_cap       = clamp(int(leg.background_fps_cap), 15, 144)
 
-	ws := leg.graph_wire_style_v2_set ? clamp(int(leg.graph_wire_style), 0, 2) : (leg.graph_electronic_wires ? 1 : 0)
+	ws := leg.graph_wire_style_v2_set ? clamp(int(leg.graph_wire_style), 0, 3) : (leg.graph_electronic_wires ? 1 : 0)
 	mig_ide := editor_visuals.code_ide_settings
 	mig_ide.ide_explorer_zoom       = math.clamp(leg.ide_explorer_zoom, 0.75, 2.00)
 	mig_ide.ide_code_zoom           = math.clamp(leg.ide_code_zoom, 0.75, 2.40)
@@ -158,6 +176,9 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	app.ui_scale               = math.clamp(app.ui_scale, 0.75, 1.75)
 	app.tooltip_idle_delay_sec = math.clamp(app.tooltip_idle_delay_sec, 0.10, 2.00)
 	app.background_fps_cap     = clamp(app.background_fps_cap, 15, 144)
+	app.foreground_fps_cap     = clamp(app.foreground_fps_cap, 0, 500)
+	pm_idx                    := clamp(int(app.present_mode), 0, 2)
+	app.present_mode           = editor_visuals.Present_Mode_Choice(pm_idx)
 
 	ide := &editor_visuals.code_ide_settings
 	ide.problem_check_delay_sec = math.clamp(ide.problem_check_delay_sec, 0.25, 3.00)
@@ -169,6 +190,9 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	editor_defaults.tooltip_idle_delay_sec   = app.tooltip_idle_delay_sec
 	editor_defaults.keep_secondary_alive_min = app.keep_secondary_alive_min
 	editor_defaults.background_fps_cap       = i32(app.background_fps_cap)
+	editor_defaults.present_mode             = i32(pm_idx)
+	editor_defaults.foreground_fps_cap       = i32(app.foreground_fps_cap)
+	gfx.set_user_present_mode(gfx.Present_Mode(pm_idx))
 	editor_defaults.ide_explorer_zoom        = ide.ide_explorer_zoom
 	editor_defaults.ide_code_zoom            = ide.ide_code_zoom
 	editor_defaults.ide_problems_zoom        = ide.ide_problems_zoom
@@ -191,7 +215,7 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 		ide.problem_check_delay_sec,
 	)
 	cs.set_sandbox_mode(ide.ide_sandbox_mode)
-	watchdog_set_enabled(ide.enable_crash_watchdog)
+	wolf_guard_set_enabled(ide.enable_wolf_guard)
 	nc.on_global_wire_style_changed = _on_global_wire_style_changed
 	nc.set_global_wire_style(nc.Canvas_Wire_Style(ide.graph_wire_style), false)
 	vs.configure_graph_studio_defaults(
@@ -215,6 +239,9 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 editor_defaults_init :: proc() {
 	engine.register_pointer_type(editor_visuals.External_IDE_Choice)
 	engine.register_pointer_type(editor_visuals.Graph_Wire_Style_Choice)
+	engine.register_pointer_type(editor_visuals.Present_Mode_Choice)
+	engine.register_pointer_type(engine.GI_Probe_Quality_Preset)
+	engine.register_pointer_type(engine.Void_Environment_Mode)
 	cs.register_sandbox_toggle_hook(_on_ide_sandbox_toggled)
 	editor_defaults_sync_from_settings(true)
 }
@@ -227,4 +254,24 @@ editor_defaults_background_delay_ms :: proc() -> u32 {
 	cap := clamp(editor_defaults.background_fps_cap, 15, 240)
 	ms := 1000 / cap
 	return u32(clamp(ms, 4, 50))
+}
+
+editor_defaults_foreground_cap_hz :: proc() -> f64 {
+	if editor_defaults.present_mode == 0 {
+		return f64(viewport_target_refresh_hz())
+	}
+	if editor_defaults.foreground_fps_cap > 0 {
+		return f64(clamp(editor_defaults.foreground_fps_cap, 30, 500))
+	}
+	return 0.0
+}
+
+editor_defaults_sync_live_frame_pacing :: proc() {
+	pm := clamp(int(editor_visuals.appearance_settings.present_mode), 0, 2)
+	fcap := clamp(editor_visuals.appearance_settings.foreground_fps_cap, 0, 500)
+	if i32(pm) != editor_defaults.present_mode || i32(fcap) != editor_defaults.foreground_fps_cap {
+		editor_defaults.present_mode = i32(pm)
+		editor_defaults.foreground_fps_cap = i32(fcap)
+		gfx.set_user_present_mode(gfx.Present_Mode(pm))
+	}
 }

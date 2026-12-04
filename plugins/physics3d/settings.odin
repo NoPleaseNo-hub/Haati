@@ -1,20 +1,20 @@
 package physics3d
 
-// Physics 3D (Jolt) project settings.
+// Physics 3D (Macklin) project settings.
 // Displayed in Edit -> Project Settings with full reflection, undo/redo,
-// and saved automatically to ProjectSettings/physics_3d_jolt.json.
+// and saved automatically to ProjectSettings/physics_3d_(macklin).json.
 
 import "core:math"
-import jolt "haati:external/jolt"
 import "haati:engine"
 
 Physics3D_Settings :: struct {
-	async_multithreaded_solver: bool `decor:tooltip(desc="When enabled (default), Jolt Physics dispatches broadphase, narrowphase GJK/EPA, and constraint island solving across background CPU worker threads via JobSystemThreadPool. Disable to force single-threaded execution.")`,
-	worker_threads:             int  `decor:tooltip(desc="Number of Jolt worker threads when Async Multithreaded Solver is enabled (0 = Auto-detect all available CPU cores).")`,
+	async_multithreaded_solver: bool `decor:tooltip(desc="When enabled (default), Macklin Physics dispatches broadphase, narrowphase, and constraint solving across background CPU worker threads via Haati JobSystem. Disable to force single-threaded execution.")`,
+	worker_threads:             int  `decor:tooltip(desc="Worker threads hint (0 = Auto-detect via engine JobSystem).")`,
 	fixed_framerate_hz:         f32  `decor:tooltip(desc="Physics simulation fixed tick rate in Hz (ticks per second). Synced with Time.fixed_rate.")`,
 	fixed_update_interval_ms:   f32  `decor:tooltip(desc="Fixed physics update interval in milliseconds (1000 / fixed_framerate_hz). Editing either Hz or ms automatically updates the other.")`,
 	gravity:                    [3]f32,
-	collision_steps:            int  `decor:tooltip(desc="Number of Jolt collision sub-steps per fixed physics tick.")`,
+	gravity_scale:              f32 `decor:range(-10, 10) decor:tooltip(desc="Global multiplier applied to world gravity (1.0 = Earth -9.81 m/s^2, 2.0 = snappier arcade/large-scale gravity, 0.0 = zero-G).")`,
+	collision_steps:            int  `decor:tooltip(desc="Number of SDF sub-steps per fixed physics tick.")`,
 	max_bodies:                 int,
 	max_body_pairs:             int,
 	max_contact_constraints:    int,
@@ -32,13 +32,14 @@ Physics3D_Settings :: struct {
 	channel_8_name:             string,
 }
 
-@(project_settings={name="Physics 3D (Jolt)"})
+@(project_settings={name="Physics 3D (Macklin)"})
 physics3d_settings := Physics3D_Settings{
 	async_multithreaded_solver = true,
 	worker_threads             = 0,
 	fixed_framerate_hz         = 60.0,
 	fixed_update_interval_ms   = 16.6667,
 	gravity                    = GRAVITY_DEFAULT,
+	gravity_scale              = 1.0,
 	collision_steps            = 1,
 	max_bodies                 = 10240,
 	max_body_pairs             = 65536,
@@ -73,43 +74,50 @@ collision_channel_label :: proc(idx: int) -> string {
 
 @(private = "file")
 _settings: struct {
-	loaded:         bool,
-	applied_grav:   [3]f32,
-	applied_async:  bool,
-	applied_threads: int,
-	applied_hz:     f32,
-	applied_ms:     f32,
+	loaded:             bool,
+	applied_grav:       [3]f32,
+	applied_grav_scale: f32,
+	applied_async:      bool,
+	applied_threads:    int,
+	applied_hz:         f32,
+	applied_ms:         f32,
 }
 
-// Polled to sync changes from Project Settings editor (`Physics 3D (Jolt)` <-> `Time` & Jolt `JobSystem`)
+// Polled to sync changes from Project Settings editor (`Physics 3D (Macklin)` <-> `Time` & `SDF_World`)
 _settings_sync :: proc() {
 	if !_settings.loaded {
 		_settings.loaded = true
-		engine.project_settings_load("Physics 3D (Jolt)", &physics3d_settings)
+		engine.project_settings_load("Physics 3D (SDF)", &physics3d_settings)
+		engine.project_settings_load("Physics 3D (Macklin)", &physics3d_settings)
 		if physics3d_settings.fixed_framerate_hz <= 1.0 {
 			physics3d_settings.fixed_framerate_hz = max(engine.time_settings.fixed_rate, 60.0)
 		}
 		physics3d_settings.fixed_update_interval_ms = 1000.0 / physics3d_settings.fixed_framerate_hz
 		engine.time_settings.fixed_rate = physics3d_settings.fixed_framerate_hz
 
-		_settings.applied_grav    = physics3d_settings.gravity
-		_settings.applied_async   = physics3d_settings.async_multithreaded_solver
-		_settings.applied_threads = physics3d_settings.worker_threads
-		_settings.applied_hz      = physics3d_settings.fixed_framerate_hz
-		_settings.applied_ms      = physics3d_settings.fixed_update_interval_ms
+		_settings.applied_grav       = physics3d_settings.gravity
+		_settings.applied_grav_scale = physics3d_settings.gravity_scale
+		_settings.applied_async      = physics3d_settings.async_multithreaded_solver
+		_settings.applied_threads    = physics3d_settings.worker_threads
+		_settings.applied_hz         = physics3d_settings.fixed_framerate_hz
+		_settings.applied_ms         = physics3d_settings.fixed_update_interval_ms
 
-		if _state.gravity == {} && physics3d_settings.gravity != {} {
-			set_gravity(physics3d_settings.gravity)
+		eff_g := physics3d_settings.gravity * physics3d_settings.gravity_scale
+		if _state.gravity == {} && eff_g != {} {
+			set_gravity(eff_g)
+		} else if abs(physics3d_settings.gravity_scale - 1.0) > 1e-4 {
+			set_gravity(eff_g)
 		}
 		return
 	}
 
-	if physics3d_settings.gravity != _settings.applied_grav {
-		_settings.applied_grav = physics3d_settings.gravity
-		set_gravity(physics3d_settings.gravity)
+	if physics3d_settings.gravity != _settings.applied_grav ||
+	   abs(physics3d_settings.gravity_scale - _settings.applied_grav_scale) > 1e-4 {
+		_settings.applied_grav       = physics3d_settings.gravity
+		_settings.applied_grav_scale = physics3d_settings.gravity_scale
+		set_gravity(physics3d_settings.gravity * physics3d_settings.gravity_scale)
 	}
 
-	// Bidirectional sync between `fixed_framerate_hz`, `fixed_update_interval_ms`, and `engine.time_settings.fixed_rate`
 	if abs(physics3d_settings.fixed_framerate_hz - _settings.applied_hz) > 0.01 {
 		hz := clamp(physics3d_settings.fixed_framerate_hz, 10.0, 240.0)
 		physics3d_settings.fixed_framerate_hz = hz
@@ -133,35 +141,12 @@ _settings_sync :: proc() {
 		_settings.applied_ms = physics3d_settings.fixed_update_interval_ms
 	}
 
-	// Rebuild Jolt JobSystemThreadPool if async toggle or worker thread count changed
 	if physics3d_settings.async_multithreaded_solver != _settings.applied_async ||
 	   physics3d_settings.worker_threads != _settings.applied_threads {
 		_settings.applied_async   = physics3d_settings.async_multithreaded_solver
 		_settings.applied_threads = physics3d_settings.worker_threads
-		if _state.job_system != nil {
-			jolt.JobSystem_Destroy(_state.job_system)
-			_state.job_system = nil
-		}
-		if _state.world_ready {
-			_recreate_job_system()
+		if _state.world != nil {
+			_state.world.config.use_multithreading = physics3d_settings.async_multithreaded_solver
 		}
 	}
-}
-
-_recreate_job_system :: proc() {
-	if _state.job_system != nil do return
-	num_threads: i32 = 1
-	if physics3d_settings.async_multithreaded_solver {
-		if physics3d_settings.worker_threads > 0 {
-			num_threads = i32(clamp(physics3d_settings.worker_threads, 1, 16))
-		} else {
-			num_threads = i32(clamp(engine.cpu_logical_core_count() - 2, 1, 8))
-		}
-	}
-	job_config := jolt.JobSystemThreadPoolConfig{
-		maxJobs     = 2048,
-		maxBarriers = 1024,
-		numThreads  = num_threads,
-	}
-	_state.job_system = jolt.JobSystemThreadPool_Create(&job_config)
 }

@@ -26,7 +26,7 @@ import anim "haati:packages/animation"
 @(component={menu="Playables/Tracks/TrackAnimation"})
 @(typ_guid={guid = "89aaf6a3-5c2e-4af3-8893-81833e7f79b9"})
 TrackAnimation :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	// The Animation component this track drives — the object the clips play
 	// on. Its own playback is suppressed while the track drives it. Unset = the
@@ -44,7 +44,7 @@ TrackAnimation :: struct {
 @(component={menu="Playables/Clips/ClipAnimation"})
 @(typ_guid={guid = "d0b0e534-01d0-4b0f-9f2c-1e38daa94c3d"})
 ClipAnimation :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	clip: engine.Asset_GUID `ext:"anim"`,
 }

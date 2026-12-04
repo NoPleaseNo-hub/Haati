@@ -19,6 +19,8 @@ Outline_Symbol_Kind :: enum u8 {
 	Hot_Proc = 1,
 	Struct   = 2,
 	Enum     = 3,
+	Union    = 4,
+	Constant = 5,
 }
 
 Outline_Symbol :: struct {
@@ -127,8 +129,14 @@ extract_odin_outline_symbols :: proc(src: string, allocator := context.temp_allo
 		} else if strings.has_prefix(rhs, "struct") {
 			kind    = .Struct
 			matched = true
-		} else if strings.has_prefix(rhs, "enum") {
+		} else if strings.has_prefix(rhs, "enum") || strings.has_prefix(rhs, "bit_set[") {
 			kind    = .Enum
+			matched = true
+		} else if strings.has_prefix(rhs, "union") {
+			kind    = .Union
+			matched = true
+		} else if rhs != "" && !strings.has_prefix(rhs, "import") {
+			kind    = .Constant
 			matched = true
 		}
 		if !matched do continue

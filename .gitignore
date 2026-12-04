@@ -11,6 +11,7 @@ bin/**
 
 *.o
 *.a
+!haati/external/odin-imgui/*.a
 imgui.ini
 editor_window.json
 /editor
@@ -32,6 +33,7 @@ moonhug/logs/
 /haati.exe
 /Haati_Editor
 /Haati_Editor.exe
+/*.exe
 /tools/mh/mh
 /tools/mh/mh.exe
 /tools/mh.exe
@@ -48,10 +50,6 @@ haati/UserSettings/
 moonhug/UserSettings/
 haati/ProjectSettings/editor_settings.json
 haati/ProjectSettings/campawn_settings.json
-
-# Private game project plugin (exempt from public Haati engine repo)
-/plugins/void_odin/
-/plugins/void_odin
 
 # Bundled portable toolchain binaries (downloaded/copied locally)
 /tools/odin/

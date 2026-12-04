@@ -92,7 +92,7 @@ _bootstrap_catalog :: proc(out_catalog_path: string, proj_dir: string) -> bool {
 			os.close(ph)
 			if rerr == nil {
 				for pkg in pkgs {
-					if pkg.type != .Directory || pkg.name == "void_odin" do continue
+					if pkg.type != .Directory do continue
 					pkg_assets := strings.concatenate({"haati/packages/", pkg.name, "/assets"}, context.temp_allocator)
 					pkg_prefix := strings.concatenate({"packages/", pkg.name, "/assets"}, context.temp_allocator)
 					if !_scan_meta_root(pkg_assets, pkg_prefix, artifacts, &cf.assets) do return false

@@ -159,6 +159,7 @@ shutdown_registries :: proc() {
     }
     delete(inspector_buttons)
     decorators_shutdown()
+    inspector_v2_shutdown()
     // The load procs pin the default allocator: the shown file outlives frames.
     delete(inspectorData.filePath, runtime.default_allocator())
     delete(inspectorData.packageName, runtime.default_allocator())
@@ -1050,6 +1051,105 @@ draw_inspector_default :: proc(ptr: rawptr, tid: typeid, label: cstring, path_pr
     draw_inspector_buttons(tid, ptr, above = false, element_ctx = _in_array_element)
 }
 
+// Optional component-name context during draw_inspector so searching a component name
+// (e.g. "Camera") reveals that component's fields while still respecting `modified_only`.
+current_comp_filter_name: string
+
+set_current_comp_filter_name :: proc(name: string) -> string {
+    prev := current_comp_filter_name
+    current_comp_filter_name = name
+    return prev
+}
+
+@(private = "file")
+_draw_field_trailing_actions :: proc(
+    owner_tid:     typeid,
+    field_ptr:     rawptr,
+    field_tid:     typeid,
+    field_offset:  uintptr,
+    full_path:     string,
+    field_name:    string,
+    display_name:  string,
+    is_mod:        bool,
+    show_col_btn:  bool,
+    is_col_mode:   bool,
+    show_vec3_pin: bool,
+    owner_handle:  engine.Handle,
+    show_reset:    bool,
+) {
+    fh := im.GetFrameHeight()
+    sz := im.Vec2{fh, fh}
+    pal := thm.palette()
+
+    if show_col_btn {
+        im.SameLine(0, 2)
+        if is_col_mode {
+            im.PushStyleColorImVec4(.Button, pal.accent_soft)
+            im.PushStyleColorImVec4(.Text, pal.accent)
+        } else {
+            im.PushStyleColorImVec4(.Button, im.Vec4{0, 0, 0, 0})
+            im.PushStyleColorImVec4(.Text, pal.text_muted)
+        }
+        if im.Button(fmt.ctprintf("%s##ColTog_%s", icons.ICON_MD_PALETTE, field_name), sz) {
+            field_toggle_color_mode(field_ptr, is_col_mode)
+        }
+        im.PopStyleColor(2)
+        widgets.tooltip(is_col_mode ? "Switch to Raw XYZ/XYZW Vector Floats" : "Switch to Color Swatch Picker")
+    }
+
+    if show_vec3_pin {
+        pin_id := vec3_gizmo_make_id(current_entity_owner, owner_handle, full_path)
+        pinned := vec3_gizmo_is_pinned(pin_id)
+        active_pin := pinned && vec3_gizmo_selected() == pin_id
+        im.SameLine(0, 2)
+        if active_pin {
+            im.PushStyleColorImVec4(.Button, pal.accent)
+            im.PushStyleColorImVec4(.ButtonHovered, pal.accent_hover)
+            im.PushStyleColorImVec4(.Text, im.Vec4{1, 1, 1, 1})
+        } else if pinned {
+            im.PushStyleColorImVec4(.Button, pal.accent_soft)
+            im.PushStyleColorImVec4(.ButtonHovered, pal.bg_hover)
+            im.PushStyleColorImVec4(.Text, pal.accent)
+        } else {
+            im.PushStyleColorImVec4(.Button, im.Vec4{0, 0, 0, 0})
+            im.PushStyleColorImVec4(.ButtonHovered, pal.bg_hover)
+            im.PushStyleColorImVec4(.Text, pal.text_muted)
+        }
+        if im.Button(fmt.ctprintf("%s##VecPin_%s", icons.ICON_MD_DIAMOND, field_name), sz) {
+            vec3_gizmo_toggle_component(
+                current_entity_owner,
+                owner_handle,
+                full_path,
+                display_name,
+                vec3_gizmo_default_local_space(field_name),
+            )
+        }
+        im.PopStyleColor(3)
+        if pinned && im.IsItemClicked(.Right) {
+            vec3_gizmo_toggle_space(pin_id)
+        }
+        if pin := vec3_gizmo_find(pin_id); pin != nil {
+            sp_lbl := pin.local_space ? "Local Offset" : "World Position"
+            state_lbl := active_pin ? "ACTIVE" : "PINNED"
+            widgets.tooltip(fmt.ctprintf("3D Vector Gizmo %s (%s)\nClick or drag diamond in Scene 3D.\nClick entity, empty space, or Esc to move other objects while keeping diamond visible.\nClick here: Hide | Right-click: Toggle Local/World", state_lbl, sp_lbl))
+        } else {
+            widgets.tooltip("Toggle 3D Vector Gizmo in Scene Viewport\nPlaces a clickable 3D diamond handle so you can position this vector directly in 3D space.")
+        }
+    }
+
+    if show_reset {
+        im.SameLine(0, 2)
+        im.PushStyleColorImVec4(.Button, im.Vec4{0, 0, 0, 0})
+        im.PushStyleColorImVec4(.ButtonHovered, pal.accent_soft)
+        im.PushStyleColorImVec4(.Text, pal.accent)
+        if im.Button(fmt.ctprintf("%s##RowRes_%s", icons.ICON_MD_REFRESH, field_name), sz) {
+            field_reset_to_default(owner_tid, field_ptr, field_tid, field_offset, {field_ptr, field_tid, full_path})
+        }
+        im.PopStyleColor(3)
+        widgets.tooltip("Reset to default value")
+    }
+}
+
 // Draws a single reflected field `i` of struct `(ptr, tid)` with its full
 // decorator chain, undo transaction, property drawer, and context menu.
 draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: string = "", label_override: string = "") {
@@ -1061,7 +1161,7 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     xAny := any{ptr, tid}
     field_info := reflect.struct_field_at(tid, i)
     inspect_val, has_inspect := reflect.struct_tag_lookup(field_info.tag, "inspect")
-    if has_inspect && inspect_val == "-" {
+    if (has_inspect && inspect_val == "-") || _tag_has_flag(field_info.tag, "hide") {
         return
     }
     json_val, has_json := reflect.struct_tag_lookup(field_info.tag, "json")
@@ -1070,7 +1170,11 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     }
 
     field_name := names[i]
-    display_name := label_override != "" ? label_override : field_name
+    if strings.has_prefix(field_name, "_") {
+        return
+    }
+    humanized := label_override != "" ? label_override : widgets.humanize_label(field_name, context.temp_allocator)
+    display_name := humanized != "" ? humanized : field_name
     c_field_name := widgets.temp_cstr(field_name)
     c_display_name := widgets.temp_cstr(display_name)
     field_type := types[i]
@@ -1091,6 +1195,31 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
         }
     }
 
+    is_mod := field_is_modified(tid, field_ptr, field_type.id, field_info.offset, full_path) || is_field_overridden
+
+    // Apply shared Inspector V2 filter (`filter_matches` / recursive struct check).
+    if filter_is_active() {
+        is_nested_struct := false
+        if _, has_drawer := mapPropertyDrawer[field_type.id]; !has_drawer && !is_array_type(field_type.id) && !is_enum_type(field_type.id) {
+            if reflect.is_struct(field_type) && !reflect.is_pointer(type_info_of(field_type.id)) {
+                is_nested_struct = true
+            }
+        }
+        if is_nested_struct {
+            if !filter_matches(field_name, display_name, current_comp_filter_name, is_mod) &&
+               !struct_has_visible_match(field_ptr, field_type.id, current_comp_filter_name, full_path) {
+                return
+            }
+        } else if !filter_matches(field_name, display_name, current_comp_filter_name, is_mod) {
+            return
+        }
+    }
+
+    def_v4 := field_default_vec4(tid, field_type.id, field_info.offset, full_path)
+    type_name_str := fmt.tprintf("%v", field_type.id)
+    prev_meta := row_meta_push(field_name, type_name_str, field_info.tag, is_mod, is_field_overridden, def_v4)
+    defer row_meta_pop(prev_meta)
+
     ctx := DrawContext{is_visible = true, is_pre = true, field_ptr = field_ptr, field_type = field_type.id, field_label = c_display_name, owner_ptr = ptr, owner_type = tid}
 
     im.PushID(c_field_name)
@@ -1100,6 +1229,22 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     if is_field_overridden {
         im.PushStyleColorImVec4(im.Col.Text, override_text_color())
     }
+
+    // Reserve horizontal trailing space BEFORE decorator/drawer runs so controls shrink cleanly.
+    fh := im.GetFrameHeight()
+    btn_step := fh + 2.0
+    explicit_decor_color := strings.contains(string(field_info.tag), "decor:color")
+    is_col_mode, auto_col := field_is_color_mode(field_ptr, field_name, field_info.tag)
+    show_col_btn := !explicit_decor_color && (field_type.id == typeid_of([3]f32) || field_type.id == typeid_of([4]f32)) && (auto_col || is_col_mode)
+    owner_info, owner_ok := undo.current_owner()
+    show_vec3_pin := field_type.id == typeid_of([3]f32) && !is_col_mode && current_entity_owner != {} && owner_ok && owner_info.kind == .Pooled
+    show_reset := !engine.inspector_is_readonly() && is_mod && field_is_resettable(field_type.id)
+    expands := current_field_expand && field_type.id == typeid_of(engine.Asset_GUID)
+
+    trailing_actions_w := f32(0)
+    if show_col_btn  do trailing_actions_w += btn_step
+    if show_vec3_pin do trailing_actions_w += btn_step
+    if show_reset    do trailing_actions_w += btn_step
 
     // A decorator that draws the row itself writes the value before the
     // row's transaction can look at it, so the "before" is taken here.
@@ -1112,9 +1257,12 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     // Grouped for the same reason field_edit_row groups its drawer: a
     // decorator that draws the row (color, range) may emit several items,
     // and the row's transaction below must see them as one gesture.
+    prev_trailing := current_field_trailing_w
+    current_field_trailing_w = trailing_actions_w
     im.BeginGroup()
     run_field_decorators(tid, i, &ctx)
     im.EndGroup()
+    current_field_trailing_w = prev_trailing
 
     row_popup_done := false
 
@@ -1136,17 +1284,10 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             multi_probe_field(field_ptr, field_type.id, multi_offset)
 
             // Group the drawer's widgets so the field context menu below
-            // binds to the WHOLE row. A drawer can emit several items (e.g.
-            // Ref_Local: picker button + "X" clear) and OpenPopupOnItemClick
-            // only tests the last one — right-click would then work only on
-            // the tiny X (or only when no value meant no X).
-            expands := current_field_expand && field_type.id == typeid_of(engine.Asset_GUID)
-            if expands do current_field_trailing_w = EXPAND_BTN_W
+            // binds to the WHOLE row.
+            total_trailing := trailing_actions_w + (expands ? EXPAND_BTN_W : 0)
+            current_field_trailing_w = total_trailing
             im.BeginGroup()
-            // The whole transaction, shared with the array-element path so
-            // the two cannot drift — see field_edit_row.
-            // Peers record their overrides against their own instances, and
-            // the path names which field — see field_edit.odin.
             prev_path := field_edit_set_path(full_path)
             finished := field_edit_row(field_ptr, field_type.id, multi_offset,
                                        field_name, drawer, c_display_name)
@@ -1154,13 +1295,26 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             im.EndGroup()
             current_field_trailing_w = 0
             record_nested_override(field_ptr, field_type.id, full_path, finished)
-            // The arrow sits in the space the row left for it, and the
-            // document draws below, outside the row's transaction: its
-            // rows must not read as edits of this reference field.
+
+            draw_field_context_menu(field_ptr, field_type.id, full_path)
+            row_popup_done = true
+
+            open_exp := false
             if expands {
                 guid := (^engine.Asset_GUID)(field_ptr)^
                 im.SameLine(0, 0)
-                if expand_arrow(guid) do draw_expanded_asset(guid)
+                open_exp = expand_arrow(guid)
+            }
+            if show_col_btn || show_vec3_pin || show_reset {
+                _draw_field_trailing_actions(
+                    tid, field_ptr, field_type.id, field_info.offset, full_path,
+                    field_name, display_name, is_mod,
+                    show_col_btn, is_col_mode, show_vec3_pin, owner_info.handle, show_reset,
+                )
+            }
+            if open_exp {
+                guid := (^engine.Asset_GUID)(field_ptr)^
+                draw_expanded_asset(guid)
             }
         } else if is_array_type(field_type.id) {
             // Elements multi-edit through their own rebased peer list —
@@ -1176,19 +1330,25 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             multi_resume(mprev)
             row_popup_done = true
         } else if is_enum_type(field_type.id) {
-            // An enum row is a combo: the value lands from a popup, so the
-            // row brackets the change retroactively like the pickers
-            // (_is_picker_type). Opening a session up front would end any
-            // other row's gesture in flight on every frame this row draws.
             multi_offset := multi_offset_of(field_ptr, ptr)
             multi_probe_field(field_ptr, field_type.id, multi_offset)
+            current_field_trailing_w = trailing_actions_w
             im.BeginGroup()
             prev_path := field_edit_set_path(full_path)
             finished := field_edit_row(field_ptr, field_type.id, multi_offset,
                                        field_name, draw_inspector_enum, c_display_name)
             field_edit_set_path(prev_path)
             im.EndGroup()
+            current_field_trailing_w = 0
             record_nested_override(field_ptr, field_type.id, full_path, finished)
+            draw_field_context_menu(field_ptr, field_type.id, full_path)
+            if show_reset {
+                _draw_field_trailing_actions(
+                    tid, field_ptr, field_type.id, field_info.offset, full_path,
+                    field_name, display_name, is_mod,
+                    false, false, false, owner_info.handle, true,
+                )
+            }
             row_popup_done = true
         } else if reflect.is_struct(field_type) || reflect.is_union(field_type) {
             // Descending into a nested struct: the peers' matching fields
@@ -1201,6 +1361,9 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
                 draw_inspector(field_val, "", full_path)
                 row_popup_done = true
             } else {
+                if filter_is_active() {
+                    im.SetNextItemOpen(true)
+                }
                 tree_open := im.TreeNode(c_display_name)
                 draw_field_context_menu(field_ptr, field_type.id, full_path)
                 row_popup_done = true
@@ -1229,6 +1392,13 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
         field_edit_set_path(prev_path)
         record_nested_override(field_ptr, field_type.id, full_path, finished)
         draw_field_context_menu(field_ptr, field_type.id, full_path)
+        if show_reset {
+            _draw_field_trailing_actions(
+                tid, field_ptr, field_type.id, field_info.offset, full_path,
+                field_name, display_name, is_mod,
+                false, false, false, owner_info.handle, true,
+            )
+        }
     }
 
     if is_field_overridden {

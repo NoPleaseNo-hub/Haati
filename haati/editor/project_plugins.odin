@@ -29,7 +29,7 @@ Plugin_Entry :: struct {
 }
 
 // Required built-in engine modules hard-imported by editor/engine whose
-// haati:packages/<name> mount stays active for game projects (void_odin, app).
+// haati:packages/<name> mount stays active for game projects (`app`, external projects).
 is_core_engine_module :: proc(name: string) -> bool {
 	switch name {
 	case "cad_csg",
@@ -149,7 +149,7 @@ project_plugins_draw :: proc() {
 			}
 			tip: cstring
 			if core_mod {
-				tip = fmt.ctprintf("Required built-in engine module: haati:packages/%s stays active for game projects (void_odin, app).", p.name)
+				tip = fmt.ctprintf("Required built-in engine module: haati:packages/%s stays active for game projects.", p.name)
 			} else {
 				switch p.state {
 				case .Linked:    tip = fmt.ctprintf("Enabled: packages/%s -> ../../plugins/%s", p.name, p.name)

@@ -1,0 +1,355 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Stamps
+{
+    float4 stamp_data[1];
+};
+
+struct Params
+{
+    uint vertex_count;
+    uint stamp_count;
+    uint flags;
+    uint _pad;
+};
+
+struct RestVerts
+{
+    uint rest[1];
+};
+
+struct OutVerts
+{
+    uint out_v[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
+
+static inline __attribute__((always_inline))
+float3 safe_norm(thread const float3& v, thread const float3& fb)
+{
+    float l2 = dot(v, v);
+    float3 _57;
+    if (l2 > 9.9999999392252902907785028219223e-09)
+    {
+        _57 = v * rsqrt(l2);
+    }
+    else
+    {
+        _57 = fb;
+    }
+    return _57;
+}
+
+static inline __attribute__((always_inline))
+float bend_smoothstep(thread const float& u)
+{
+    float t = fast::clamp(u, 0.0, 1.0);
+    return (t * t) * (3.0 - (2.0 * t));
+}
+
+static inline __attribute__((always_inline))
+float3 rodrigues_rot(thread const float3& v, thread const float3& axis, thread const float& ang)
+{
+    if (abs(ang) < 9.9999999747524270787835121154785e-07)
+    {
+        return v;
+    }
+    float c = cos(ang);
+    float s = sin(ang);
+    return ((v * c) + (cross(axis, v) * s)) + (axis * (dot(axis, v) * (1.0 - c)));
+}
+
+static inline __attribute__((always_inline))
+float3 eval_deform_pos(thread const float3& p0, thread const uint& sc, thread float& out_strain, const device Stamps& v_165)
+{
+    float3 cur = p0;
+    float strain = 0.0;
+    uint cnt = min(sc, 16u);
+    float3 _236;
+    for (uint si = 0u; si < cnt; si++)
+    {
+        float4 pr = v_165.stamp_data[(si * 4u) + 0u];
+        float4 nd = v_165.stamp_data[(si * 4u) + 1u];
+        float4 bm = v_165.stamp_data[(si * 4u) + 2u];
+        float4 ap = v_165.stamp_data[(si * 4u) + 3u];
+        float3 st_pos = pr.xyz;
+        float rad = fast::max(pr.w, 0.1500000059604644775390625);
+        float3 st_nrm = nd.xyz;
+        float total_d = nd.w;
+        if (abs(total_d) < 9.9999997473787516355514526367188e-06)
+        {
+            continue;
+        }
+        int mode = int(bm.w + 0.5);
+        if (mode == 4)
+        {
+            if (abs(dot(bm.xyz, bm.xyz)) > 9.9999999747524270787835121154785e-07)
+            {
+                _236 = normalize(bm.xyz);
+            }
+            else
+            {
+                _236 = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(st_nrm.y) < 0.89999997615814208984375));
+            }
+            float3 b_ax = _236;
+            float3 b_dir_raw = (-st_nrm) - (b_ax * dot(-st_nrm, b_ax));
+            float3 b_dir_fb = cross(b_ax, select(float3(1.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), bool3(abs(b_ax.z) < 0.89999997615814208984375)));
+            float3 param = b_dir_fb;
+            float3 param_1 = float3(0.0, 0.0, 1.0);
+            float3 param_2 = b_dir_raw;
+            float3 param_3 = safe_norm(param, param_1);
+            float3 b_dir = safe_norm(param_2, param_3);
+            float3 h_rot = cross(b_ax, b_dir);
+            if (dot(h_rot, h_rot) > 0.25)
+            {
+                h_rot = normalize(h_rot);
+                float max_ang = fast::clamp(total_d / rad, -1.35000002384185791015625, 1.35000002384185791015625);
+                float3 rel = cur - st_pos;
+                float s = dot(rel, b_ax);
+                bool _307 = s > 0.0;
+                bool _313;
+                if (_307)
+                {
+                    _313 = abs(max_ang) > 9.9999997473787516355514526367188e-06;
+                }
+                else
+                {
+                    _313 = _307;
+                }
+                if (_313)
+                {
+                    float u = fast::clamp(s / rad, 0.0, 1.0);
+                    float param_4 = u;
+                    float ang = max_ang * bend_smoothstep(param_4);
+                    float3 param_5 = rel;
+                    float3 param_6 = h_rot;
+                    float param_7 = ang;
+                    cur = st_pos + rodrigues_rot(param_5, param_6, param_7);
+                    if ((u > 0.0) && (u < 1.0))
+                    {
+                        strain = fast::max(strain, fast::clamp(((4.0 * u) * (1.0 - u)) * (abs(max_ang) / 0.550000011920928955078125), 0.0, 1.0));
+                    }
+                    else
+                    {
+                        bool _359 = u >= 1.0;
+                        bool _365;
+                        if (_359)
+                        {
+                            _365 = abs(max_ang) > 0.550000011920928955078125;
+                        }
+                        else
+                        {
+                            _365 = _359;
+                        }
+                        if (_365)
+                        {
+                            strain = fast::max(strain, fast::clamp(abs(max_ang) * 0.25, 0.0, 0.300000011920928955078125));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        float3 rel_1 = p0 - st_pos;
+        float r2 = dot(rel_1, rel_1);
+        if (r2 >= (rad * rad))
+        {
+            continue;
+        }
+        float r = sqrt(r2);
+        float q = r / rad;
+        float omq2 = 1.0 - (q * q);
+        float w = omq2 * omq2;
+        if (mode == 0)
+        {
+            float rim_bulge = (0.2199999988079071044921875 * sin(q * 3.1415927410125732421875)) * w;
+            float3 tang = rel_1 - (st_nrm * dot(rel_1, st_nrm));
+            float3 param_8 = tang;
+            float3 param_9 = float3(0.0);
+            float3 t_dir = safe_norm(param_8, param_9);
+            cur += (((-st_nrm) * (total_d * w)) + (t_dir * (total_d * rim_bulge)));
+        }
+        else
+        {
+            if (mode == 1)
+            {
+                cur += (st_nrm * (total_d * w));
+            }
+            else
+            {
+                if (mode == 2)
+                {
+                    float wave = cos(((q * 3.1415927410125732421875) * 3.0) - (ap.x * 8.0)) * w;
+                    cur += (st_nrm * (total_d * wave));
+                }
+                else
+                {
+                    if (mode == 3)
+                    {
+                        float3 swirl = cross(st_nrm, rel_1);
+                        cur += (swirl * (((total_d * w) * 1.35000002384185791015625) / rad));
+                    }
+                }
+            }
+        }
+        strain = fast::max(strain, fast::clamp((abs(total_d) * w) / fast::max(rad * 0.3499999940395355224609375, 0.07999999821186065673828125), 0.0, 1.0));
+    }
+    out_strain = strain;
+    return cur;
+}
+
+static inline __attribute__((always_inline))
+void tangent_basis(thread const float3& n, thread float3& tu, thread float3& tv)
+{
+    float3 up = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(n.y) < 0.89999997615814208984375));
+    float3 param = cross(up, n);
+    float3 param_1 = float3(1.0, 0.0, 0.0);
+    tu = safe_norm(param, param_1);
+    float3 param_2 = cross(n, tu);
+    float3 param_3 = float3(0.0, 0.0, 1.0);
+    tv = safe_norm(param_2, param_3);
+}
+
+static inline __attribute__((always_inline))
+float4 heatmap_color(thread const float& s)
+{
+    float t = fast::clamp(s, 0.0, 1.0);
+    float r = 0.0;
+    float g = 0.0;
+    float b = 0.0;
+    if (t < 0.25)
+    {
+        float k = t / 0.25;
+        r = 0.100000001490116119384765625 * (1.0 - k);
+        g = 0.25 + (0.75 * k);
+        b = 0.949999988079071044921875;
+    }
+    else
+    {
+        if (t < 0.5)
+        {
+            float k_1 = (t - 0.25) / 0.25;
+            r = 0.0;
+            g = 1.0;
+            b = (0.949999988079071044921875 * (1.0 - k_1)) + (0.1500000059604644775390625 * k_1);
+        }
+        else
+        {
+            if (t < 0.75)
+            {
+                float k_2 = (t - 0.5) / 0.25;
+                r = k_2;
+                g = 1.0;
+                b = 0.1500000059604644775390625 * (1.0 - k_2);
+            }
+            else
+            {
+                float k_3 = (t - 0.75) / 0.25;
+                r = 1.0;
+                g = 1.0 - (0.85000002384185791015625 * k_3);
+                b = 0.07999999821186065673828125 * k_3;
+            }
+        }
+    }
+    return float4(r, g, b, 1.0);
+}
+
+static inline __attribute__((always_inline))
+uint pack_rgba8(thread const float4& c)
+{
+    uint r = uint(fast::clamp((c.x * 255.0) + 0.5, 0.0, 255.0));
+    uint g = uint(fast::clamp((c.y * 255.0) + 0.5, 0.0, 255.0));
+    uint b = uint(fast::clamp((c.z * 255.0) + 0.5, 0.0, 255.0));
+    uint a = uint(fast::clamp((c.w * 255.0) + 0.5, 0.0, 255.0));
+    return ((r | (g << 8u)) | (b << 16u)) | (a << 24u);
+}
+
+kernel void main0(constant Params& _646 [[buffer(0)]], const device RestVerts& _662 [[buffer(0)]], device OutVerts& _878 [[buffer(0)]], const device Stamps& v_165 [[buffer(1)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= _646.vertex_count)
+    {
+        return;
+    }
+    uint vb = i * 9u;
+    float3 p0 = float3(as_type<float>(_662.rest[vb + 0u]), as_type<float>(_662.rest[vb + 1u]), as_type<float>(_662.rest[vb + 2u]));
+    float3 param = float3(as_type<float>(_662.rest[vb + 3u]), as_type<float>(_662.rest[vb + 4u]), as_type<float>(_662.rest[vb + 5u]));
+    float3 param_1 = float3(0.0, 1.0, 0.0);
+    float3 n0 = safe_norm(param, param_1);
+    float strain = 0.0;
+    float3 param_2 = p0;
+    uint param_3 = _646.stamp_count;
+    float param_4;
+    float3 _708 = eval_deform_pos(param_2, param_3, param_4, v_165);
+    strain = param_4;
+    float3 p1 = _708;
+    float3 dp = p1 - p0;
+    float3 n1 = n0;
+    if (dot(dp, dp) > 1.0000000133514319600180897396058e-10)
+    {
+        float eps = 0.039999999105930328369140625;
+        float3 param_5 = n0;
+        float3 param_6;
+        float3 param_7;
+        tangent_basis(param_5, param_6, param_7);
+        float3 tu = param_6;
+        float3 tv = param_7;
+        float3 param_8 = p0 + (tu * eps);
+        uint param_9 = _646.stamp_count;
+        float param_10;
+        float3 _746 = eval_deform_pos(param_8, param_9, param_10, v_165);
+        float s_dummy = param_10;
+        float3 pu = _746 - (p0 + (tu * eps));
+        float3 param_11 = p0 + (tv * eps);
+        uint param_12 = _646.stamp_count;
+        float param_13;
+        float3 _765 = eval_deform_pos(param_11, param_12, param_13, v_165);
+        s_dummy = param_13;
+        float3 pv = _765 - (p0 + (tv * eps));
+        float3 du = tu + ((pu - dp) * (1.0 / eps));
+        float3 dv = tv + ((pv - dp) * (1.0 / eps));
+        float3 np = cross(du, dv);
+        if (dot(np, np) > 9.9999999747524270787835121154785e-07)
+        {
+            np = normalize(np);
+            if (dot(np, n0) < 0.0)
+            {
+                np = -np;
+            }
+            n1 = np;
+        }
+    }
+    uint col = _662.rest[vb + 8u];
+    if ((_646.flags & 1u) != 0u)
+    {
+        float param_14 = strain;
+        float4 param_15 = heatmap_color(param_14);
+        col = pack_rgba8(param_15);
+    }
+    else
+    {
+        if (strain > 0.0199999995529651641845703125)
+        {
+            float darken = fast::clamp(1.0 - (strain * 0.2800000011920928955078125), 0.64999997615814208984375, 1.0);
+            float4 c = float4((float(col & 255u) / 255.0) * darken, (float((col >> uint(8)) & 255u) / 255.0) * darken, (float((col >> uint(16)) & 255u) / 255.0) * darken, float((col >> uint(24)) & 255u) / 255.0);
+            float4 param_16 = c;
+            col = pack_rgba8(param_16);
+        }
+    }
+    _878.out_v[vb + 0u] = as_type<uint>(p1.x);
+    _878.out_v[vb + 1u] = as_type<uint>(p1.y);
+    _878.out_v[vb + 2u] = as_type<uint>(p1.z);
+    _878.out_v[vb + 3u] = as_type<uint>(n1.x);
+    _878.out_v[vb + 4u] = as_type<uint>(n1.y);
+    _878.out_v[vb + 5u] = as_type<uint>(n1.z);
+    _878.out_v[vb + 6u] = _662.rest[vb + 6u];
+    _878.out_v[vb + 7u] = _662.rest[vb + 7u];
+    _878.out_v[vb + 8u] = col;
+}
+

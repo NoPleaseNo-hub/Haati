@@ -770,6 +770,38 @@ asset_db_lookup_guid_any :: proc(guid_or_any_path: string) -> (Asset_GUID, bool)
     return {}, false
 }
 
+// Collects all indexed AssetDB paths matching any extension in `exts` (e.g. ".mat", "png"), sorted lexicographically.
+asset_db_collect_paths_by_ext :: proc(exts: []string, alloc := context.allocator) -> []string {
+    if asset_db.path_to_guid == nil || len(exts) == 0 do return nil
+    norm_exts := make([]string, len(exts), context.temp_allocator)
+    for ext, i in exts {
+        lo := strings.to_lower(strings.trim_space(ext), context.temp_allocator)
+        if len(lo) > 0 && lo[0] != '.' {
+            lo = strings.concatenate({".", lo}, context.temp_allocator)
+        }
+        norm_exts[i] = lo
+    }
+    out := make([dynamic]string, 0, 32, alloc)
+    for path_key in asset_db.path_to_guid {
+        lo_p := strings.to_lower(path_key, context.temp_allocator)
+        matched := false
+        for ext in norm_exts {
+            if len(ext) > 0 && strings.has_suffix(lo_p, ext) {
+                matched = true
+                break
+            }
+        }
+        if matched {
+            cloned, _ := strings.clone(path_key, alloc)
+            append(&out, cloned)
+        }
+    }
+    if len(out) > 1 {
+        slice.sort(out[:])
+    }
+    return out[:]
+}
+
 asset_db_get_guid :: proc(path: string) -> (uuid.Identifier, bool) {
     if guid, ok := asset_db.path_to_guid[path]; ok {
         return guid, true

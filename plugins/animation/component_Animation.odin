@@ -191,7 +191,7 @@ Animation_Event_Proc :: #type proc(a: ^Animation, ev: Animation_Fired_Event, use
 @(component={menu="Animation/Animation", ref_tags="Output"})
 @(typ_guid={guid = "5b8c2f4e-1d3a-4e6b-8f90-7a2c4d6e8b13"})
 Animation :: struct {
-	using base:         engine.CompData `inspect:"-"`,
+	using base:         engine.CompData,
 	clip:               engine.Asset_GUID `ext:"anim"`,
 	play_automatically: bool,
 	speed:              f32,

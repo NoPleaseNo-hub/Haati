@@ -2,7 +2,7 @@ package physics3d
 
 import "base:runtime"
 import "core:math/linalg"
-import jolt "haati:external/jolt"
+import sdf "haati:packages/physics_sdf"
 import "haati:engine"
 import hot "haati:engine/hot_api"
 
@@ -10,10 +10,13 @@ import hot "haati:engine/hot_api"
 _install_physics_vs_bridge :: proc "contextless" () {
 	context = runtime.default_context()
 	engine.visual_script_install_physics_bridge(engine.Visual_Script_Physics_Bridge{
-		raycast_masked = _vs_raycast_masked,
-		overlap_sphere = _vs_overlap_sphere,
-		add_impulse    = _vs_add_impulse,
-		poll_triggers  = _vs_poll_triggers,
+		raycast_masked      = _vs_raycast_masked,
+		overlap_sphere      = _vs_overlap_sphere,
+		add_impulse         = _vs_add_impulse,
+		poll_triggers       = _vs_poll_triggers,
+		character_move      = _vs_character_move,
+		character_jump      = _vs_character_jump,
+		character_get_state = _vs_character_get_state,
 	})
 }
 
@@ -127,9 +130,8 @@ _vs_add_impulse :: proc(target: engine.Transform_Handle, impulse: [3]f32, is_vel
 		rb_set_velocity(rb, rb_get_velocity(rb) + impulse, rb.true_angular_vel)
 		return
 	}
-	if _state.world_ready && _state.body_interface != nil && is_body_valid(rb.body) && !rb.frozen_by_time_scale {
-		imp := impulse
-		jolt.BodyInterface_AddImpulse(_state.body_interface, rb.body, &imp)
+	if _state.world_ready && _state.world != nil && is_body_valid(rb.body) && !rb.frozen_by_time_scale {
+		sdf.sdf_body_add_impulse(_state.world, body_id_to_sdf(rb.body), impulse)
 		rb.true_linear_vel = rb_get_velocity(rb)
 	} else {
 		rb.true_linear_vel += impulse
@@ -160,4 +162,22 @@ _vs_poll_triggers :: proc(allocator: runtime.Allocator) -> []engine.Visual_Scrip
 		}
 	}
 	return out[:]
+}
+
+_vs_character_move :: proc(target: engine.Transform_Handle, horizontal_vel: [3]f32) {
+	_, cc, ok := engine.vs_resolve_entity_comp(engine.Handle(target), CharacterController3D)
+	if !ok do return
+	character_move(cc, horizontal_vel)
+}
+
+_vs_character_jump :: proc(target: engine.Transform_Handle, jump_speed: f32) -> bool {
+	_, cc, ok := engine.vs_resolve_entity_comp(engine.Handle(target), CharacterController3D)
+	if !ok do return false
+	return character_try_jump(cc, jump_speed)
+}
+
+_vs_character_get_state :: proc(target: engine.Transform_Handle) -> (is_grounded: bool, velocity: [3]f32, ground_normal: [3]f32) {
+	_, cc, ok := engine.vs_resolve_entity_comp(engine.Handle(target), CharacterController3D)
+	if !ok do return false, {}, {0, 1, 0}
+	return cc.is_grounded, cc.velocity, cc.ground_normal
 }

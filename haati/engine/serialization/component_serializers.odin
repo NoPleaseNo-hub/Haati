@@ -1,6 +1,7 @@
 package serialization
 
 import "core:encoding/json"
+import "core:io"
 import engine ".."
 import "base:runtime"
 
@@ -59,6 +60,10 @@ register_component_serializers :: proc() {
     json.register_user_unmarshaler(matrix[4, 4]f32, mat4_unmarshal)
     engine.register_value_unmarshaler(matrix[4, 4]f32, mat4_from_value)
 
+    json.register_user_marshaler(engine.Gameplay_Tag, gameplay_tag_marshal)
+    json.register_user_unmarshaler(engine.Gameplay_Tag, gameplay_tag_unmarshal)
+    engine.register_value_unmarshaler(engine.Gameplay_Tag, gameplay_tag_from_value)
+
     // Pointer typeids needed by nested-scene deep-override application
     // (`_nested_patch_live_field` calls `get_pointer_typeid_by_typeid` to
     // build a typed `any` for `json.unmarshal_any`). Without these, deep
@@ -89,4 +94,39 @@ register_component_serializers :: proc() {
     engine.register_pointer_type(engine.Ref)
     engine.register_pointer_type(engine.PPtr)
     engine.register_pointer_type(engine.Local_ID)
+    engine.register_pointer_type(engine.Gameplay_Tag)
+    engine.register_pointer_type(engine.Gameplay_Tag_Container)
+}
+
+gameplay_tag_marshal :: proc(w: io.Stream, v: any, opt: ^json.Marshal_Options) -> json.Marshal_Error {
+	tag := (cast(^engine.Gameplay_Tag)v.data)^
+	name := engine.gameplay_tag_name(tag)
+	return json.marshal_to_writer(w, name, opt)
+}
+
+gameplay_tag_from_value :: proc(val: json.Value, v: any, allocator: runtime.Allocator) -> json.Unmarshal_Error {
+	_ = allocator
+	dst := cast(^engine.Gameplay_Tag)v.data
+	#partial switch tv in val {
+	case json.Null:
+		dst^ = engine.GAMEPLAY_TAG_NONE
+		return nil
+	case json.String:
+		dst^ = engine.gameplay_tag_make(string(tv))
+		return nil
+	case json.Integer:
+		dst^ = engine.Gameplay_Tag(u32(max(tv, 0)))
+		return nil
+	case json.Float:
+		dst^ = engine.Gameplay_Tag(u32(max(tv, 0)))
+		return nil
+	}
+	return json.Unmarshal_Data_Error.Invalid_Data
+}
+
+gameplay_tag_unmarshal :: proc(p: ^json.Parser, v: any) -> json.Unmarshal_Error {
+	val, parse_err := json.parse_value(p)
+	if parse_err != nil do return parse_err
+	defer json.destroy_value(val, p.allocator)
+	return gameplay_tag_from_value(val, v, p.allocator)
 }

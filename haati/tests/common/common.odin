@@ -22,7 +22,7 @@ import "haati:engine_editor/asset_pipeline"
 import "../../engine/registration"
 
 // MoonHug's engine and editor subsystems share process-wide singletons (active
-// SceneManager, AssetDB, Jolt Physics world state, and Undo stack). Running
+// SceneManager, AssetDB, 3D Physics world state, and Undo stack). Running
 // Odin's test runner with multiple worker threads causes concurrent map
 // mutations and panics inside worker threads, which deadlocks core:testing's
 // channel wait. Enforce single-threaded test execution at compile time.

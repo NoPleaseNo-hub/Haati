@@ -142,10 +142,20 @@ main :: proc() {
     }
 
     input.set_game_scope(true) // the whole frame is the game's; window focus gates it
+    for arg in os.args[1:] {
+        if arg == "--overwatch" {
+            _, _ = engine.overwatch_extend_hooks()
+        }
+    }
+    defer if engine.overwatch_hooks_extended() do engine.overwatch_retract_hooks("Standalone app exited")
 
     for !gfx.quit_requested() {
+        engine.overwatch_frame_begin()
         gfx.poll_events()
-        if !gfx.frame_begin() do continue
+        if !gfx.frame_begin() {
+            free_all(context.temp_allocator)
+            continue
+        }
 
         // Gameplay gizmos measure against the camera they show in: the one
         // render_world_cameras draws last, at the window size (docs/Gizmos.md).
@@ -156,6 +166,8 @@ main :: proc() {
 
         // Fixed-rate sim ticks first (0..k this frame, accumulator-driven —
         // docs/FixedTick.md), then the per-frame view tick.
+        engine.overwatch_phase_begin(.Sim_Tick, "app_sim")
+        _ = engine.job_drain_commits(2.0)
         raw_dt := gfx.delta_time()
         engine.begin_frame_time(raw_dt)
         fdt   := engine.scaled_fixed_dt()
@@ -169,6 +181,7 @@ main :: proc() {
         engine.sim_update_begin()
         __update(engine.scaled_dt(raw_dt))
         engine.sim_update_end()
+        engine.overwatch_phase_end(.Sim_Tick)
 
         // F3 toggles the DebugDraw phase (collider wireframes etc).
         if input.key_pressed(.F3) {
@@ -177,15 +190,22 @@ main :: proc() {
 
         // World cameras render (the canvases with them); the pass stays open
         // with the world view_proj set, so debug draw rides it.
+        engine.overwatch_phase_begin(.Game_View, "app_render")
         if engine.render_world_cameras() {
             if engine.debug_draw_enabled do phase_run(.DebugDraw)
             gfx.pass_end()
         }
+        engine.overwatch_phase_end(.Game_View)
+
+        engine.overwatch_phase_begin(.Swapchain_Present, "app_present")
         gfx.frame_end()
+        engine.overwatch_phase_end(.Swapchain_Present)
+        engine.overwatch_frame_end(raw_dt, true)
 
         free_all(context.temp_allocator)
     }
 
+    _ = engine.job_flush_commits()
     phase_run(Phase.Shutdown)
 }
 

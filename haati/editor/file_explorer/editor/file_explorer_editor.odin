@@ -28,6 +28,7 @@ import editor_visuals "haati:editor/editor_visuals"
 import cad_csg "haati:packages/cad_csg"
 import audio "haati:packages/audio"
 import cs "haati:editor/code_studio"
+import mat_studio "haati:editor/material_studio"
 import menu "haati:editor/menu"
 import widgets "haati:editor/widgets"
 import vs "haati:editor/visual_script"
@@ -59,10 +60,58 @@ _trigger_tree_reveal :: proc(scroll: bool = true) {
 	}
 }
 
+FE_STATE_FILE :: "UserSettings/file_explorer_state.json"
+
+@(private = "file")
+_FE_Persist_State :: struct {
+	last_dir: string,
+}
+
+fe_save_last_dir_to :: proc(state_path: string, dir: string) -> bool {
+	if len(state_path) == 0 || len(dir) == 0 do return false
+	parent := filepath.dir(state_path)
+	if len(parent) > 0 && parent != "." && !os.exists(parent) {
+		_ = os.make_directory(parent)
+	}
+	clean, _ := filepath.clean(dir, context.temp_allocator)
+	norm, _ := strings.replace_all(clean, "\\", "/", context.temp_allocator)
+	st := _FE_Persist_State{last_dir = norm}
+	bytes, merr := json.marshal(st, {spec = .JSON, pretty = true}, context.temp_allocator)
+	if merr != nil || len(bytes) == 0 do return false
+	return os.write_entire_file(state_path, bytes) == nil
+}
+
+fe_load_last_dir_from :: proc(state_path: string, fallback: string, alloc := context.temp_allocator) -> string {
+	if len(state_path) == 0 || !os.exists(state_path) {
+		return strings.clone(fallback, alloc)
+	}
+	raw, rerr := os.read_entire_file(state_path, context.temp_allocator)
+	if rerr != nil || len(raw) == 0 {
+		return strings.clone(fallback, alloc)
+	}
+	st: _FE_Persist_State
+	if json.unmarshal(raw, &st, .JSON, context.temp_allocator) != nil || len(st.last_dir) == 0 {
+		return strings.clone(fallback, alloc)
+	}
+	clean, _ := filepath.clean(st.last_dir, context.temp_allocator)
+	norm, _ := strings.replace_all(clean, "\\", "/", context.temp_allocator)
+	if os.exists(norm) && os.is_dir(norm) {
+		return strings.clone(norm, alloc)
+	}
+	return strings.clone(fallback, alloc)
+}
+
+@(private = "file") _last_saved_dir_buf:      [512]u8
+@(private = "file") _last_saved_dir_len:      int = 0
+
 _set_current_dir :: proc(new_dir: string, trigger_reveal: bool = true) {
 	clean, _ := filepath.clean(new_dir, context.temp_allocator)
 	norm, _ := strings.replace_all(clean, "\\", "/", context.temp_allocator)
 	_current_dir_len = copy(_current_dir_buf[:], norm)
+	if _initialized && norm != string(_last_saved_dir_buf[:_last_saved_dir_len]) {
+		_last_saved_dir_len = copy(_last_saved_dir_buf[:], norm)
+		_ = fe_save_last_dir_to(FE_STATE_FILE, norm)
+	}
 	if trigger_reveal {
 		_trigger_tree_reveal(scroll = true)
 	}
@@ -182,9 +231,6 @@ _is_item_selected :: proc(path: string) -> bool {
 	return false
 }
 
-@(private) _active_mat_path_buf: [512]u8
-@(private) _active_mat_path_len: int = 0
-
 @(private)
 _to_asset_db_path :: proc(path: string, alloc := context.temp_allocator) -> string {
 	clean_p, _ := filepath.clean(path, alloc)
@@ -204,6 +250,26 @@ _to_asset_db_path :: proc(path: string, alloc := context.temp_allocator) -> stri
 		}
 	}
 	return rel_p
+}
+
+@(private = "file") _last_inspector_db_refresh_buf: [512]u8
+@(private = "file") _last_inspector_db_refresh_len: int
+
+// Looks up an asset GUID without re-scanning disk every frame; performs at most one
+// asset_db refresh per newly inspected path if its GUID is not yet indexed.
+@(private)
+_lookup_asset_guid_with_once_refresh :: proc(path: string) -> (uuid.Identifier, bool) {
+	if guid, ok := _lookup_asset_guid_any_path(path); ok {
+		return guid, true
+	}
+	if path == "" do return {}, false
+	prev_path := string(_last_inspector_db_refresh_buf[:_last_inspector_db_refresh_len])
+	if path != prev_path {
+		_last_inspector_db_refresh_len = copy(_last_inspector_db_refresh_buf[:], path)
+		engine.asset_db_request_refresh()
+		return _lookup_asset_guid_any_path(path)
+	}
+	return {}, false
 }
 
 @(private)
@@ -254,7 +320,7 @@ _set_selection :: proc(item: file_exp.File_Item) {
 	_fe_selection_epoch += 1
 
 	if !item.is_dir && item.extension == ".mat" {
-		_connect_material_editor_to_mat(item.path)
+		mat_studio.connect_material_editor_to_path(item.path)
 	}
 }
 
@@ -488,6 +554,7 @@ Asset_Preview_Kind :: enum {
 	Audio,
 	Scene,
 	Code,
+	Blueprint,
 }
 
 Asset_Preview_Entry :: struct {
@@ -497,9 +564,7 @@ Asset_Preview_Entry :: struct {
 	folder_child_count: int,
 	// Texture preview
 	tex_valid:          bool,
-	tex_imgui_id:       im.TextureID,
-	owned_gfx_tex:      gfx.Texture,
-	owns_gfx_tex:       bool,
+	tex_guid:           engine.Asset_GUID,
 	img_w:              int,
 	img_h:              int,
 	// 3D Mesh preview (normalized in [-1, 1]^3)
@@ -512,7 +577,8 @@ Asset_Preview_Entry :: struct {
 	mat_shader:         string,
 	mat_tex_name:       string,
 	mat_has_tex:        bool,
-	mat_tex_id:         im.TextureID,
+	mat_guid:           engine.Asset_GUID,
+	mat_tex_guid:       engine.Asset_GUID,
 	// Audio (.wav / .ogg / .mp3) waveform preview
 	audio_waveform:     [32]f32,
 	audio_duration_sec: f32,
@@ -522,6 +588,12 @@ Asset_Preview_Entry :: struct {
 	scene_obj_count:    int,
 	// Code / Script (.odin / .json / .glsl) preview
 	code_lines:         [dynamic]string,
+	// Blueprint (.bodin / .mhgraph) preview
+	bp_node_count:      int,
+	bp_var_count:       int,
+	// Faker CSG (.fmesh) cached binary header preview
+	fmesh_arch_valid:   bool,
+	fmesh_arch:         cad_csg.CSG_Faker_Binary_Archetype,
 }
 
 @(private = "file") _preview_cache: map[string]Asset_Preview_Entry
@@ -532,9 +604,6 @@ _clear_preview_cache :: proc() {
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
 	for k, &entry in _preview_cache {
-		if entry.owns_gfx_tex {
-			gfx.texture_destroy(&entry.owned_gfx_tex)
-		}
 		if entry.mesh_tris != nil {
 			delete(entry.mesh_tris)
 		}
@@ -573,7 +642,7 @@ _item_matches_category_filter :: proc(item: file_exp.File_Item, filter: Explorer
 	case .Scenes:
 		return !item.is_dir && (ext == ".scene" || ext == ".prefab")
 	case .Scripts:
-		return !item.is_dir && (ext == ".odin" || ext == ".json" || ext == ".md" || ext == ".txt")
+		return !item.is_dir && (ext == ".odin" || ext == ".bodin" || ext == ".mhgraph" || ext == ".json" || ext == ".md" || ext == ".txt")
 	}
 	return true
 }
@@ -601,17 +670,53 @@ _item_matches_category_filter :: proc(item: file_exp.File_Item, filter: Explorer
 @(private = "file") _delete_target_is_dir:    bool = false
 @(private = "file") _explorer_window_hovered: bool = false
 @(private = "file") _explorer_window_focused: bool = false
-@(private) _mat_ed_window_hovered:   bool = false
-@(private) _mat_ed_window_focused:   bool = false
+@(private = "file") _explorer_focus_frame:    u64  = 0
+
+_explorer_is_live_this_frame :: proc() -> bool {
+	return _explorer_focus_frame > 0 && _explorer_focus_frame >= gfx.frame_index
+}
+
+@(private = "file")
+_fe_get_selected_file_path :: proc(alloc := context.temp_allocator) -> (string, bool) {
+	item, ok := _find_selected_file_item()
+	if !ok || item.is_dir do return "", false
+	res, _ := strings.clone(item.path, alloc)
+	return res, true
+}
+
+_explorer_has_modal_open :: proc() -> bool {
+	return _show_delete_modal || _show_rename_modal || _show_new_folder ||
+	       _show_new_scene    || _show_new_script   || _show_new_bodin  || _show_color_picker
+}
+
+explorer_is_hovered_now :: proc() -> bool {
+	return _explorer_is_live_this_frame() && _explorer_window_hovered
+}
+
+explorer_is_active_for_shortcuts :: proc() -> bool {
+	return _explorer_is_live_this_frame() && (_explorer_window_hovered || _explorer_window_focused)
+}
+
+explorer_can_duplicate :: proc() -> bool {
+	if !explorer_is_active_for_shortcuts() do return false
+	if _explorer_has_modal_open() do return false
+	if im.GetCurrentContext() != nil && im.GetIO().WantTextInput do return false
+	return _has_selection
+}
+
+explorer_duplicate_selected :: proc() -> bool {
+	if !explorer_can_duplicate() do return false
+	_copy_selected_to_clipboard()
+	_paste_from_clipboard()
+	return true
+}
 
 // Returns true whenever Void File Explorer or Void Material Editor owns keyboard shortcuts
 // (hovered, focused, or displaying a modal dialog), preventing Scene3D / Hierarchy from
 // hijacking Delete, F2, Ctrl+C, Ctrl+V, or Ctrl+D and deleting scene entities!
 owns_keyboard_shortcuts :: proc() -> bool {
-	return _explorer_window_hovered || _explorer_window_focused ||
-	       _mat_ed_window_hovered   || _mat_ed_window_focused   ||
-	       _show_delete_modal || _show_rename_modal || _show_new_folder ||
-	       _show_new_scene    || _show_new_script   || _show_new_bodin  || _show_color_picker
+	explorer_active := _explorer_is_live_this_frame() && (_explorer_window_hovered || _explorer_window_focused)
+	return explorer_active || mat_studio.mat_editor_is_active_this_frame() || _explorer_has_modal_open()
 }
 
 @(private = "file") _show_rename_modal:       bool = false
@@ -858,15 +963,7 @@ _handle_keyboard_shortcuts :: proc() {
 		_paste_from_clipboard()
 		return
 	}
-
-	// 5. Ctrl+D -> Duplicate selected item
-	if ctrl_down && im.IsKeyPressed(.D, false) {
-		if _has_selection {
-			_copy_selected_to_clipboard()
-			_paste_from_clipboard()
-			return
-		}
-	}
+	// Ctrl+D duplication is dispatched globally via hierarchy_menu / main shortcut router.
 
 	// 6. Ctrl+A -> Select all items
 	if ctrl_down && im.IsKeyPressed(.A, false) {
@@ -919,12 +1016,15 @@ _ensure_init :: proc() {
 			start_dir = file_exp.get_workspace_root()
 		}
 	}
+	start_dir = fe_load_last_dir_from(FE_STATE_FILE, start_dir, context.temp_allocator)
 	_set_current_dir(start_dir)
 
 	_history_count = 1
 	_history_idx = 0
 	_history[0].len = copy(_history[0].buf[:], _get_current_dir())
 
+	mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
 	_needs_refresh = true
 }
 
@@ -947,6 +1047,8 @@ _navigate_to :: proc(target_path: string, push_history: bool = true, scroll_tree
 
 	_set_current_dir(norm, trigger_reveal = false)
 	_clear_selection()
+	mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
 	_needs_refresh = true
 	if reveal_tree {
 		_trigger_tree_reveal(scroll = scroll_tree)
@@ -963,7 +1065,9 @@ _nav_back :: proc() {
 		entry := &_history[_history_idx]
 		_set_current_dir(string(entry.buf[:entry.len]), trigger_reveal = true)
 		_clear_selection()
-		_needs_refresh = true
+		mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 	}
 }
 
@@ -974,7 +1078,9 @@ _nav_forward :: proc() {
 		entry := &_history[_history_idx]
 		_set_current_dir(string(entry.buf[:entry.len]), trigger_reveal = true)
 		_clear_selection()
-		_needs_refresh = true
+		mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 	}
 }
 
@@ -1235,7 +1341,9 @@ _accept_folder_drop_target :: proc(target_dir: string) {
 					_clear_preview_cache()
 					_clear_selection()
 					_scope_index_dirty = true
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 					if len(last_moved) > 0 {
 						fmt.printfln("[File Explorer] Moved -> %s", last_moved)
 						if engine.overwatch_hooks_extended() {
@@ -1363,17 +1471,13 @@ _draw_folder_dropdown_menu :: proc(dir_path: string, label: string) {
 	}
 	if im.MenuItem(fmt.ctprintf("%s  New Odin Script (.odin)...", icons.ICON_MD_CODE)) {
 		_navigate_to(dir_path)
-		mem.zero(&_new_script_buf, len(_new_script_buf))
-		copy_str := "new_script.odin"
-		mem.copy(&_new_script_buf[0], raw_data(copy_str), len(copy_str))
+		_seed_new_script_name_buf(_new_script_buf[:], dir_path, ".odin")
 		_new_script_template = 0
 		_show_new_script = true
 	}
 	if im.MenuItem(fmt.ctprintf("%s  New Blueprint Script (.bodin)...", icons.ICON_MD_ACCOUNT_TREE)) {
 		_navigate_to(dir_path)
-		mem.zero(&_new_bodin_buf, len(_new_bodin_buf))
-		copy_str := "new_blueprint.bodin"
-		mem.copy(&_new_bodin_buf[0], raw_data(copy_str), len(copy_str))
+		_seed_new_script_name_buf(_new_bodin_buf[:], dir_path, ".bodin")
 		_show_new_bodin = true
 	}
 	if im.MenuItem(fmt.ctprintf("%s  New Material (.mat)", icons.ICON_MD_PALETTE)) {
@@ -1407,13 +1511,13 @@ _create_new_material_in_dir :: proc(dir_path: string) {
 	}
 	if engine.material_save_to_file(mat_path, engine.Material{
 		shader = .Lit,
-		color  = {0.85, 0.85, 0.90, 1.0},
+		color  = {1.0, 1.0, 1.0, 1.0},
 	}) {
 		engine.asset_db_request_refresh()
 		_refresh_items()
 		_show_inspector_pane = true
 		_set_selection_by_path(mat_path)
-		_connect_material_editor_to_mat(mat_path)
+		mat_studio.connect_material_editor_to_path(mat_path)
 	}
 }
 
@@ -1448,7 +1552,9 @@ _draw_modals :: proc() {
 			if len(strings.trim_space(name)) > 0 {
 				_, ok := file_exp.create_folder(_get_current_dir(), name)
 				if ok {
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 				}
 			}
 			_show_new_folder = false
@@ -1486,7 +1592,9 @@ _draw_modals :: proc() {
 			if len(strings.trim_space(name)) > 0 {
 				new_path, ok := file_exp.create_level_scene(_get_current_dir(), name)
 				if ok {
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 					engine.asset_db_request_refresh()
 					_open_scene_in_editor(new_path)
 				}
@@ -1511,10 +1619,12 @@ _draw_modals :: proc() {
 		im.TextColoredUnformatted({0.35, 0.7, 1.0, 1.0}, fmt.ctprintf("%s  Create New Odin Component (.odin)", icons.ICON_MD_CODE))
 		im.Separator()
 		im.Spacing()
+		_draw_new_script_package_preview(_get_current_dir())
+		im.Spacing()
 
 		im.Text("Component / Script Name:")
 		if im.IsWindowAppearing() do im.SetKeyboardFocusHere()
-		im.SetNextItemWidth(320)
+		im.SetNextItemWidth(340)
 		enter_pressed := im.InputText("##NewScriptName", cstring(raw_data(_new_script_buf[:])), len(_new_script_buf), {.EnterReturnsTrue})
 
 		im.Spacing()
@@ -1526,7 +1636,9 @@ _draw_modals :: proc() {
 			if len(strings.trim_space(name)) > 0 {
 				new_path, ok := file_exp.create_odin_script(_get_current_dir(), name)
 				if ok {
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 					engine.asset_db_request_refresh()
 					file_exp.open_script_in_ide(new_path)
 				}
@@ -1548,13 +1660,15 @@ _draw_modals :: proc() {
 	}
 	im.SetNextWindowPos(center, .Appearing, im.Vec2{0.5, 0.5})
 	if im.BeginPopupModal("Create New Blueprint Script", &_show_new_bodin, {.AlwaysAutoResize}) {
-		im.TextColoredUnformatted({0.35, 0.7, 1.0, 1.0}, fmt.ctprintf("%s  Create New Blueprint Script (.bodin)", icons.ICON_MD_ACCOUNT_TREE))
+		im.TextColoredUnformatted({0.35, 0.7, 1.0, 1.0}, fmt.ctprintf("%s  Create New Blueprint Script (.bodin + .odin)", icons.ICON_MD_ACCOUNT_TREE))
 		im.Separator()
+		im.Spacing()
+		_draw_new_script_package_preview(_get_current_dir())
 		im.Spacing()
 
 		im.Text("Blueprint Script Name:")
 		if im.IsWindowAppearing() do im.SetKeyboardFocusHere()
-		im.SetNextItemWidth(320)
+		im.SetNextItemWidth(340)
 		enter_pressed := im.InputText("##NewBodinName", cstring(raw_data(_new_bodin_buf[:])), len(_new_bodin_buf), {.EnterReturnsTrue})
 
 		im.Spacing()
@@ -1566,7 +1680,9 @@ _draw_modals :: proc() {
 			if len(strings.trim_space(name)) > 0 {
 				rel_bp, _, ok := vs.create_new_blueprint_asset(name, _get_current_dir())
 				if ok {
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 					engine.asset_db_request_refresh()
 					vs.open_blueprint_in_studio(rel_bp)
 				}
@@ -1619,8 +1735,11 @@ _draw_modals :: proc() {
 						}
 					}
 					engine.asset_db_request_refresh()
+					vs.invalidate_blueprint_assets_cache()
 					_clear_selection()
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 				}
 			}
 			_show_rename_modal = false
@@ -1720,6 +1839,7 @@ _draw_modals :: proc() {
 			}
 			_clear_preview_cache()
 			_clear_selection()
+			vs.invalidate_blueprint_assets_cache()
 			_needs_refresh     = true
 			_show_delete_modal = false
 			im.CloseCurrentPopup()
@@ -1938,7 +2058,9 @@ _draw_toolbar :: proc() {
 
 	im.SameLine(0, 4)
 	if im.Button(icons.ICON_MD_REFRESH) {
-		_needs_refresh = true
+		mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 	}
 	widgets.tooltip("Refresh Folder")
 
@@ -2031,16 +2153,12 @@ _draw_toolbar :: proc() {
 			_show_new_scene = true
 		}
 		if im.MenuItem(fmt.ctprintf("%s  New Odin Script (.odin)...", icons.ICON_MD_CODE)) {
-			mem.zero(&_new_script_buf, len(_new_script_buf))
-			copy_str := "new_script.odin"
-			mem.copy(&_new_script_buf[0], raw_data(copy_str), len(copy_str))
+			_seed_new_script_name_buf(_new_script_buf[:], _get_current_dir(), ".odin")
 			_new_script_template = 0
 			_show_new_script = true
 		}
 		if im.MenuItem(fmt.ctprintf("%s  New Blueprint Script (.bodin)...", icons.ICON_MD_ACCOUNT_TREE)) {
-			mem.zero(&_new_bodin_buf, len(_new_bodin_buf))
-			copy_str := "new_blueprint.bodin"
-			mem.copy(&_new_bodin_buf[0], raw_data(copy_str), len(copy_str))
+			_seed_new_script_name_buf(_new_bodin_buf[:], _get_current_dir(), ".bodin")
 			_show_new_bodin = true
 		}
 		if im.MenuItem(fmt.ctprintf("%s  New Material (.mat)", icons.ICON_MD_PALETTE)) {
@@ -2536,16 +2654,12 @@ _draw_right_pane :: proc() {
 			_show_new_scene = true
 		}
 		if im.MenuItem(fmt.ctprintf("%s  New Odin Script (.odin)...", icons.ICON_MD_CODE)) {
-			mem.zero(&_new_script_buf, len(_new_script_buf))
-			copy_str := "new_script.odin"
-			mem.copy(&_new_script_buf[0], raw_data(copy_str), len(copy_str))
+			_seed_new_script_name_buf(_new_script_buf[:], _get_current_dir(), ".odin")
 			_new_script_template = 0
 			_show_new_script = true
 		}
 		if im.MenuItem(fmt.ctprintf("%s  New Blueprint Script (.bodin)...", icons.ICON_MD_ACCOUNT_TREE)) {
-			mem.zero(&_new_bodin_buf, len(_new_bodin_buf))
-			copy_str := "new_blueprint.bodin"
-			mem.copy(&_new_bodin_buf[0], raw_data(copy_str), len(copy_str))
+			_seed_new_script_name_buf(_new_bodin_buf[:], _get_current_dir(), ".bodin")
 			_show_new_bodin = true
 		}
 		if im.MenuItem(fmt.ctprintf("%s  New Material (.mat)", icons.ICON_MD_PALETTE)) {
@@ -2558,7 +2672,9 @@ _draw_right_pane :: proc() {
 		im.Separator()
 		if im.MenuItem(fmt.ctprintf("%s  Refresh", icons.ICON_MD_REFRESH)) {
 			_clear_preview_cache()
-			_needs_refresh = true
+			mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 		}
 		im.EndPopup()
 	}
@@ -2604,7 +2720,7 @@ _open_file_item :: proc(path: string) {
 	// 3. Material files (.mat) -> Open directly in standalone Material Shader Graph (`void_material_editor`)
 	if ext == ".mat" {
 		_show_inspector_pane = true
-		_connect_material_editor_to_mat(norm_p)
+		mat_studio.connect_material_editor_to_path(norm_p)
 		wnd.open("material_editor")
 		return
 	}
@@ -2784,7 +2900,7 @@ _get_or_build_asset_preview :: proc(item: file_exp.File_Item, force_load: bool =
 		// 1. Try engine asset_db + texture_load first
 		if guid, ok := engine.asset_db_get_guid(item.path); ok {
 			if tex, tok := engine.texture_load(engine.Asset_GUID(guid)); tok && tex != nil && tex.gfx != nil && tex.gfx.gpu != nil {
-				entry.tex_imgui_id = im.TextureID(uintptr(gfx.texture_imgui_id(tex.gfx)))
+				entry.tex_guid  = engine.Asset_GUID(guid)
 				entry.tex_valid = true
 				entry.img_w = int(tex.gfx.width)
 				entry.img_h = int(tex.gfx.height)
@@ -2808,7 +2924,7 @@ _get_or_build_asset_preview :: proc(item: file_exp.File_Item, force_load: bool =
 					prv_guid := engine.Asset_GUID(raw_id)
 					engine.texture_upsert_procedural(prv_guid, ([^]u8)(pixels)[:byte_len], w_i, h_i)
 					if tex_p, tok_p := engine.texture_load(prv_guid); tok_p && tex_p != nil && tex_p.gfx != nil && tex_p.gfx.gpu != nil {
-						entry.tex_imgui_id = im.TextureID(uintptr(gfx.texture_imgui_id(tex_p.gfx)))
+						entry.tex_guid  = prv_guid
 						entry.tex_valid = true
 					}
 				}
@@ -2821,8 +2937,12 @@ _get_or_build_asset_preview :: proc(item: file_exp.File_Item, force_load: bool =
 		if (ext == ".glb" || ext == ".gltf" || ext == ".fmesh" || ext == ".fbx" || ext == ".dae") {
 			target_mesh_guid: engine.Asset_GUID = {}
 			if ext == ".fmesh" {
-				if arch, aok := cad_csg.csg_read_faker_binary_header(item.path); aok && !engine.asset_guid_is_empty(arch.mesh_guid) {
-					target_mesh_guid = arch.mesh_guid
+				if arch, aok := cad_csg.csg_read_faker_binary_header(item.path); aok {
+					entry.fmesh_arch_valid = true
+					entry.fmesh_arch       = arch
+					if !engine.asset_guid_is_empty(arch.mesh_guid) {
+						target_mesh_guid = arch.mesh_guid
+					}
 				}
 			} else if guid, ok := _lookup_asset_guid_any_path(item.path); ok {
 				target_mesh_guid = engine.Asset_GUID(guid)
@@ -2931,10 +3051,12 @@ _get_or_build_asset_preview :: proc(item: file_exp.File_Item, force_load: bool =
 		entry.mat_color = {0.78, 0.48, 0.22, 1.0}
 		loaded_from_engine := false
 		if m_id, m_ok := _lookup_asset_guid_any_path(item.path); m_ok {
-			if mat_obj, l_ok := engine.material_load(engine.Asset_GUID(m_id)); l_ok && mat_obj != nil {
+			entry.mat_guid = engine.Asset_GUID(m_id)
+			if mat_obj, l_ok := engine.material_load(entry.mat_guid); l_ok && mat_obj != nil {
 				loaded_from_engine = true
-				entry.mat_color  = mat_obj.color
-				entry.mat_shader = strings.clone("Lit" if mat_obj.shader == .Lit else "Unlit")
+				entry.mat_color    = mat_obj.color
+				entry.mat_shader   = strings.clone("Lit" if mat_obj.shader == .Lit else "Unlit")
+				entry.mat_tex_guid = mat_obj.texture
 				if !engine.asset_guid_is_empty(mat_obj.texture) {
 					if tp, pok := engine.asset_db_get_path(uuid.Identifier(mat_obj.texture)); pok && len(tp) > 0 {
 						entry.mat_tex_name = strings.clone(filepath.base(tp))
@@ -2943,7 +3065,6 @@ _get_or_build_asset_preview :: proc(item: file_exp.File_Item, force_load: bool =
 					}
 					if tex, tok := engine.texture_load(mat_obj.texture); tok && tex != nil && tex.gfx != nil && tex.gfx.gpu != nil {
 						entry.mat_has_tex = true
-						entry.mat_tex_id  = im.TextureID(uintptr(gfx.texture_imgui_id(tex.gfx)))
 					}
 				}
 			}
@@ -3028,6 +3149,17 @@ _get_or_build_asset_preview :: proc(item: file_exp.File_Item, force_load: bool =
 				count = strings.count(string(data), "\"components\"")
 			}
 			entry.scene_obj_count = max(1, count)
+		}
+	} else if ext == ".bodin" || ext == ".mhgraph" {
+		entry.kind = .Blueprint
+		if data, rerr := os.read_entire_file(item.path, context.temp_allocator); rerr == nil {
+			txt := string(data)
+			graph_slice := txt
+			if alt_idx := strings.index(txt, "@BODIN_GRAPH_V1"); alt_idx >= 0 {
+				graph_slice = txt[alt_idx:]
+			}
+			entry.bp_node_count = strings.count(graph_slice, "\"uid\":")
+			entry.bp_var_count  = strings.count(graph_slice, "\"instance_editable\":")
 		}
 	} else if ext == ".odin" || ext == ".json" || ext == ".glsl" || ext == ".vert" || ext == ".frag" || ext == ".md" || ext == ".txt" {
 		entry.kind = .Code
@@ -3179,7 +3311,12 @@ _draw_card_live_preview :: proc(
 					}
 				}
 			}
-			im.DrawList_AddImageRounded(dl, im.TextureRef{_TexID = entry.tex_imgui_id}, {ix0, iy0}, {ix1, iy1}, {0, 0}, {1, 1}, im.ColorConvertFloat4ToU32({1, 1, 1, 1}), 3.0)
+			if !engine.asset_guid_is_empty(entry.tex_guid) {
+				if tex, tok := engine.texture_load(entry.tex_guid); tok && tex != nil && tex.gfx != nil && tex.gfx.gpu != nil {
+					live_tid := im.TextureID(uintptr(gfx.texture_imgui_id(tex.gfx)))
+					im.DrawList_AddImageRounded(dl, im.TextureRef{_TexID = live_tid}, {ix0, iy0}, {ix1, iy1}, {0, 0}, {1, 1}, im.ColorConvertFloat4ToU32({1, 1, 1, 1}), 3.0)
+				}
+			}
 			im.DrawList_AddRect(dl, {ix0, iy0}, {ix1, iy1}, im.ColorConvertFloat4ToU32({1, 1, 1, 0.18}), 3.0, 1.0)
 			if w >= 84.0 && entry.img_w > 0 {
 				_draw_preview_badge(dl, p_max, fmt.tprintf("%dx%d", entry.img_w, entry.img_h), icon_col)
@@ -3264,10 +3401,19 @@ _draw_card_live_preview :: proc(
 		}
 
 	case .Material:
-		// 3D Shaded Material Sphere + Specular Highlight + Texture Swatch
+		// 3D Shaded Material Sphere + Specular Highlight + Texture Swatch (resolved live so colors/textures never go stale!)
+		mc := entry.mat_color
+		live_tex_guid := entry.mat_tex_guid
+		live_shader := entry.mat_shader
+		if !engine.asset_guid_is_empty(entry.mat_guid) {
+			if mat_obj, l_ok := engine.material_load(entry.mat_guid); l_ok && mat_obj != nil {
+				mc = mat_obj.color
+				live_tex_guid = mat_obj.texture
+				live_shader = "Lit" if mat_obj.shader == .Lit else "Unlit"
+			}
+		}
 		s_rad := min(w, h) * 0.34
 		im.DrawList_AddCircleFilled(dl, {cx + 2, cy + 4}, s_rad, im.ColorConvertFloat4ToU32({0, 0, 0, 0.50}), 28)
-		mc := entry.mat_color
 		for ring := 0; ring < 8; ring += 1 {
 			t := f32(ring) / 7.0
 			r_curr := s_rad * (1.0 - t * 0.72)
@@ -3285,13 +3431,16 @@ _draw_card_live_preview :: proc(
 		// Specular studio highlight
 		im.DrawList_AddCircleFilled(dl, {cx - s_rad * 0.32, cy - s_rad * 0.32}, max(2.5, s_rad * 0.18), im.ColorConvertFloat4ToU32({1, 1, 1, 0.65}), 16)
 		im.DrawList_AddCircle(dl, {cx, cy}, s_rad, im.ColorConvertFloat4ToU32({1, 1, 1, 0.22}), 28, 1.2)
-		if entry.mat_has_tex {
-			sw := min(w, h) * 0.30
-			im.DrawList_AddImageRounded(dl, im.TextureRef{_TexID = entry.mat_tex_id}, {p_min.x + 5, p_max.y - sw - 5}, {p_min.x + 5 + sw, p_max.y - 5}, {0, 0}, {1, 1}, im.ColorConvertFloat4ToU32({1, 1, 1, 1}), 3.0)
-			im.DrawList_AddRect(dl, {p_min.x + 5, p_max.y - sw - 5}, {p_min.x + 5 + sw, p_max.y - 5}, im.ColorConvertFloat4ToU32({1, 1, 1, 0.5}), 3.0, 1.0)
+		if !engine.asset_guid_is_empty(live_tex_guid) {
+			if tex_obj, tok := engine.texture_load(live_tex_guid); tok && tex_obj != nil && tex_obj.gfx != nil && tex_obj.gfx.gpu != nil {
+				live_tex_id := im.TextureID(uintptr(gfx.texture_imgui_id(tex_obj.gfx)))
+				sw := min(w, h) * 0.30
+				im.DrawList_AddImageRounded(dl, im.TextureRef{_TexID = live_tex_id}, {p_min.x + 5, p_max.y - sw - 5}, {p_min.x + 5 + sw, p_max.y - 5}, {0, 0}, {1, 1}, im.ColorConvertFloat4ToU32({1, 1, 1, 1}), 3.0)
+				im.DrawList_AddRect(dl, {p_min.x + 5, p_max.y - sw - 5}, {p_min.x + 5 + sw, p_max.y - 5}, im.ColorConvertFloat4ToU32({1, 1, 1, 0.5}), 3.0, 1.0)
+			}
 		}
 		if w >= 84.0 {
-			badge_txt := entry.mat_shader if len(entry.mat_shader) > 0 else "MAT"
+			badge_txt := live_shader if len(live_shader) > 0 else "MAT"
 			_draw_preview_badge(dl, p_max, badge_txt, icon_col)
 		}
 
@@ -3382,6 +3531,89 @@ _draw_card_live_preview :: proc(
 				bar_w := clamp(f32(len(line_str)) * 2.2, 10.0, w - gutter_w - 10.0)
 				im.DrawList_AddRectFilled(dl, {p_min.x + gutter_w + 5.0, ly + 1.5}, {p_min.x + gutter_w + 5.0 + bar_w, ly + 1.5 + bar_h}, im.ColorConvertFloat4ToU32(line_col), 2.0)
 			}
+		}
+
+	case .Blueprint:
+		// Stylized Blueprint Node-Graph Thumbnail (navy blueprint plate + cyan grid + connected nodes)
+		bp_top := im.ColorConvertFloat4ToU32({0.06, 0.12, 0.20, 0.96})
+		bp_bot := im.ColorConvertFloat4ToU32({0.04, 0.08, 0.14, 0.98})
+		im.DrawList_AddRectFilledMultiColor(dl, p_min, p_max, bp_top, bp_top, bp_bot, bp_bot)
+
+		grid_col := im.ColorConvertFloat4ToU32({0.18, 0.72, 0.92, 0.12})
+		step := clamp(min(w, h) * 0.18, 10.0, 18.0)
+		for gx := p_min.x + step; gx < p_max.x; gx += step {
+			im.DrawList_AddLine(dl, {gx, p_min.y}, {gx, p_max.y}, grid_col, 1.0)
+		}
+		for gy := p_min.y + step; gy < p_max.y; gy += step {
+			im.DrawList_AddLine(dl, {p_min.x, gy}, {p_max.x, gy}, grid_col, 1.0)
+		}
+
+		nw := max(16.0, w * 0.34)
+		nh := max(12.0, h * 0.24)
+		hdr_h := max(4.0, nh * 0.35)
+		nrnd := clamp(w * 0.03, 2.0, 4.0)
+		node_bg := im.ColorConvertFloat4ToU32({0.11, 0.15, 0.22, 0.96})
+		node_bd := im.ColorConvertFloat4ToU32({0.28, 0.55, 0.72, 0.55})
+
+		n1_min := im.Vec2{p_min.x + w * 0.08, p_min.y + h * 0.15}
+		n1_max := im.Vec2{n1_min.x + nw, n1_min.y + nh}
+		n2_min := im.Vec2{p_min.x + w * 0.35, p_min.y + h * 0.46}
+		n2_max := im.Vec2{n2_min.x + nw, n2_min.y + nh}
+		n3_min := im.Vec2{p_min.x + w * 0.58, p_min.y + h * 0.18}
+		n3_max := im.Vec2{n3_min.x + nw, n3_min.y + nh}
+
+		// Exec wires (white) + data wire (cyan) behind nodes
+		wire_w := clamp(w * 0.015, 1.2, 2.2)
+		exec_col := im.ColorConvertFloat4ToU32({0.92, 0.95, 1.0, 0.88})
+		data_col := im.ColorConvertFloat4ToU32({0.18, 0.88, 0.96, 0.88})
+
+		w1a := im.Vec2{n1_max.x, n1_min.y + nh * 0.64}
+		w1b := im.Vec2{n2_min.x, n2_min.y + nh * 0.56}
+		w1m := (w1a.x + w1b.x) * 0.5
+		im.DrawList_AddLine(dl, w1a, {w1m, w1a.y}, exec_col, wire_w)
+		im.DrawList_AddLine(dl, {w1m, w1a.y}, {w1m, w1b.y}, exec_col, wire_w)
+		im.DrawList_AddLine(dl, {w1m, w1b.y}, w1b, exec_col, wire_w)
+
+		w2a := im.Vec2{n2_max.x, n2_min.y + nh * 0.52}
+		w2b := im.Vec2{n3_min.x, n3_min.y + nh * 0.62}
+		w2m := (w2a.x + w2b.x) * 0.5
+		im.DrawList_AddLine(dl, w2a, {w2m, w2a.y}, exec_col, wire_w)
+		im.DrawList_AddLine(dl, {w2m, w2a.y}, {w2m, w2b.y}, exec_col, wire_w)
+		im.DrawList_AddLine(dl, {w2m, w2b.y}, w2b, exec_col, wire_w)
+
+		w3a := im.Vec2{n2_max.x, n2_max.y - nh * 0.18}
+		w3b := im.Vec2{n3_min.x, n3_max.y - nh * 0.16}
+		w3m := (w3a.x + w3b.x) * 0.5 + w * 0.04
+		im.DrawList_AddLine(dl, w3a, {w3m, w3a.y}, data_col, wire_w)
+		im.DrawList_AddLine(dl, {w3m, w3a.y}, {w3m, w3b.y}, data_col, wire_w)
+		im.DrawList_AddLine(dl, {w3m, w3b.y}, w3b, data_col, wire_w)
+
+		node_rects := [3][2]im.Vec2{{n1_min, n1_max}, {n2_min, n2_max}, {n3_min, n3_max}}
+		hdr_cols := [3]u32{
+			im.ColorConvertFloat4ToU32({0.85, 0.26, 0.30, 0.95}),
+			im.ColorConvertFloat4ToU32({0.18, 0.76, 0.92, 0.95}),
+			im.ColorConvertFloat4ToU32({0.26, 0.82, 0.56, 0.95}),
+		}
+		for ni in 0 ..< 3 {
+			rmin := node_rects[ni][0]
+			rmax := node_rects[ni][1]
+			im.DrawList_AddRectFilled(dl, rmin, rmax, node_bg, nrnd)
+			im.DrawList_AddRectFilled(dl, rmin, {rmax.x, rmin.y + hdr_h}, hdr_cols[ni], nrnd)
+			im.DrawList_AddRect(dl, rmin, rmax, node_bd, nrnd, 1.0)
+		}
+
+		pin_r := clamp(w * 0.022, 1.8, 3.2)
+		im.DrawList_AddCircleFilled(dl, w1a, pin_r, exec_col, 10)
+		im.DrawList_AddCircleFilled(dl, w1b, pin_r, exec_col, 10)
+		im.DrawList_AddCircleFilled(dl, w2a, pin_r, exec_col, 10)
+		im.DrawList_AddCircleFilled(dl, w2b, pin_r, exec_col, 10)
+		im.DrawList_AddCircleFilled(dl, w3a, pin_r, data_col, 10)
+		im.DrawList_AddCircleFilled(dl, w3b, pin_r, data_col, 10)
+
+		if w >= 84.0 && entry.bp_node_count > 0 {
+			_draw_preview_badge(dl, p_max, fmt.tprintf("%d nodes", entry.bp_node_count), icon_col)
+		} else if w >= 64.0 {
+			_draw_preview_badge(dl, p_max, "BP", icon_col)
 		}
 
 	case:
@@ -3486,7 +3718,9 @@ _draw_grid_view :: proc(items: []file_exp.File_Item) {
 		if im.BeginDragDropSource({}) {
 			im.SetDragDropPayload("ASSET_PATH", raw_data(item.path), len(item.path))
 			im.TextColoredUnformatted(item.badge_color, fmt.ctprintf("%s  %s", item.icon_code, item.name))
-			if strings.has_suffix(item.name, ".odin") {
+			if strings.has_suffix(item.name, ".bodin") || strings.has_suffix(item.name, ".mhgraph") {
+				im.TextDisabled("-> Drop into Scene, Hierarchy, Inspector, or Folder")
+			} else if strings.has_suffix(item.name, ".odin") {
 				im.TextDisabled("-> Drop into Scene, Inspector, or Folder to Move")
 			} else if strings.has_suffix(item.name, ".scene") || strings.has_suffix(item.name, ".glb") || strings.has_suffix(item.name, ".gltf") || strings.has_suffix(item.name, ".obj") {
 				im.TextDisabled("-> Drop into Scene, Hierarchy, Faker CSG Slot, or Folder")
@@ -3791,6 +4025,8 @@ _draw_asset_inspector_pane :: proc() {
 	}
 	if entry.kind == .Texture && entry.img_w > 0 {
 		im.TextColoredUnformatted({0.95, 0.55, 0.75, 1.0}, fmt.ctprintf("Dimensions: %d x %d px", entry.img_w, entry.img_h))
+	} else if entry.kind == .Blueprint {
+		im.TextColoredUnformatted({0.18, 0.86, 0.94, 1.0}, fmt.ctprintf("Nodes: %d  |  Variables: %d", entry.bp_node_count, entry.bp_var_count))
 	} else if entry.kind == .Audio {
 		ch_str := "Stereo" if entry.audio_channels >= 2 else "Mono"
 		im.TextColoredUnformatted({0.25, 0.92, 0.75, 1.0}, fmt.ctprintf("Duration: %.2f sec  |  %s", entry.audio_duration_sec, ch_str))
@@ -3798,8 +4034,7 @@ _draw_asset_inspector_pane :: proc() {
 			im.TextDisabledUnformatted(fmt.ctprintf("Sample Rate: %d Hz", entry.audio_sample_rate))
 		}
 		im.Spacing()
-		engine.asset_db_request_refresh()
-		if guid, gok := _lookup_asset_guid_any_path(item.path); gok {
+		if guid, gok := _lookup_asset_guid_with_once_refresh(item.path); gok {
 			ag := engine.Asset_GUID(guid)
 			is_playing := audio.preview_playing(ag)
 			if is_playing {
@@ -3820,7 +4055,14 @@ _draw_asset_inspector_pane :: proc() {
 		im.TextColoredUnformatted({0.25, 0.92, 0.65, 1.0}, fmt.ctprintf("Geometry: %d verts | %d tris", entry.vert_count, entry.tri_count))
 		im.TextDisabledUnformatted(fmt.ctprintf("Size: %.2f x %.2f x %.2f m", entry.mesh_bounds_ext.x, entry.mesh_bounds_ext.y, entry.mesh_bounds_ext.z))
 		if item.extension == ".fmesh" {
-			if arch, aok := cad_csg.csg_read_faker_binary_header(item.path); aok {
+			if !entry.fmesh_arch_valid {
+				if loaded_arch, aok := cad_csg.csg_read_faker_binary_header(item.path); aok {
+					entry.fmesh_arch_valid = true
+					entry.fmesh_arch       = loaded_arch
+				}
+			}
+			if entry.fmesh_arch_valid {
+				arch := entry.fmesh_arch
 				im.SeparatorText("Faker CSG Prefab (.fmesh)")
 				im.TextColoredUnformatted({0.45, 0.90, 1.0, 1.0}, fmt.ctprintf("CSG Hulls: %d  |  Margin: +%.3fm", arch.hull_count, arch.margin))
 				fmesh_dirty := false
@@ -3860,13 +4102,15 @@ _draw_asset_inspector_pane :: proc() {
 					fmesh_dirty = true
 				}
 				if fmesh_dirty {
-					_ = cad_csg.csg_update_faker_binary_settings(
+					if cad_csg.csg_update_faker_binary_settings(
 						item.path,
 						arch.material_preset,
 						arch.blast_resistance,
 						arch.split_on_slice,
 						arch.is_dynamic_rb,
-					)
+					) {
+						entry.fmesh_arch = arch
+					}
 				}
 				im.Spacing()
 				im.PushStyleColorImVec4(.Button, {0.18, 0.58, 0.38, 0.96})
@@ -3880,8 +4124,7 @@ _draw_asset_inspector_pane :: proc() {
 		}
 	} else if entry.kind == .Material {
 		im.SeparatorText("Live Material (.mat) Editor")
-		engine.asset_db_request_refresh()
-		if m_id, m_ok := _lookup_asset_guid_any_path(item.path); m_ok {
+		if m_id, m_ok := _lookup_asset_guid_with_once_refresh(item.path); m_ok {
 			mat_guid := engine.Asset_GUID(m_id)
 			if mat_ptr, l_ok := engine.material_load(mat_guid); l_ok && mat_ptr != nil {
 				mat_val := mat_ptr^
@@ -3916,7 +4159,7 @@ _draw_asset_inspector_pane :: proc() {
 						mat_val.texture = {}
 						mat_changed = true
 					}
-					all_texs := _collect_all_project_textures(filepath.dir(item.path), context.temp_allocator)
+					all_texs := mat_studio.collect_all_project_textures(filepath.dir(item.path), context.temp_allocator)
 					for rel_t in all_texs {
 						if tid, tok := _lookup_asset_guid_any_path(rel_t); tok {
 							tg := engine.Asset_GUID(tid)
@@ -3935,7 +4178,7 @@ _draw_asset_inspector_pane :: proc() {
 						lo_d := strings.to_lower(dropped_p, context.temp_allocator)
 						if strings.has_suffix(lo_d, ".png") || strings.has_suffix(lo_d, ".jpg") || strings.has_suffix(lo_d, ".jpeg") || strings.has_suffix(lo_d, ".bmp") {
 							engine.asset_db_request_refresh()
-							_cached_best_tex_mat_len = 0
+							mat_studio.invalidate_folder_tex_cache()
 							if tid, tok := _lookup_asset_guid_any_path(dropped_p); tok {
 								mat_val.texture = engine.Asset_GUID(tid)
 								mat_changed = true
@@ -3946,7 +4189,7 @@ _draw_asset_inspector_pane :: proc() {
 				}
 
 				if mat_changed {
-					_save_and_preview_connected_material(item.path, mat_guid, mat_val, sync_graph = true)
+					mat_studio.save_and_preview_connected_material(item.path, mat_guid, mat_val, true)
 					entry.mat_color = mat_val.color
 					{
 						prev_alloc := context.allocator
@@ -3955,18 +4198,19 @@ _draw_asset_inspector_pane :: proc() {
 						if len(entry.mat_shader) > 0 do delete(entry.mat_shader)
 						entry.mat_shader = strings.clone("Lit" if mat_val.shader == .Lit else "Unlit")
 					}
-					entry.mat_has_tex = false
+					entry.mat_guid     = mat_guid
+					entry.mat_tex_guid = mat_val.texture
+					entry.mat_has_tex  = false
 					if !engine.asset_guid_is_empty(mat_val.texture) {
 						if tex, tok := engine.texture_load(mat_val.texture); tok && tex != nil && tex.gfx != nil && tex.gfx.gpu != nil {
 							entry.mat_has_tex = true
-							entry.mat_tex_id  = im.TextureID(uintptr(gfx.texture_imgui_id(tex.gfx)))
 						}
 					}
 				}
 
 				im.Spacing()
 				if im.Button(fmt.ctprintf("%s  Open in Material Shader Graph", icons.ICON_MD_PALETTE), {-1, 24}) {
-					_connect_material_editor_to_mat(item.path)
+					mat_studio.connect_material_editor_to_path(item.path)
 					wnd.open("material_editor")
 				}
 			}
@@ -4060,7 +4304,9 @@ _draw_list_view :: proc(items: []file_exp.File_Item) {
 			if im.BeginDragDropSource({}) {
 				im.SetDragDropPayload("ASSET_PATH", raw_data(item.path), len(item.path))
 				im.TextColoredUnformatted(icon_col, fmt.ctprintf("%s  %s", item.icon_code, item.name))
-				if strings.has_suffix(item.name, ".odin") {
+				if strings.has_suffix(item.name, ".bodin") || strings.has_suffix(item.name, ".mhgraph") {
+					im.TextDisabled("-> Drop into Scene, Hierarchy, Inspector, or Folder")
+				} else if strings.has_suffix(item.name, ".odin") {
 					im.TextDisabled("-> Drop into Scene, Inspector, or Folder to Move")
 				} else if strings.has_suffix(item.name, ".scene") || strings.has_suffix(item.name, ".glb") || strings.has_suffix(item.name, ".gltf") {
 					im.TextDisabled("-> Drop into Scene, Hierarchy, or Folder")
@@ -4152,7 +4398,9 @@ _draw_item_context_menu :: proc(item: file_exp.File_Item) {
 			}
 			if im.MenuItem(fmt.ctprintf("%s  Export as Pure Odin Script (.odin)", icons.ICON_MD_DESCRIPTION)) {
 				if out_odin, exp_ok := vs.export_bodin_to_standalone_odin(item.path); exp_ok {
-					_needs_refresh = true
+					mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 					engine.asset_db_request_refresh()
 					cs.open_file_in_studio(out_odin)
 					wnd.open("odin_micro_studio")
@@ -4238,6 +4486,7 @@ file_explorer_window_draw :: proc() {
 
 	_explorer_window_hovered = im.IsWindowHovered(im.HoveredFlags_RootAndChildWindows)
 	_explorer_window_focused = im.IsWindowFocused(im.FocusedFlags_RootAndChildWindows)
+	_explorer_focus_frame    = gfx.frame_index + 1
 
 	// Independent Ctrl + MouseWheel zoom: lock child scrolling while Ctrl is held,
 	// and route wheel notches exclusively to the hovered pane (`##ExplorerLeftPane`
@@ -4418,7 +4667,9 @@ fe_reveal_asset_path :: proc(asset_db_path: string, select_item: bool) {
 	parent := disk_path if os.is_dir(disk_path) else filepath.dir(disk_path)
 	if parent != "" {
 		_set_current_dir(parent, true)
-		_needs_refresh = true
+		mat_studio.on_material_saved      = _clear_preview_cache
+	mat_studio.get_selected_file_path = _fe_get_selected_file_path
+	_needs_refresh = true
 	}
 	if select_item {
 		_selected_paths_clear()
@@ -4428,6 +4679,33 @@ fe_reveal_asset_path :: proc(asset_db_path: string, select_item: bool) {
 		_selected_type_len = copy(_selected_type_buf[:], "Asset")
 		_has_selection = true
 		_fe_selection_epoch += 1
+	}
+}
+
+@(private = "file")
+_seed_new_script_name_buf :: proc(buf: []byte, dir: string, ext: string) {
+	if len(buf) == 0 do return
+	mem.zero(raw_data(buf), len(buf))
+	sug := engine.suggest_new_script_filename(dir, ext, context.temp_allocator)
+	n := min(len(sug), len(buf) - 1)
+	if n > 0 do mem.copy(raw_data(buf), raw_data(sug), n)
+}
+
+@(private = "file")
+_draw_new_script_package_preview :: proc(dir: string) {
+	p := thm.palette()
+	pkg_name, from_sib := engine.expected_odin_package_for_dir(dir, "", context.temp_allocator)
+	folder_base := filepath.base(dir)
+	if folder_base == "" || folder_base == "." do folder_base = "assets"
+	im.TextDisabled("%s", fmt.ctprintf("Folder: %s", folder_base))
+	im.SameLine(0, 12)
+	im.TextColored(p.accent, "%s", fmt.ctprintf("package %s", pkg_name))
+	if from_sib {
+		im.SameLine(0, 6)
+		im.TextDisabled("(required package for folder)")
+	} else {
+		im.SameLine(0, 6)
+		im.TextDisabled("(from folder name)")
 	}
 }
 

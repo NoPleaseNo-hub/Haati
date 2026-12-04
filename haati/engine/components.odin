@@ -1,5 +1,8 @@
 package engine
 
+import "core:reflect"
+import "core:strings"
+
 comp_init_base :: proc(comp: rawptr, owner: Transform_Handle) {
     w := ctx_world()
     t := pool_get(&w.transforms, Handle(owner))
@@ -28,6 +31,7 @@ transform_add_comp :: proc(tH: Transform_Handle, key: TypeKey) -> (Owned, rawptr
         bimap_insert(&t.scene.local_ids, base.local_id, handle)
     }
     append(&t.components, owned)
+    wg_mark_transform_dirty(Handle(tH))
     return owned, pComp
 }
 
@@ -70,6 +74,7 @@ _transform_destroy_comp_registered :: proc(tH: Transform_Handle, $T: typeid) {
         if ptr := world_pool_get(w, c.handle); ptr != nil do component_on_destroy(c.handle.type_key, ptr)
         world_pool_destroy(w, c.handle)
         ordered_remove(&t.components, idx)
+        wg_mark_transform_dirty(Handle(tH))
         return
     }
 }
@@ -90,6 +95,54 @@ vs_resolve_entity_comp :: proc(entity_h: Handle, $T: typeid) -> (tH: Transform_H
     tH = Transform_Handle(entity_h)
     _, comp = transform_get_comp(tH, T)
     return tH, comp, comp != nil
+}
+
+// Sibling component shortcut directly from any component pointer (`engine.get_comp(c, Light)`).
+// Returns nil if `self_comp` is nil, detached, or its owning Transform lacks `T`.
+get_comp :: proc(self_comp: ^$C, $T: typeid) -> ^T {
+    if self_comp == nil do return nil
+    owner := (cast(^CompData)self_comp).owner
+    if owner == {} do return nil
+    _, comp := transform_get_comp(owner, T)
+    return comp
+}
+
+// Resolves a component (or `"Transform"`) on `tH` by struct type name (`"Light"`, `"Physics3D"`, etc.).
+get_component_by_name_raw :: proc(tH: Transform_Handle, comp_name: string) -> (ptr: rawptr, byte_size: u32) {
+    w := ctx_world()
+    if w == nil || !pool_valid(&w.transforms, Handle(tH)) do return nil, 0
+    name := strings.trim_space(comp_name)
+    if dot := strings.last_index(name, "."); dot >= 0 && dot + 1 < len(name) {
+        name = name[dot + 1:]
+    }
+    if name == "" do return nil, 0
+    if name == "Transform" {
+        return pool_get(&w.transforms, Handle(tH)), u32(size_of(Transform))
+    }
+
+    key, ok := reflect.enum_from_name(TypeKey, name)
+    if !ok {
+        names := reflect.enum_field_names(TypeKey)
+        vals := reflect.enum_field_values(TypeKey)
+        for n, idx in names {
+            if strings.equal_fold(n, name) {
+                key = TypeKey(vals[idx])
+                ok = true
+                break
+            }
+        }
+    }
+    if !ok do return nil, 0
+
+    _, raw := transform_get_comp_key(tH, key)
+    if raw != nil {
+        if tid := get_typeid_by_type_key(key); tid != nil {
+            if ti := type_info_of(tid); ti != nil {
+                byte_size = u32(ti.size)
+            }
+        }
+    }
+    return raw, byte_size
 }
 
 transform_remove_comp :: proc(tH: Transform_Handle, comp_handle: Handle) {

@@ -265,6 +265,40 @@ draw_menu_sections :: proc(sections: []Menu_Section) {
 	}
 }
 
+// Filters and draws flattened menu leaves across `sections` matching `terms`.
+// Returns true if the first matching enabled item was invoked via `submit_first`.
+draw_menu_sections_filtered :: proc(
+	sections: []Menu_Section,
+	terms: []string,
+	match_count: ^int,
+	submit_first: bool,
+) -> (invoked: bool) {
+	if len(terms) == 0 do return false
+	for s in sections {
+		node := _get_or_create_path(_menu_root, s.path)
+		if node == nil do continue
+		for child in node.children {
+			if child.kind == .Separator || child.kind == .Dynamic do continue
+			if child.order < s.min_order || child.order > s.max_order do continue
+			if child.kind == .Submenu || len(child.children) > 0 {
+				flat := make([dynamic]_Menu_Flat_Entry, 0, 16, context.temp_allocator)
+				_collect_menu_leaves(child, fmt.tprintf("%s > %s", s.path, child.name), &flat)
+				for entry in flat {
+					if _draw_filtered_menu_entry(entry.node, entry.breadcrumb, terms, match_count, submit_first) {
+						return true
+					}
+				}
+			} else {
+				crumb := fmt.tprintf("%s > %s", s.path, child.name)
+				if _draw_filtered_menu_entry(child, crumb, terms, match_count, submit_first) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // path format: "RootItem/NodeItem1/NodeItem2/LeafItem"
 // add_menu_item adds an action at the given path. When selected, action is called.
 // enabled (optional) is polled at draw time; nil means always enabled.
@@ -473,8 +507,7 @@ _parse_shortcut :: proc(shortcut: string) -> (chord: im.KeyChord, ok: bool) {
     s := strings.trim_space(shortcut)
     if s == "" do return 0, false
     
-    parts := strings.split(s, "+")
-    defer delete(parts)
+    parts := strings.split(s, "+", context.temp_allocator)
     
     mods: im.KeyChord = 0
     key: im.Key = .None
@@ -678,6 +711,53 @@ _collect_menu_leaves :: proc(node: ^MenuNode, prefix: string, out: ^[dynamic]_Me
 }
 
 @(private = "file")
+_draw_filtered_menu_entry :: proc(
+	child: ^MenuNode,
+	breadcrumb: string,
+	terms: []string,
+	match_count: ^int,
+	trigger_first: bool,
+) -> bool {
+	if child == nil do return false
+	haystack := child.shortcut != "" ? fmt.tprintf("%s %s", breadcrumb, child.shortcut) : breadcrumb
+	if !widgets.search_match(haystack, terms) do return false
+
+	en := _node_enabled(child)
+	if trigger_first && match_count^ == 0 && en {
+		#partial switch child.kind {
+		case .Action:
+			if child.action != nil do child.action()
+		case .Toggle:
+			if child.value != nil do child.value^ = !child.value^
+		}
+		return true
+	}
+
+	match_count^ += 1
+	ic := _menu_node_icon(child)
+	crumb_cstr := ic != "" \
+		? fmt.ctprintf("%s %s###crumb_%s", ic, breadcrumb, breadcrumb) \
+		: strings.clone_to_cstring(breadcrumb, context.temp_allocator)
+	shortcut_label := child.shortcut_cstr if child.shortcut_cstr != nil else ""
+	prev := widgets.ui_origin_push(child.origin)
+	defer widgets.ui_origin_pop(prev)
+	#partial switch child.kind {
+	case .Action:
+		ticked := child.checked != nil && child.checked()
+		if im.MenuItem(crumb_cstr, shortcut_label, ticked, en) {
+			if child.action != nil do child.action()
+		}
+		widgets.tooltip("", im.HoveredFlags_AllowWhenDisabled)
+	case .Toggle:
+		if child.value != nil {
+			im.MenuItemBoolPtr(crumb_cstr, shortcut_label, child.value, en)
+			widgets.tooltip("", im.HoveredFlags_AllowWhenDisabled)
+		}
+	}
+	return false
+}
+
+@(private = "file")
 _draw_searchable_menu_contents :: proc(node: ^MenuNode) {
 	if node == nil do return
 	if im.IsWindowAppearing() || _menu_filter_node != node {
@@ -710,43 +790,10 @@ _draw_searchable_menu_contents :: proc(node: ^MenuNode) {
 	trigger_first := sr.submitted || (sr.active && (im.IsKeyPressed(.Enter) || im.IsKeyPressed(.KeypadEnter)))
 	matched := 0
 	for entry in flat {
-		haystack := entry.node.shortcut != "" ? fmt.tprintf("%s %s", entry.breadcrumb, entry.node.shortcut) : entry.breadcrumb
-		if !widgets.search_match(haystack, terms) do continue
-
-		child := entry.node
-		en := _node_enabled(child)
-		if trigger_first && matched == 0 && en {
-			#partial switch child.kind {
-			case .Action:
-				if child.action != nil do child.action()
-			case .Toggle:
-				if child.value != nil do child.value^ = !child.value^
-			}
+		if _draw_filtered_menu_entry(entry.node, entry.breadcrumb, terms, &matched, trigger_first) {
 			im.CloseCurrentPopup()
 			return
 		}
-
-		matched += 1
-		ic := _menu_node_icon(child)
-		crumb_cstr := ic != "" \
-			? fmt.ctprintf("%s %s###crumb_%s", ic, entry.breadcrumb, entry.breadcrumb) \
-			: strings.clone_to_cstring(entry.breadcrumb, context.temp_allocator)
-		shortcut_label := child.shortcut_cstr if child.shortcut_cstr != nil else ""
-		prev := widgets.ui_origin_push(child.origin)
-		#partial switch child.kind {
-		case .Action:
-			ticked := child.checked != nil && child.checked()
-			if im.MenuItem(crumb_cstr, shortcut_label, ticked, en) {
-				if child.action != nil do child.action()
-			}
-			widgets.tooltip("", im.HoveredFlags_AllowWhenDisabled)
-		case .Toggle:
-			if child.value != nil {
-				im.MenuItemBoolPtr(crumb_cstr, shortcut_label, child.value, en)
-				widgets.tooltip("", im.HoveredFlags_AllowWhenDisabled)
-			}
-		}
-		widgets.ui_origin_pop(prev)
 	}
 	if matched == 0 {
 		im.TextDisabled("No matching items")

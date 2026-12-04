@@ -2,8 +2,10 @@ package imgui
 
 import "core:c"
 
-when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+when ODIN_OS == .Darwin {
 	foreign import lib { IMGUI_LIB_NAME, "system:c++" }
+} else when ODIN_OS == .Linux {
+	foreign import lib { IMGUI_LIB_NAME, "system:stdc++" }
 } else when ODIN_OS == .JS {
 	foreign import lib "wasm/dcimgui_nodefaultargfunctions_internal.o"
 } else {

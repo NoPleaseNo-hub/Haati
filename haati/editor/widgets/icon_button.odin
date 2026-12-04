@@ -9,9 +9,8 @@ package widgets
 // an EMPTY label and draws the glyph centered on the button's own rect. That
 // mistake has been made twice in this codebase, so it is fixed in one place.
 
-import "core:strings"
+import "core:math"
 import im "haati:external/odin-imgui"
-import icons "haati:editor/icons"
 import thm "haati:editor/theme"
 
 // icon_button's `tooltip` parameter shadows the tooltip proc, so the package
@@ -19,14 +18,91 @@ import thm "haati:editor/theme"
 _tooltip :: tooltip
 
 // Draws `glyph` centered inside [rmin, rmax] on the current draw list, in the
-// current text color. For a caller that owns its own button or frame.
-icon_draw_centered :: proc(glyph: cstring, rmin, rmax: im.Vec2) {
+// current text color. Compensates for the `{0, 2}` baseline `GlyphOffset` baked
+// into merged Material/Phosphor icon fonts (`fonts.odin`) so icons sit dead-center
+// inside square and rectangular button frames at any scale.
+icon_draw_centered :: proc(glyph: cstring, rmin, rmax: im.Vec2, col_override: u32 = 0) {
 	sz := im.CalcTextSize(glyph, nil, false, -1)
+	cur_font := im.GetFont()
+	y_comp: f32 = (cur_font != nil && cur_font == dialog_icon_font) ? 0.0 : -1.0 * (im.GetFontSize() / 15.0)
 	pos := im.Vec2{
-		rmin.x + (rmax.x - rmin.x - sz.x) * 0.5,
-		rmin.y + (rmax.y - rmin.y - sz.y) * 0.5,
+		math.round(rmin.x + (rmax.x - rmin.x - sz.x) * 0.5),
+		math.round(rmin.y + (rmax.y - rmin.y - sz.y) * 0.5 + y_comp),
 	}
-	im.DrawList_AddText(im.GetWindowDrawList(), pos, im.GetColorU32(.Text), glyph)
+	col := col_override != 0 ? col_override : im.GetColorU32(.Text)
+	im.DrawList_AddText(im.GetWindowDrawList(), pos, col, glyph)
+}
+
+// Rectangular or square centered icon button (`size.x x size.y`). `id` must start with "##".
+rect_icon_button :: proc(
+	glyph: cstring,
+	id: cstring,
+	size: im.Vec2,
+	tooltip: cstring = "",
+	active := false,
+	active_color := im.Vec4{},
+	use_phosphor := false,
+	loc := #caller_location,
+) -> (clicked: bool) {
+	nc, nv := push_toggle_button_style(active, active_color, false)
+	clicked = im.Button(id, size)
+	rmin := im.GetItemRectMin()
+	rmax := im.GetItemRectMax()
+	if use_phosphor do push_phosphor_font()
+	icon_draw_centered(glyph, rmin, rmax)
+	if use_phosphor do pop_phosphor_font()
+	pop_toggle_button_style(nc, nv)
+	if tooltip != nil && len(string(tooltip)) > 0 {
+		_tooltip(tooltip, im.HoveredFlags_AllowWhenDisabled, loc)
+	}
+	return
+}
+
+// Square Phosphor (`icons.ICON_PH_*`) icon button with optical centering.
+phosphor_icon_button :: proc(
+	glyph: cstring,
+	id: cstring,
+	tooltip: cstring = "",
+	active := false,
+	size: f32 = 0,
+	active_color := im.Vec4{},
+	loc := #caller_location,
+) -> (clicked: bool) {
+	h := size > 0 ? size : im.GetFrameHeight()
+	return rect_icon_button(glyph, id, im.Vec2{h, h}, tooltip, active, active_color, true, loc)
+}
+
+// Ghost (transparent at rest) Phosphor (`icons.ICON_PH_*`) icon button.
+phosphor_ghost_icon_button :: proc(
+	glyph: cstring,
+	id: cstring,
+	tooltip: cstring = "",
+	active := false,
+	size: f32 = 0,
+	active_color := im.Vec4{},
+	loc := #caller_location,
+) -> (clicked: bool) {
+	h := size > 0 ? size : im.GetFrameHeight()
+	p := thm.palette()
+	if active {
+		return rect_icon_button(glyph, id, im.Vec2{h, h}, tooltip, true, active_color, true, loc)
+	}
+	press_flash := thm.with_alpha(active_color.w > 0 ? active_color : p.accent, p.is_light ? f32(0.28) : f32(0.40))
+	im.PushStyleColorImVec4(.Button, {0, 0, 0, 0})
+	im.PushStyleColorImVec4(.ButtonHovered, p.bg_hover)
+	im.PushStyleColorImVec4(.ButtonActive, press_flash)
+	im.PushStyleColorImVec4(.Text, p.text_muted)
+	clicked = im.Button(id, im.Vec2{h, h})
+	rmin := im.GetItemRectMin()
+	rmax := im.GetItemRectMax()
+	push_phosphor_font()
+	icon_draw_centered(glyph, rmin, rmax)
+	pop_phosphor_font()
+	im.PopStyleColor(4)
+	if tooltip != nil && len(string(tooltip)) > 0 {
+		_tooltip(tooltip, im.HoveredFlags_AllowWhenDisabled, loc)
+	}
+	return
 }
 
 // A square icon button. `id` must start with "##" — it is the button's imgui
@@ -45,15 +121,10 @@ icon_button :: proc(
 	loc := #caller_location,
 ) -> (clicked: bool) {
 	h := size > 0 ? size : im.GetFrameHeight()
-	n: i32 = 0
-	if active {
-		p := thm.palette()
-		bg := active_color.w > 0 ? active_color : p.accent_soft
-		n = _push_toggle_style(true, bg, false)
-	}
+	nc, nv := push_toggle_button_style(active, active_color, false)
 	clicked = im.Button(id, im.Vec2{h, h})
 	icon_draw_centered(glyph, im.GetItemRectMin(), im.GetItemRectMax())
-	if n > 0 do im.PopStyleColor(n)
+	pop_toggle_button_style(nc, nv)
 	// Through the shared tooltip so debug tooltips can add the attribute that
 	// registered whatever this button is part of. The parameter shadows the
 	// proc name, so the call goes through the alias. `loc` is the CALLER's,
@@ -76,15 +147,15 @@ ghost_icon_button :: proc(
 	h := size > 0 ? size : im.GetFrameHeight()
 	p := thm.palette()
 	if active {
-		bg := active_color.w > 0 ? active_color : p.accent_soft
-		n := _push_toggle_style(true, bg, false)
+		nc, nv := push_toggle_button_style(true, active_color, false)
 		clicked = im.Button(id, im.Vec2{h, h})
 		icon_draw_centered(glyph, im.GetItemRectMin(), im.GetItemRectMax())
-		im.PopStyleColor(n)
+		pop_toggle_button_style(nc, nv)
 	} else {
+		press_flash := thm.with_alpha(active_color.w > 0 ? active_color : p.accent, p.is_light ? f32(0.28) : f32(0.40))
 		im.PushStyleColorImVec4(.Button, {0, 0, 0, 0})
 		im.PushStyleColorImVec4(.ButtonHovered, p.bg_hover)
-		im.PushStyleColorImVec4(.ButtonActive, p.bg_active)
+		im.PushStyleColorImVec4(.ButtonActive, press_flash)
 		im.PushStyleColorImVec4(.Text, p.text_muted)
 		clicked = im.Button(id, im.Vec2{h, h})
 		icon_draw_centered(glyph, im.GetItemRectMin(), im.GetItemRectMax())
@@ -114,112 +185,4 @@ pop_phosphor_font :: proc() {
 	if phosphor_font != nil {
 		im.PopFont()
 	}
-}
-
-// Square button rendering an `icons.ICON_PH_*` Phosphor icon glyph.
-phosphor_icon_button :: proc(
-	glyph: cstring,
-	id: cstring,
-	tooltip: cstring = "",
-	active := false,
-	size: f32 = 0,
-	active_color := im.Vec4{},
-	loc := #caller_location,
-) -> (clicked: bool) {
-	push_phosphor_font()
-	clicked = icon_button(glyph, id, tooltip, active, size, active_color, loc)
-	pop_phosphor_font()
-	return
-}
-
-// Transparent-at-rest square button rendering an `icons.ICON_PH_*` Phosphor icon glyph.
-phosphor_ghost_icon_button :: proc(
-	glyph: cstring,
-	id: cstring,
-	tooltip: cstring = "",
-	active := false,
-	size: f32 = 0,
-	active_color := im.Vec4{},
-	loc := #caller_location,
-) -> (clicked: bool) {
-	push_phosphor_font()
-	clicked = ghost_icon_button(glyph, id, tooltip, active, size, active_color, loc)
-	pop_phosphor_font()
-	return
-}
-
-// Clickable asset/object slot button paired with an optional inline picker trigger.
-object_field_button :: proc(
-	id: cstring,
-	display: cstring,
-	empty_hint: cstring = "None",
-	width: f32 = 0,
-	has_value := false,
-	missing := false,
-	tooltip: cstring = "",
-	picker_tooltip: cstring = "Pick...",
-	show_picker := true,
-	loc := #caller_location,
-) -> (clicked, picker_clicked: bool) {
-	p := thm.palette()
-	im.PushID(id)
-	defer im.PopID()
-
-	picker_w := show_picker ? (im.GetFrameHeight() + im.GetStyle().ItemSpacing.x) : f32(0)
-	avail := width > 0 ? width : im.GetContentRegionAvail().x
-	slot_w := max(f32(60.0), avail - picker_w)
-
-	shown := display
-	if shown == nil || len(string(shown)) == 0 {
-		shown = empty_hint
-	}
-	lbl := temp_cstr(strings.concatenate({string(shown), "##slot"}, context.temp_allocator))
-
-	text_col := p.text_primary
-	if missing {
-		text_col = p.status_error
-	} else if !has_value {
-		text_col = p.text_muted
-	}
-
-	im.PushStyleVarImVec2(.ButtonTextAlign, {0.0, 0.5})
-	im.PushStyleColorImVec4(.Button, p.bg_recessed)
-	im.PushStyleColorImVec4(.ButtonHovered, p.bg_hover)
-	im.PushStyleColorImVec4(.ButtonActive, p.bg_active)
-	im.PushStyleColorImVec4(.Text, text_col)
-	clicked = im.Button(lbl, {slot_w, 0})
-	im.PopStyleColor(4)
-	im.PopStyleVar()
-	_tooltip(tooltip, im.HoveredFlags_AllowWhenDisabled, loc)
-
-	if show_picker {
-		im.SameLine(0, im.GetStyle().ItemSpacing.x)
-		picker_clicked = icon_button(icons.ICON_MD_SEARCH, "##pick", picker_tooltip, loc = loc)
-	}
-	return
-}
-
-// Draws a rounded pill badge at `pos` using `dl` and returns its rendered size.
-draw_pill_badge :: proc(
-	dl: ^im.DrawList,
-	pos: im.Vec2,
-	text: cstring,
-	bg_col: im.Vec4,
-	text_col := im.Vec4{},
-	pad := im.Vec2{6, 2},
-	rounding: f32 = 4,
-	border_col := im.Vec4{},
-) -> im.Vec2 {
-	sz := im.CalcTextSize(text, nil, false, -1)
-	box_sz := im.Vec2{sz.x + pad.x * 2, sz.y + pad.y * 2}
-	if dl != nil {
-		pmax := pos + box_sz
-		im.DrawList_AddRectFilled(dl, pos, pmax, im.GetColorU32ImVec4(bg_col), rounding)
-		if border_col.w > 0 {
-			im.DrawList_AddRect(dl, pos, pmax, im.GetColorU32ImVec4(border_col), rounding, 1.0, {})
-		}
-		fg := text_col.w > 0 ? text_col : _contrast_button_fg(bg_col)
-		im.DrawList_AddText(dl, pos + pad, im.GetColorU32ImVec4(fg), text)
-	}
-	return box_sz
 }

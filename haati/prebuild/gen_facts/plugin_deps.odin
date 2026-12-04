@@ -79,7 +79,7 @@ plugin_dir_odin_files :: proc(dir: string) -> [dynamic]string {
 
 // Every plugin import in `dir`'s own .odin files, in file order (temp).
 // Accepts both `haati:packages/...` and legacy `moonhug:packages/...` (so
-// exempted external plugins such as `void_odin` resolve dependencies untouched).
+// external plugins importing legacy paths resolve dependencies cleanly).
 plugin_dir_imports :: proc(dir: string) -> [dynamic]Plugin_Import {
 	out := make([dynamic]Plugin_Import, context.temp_allocator)
 	PREFIXES := [?]string{"\"haati:packages/", "\"moonhug:packages/"}

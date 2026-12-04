@@ -102,6 +102,9 @@ project_settings_shutdown :: proc() {
 
 @(private = "file")
 _use_tiers :: proc() -> bool {
+    when ODIN_TEST {
+        return _tiers_force_enabled
+    }
     return _tiers_force_enabled || application_is_editor()
 }
 
@@ -171,7 +174,7 @@ _marshal_json_obj_canonical :: proc(obj: json.Object, allocator := context.temp_
 _write_canonical_obj :: proc(path: string, obj: json.Object) -> bool {
     data, ok := _marshal_json_obj_canonical(obj, context.temp_allocator)
     if !ok do return false
-    return os.write_entire_file(path, data) == nil
+    return async_io_write_file(path, data, ensure_dir = true, atomic = true)
 }
 
 @(private = "file")
@@ -207,6 +210,7 @@ _set_cached_json :: proc(m: ^map[string][]byte, key: string, bytes: []byte) {
 @(private = "file")
 _ensure_overrides_loaded :: proc() {
     if _overrides_loaded do return
+    _ = async_io_flush()
     _overrides_loaded = true
 
     prev := context.allocator
@@ -247,7 +251,6 @@ _ensure_overrides_loaded :: proc() {
 @(private = "file")
 _save_overrides_file :: proc() -> bool {
     _ensure_overrides_loaded()
-    pdir := _project_dir_resolved(context.temp_allocator)
     ovr_path := _overrides_file_path(context.temp_allocator)
 
     total_entries := 0
@@ -255,13 +258,13 @@ _save_overrides_file :: proc() -> bool {
         total_entries += len(fields)
     }
     if total_entries == 0 {
+        _ = async_io_flush()
         if os.exists(ovr_path) {
             _ = os.remove(ovr_path)
         }
         return true
     }
 
-    _ = os.make_directory_all(pdir)
     root_obj := make(json.Object, context.temp_allocator)
     for tab_name, fields in _project_overrides {
         if len(fields) == 0 do continue
@@ -293,14 +296,14 @@ project_settings_register_backdrop :: proc(name: string, ptr: rawptr, tid: typei
 
     if _use_tiers() {
         bdir := strings.concatenate({engine_settings_dir(context.temp_allocator), "/", DEFAULTS_BACKDROP_SUBDIR}, context.temp_allocator)
-        _ = os.make_directory_all(bdir)
         bpath := _settings_file_in(bdir, name)
-        _ = os.write_entire_file(bpath, bytes)
+        _ = async_io_write_file(bpath, bytes, ensure_dir = true, atomic = true)
     }
 }
 
 _settings_load_in :: proc(dir, name: string, v: ^$T) -> bool {
     if v == nil do return false
+    _ = async_io_flush()
     data, read_err := vfs_read_entire_file(_settings_file_in(dir, name), context.temp_allocator)
     if read_err != nil && has_active_project() {
         eng_dir := strings.concatenate({engine_haati_dir(context.temp_allocator), "/", dir}, context.temp_allocator)
@@ -337,10 +340,9 @@ _apply_overrides_for_tab :: proc(name: string, v: ^$T) -> bool {
 
 _settings_save_in :: proc(dir, name: string, ptr: rawptr, tid: typeid) -> bool {
     if ptr == nil || tid == nil do return false
-    os.make_directory_all(dir)
     data, ok := _marshal_canonical_any(ptr, tid, context.temp_allocator)
     if !ok do return false
-    return os.write_entire_file(_settings_file_in(dir, name), data) == nil
+    return async_io_write_file(_settings_file_in(dir, name), data, ensure_dir = true, atomic = true)
 }
 
 // "Physics 2D" -> "ProjectSettings/physics_2d.json". Temp-allocated.
@@ -698,7 +700,9 @@ _time_settings_loaded: bool
 _ensure_time_settings :: proc() {
     if _time_settings_loaded do return
     _time_settings_loaded = true
-    project_settings_load("Time", &time_settings)
+    when !ODIN_TEST {
+        project_settings_load("Time", &time_settings)
+    }
 }
 
 // Loads ProjectSettings/serialization.json before anything is loaded from

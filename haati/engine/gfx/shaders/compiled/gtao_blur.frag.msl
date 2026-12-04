@@ -1,0 +1,83 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct GtaoBlurUBO
+{
+    float4 params;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+    float4 out_bent_norm [[color(1)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant GtaoBlurUBO& _50 [[buffer(0)]], texture2d<float> u_ao_raw [[texture(0)]], texture2d<float> u_depth [[texture(1)]], texture2d<float> u_bent_raw [[texture(2)]], sampler u_ao_rawSmplr [[sampler(0)]], sampler u_depthSmplr [[sampler(1)]], sampler u_bent_rawSmplr [[sampler(2)]])
+{
+    main0_out out = {};
+    float4 c_center = u_ao_raw.sample(u_ao_rawSmplr, in.frag_uv);
+    float d_center = u_depth.sample(u_depthSmplr, in.frag_uv).x;
+    if (d_center >= 0.99989998340606689453125)
+    {
+        out.out_color = float4(1.0, c_center.y, 1.0, 1.0);
+        out.out_bent_norm = float4(0.0, 0.0, 1.0, 1.0);
+        return out;
+    }
+    float2 step_dir = _50.params.xy * 1.25;
+    float edge_k = fast::max(_50.params.z, 1.0);
+    float center_key = c_center.y;
+    float ao_acc = c_center.x * 2.0;
+    float ao_w = 2.0;
+    float cs_acc = c_center.z * 2.5;
+    float cs_w = 2.5;
+    float3 bent_acc = u_bent_raw.sample(u_bent_rawSmplr, in.frag_uv).xyz * 2.0;
+    for (int i = -4; i <= 4; i++)
+    {
+        if (i == 0)
+        {
+            continue;
+        }
+        float2 suv = fast::clamp(in.frag_uv + (step_dir * float(i)), float2(9.9999997473787516355514526367188e-05), float2(0.99989998340606689453125));
+        float4 sc = u_ao_raw.sample(u_ao_rawSmplr, suv);
+        float d = u_depth.sample(u_depthSmplr, suv).x;
+        if (d >= 0.99989998340606689453125)
+        {
+            continue;
+        }
+        float rel_dz = abs(sc.y - center_key) / fast::max(center_key, 0.017999999225139617919921875);
+        float w_z = exp((((-rel_dz) * rel_dz) * edge_k) * 22.0);
+        float r2 = float(i * i);
+        float w_sp = exp((-r2) * 0.1599999964237213134765625);
+        float w_ao = w_z * w_sp;
+        ao_acc += (sc.x * w_ao);
+        ao_w += w_ao;
+        bent_acc += (u_bent_raw.sample(u_bent_rawSmplr, suv).xyz * w_ao);
+        float w_cs = w_z * exp((-r2) * 0.449999988079071044921875);
+        cs_acc += (sc.z * w_cs);
+        cs_w += w_cs;
+    }
+    float out_ao = fast::clamp(ao_acc / fast::max(ao_w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+    float out_cs = fast::clamp(cs_acc / fast::max(cs_w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+    float bl2 = dot(bent_acc, bent_acc);
+    float3 _222;
+    if (bl2 > 9.9999999747524270787835121154785e-07)
+    {
+        _222 = bent_acc * rsqrt(bl2);
+    }
+    else
+    {
+        _222 = float3(0.0, 0.0, 1.0);
+    }
+    float3 out_bn = _222;
+    out.out_color = float4(out_ao, center_key, out_cs, 1.0);
+    out.out_bent_norm = float4(out_bn, out_ao);
+    return out;
+}
+

@@ -7,7 +7,7 @@ import "haati:engine"
 @(component={menu="Demo/Projectile"})
 @(typ_guid={guid = "7f5e6f68-938f-467f-993e-4d92adb25233"})
 Projectile :: struct {
-    using base: engine.CompData `inspect:"-"`,
+    using base: engine.CompData,
     speed: f32,
     dir:   [2]f32 `inspect:"-"`,
 }

@@ -311,15 +311,6 @@ multi_edit_group_end :: proc(g: ^undo.Group_Scope) {
 //
 // So element edits record the WHOLE COMPONENT instead, via the snapshot API the
 // array rows already use. Coarser, and correct.
-@(private)
-_Peer_Edit :: struct {
-	scope:     undo.Edit_Scope,
-	whole:     bool, // recorded as a component snapshot rather than a field
-	pushed:    bool,
-}
-
-
-
 
 
 // Element size and count for a VECTOR ROW — a fixed array the inspector draws

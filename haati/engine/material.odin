@@ -46,11 +46,27 @@ Material :: struct {
 	texture:            Asset_GUID `ext:"png,jpg,jpeg,bmp,dds"`,
 	color:              [4]f32 `decor:color()`,
 	double_sided:       bool,
+	metallic:           f32 `decor:range(0, 1)`,
+	roughness:          f32 `decor:range(0.04, 1)`,
+	normal_map:         Asset_GUID `ext:"png,jpg,jpeg,bmp,dds"`,
+	normal_scale:       f32 `decor:range(0, 4)`,
+	orm_map:            Asset_GUID `ext:"png,jpg,jpeg,bmp,dds"`, // R=AO, G=Roughness, B=Metallic
+	ao_strength:        f32 `decor:range(0, 1)`,
+	emissive_map:       Asset_GUID `ext:"png,jpg,jpeg,bmp,dds"`,
 	emission_color:     [3]f32 `decor:color()`,
 	emission_intensity: f32 `decor:range(0, 64)`,
+	alpha_cutoff:       f32 `decor:range(0, 1)`,
 	properties:         [dynamic]Material_Property, // custom-shader property block values
 	textures:           [dynamic]Material_Texture,  // custom-shader extra sampler assignments
-	lit_ubo_bytes:      [16]u8 `json:"-" inspect:"-"`,
+	graph_json:         string `inspect:"-"`,       // serialized Material Shader Graph document
+	lit_ubo_bytes:      [48]u8 `json:"-" inspect:"-"`,
+}
+
+// 48-byte uniform block pushed at set=3, binding=1 for the built-in "lit" shader.
+Lit_Material_UBO :: struct {
+	emission: [4]f32, // rgb = pre-linearized emission color * intensity, w = intensity
+	pbr:      [4]f32, // x = metallic, y = roughness, z = normal_scale, w = ao_strength
+	flags:    [4]f32, // x = has_normal_map, y = has_orm_map, z = has_emissive_map, w = alpha_cutoff
 }
 
 // A new material is Lit, like Unity's. `shader` is stored as a number and
@@ -60,14 +76,27 @@ reset_Material :: proc(m: ^Material) {
 	m.shader = .Lit
 	m.color = {1, 1, 1, 1}
 	m.double_sided = false
+	m.metallic = 0.0
+	m.roughness = 0.65
+	m.normal_map = {}
+	m.normal_scale = 1.0
+	m.orm_map = {}
+	m.ao_strength = 1.0
+	m.emissive_map = {}
 	m.emission_color = {1, 1, 1}
 	m.emission_intensity = 0
+	m.alpha_cutoff = 0.0
 }
 
 on_validate_Material :: proc(m: ^Material) {
 	if m.emission_intensity < 0 {
 		m.emission_intensity = 0
 	}
+	m.metallic = clamp(m.metallic, f32(0.0), f32(1.0))
+	m.roughness = clamp(m.roughness, f32(0.0), f32(1.0))
+	m.normal_scale = clamp(m.normal_scale, f32(0.0), f32(4.0))
+	m.ao_strength = clamp(m.ao_strength, f32(0.0), f32(1.0))
+	m.alpha_cutoff = clamp(m.alpha_cutoff, f32(0.0), f32(1.0))
 }
 
 // Converts sRGB emission tint into pre-multiplied linear HDR vec4 for LitMaterialUBO (set=3 binding=1).
@@ -78,6 +107,25 @@ material_pack_lit_emission :: proc(emission_color: [3]f32, emission_intensity: f
 		math.pow(max(emission_color.y, f32(0.0)), f32(2.2)) * i,
 		math.pow(max(emission_color.z, f32(0.0)), f32(2.2)) * i,
 		i,
+	}
+}
+
+// Packs the full 48-byte PBR + HDR emission UBO for the built-in "lit" shader.
+material_pack_lit_ubo :: proc(mat: Material, has_normal, has_orm, has_emissive: bool) -> Lit_Material_UBO {
+	return Lit_Material_UBO{
+		emission = material_pack_lit_emission(mat.emission_color, mat.emission_intensity),
+		pbr = {
+			clamp(mat.metallic, f32(0.0), f32(1.0)),
+			clamp(mat.roughness, f32(0.04), f32(1.0)),
+			clamp(mat.normal_scale, f32(0.0), f32(4.0)),
+			clamp(mat.ao_strength, f32(0.0), f32(1.0)),
+		},
+		flags = {
+			has_normal ? 1.0 : 0.0,
+			has_orm ? 1.0 : 0.0,
+			has_emissive ? 1.0 : 0.0,
+			clamp(mat.alpha_cutoff, f32(0.0), f32(1.0)),
+		},
 	}
 }
 
@@ -128,17 +176,48 @@ _resolve_material_ex :: proc(guid: Asset_GUID, fallback := Material_Shader.Unlit
 	used_custom := false
 	if mat.custom_shader != {} {
 		// Unresolvable custom shader (missing toolchain, compile error) keeps
-		// the built-in fallback instead of dropping the draw.
+		// the built-in fallback instead of dropping the draw. Also auto-upgrade
+		// legacy `_graph.glsl` shaders predating DDGI (`num_samplers <= DDGI_IRRADIANCE_SLOT`)
+		// so older scenes get full PBR + DDGI + HDR emissive without manual recompile.
 		if sr, sr_ok := shader_load(mat.custom_shader); sr_ok {
-			shader = sr.name
-			material_data = _material_pack_properties(mat, sr)
-			extra_textures = _material_resolve_textures(mat, sr)
-			used_custom = true
+			skip_legacy_graph := false
+			if sr.num_samplers <= gfx.DDGI_IRRADIANCE_SLOT {
+				if sp, sp_ok := asset_db_get_path(uuid.Identifier(mat.custom_shader)); sp_ok && len(sp) > 0 {
+					if strings.has_suffix(strings.to_lower(sp, context.temp_allocator), "_graph.glsl") {
+						skip_legacy_graph = true
+					}
+				}
+			}
+			if !skip_legacy_graph {
+				shader = sr.name
+				material_data = _material_pack_properties(mat, sr)
+				extra_textures = _material_resolve_textures(mat, sr)
+				used_custom = true
+			}
 		}
 	}
 	if !used_custom && shader == "lit" {
-		em := material_pack_lit_emission(mat.emission_color, mat.emission_intensity)
-		runtime.mem_copy_non_overlapping(raw_data(mat.lit_ubo_bytes[:]), &em, size_of([4]f32))
+		n_tex: ^gfx.Texture
+		orm_tex: ^gfx.Texture
+		em_tex: ^gfx.Texture
+		if mat.normal_map != {} {
+			if t, t_ok := texture_load(mat.normal_map); t_ok do n_tex = t.gfx
+		}
+		if mat.orm_map != {} {
+			if t, t_ok := texture_load(mat.orm_map); t_ok do orm_tex = t.gfx
+		}
+		if mat.emissive_map != {} {
+			if t, t_ok := texture_load(mat.emissive_map); t_ok do em_tex = t.gfx
+		}
+		if n_tex != nil || orm_tex != nil || em_tex != nil {
+			extra := make([]^gfx.Texture, 3, context.temp_allocator)
+			extra[0] = n_tex
+			extra[1] = orm_tex
+			extra[2] = em_tex
+			extra_textures = extra
+		}
+		ubo := material_pack_lit_ubo(mat^, n_tex != nil, orm_tex != nil, em_tex != nil)
+		runtime.mem_copy_non_overlapping(raw_data(mat.lit_ubo_bytes[:]), &ubo, size_of(Lit_Material_UBO))
 		material_data = mat.lit_ubo_bytes[:]
 	}
 	color = mat.color
@@ -277,19 +356,79 @@ material_cache: map[Asset_GUID]Material
 // a cache" (where loads must fail instead of inserting).
 _material_cache_ready: bool
 
+@(private = "file")
+_Pending_Mat_Commit :: struct {
+	guid: Asset_GUID,
+	mat:  Material,
+}
+
+@(private = "file")
+_pending_mat_commits: [dynamic]_Pending_Mat_Commit
+
 material_cache_init :: proc() {
 	material_cache = make(map[Asset_GUID]Material, runtime.default_allocator())
 	_material_cache_ready = true
 }
 
 material_cache_shutdown :: proc() {
-	alloc := material_cache.allocator if material_cache.allocator.procedure != nil else runtime.default_allocator()
+	alloc := runtime.default_allocator()
+	for &pc in _pending_mat_commits {
+		_material_destroy_with(&pc.mat, alloc)
+	}
+	delete(_pending_mat_commits)
+	_pending_mat_commits = nil
+	cache_alloc := material_cache.allocator if material_cache.allocator.procedure != nil else runtime.default_allocator()
 	for _, &mat in material_cache {
-		_material_destroy_with(&mat, alloc)
+		_material_destroy_with(&mat, cache_alloc)
 	}
 	delete(material_cache)
 	material_cache = nil
 	_material_cache_ready = false
+}
+
+// Queues a validated material preview/swap to be committed atomically at the next frame boundary
+// before render passes run. Coalesces repeated updates per GUID with zero leaks.
+material_queue_commit :: proc(guid: Asset_GUID, mat: Material) {
+	if guid == {} do return
+	alloc := runtime.default_allocator()
+	if _pending_mat_commits == nil {
+		_pending_mat_commits = make([dynamic]_Pending_Mat_Commit, 0, 4, alloc)
+	}
+	cloned := _material_clone(mat, alloc)
+	for &pc in _pending_mat_commits {
+		if pc.guid == guid {
+			_material_destroy_with(&pc.mat, alloc)
+			pc.mat = cloned
+			return
+		}
+	}
+	append(&_pending_mat_commits, _Pending_Mat_Commit{guid = guid, mat = cloned})
+}
+
+// Drains queued material commits right after gfx.frame_begin(). Marks probes dirty on change.
+material_flush_pending_commits :: proc() -> int {
+	if len(_pending_mat_commits) == 0 do return 0
+	alloc := runtime.default_allocator()
+	committed := 0
+	any_changed := false
+	for &pc in _pending_mat_commits {
+		if _material_cache_ready {
+			changed := true
+			if existing, ok := &material_cache[pc.guid]; ok && _material_equal(existing^, pc.mat) {
+				changed = false
+			}
+			material_preview(pc.guid, pc.mat)
+			if changed do any_changed = true
+			committed += 1
+		}
+		_material_destroy_with(&pc.mat, alloc)
+	}
+	clear(&_pending_mat_commits)
+	if any_changed {
+		reflection_probes_mark_all_dirty()
+		world_sdf_mark_dirty()
+	}
+	return committed
 }
 
 // Materials hold no GPU resources, so unlike texture/mesh loads this works
@@ -351,6 +490,9 @@ _material_destroy_with :: proc(mat: ^Material, alloc := context.allocator) {
 		delete(tex.name, alloc)
 	}
 	delete(mat.textures)
+	if len(mat.graph_json) > 0 {
+		delete(mat.graph_json, alloc)
+	}
 	mat^ = {}
 }
 
@@ -358,6 +500,10 @@ _material_destroy_with :: proc(mat: ^Material, alloc := context.allocator) {
 // "Lifecycle procs").
 cleanup_Material :: proc(mat: ^Material) {
 	_material_destroy_with(mat, context.allocator)
+}
+
+material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
+	return _material_clone(mat, alloc)
 }
 
 _material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
@@ -370,12 +516,16 @@ _material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
 	for tex in mat.textures {
 		append(&cloned.textures, Material_Texture{name = strings.clone(tex.name, alloc), texture = tex.texture})
 	}
+	cloned.graph_json = strings.clone(mat.graph_json, alloc) if len(mat.graph_json) > 0 else ""
 	return cloned
 }
 
 _material_equal :: proc(a, b: Material) -> bool {
 	if a.shader != b.shader || a.custom_shader != b.custom_shader || a.texture != b.texture || a.color != b.color do return false
 	if a.double_sided != b.double_sided || a.emission_color != b.emission_color || a.emission_intensity != b.emission_intensity do return false
+	if a.metallic != b.metallic || a.roughness != b.roughness || a.normal_map != b.normal_map || a.normal_scale != b.normal_scale do return false
+	if a.orm_map != b.orm_map || a.ao_strength != b.ao_strength || a.emissive_map != b.emissive_map || a.alpha_cutoff != b.alpha_cutoff do return false
+	if a.graph_json != b.graph_json do return false
 	if len(a.properties) != len(b.properties) do return false
 	for prop, i in a.properties {
 		if prop.name != b.properties[i].name || prop.value != b.properties[i].value do return false
@@ -445,9 +595,15 @@ material_save_to_file :: proc(filepath: string, mat: Material) -> bool {
 // The serializer writes {"__type_guid": ..., fields...}; unmarshal ignores
 // the unknown key. Fields absent from the file keep the defaults set here.
 _material_parse :: proc(data: []byte, alloc := context.allocator) -> (Material, bool) {
-	// The same defaults as reset_Material, for a hand-written file that
-	// leaves a field out.
-	mat := Material{shader = .Lit, color = {1, 1, 1, 1}, emission_color = {1, 1, 1}}
+	// Pre-populate legacy-missing PBR defaults before JSON unmarshal; explicit zeroes in JSON still overwrite cleanly.
+	mat := Material{
+		shader         = .Lit,
+		color          = {1, 1, 1, 1},
+		roughness      = 0.65,
+		normal_scale   = 1.0,
+		ao_strength    = 1.0,
+		emission_color = {1, 1, 1},
+	}
 	use_data, _ := material_sanitize_legacy_json(data, context.temp_allocator)
 	if json.unmarshal(use_data, &mat, .JSON, alloc) != nil {
 		_material_destroy_with(&mat, alloc)

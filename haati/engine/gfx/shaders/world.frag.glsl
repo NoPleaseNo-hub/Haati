@@ -9,9 +9,11 @@ layout(location = 1) in vec4 frag_color;
 layout(set = 2, binding = 0) uniform sampler2D tex;
 
 layout(location = 0) out vec4 out_color;
+layout(location = 1) out vec4 out_albedo;
 
 void main() {
     vec4 c = texture(tex, frag_uv) * frag_color;
     // Emit linear color into the HDR target so single-pass composite linear_to_srgb stays exact.
     out_color = vec4(pow(max(c.rgb, vec3(0.0)), vec3(2.2)), c.a);
+    out_albedo = vec4(clamp(c.rgb, vec3(0.0), vec3(1.0)), c.a);
 }

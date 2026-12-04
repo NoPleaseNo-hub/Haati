@@ -37,7 +37,7 @@ _MANUAL_CHAPTERS := [7]_Manual_Chapter{
 		keywords = "game architecture scene entity component pawn spawner play simulate f7 relaunch",
 		bullets  = {
 			"1. Greybox & Carve Arena: Enter CAD Mode on Scene3D's top strip and block out floors, ramps, and cover using Destructible CSGVolume brushes.",
-			"2. Dress Visuals (Faker Hybrid): Keep lightweight CSGVolume hulls as the authoritative Jolt physics & destruction shell while attaching detailed visual meshes.",
+			"2. Dress Visuals (Faker Hybrid): Keep lightweight CSGVolume hulls as the authoritative 3D physics & destruction shell while attaching detailed visual meshes.",
 			"3. Drop Gameplay Pawns & Plugins: Keep your game project in its own plugin folder (`plugins/<your_game>/`) and place custom @(component) pawns, spawners, and props.",
 			"4. Wire Gameplay Logic: Attach a VisualScriptRunner (.bodin Blueprint) for event-driven switches/doors/abilities, or write pure .odin @(hot_proc) systems.",
 			"5. Iterate Live: Press Play/Simulate in the center bar to test immediately; press F7 (~240 ms) to hot-swap gameplay logic without restarting!",
@@ -60,11 +60,11 @@ _MANUAL_CHAPTERS := [7]_Manual_Chapter{
 	{
 		title    = "3. The Faker CSG Hybrid System",
 		subtitle = "Why Haati Splits Visual Art (Mesh A) from Destructible Physics (CSG B)",
-		keywords = "faker csg hybrid destruction geomod crater deformation jolt physics ghoul",
+		keywords = "faker csg hybrid destruction geomod crater deformation sdf physics ghoul",
 		bullets  = {
-			"Why Not Jack-of-All-Trades Mesh Destruction? Cutting arbitrary 50k-tri artist FBX meshes in real time causes non-manifold slivers and Jolt physics spikes.",
-			"The Faker Solution: Convex half-space CSG hulls handle Jolt collision + sub-millisecond boolean craters cleanly, while visual meshes/stamps deform or swap on top.",
-			"Soft Deformation Stamps: Non-penetrating impacts write into a 64x64 RGBA8 offset map (p' = p0 + delta_p) while static Jolt colliders stay 0.00 ms untouched.",
+			"Why Not Jack-of-All-Trades Mesh Destruction? Cutting arbitrary 50k-tri artist FBX meshes in real time causes non-manifold slivers and physics spikes.",
+			"The Faker Solution: Convex half-space CSG hulls and native SDF volumes handle collision + sub-millisecond boolean craters cleanly, while visual meshes/stamps deform or swap on top.",
+			"Soft Deformation Stamps: Non-penetrating impacts write into a 64x64 RGBA8 offset map (p' = p0 + delta_p) while static colliders stay 0.00 ms untouched.",
 			"Skeletal / Ghoul Carve: Multi-CSG booleans also recognize character bone CSG hierarchies so high-caliber hits carve limb volumes cleanly.",
 		},
 		tip = "Use 'Smart Clean & Simplify' before 'Bake CSG -> Static Mesh' when retiring finished background architecture that never needs runtime destruction.",

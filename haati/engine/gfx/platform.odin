@@ -21,6 +21,7 @@ _platform: struct {
 // saved geometry first, then show_window). GPU device setup lives in
 // init() in gfx.odin, which calls this.
 _platform_init :: proc(title: cstring, width, height: i32, show := true) -> bool {
+	_ = sdl.SetHint("SDL_APP_ID", "com.haati.editor")
 	if !sdl.Init({.VIDEO, .GAMEPAD}) {
 		if !sdl.Init({.VIDEO}) {
 			return false
@@ -29,6 +30,7 @@ _platform_init :: proc(title: cstring, width, height: i32, show := true) -> bool
 	// The click that gives the window focus is delivered as a click too, as
 	// a game expects (macOS swallows it by default).
 	_ = sdl.SetHint(sdl.HINT_MOUSE_FOCUS_CLICKTHROUGH, "1")
+	_ = sdl.SetHint(sdl.HINT_WINDOW_ACTIVATE_WHEN_RAISED, "1")
 	flags := sdl.WindowFlags{.RESIZABLE, .HIGH_PIXEL_DENSITY}
 	if !show do flags += {.HIDDEN}
 	_platform.window = sdl.CreateWindow(title, width, height, flags)
@@ -134,15 +136,23 @@ pixel_size :: proc() -> [2]i32 {
 	return {w, h}
 }
 
+is_wayland_video_driver :: proc() -> bool {
+	drv := sdl.GetCurrentVideoDriver()
+	return drv != nil && string(drv) == "wayland"
+}
+
 window_position :: proc() -> [2]i32 {
+	if is_wayland_video_driver() do return {0, 0}
 	x, y: i32
-	sdl.GetWindowPosition(_platform.window, &x, &y)
+	if !sdl.GetWindowPosition(_platform.window, &x, &y) do return {0, 0}
 	return {x, y}
 }
 
 set_window_geometry :: proc(x, y, w, h: i32) {
 	sdl.SetWindowSize(_platform.window, w, h)
-	sdl.SetWindowPosition(_platform.window, x, y)
+	if !is_wayland_video_driver() {
+		sdl.SetWindowPosition(_platform.window, x, y)
+	}
 }
 
 // Usable bounds (excluding menu bar/dock) of the display the window is on.

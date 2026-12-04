@@ -1,5 +1,6 @@
 #+build !darwin
 #+build !windows
+#+build !linux
 package engine
 
 // Non-macOS / non-Windows OS shell stubs.

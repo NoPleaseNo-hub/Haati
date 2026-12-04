@@ -39,18 +39,21 @@ _time_dilation := _Time_Dilation_State{
 // Returns the active global time dilation multiplier (`0.0 .. TIME_SCALE_MAX`, default `1.0`).
 time_scale :: #force_inline proc() -> f32 {
 	if _time_dilation.has_global_override {
-		return clamp(_time_dilation.global_override, 0.0, TIME_SCALE_MAX)
+		v := _time_dilation.global_override
+		if math.is_nan(v) || math.is_inf(v, 0) do return 1.0
+		return clamp(v, 0.0, TIME_SCALE_MAX)
 	}
 	_ensure_time_settings()
-	if time_settings.time_scale < 0.0 {
+	v := time_settings.time_scale
+	if math.is_nan(v) || math.is_inf(v, 0) || v < 0.0 {
 		return 1.0
 	}
-	return clamp(time_settings.time_scale, 0.0, TIME_SCALE_MAX)
+	return clamp(v, 0.0, TIME_SCALE_MAX)
 }
 
 // Sets the global time dilation multiplier (`0.0` = freeze-frame, `0.05` = 20x slow-mo, `1.0` = normal, `>1.0` = fast-forward).
 set_time_scale :: proc(scale: f32) {
-	clamped := clamp(scale, 0.0, TIME_SCALE_MAX)
+	clamped := (math.is_nan(scale) || math.is_inf(scale, 0)) ? f32(1.0) : clamp(scale, 0.0, TIME_SCALE_MAX)
 	_time_dilation.global_override     = clamped
 	_time_dilation.has_global_override = true
 	_ensure_time_settings()
@@ -136,7 +139,7 @@ transform_set_custom_time_scale :: proc(tH: Transform_Handle, scale: f32) {
 	if w == nil || tH == {} || !pool_valid(&w.transforms, Handle(tH)) do return
 	t := pool_get(&w.transforms, Handle(tH))
 	if t == nil do return
-	clamped := clamp(scale, 0.0, TIME_SCALE_MAX)
+	clamped := (math.is_nan(scale) || math.is_inf(scale, 0)) ? f32(1.0) : clamp(scale, 0.0, TIME_SCALE_MAX)
 	t._custom_time_scale     = clamped
 	t._has_custom_time_scale = true
 }

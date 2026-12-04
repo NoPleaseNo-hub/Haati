@@ -27,6 +27,7 @@ draw_history_view :: proc() {
 	}
 	defer im.End()
 
+	wnd.scoped_window_zoom(icons.TITLE_HISTORY)
 	wnd.decorate_floating_window(icons.TITLE_HISTORY, &menu.show_history)
 
 	s := undo.get()

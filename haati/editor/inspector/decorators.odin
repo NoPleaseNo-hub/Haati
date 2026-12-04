@@ -161,7 +161,7 @@ decorator_color :: proc(ctx: ^DrawContext) {
 // ColorEdit opens its picker as a popup named "picker" under PushID(label), so
 // the same id scope reads whether it is open. While it is, the row's undo
 // bracket follows the popup's drags instead of the swatch (field_edit_row).
-@(private = "file")
+@(private)
 _color_popup_hold :: proc(row_label: cstring) {
 	im.PushID(row_label)
 	open := im.IsPopupOpen("picker")

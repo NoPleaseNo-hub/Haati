@@ -844,10 +844,12 @@ quad :: proc(id: u64, c: [4][3]f32, normal: [3]f32) -> Drag {
 Pick_Provider :: struct {
 	// The nearest hit along `ray`: (transform, ray parameter). The editor's
 	// pick takes the nearest over icons, renderers, UI and every provider.
-	click: proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engine.Transform_Handle, t: f32, ok: bool),
+	click:  proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engine.Transform_Handle, t: f32, ok: bool),
 	// Every transform whose shape meets the viewport-pixel rect rmin..rmax,
 	// appended to `out`. Duplicates are fine.
-	band:  proc(view: engine.Render_View, rmin, rmax: [2]f32, out: ^[dynamic]engine.Transform_Handle),
+	band:   proc(view: engine.Render_View, rmin, rmax: [2]f32, out: ^[dynamic]engine.Transform_Handle),
+	// Optional world bounding sphere for scene framing (F key). May be nil.
+	bounds: proc(tH: engine.Transform_Handle) -> (center: [3]f32, radius: f32, ok: bool),
 }
 
 _pick_providers: [dynamic]Pick_Provider

@@ -10,7 +10,7 @@ import "haati:engine"
 @(component={menu="Demo/Lifetime"})
 @(typ_guid={guid = "c3a1e4f2-7b8d-4a2e-9c5f-1d6e3b0f7a8c"})
 Lifetime :: struct {
-    using base: engine.CompData `inspect:"-"`,
+    using base: engine.CompData,
     duration: f32,
     time_spent: f32 `inspect:"-"`,
 }

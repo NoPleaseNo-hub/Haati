@@ -61,12 +61,36 @@ import_pipeline_install :: proc() {
 
 @(private = "file")
 _import_requested :: proc(source_path: string, force: bool) -> bool {
-	return _import_asset(source_path, force)
+	if _import_asset(source_path, force) {
+		engine._asset_catalog_auto_write()
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_engine_packages_prefix_lower :: proc(allocator := context.temp_allocator) -> string {
+	ep := engine.engine_packages_dir(context.temp_allocator)
+	if ep == "" do return ""
+	norm_ep, _ := strings.replace_all(ep, "\\", "/", context.temp_allocator)
+	norm_ep = strings.trim_right(norm_ep, "/")
+	low_ep := strings.to_lower(norm_ep, context.temp_allocator)
+	return strings.concatenate({low_ep, "/"}, allocator)
+}
+
+is_engine_package_asset_path :: proc(path: string, eng_pkgs_prefix_lower := "") -> bool {
+	prefix := eng_pkgs_prefix_lower
+	if prefix == "" do prefix = _engine_packages_prefix_lower(context.temp_allocator)
+	if prefix == "" do return false
+	norm_p, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+	low_p := strings.to_lower(norm_p, context.temp_allocator)
+	return strings.has_prefix(low_p, prefix)
 }
 
 @(private = "file")
 _reimport_changed_shader :: proc(path: string) {
 	if strings.has_suffix(path, ".glsl") {
+		if engine.has_active_project() && is_engine_package_asset_path(path) do return
 		_ = asset_pipeline_import_asset(path)
 	}
 }
@@ -78,6 +102,9 @@ asset_pipeline_init :: proc() {
 }
 
 asset_pipeline_import_all :: proc() {
+	skip_engine_pkgs := engine.has_active_project()
+	eng_pkgs_prefix := skip_engine_pkgs ? _engine_packages_prefix_lower(context.temp_allocator) : ""
+
 	engine._artifact_index_batch_set(true) // one index write for the whole pass
 	if len(engine.asset_db.file_state) > 0 {
 		paths := make([dynamic]string, 0, len(engine.asset_db.file_state), context.temp_allocator)
@@ -86,6 +113,7 @@ asset_pipeline_import_all :: proc() {
 		}
 		slice.sort(paths[:])
 		for path in paths {
+			if skip_engine_pkgs && is_engine_package_asset_path(path, eng_pkgs_prefix) do continue
 			stamp := engine.asset_db.file_state[path]
 			if stamp.mtime == {} && stamp.size == 0 do continue // folder entry
 			ext := strings.to_lower(filepath.ext(path), context.temp_allocator)
@@ -113,8 +141,10 @@ asset_pipeline_import_all :: proc() {
 		}
 	} else {
 		_import_directory(engine.asset_db.root_path)
-		for root in engine.asset_db_package_roots() {
-			_import_directory(root.assets_path)
+		if !skip_engine_pkgs {
+			for root in engine.asset_db_package_roots() {
+				_import_directory(root.assets_path)
+			}
 		}
 	}
 	engine._artifact_index_batch_set(false)

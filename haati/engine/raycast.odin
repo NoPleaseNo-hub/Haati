@@ -1,5 +1,7 @@
 package engine
 
+import gfx "gfx"
+
 // Ray intersection helpers for scene picking (editor) and game queries.
 // `Ray` lives in render.odin (camera_screen_ray / render_view_screen_ray).
 
@@ -59,4 +61,44 @@ _dot :: proc(a, b: [3]f32) -> f32 {
 @(private = "file")
 _cross :: proc(a, b: [3]f32) -> [3]f32 {
 	return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}
+}
+
+// Tests `ray` (in the same coordinate space as `verts`) against triangle ranges
+// defined by `submeshes` (or a single slot 0 when `submeshes` is empty).
+// Returns the hit submesh / material slot index and nearest positive ray parameter.
+ray_hit_mesh_submesh :: proc(
+	ray:       Ray,
+	verts:     []gfx.Vertex,
+	indices:   []u32,
+	submeshes: []Mesh_Submesh,
+) -> (submesh_idx: int, hit_t: f32, hit: bool) {
+	if len(verts) == 0 || len(indices) < 3 do return 0, 0, false
+
+	fallback := [1]Mesh_Submesh{{first_index = 0, index_count = u32(len(indices))}}
+	subs := submeshes if len(submeshes) > 0 else fallback[:]
+
+	best_t := max(f32)
+	best_sub := 0
+	found := false
+	tri_total := len(indices) / 3
+	v_count := u32(len(verts))
+
+	for sub, si in subs {
+		t_start := int(sub.first_index) / 3
+		t_end := min(int(sub.first_index + sub.index_count) / 3, tri_total)
+		for ti in t_start ..< t_end {
+			i0 := indices[ti * 3 + 0]
+			i1 := indices[ti * 3 + 1]
+			i2 := indices[ti * 3 + 2]
+			if i0 >= v_count || i1 >= v_count || i2 >= v_count do continue
+			if t, th := ray_hit_triangle(ray, verts[i0].position, verts[i1].position, verts[i2].position); th && t > 0 && t < best_t {
+				best_t = t
+				best_sub = si
+				found = true
+			}
+		}
+	}
+
+	if !found do return 0, 0, false
+	return best_sub, best_t, true
 }

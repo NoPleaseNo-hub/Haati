@@ -68,8 +68,8 @@ _picker_field_row :: proc(label: cstring, display: string, has_value: bool, valu
 	// width. The buttons size themselves, hence reading it rather than relying on
 	// the item width field_row also set.
 	avail := im.GetContentRegionAvail().x
-	value_w := avail - BTN_W - current_field_trailing_w
-	if has_value do value_w -= BTN_W
+	value_w := max(avail - BTN_W - current_field_trailing_w, 40.0)
+	if has_value do value_w = max(value_w - BTN_W, 40.0)
 
 	value_label := strings.clone_to_cstring(
 		fmt.tprintf("%s##val_%s", display, label), context.temp_allocator,
@@ -322,52 +322,4 @@ _filter_objects_has :: proc(found: []engine.Found_Object) -> []engine.Found_Obje
 		if keep do append(&out, obj)
 	}
 	return out[:]
-}
-
-// A reference field with NO pick or clear buttons — the value is fixed by what
-// it describes, not chosen by the user (e.g. the Prefab Asset a Prefab Instance
-// came from). Click semantics match a normal Ref field: single click pings,
-// double click opens.
-//
-// Not `im.BeginDisabled` styling: the value is still interactive, just not
-// re-assignable, so it keeps the field look and hover feedback.
-// `inline_label`: draw "Label:" immediately before the value instead of at the
-// inspector's shared label column. A compact header row wants the two hugging
-// each other, not the wide label gutter a property row uses.
-picker_field_row_readonly :: proc(
-	label: cstring,
-	display: string,
-	clicked: ^bool,
-	double_clicked: ^bool = nil,
-	inline_label := false,
-) {
-	if inline_label {
-		if len(string(label)) > 0 {
-			im.AlignTextToFramePadding()
-			im.TextUnformatted(label)
-			im.SameLine()
-		}
-	} else {
-		field_row(label)
-	}
-
-	value_label := strings.clone_to_cstring(
-		fmt.tprintf("%s##ro_%s", display, label), context.temp_allocator,
-	)
-	im.PushStyleVarImVec2(.ButtonTextAlign, im.Vec2{0, 0.5})
-	im.PushStyleColorImVec4(.Button, im.GetStyleColorVec4(.FrameBg)^)
-	im.PushStyleColorImVec4(.ButtonHovered, im.GetStyleColorVec4(.FrameBgHovered)^)
-	im.PushStyleColorImVec4(.ButtonActive, im.GetStyleColorVec4(.FrameBgActive)^)
-	// Fill the remaining width, but never wider than the text needs plus a
-	// little padding — a short path should not stretch a whole column.
-	avail := im.GetContentRegionAvail().x
-	want := im.CalcTextSize(value_label, nil, true).x + im.GetStyle().FramePadding.x * 4
-	pressed := im.Button(value_label, {min(avail, want), 0})
-	im.PopStyleColor(3)
-	im.PopStyleVar()
-
-	if pressed do clicked^ = true
-	if double_clicked != nil && im.IsItemHovered({}) && im.IsMouseDoubleClicked(.Left) {
-		double_clicked^ = true
-	}
 }

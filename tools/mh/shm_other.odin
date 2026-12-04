@@ -1,4 +1,6 @@
 #+build !windows
+#+build !linux
+#+build !darwin
 package mh
 
 SHM_Pin :: distinct rawptr

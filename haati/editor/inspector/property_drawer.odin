@@ -138,6 +138,14 @@ draw_vec3_row :: proc(ptr: rawptr, tid: typeid, label: cstring) {
 @(property_drawer={type=[3]f32, priority = 0})
 draw_vec3_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
     v := cast(^[3]f32)(ptr)
+    if is_col, _ := field_is_color_mode(ptr, current_field_raw_name, current_field_tag); is_col {
+        row := field_row(label)
+        if im.ColorEdit3(row, v) {
+            mark_inspector_changed()
+        }
+        _color_popup_hold(row)
+        return
+    }
     if drag_float3(field_row(label), v, 0.1) {
         mark_inspector_changed()
     }
@@ -154,6 +162,14 @@ draw_vec2_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
 @(property_drawer={type=[4]f32, priority = 0})
 draw_vec4_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
     v := cast(^[4]f32)(ptr)
+    if is_col, _ := field_is_color_mode(ptr, current_field_raw_name, current_field_tag); is_col {
+        row := field_row(label)
+        if im.ColorEdit4(row, v, {.AlphaBar}) {
+            mark_inspector_changed()
+        }
+        _color_popup_hold(row)
+        return
+    }
     if drag_float4(field_row(label), v, 0.1) {
         mark_inspector_changed()
     }

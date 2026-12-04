@@ -18,7 +18,7 @@ SpringArm_Tick_Proc :: #type proc(arm: ^SpringArm3D, w: ^engine.World, dt: f32)
 @(component={menu="Physics/SpringArm3D"})
 @(typ_guid={guid = "7c8e9f1a-4b5d-4e6f-9a2c-3d4e5f6a7b8c"})
 SpringArm3D :: struct {
-	using base:           engine.CompData `inspect:"-"`,
+	using base:           engine.CompData,
 	// Optional root Transform (and all its descendants) to ignore during traces (e.g. possessed pawn)
 	ignore_owner:         engine.Ref,
 	tick_math_block:      SpringArm_Tick_Proc `json:"-" inspect:"-"`,
@@ -34,7 +34,7 @@ SpringArm3D :: struct {
 
 	// 1-byte packed tail (4 x 1-byte = 1 exact 32-bit word, zero padding!)
 	collision_mask:       Collision_Mask, // Which collision channels (1..8) block this SpringArm3D (default = Channel 1)
-	// 1 = trace every frame; >1 = amortize Jolt trace across N frames while interpolating every frame
+	// 1 = trace every frame; >1 = amortize physics trace across N frames while interpolating every frame
 	trace_every_n_frames: u8,
 	frame_counter:        u8                  `json:"-" inspect:"-"`,
 	in_play_mode:         bool                `json:"-" inspect:"-"`,
@@ -188,10 +188,18 @@ spring_arm_active_trace_math :: proc(arm: ^SpringArm3D, w: ^engine.World, dt: f3
 		probe_r := spring_arm_effective_probe_radius(arm, w)
 		eff_mask := arm.collision_mask if arm.collision_mask != 0 else CHANNEL_SOLID_WORLD
 		// Always ignore `arm.owner` (so child colliders on the SpringArm tip never self-hit) plus `ignored_tH`.
-		if hit, hit_ok := raycast_masked(origin, world_dir, trace_len + probe_r, eff_mask, arm.owner, ignored_tH); hit_ok {
-			arm.target_hit_length = max(hit.distance - probe_r, 0.0)
+		if probe_r > 1e-3 {
+			if hit, hit_ok := sphere_cast_masked(origin, world_dir, probe_r, trace_len, eff_mask, arm.owner, ignored_tH); hit_ok {
+				arm.target_hit_length = max(hit.distance, 0.0)
+			} else {
+				arm.target_hit_length = 1e9
+			}
 		} else {
-			arm.target_hit_length = 1e9
+			if hit, hit_ok := raycast_masked(origin, world_dir, trace_len, eff_mask, arm.owner, ignored_tH); hit_ok {
+				arm.target_hit_length = max(hit.distance, 0.0)
+			} else {
+				arm.target_hit_length = 1e9
+			}
 		}
 	}
 

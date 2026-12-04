@@ -6,7 +6,7 @@ package cad_csg
 // 1. Pillar 2 — CSG-Bound Mesh Instance Decorator (`CSG_Detail_Instance`):
 //    - Ultra-cheap visual architectural kitbash instances ("Gothic Wall" pillars, pointed arches,
 //      buttresses, ribbed trim beams, brackets, grates, and custom mesh assets).
-//    - Zero Jolt collider overhead ("just for show"), batched into a single GPU mesh buffer.
+//    - Zero physics collider overhead ("just for show"), batched into a single GPU mesh buffer.
 //    - Coupled to CSG destruction in RAM: when the backing CSG hull is blasted or clipped away,
 //      unsupported instances set `destroyed_in_ram = true` and pop off as cosmetic debris on
 //      `physics3d.LAYER_DEBRIS_COSMETIC` (`5`).
@@ -25,10 +25,12 @@ import "core:math"
 import "core:math/linalg"
 import "core:os"
 import "core:strings"
-import jolt "haati:external/jolt"
+import "core:sync"
+import "core:time"
 import engine "haati:engine"
 import gfx "haati:engine/gfx"
 import physics3d "haati:packages/physics3d"
+import sdf "haati:packages/physics_sdf"
 
 // Deterministic procedural GPU mesh GUID for a volume's batched Detail Instances + Shatterable Glass Panes
 make_detail_and_glass_guid :: #force_inline proc(tH: engine.Transform_Handle) -> engine.Asset_GUID {
@@ -152,7 +154,7 @@ csg_volume_remove_detail_instance :: proc(vol: ^CSGVolume, idx: int) {
 
 // Adds a 2D shatterable glass pane (`CSG_Glass_Pane`) to `vol`.
 // Automatically computes orthonormal `(u_axis, v_axis)` on the pane plane and registers its
-// static Jolt collider on `physics3d.LAYER_GLASS_FENESTRATION` (`3`).
+// static physics collider on `physics3d.LAYER_GLASS_FENESTRATION` (`3`).
 csg_volume_add_glass_pane :: proc(
 	vol:             ^CSGVolume,
 	name:            string,
@@ -423,7 +425,7 @@ csg_sync_glass_pane_paired_cutout :: proc(vol: ^CSGVolume, gp: ^CSG_Glass_Pane) 
 	return false
 }
 
-// Removes an authored `CSG_Glass_Pane` by index and destroys its Jolt `LAYER_GLASS_FENESTRATION` body.
+// Removes an authored `CSG_Glass_Pane` by index and destroys its `LAYER_GLASS_FENESTRATION` physics body.
 csg_volume_remove_glass_pane :: proc(vol: ^CSGVolume, idx: int) {
 	if vol == nil || idx < 0 || idx >= len(vol.glass_panes) do return
 	_free_glass_pane_runtime(&vol.glass_panes[idx])
@@ -439,6 +441,12 @@ csg_volume_remove_glass_pane :: proc(vol: ^CSGVolume, idx: int) {
 	if vol.glass_panes[idx].shatter_impacts != nil {
 		delete(vol.glass_panes[idx].shatter_impacts)
 	}
+	for &sh in vol.glass_panes[idx].shards {
+		if sh.verts != nil do delete(sh.verts)
+	}
+	if vol.glass_panes[idx].shards != nil {
+		delete(vol.glass_panes[idx].shards)
+	}
 	ordered_remove(&vol.glass_panes, idx)
 	csg_volume_repack_gpu_mesh(vol)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -448,35 +456,30 @@ csg_volume_remove_glass_pane :: proc(vol: ^CSGVolume, idx: int) {
 _free_glass_pane_runtime :: proc(gp: ^CSG_Glass_Pane) {
 	if gp == nil do return
 	if physics3d.is_body_valid(gp.glass_body) {
-		if physics3d._state.world_ready && physics3d._state.body_interface != nil {
-			bi := physics3d._state.body_interface
-			if jolt.BodyInterface_IsAdded(bi, gp.glass_body) {
-				jolt.BodyInterface_RemoveBody(bi, gp.glass_body)
-			}
-			jolt.BodyInterface_DestroyBody(bi, gp.glass_body)
+		wlock := physics3d.physics_write_lock()
+		defer physics3d.physics_write_unlock(wlock)
+		if physics3d._state.world_ready && physics3d._state.world != nil {
+			delete_key(&physics3d._state.body_owner, gp.glass_body)
+			sdf.sdf_remove_body(physics3d._state.world, physics3d.body_id_to_sdf(gp.glass_body))
 		}
 		gp.glass_body = 0
 	}
-	if gp.glass_shape != nil {
-		if physics3d._state.world_ready {
-			delete_key(&physics3d._state.shape_owner, uintptr(gp.glass_shape))
-		}
-		jolt.Shape_Destroy(gp.glass_shape)
-		gp.glass_shape = nil
-	}
 }
 
-// Synchronizes a `CSG_Glass_Pane`'s static Jolt collider on `physics3d.LAYER_GLASS_FENESTRATION` (`3`).
-// - While intact (`< 35%` cells broken), creates a thin oriented static BoxShape body on `LAYER_GLASS_FENESTRATION`
+// Synchronizes a `CSG_Glass_Pane`'s static SDF collider on `physics3d.LAYER_GLASS_FENESTRATION` (`3`).
+// - While intact (`< 35%` cells broken), creates a thin oriented static Box body on `LAYER_GLASS_FENESTRATION`
 //   so players and dynamic props cannot walk through the unbroken window, while AI Vision (`MASK_VISION_LOS`)
 //   sees right through it and Weapon Traces (`MASK_WEAPON_TRACE`) intercept it!
-// - Once `>= 35%` of the pane is shattered in RAM, destroys the Jolt body so players can jump through the broken window!
+// - Once `>= 35%` of the pane is shattered in RAM, destroys the SDF body so players can jump through the broken window!
 csg_sync_glass_pane_physics :: proc(vol: ^CSGVolume, gp: ^CSG_Glass_Pane) {
 	if vol == nil || gp == nil do return
 	gp.dirty_physics = false
 
-	_ = physics3d.physics_system()
-	if !physics3d._state.world_ready || physics3d._state.body_interface == nil do return
+	wlock := physics3d.physics_write_lock()
+	defer physics3d.physics_write_unlock(wlock)
+
+	sw := physics3d.physics_world_sdf()
+	if !physics3d._state.world_ready || sw == nil do return
 
 	total_c := max(int(gp.cells_x * gp.cells_y), 1)
 	broken_c := 0
@@ -493,7 +496,6 @@ csg_sync_glass_pane_physics :: proc(vol: ^CSGVolume, gp: ^CSG_Glass_Pane) {
 		vol.physics_world_id = w.id
 	}
 
-	// Build oriented BoxShape in volume-local space
 	half_u := max(gp.size_2d.x * 0.5, 0.05)
 	half_v := max(gp.size_2d.y * 0.5, 0.05)
 	half_n := max(gp.thickness * 0.5, 0.015)
@@ -509,11 +511,7 @@ csg_sync_glass_pane_physics :: proc(vol: ^CSGVolume, gp: ^CSG_Glass_Pane) {
 	}
 
 	half_ext := [3]f32{half_u, half_v, half_n}
-	convex_r := min(f32(0.01), half_n * 0.45)
-	box_shape := cast(^jolt.Shape)jolt.BoxShape_Create(&half_ext, convex_r)
-	if box_shape == nil do return
 
-	// Orientation matrix with columns (u, v, n)
 	rot_m := matrix[3, 3]f32{
 		u.x, v.x, n.x,
 		u.y, v.y, n.y,
@@ -526,31 +524,25 @@ csg_sync_glass_pane_physics :: proc(vol: ^CSGVolume, gp: ^CSG_Glass_Pane) {
 	model := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
 	world_pos := (model * [4]f32{gp.center.x, gp.center.y, gp.center.z, 1.0}).xyz
 
-	bcs := jolt.BodyCreationSettings_Create3(
-		box_shape,
-		&world_pos,
-		&world_q,
-		.Static,
-		physics3d.LAYER_GLASS_FENESTRATION,
-	)
-	if bcs == nil {
-		jolt.Shape_Destroy(box_shape)
-		return
-	}
-	jolt.BodyCreationSettings_SetFriction(bcs, 0.25)
-	jolt.BodyCreationSettings_SetRestitution(bcs, 0.10)
-	jolt.BodyCreationSettings_SetUserData(bcs, transmute(u64)engine.Handle(vol.owner))
+	sid := sdf.sdf_add_box(sw, world_pos, half_ext, world_q, .Static)
+	if !sdf.sdf_body_is_valid(sw, sid) do return
+	b := &sw.bodies[sid]
+	b.owner = vol.owner
+	b.channel = .Glass_Fenestration
+	b.blocks_channels = sdf.CHANNEL_GLASS_FENESTRATION
+	b.collision_mask = sdf.MASK_SOLID_MOVEMENT
+	b.static_friction = 0.4
+	b.dynamic_friction = 0.3
+	b.restitution = 0.1
 
-	gp.glass_shape = box_shape
-	gp.glass_body  = jolt.BodyInterface_CreateAndAddBody(physics3d._state.body_interface, bcs, .DontActivate)
-	jolt.BodyCreationSettings_Destroy(bcs)
-	physics3d._state.shape_owner[uintptr(box_shape)] = engine.Transform_Handle(vol.owner)
+	gp.glass_body = physics3d.body_id_from_sdf(sid)
+	physics3d._state.body_owner[gp.glass_body] = engine.Transform_Handle(vol.owner)
 }
 
 // Shatters 2D glass cells within `impact_radius` of `world_pos` across all `CSGVolume`s in the active world.
 // - Marks hit cells as shattered in RAM (never modifies `.scene` on disk).
 // - Spawns falling translucent glass shards on `physics3d.LAYER_DEBRIS_COSMETIC` (`5`).
-// - Removes the pane's `LAYER_GLASS_FENESTRATION` Jolt body once `>= 35%` of cells are broken!
+// - Removes the pane's `LAYER_GLASS_FENESTRATION` physics body once `>= 35%` of cells are broken!
 csg_damage_glass_at_point :: proc(
 	world_pos:     [3]f32,
 	impact_radius: f32 = 0.55,
@@ -576,6 +568,260 @@ csg_damage_glass_at_point :: proc(
 	return shattered_cells_count
 }
 
+GLASS_SHARD_MIN_AREA  :: f32(0.045)
+GLASS_SHARD_MIN_MAJOR :: f32(0.18)
+GLASS_SHARD_MIN_MINOR :: f32(0.045)
+GLASS_MAX_SHARDS      :: 48
+
+@(private = "file")
+_glass_poly2d_signed_area :: proc(pts: [][2]f32) -> f32 {
+	n := len(pts)
+	if n < 3 do return 0
+	acc: f32 = 0
+	for i in 0 ..< n {
+		a := pts[i]
+		b := pts[(i + 1) % n]
+		acc += a.x * b.y - b.x * a.y
+	}
+	return acc * 0.5
+}
+
+@(private = "file")
+_glass_poly2d_stats :: proc(pts: [][2]f32) -> (area, w, h: f32, centroid: [2]f32) {
+	if len(pts) < 3 do return 0, 0, 0, {0, 0}
+	area = abs(_glass_poly2d_signed_area(pts))
+	lo := pts[0]
+	hi := pts[0]
+	sum: [2]f32
+	for p in pts {
+		lo = linalg.min(lo, p)
+		hi = linalg.max(hi, p)
+		sum += p
+	}
+	ext := hi - lo
+	return area, ext.x, ext.y, sum / f32(len(pts))
+}
+
+@(private = "file")
+_glass_shard_meets_min_size :: proc(area, w, h: f32) -> bool {
+	if area < GLASS_SHARD_MIN_AREA do return false
+	if max(w, h) < GLASS_SHARD_MIN_MAJOR do return false
+	if min(w, h) < GLASS_SHARD_MIN_MINOR do return false
+	return true
+}
+
+@(private = "file")
+_glass_clip_poly2d :: proc(pts: [][2]f32, origin, normal: [2]f32, keep_le: bool, alloc: runtime.Allocator) -> [dynamic][2]f32 {
+	out := make([dynamic][2]f32, 0, len(pts) + 2, alloc)
+	n := len(pts)
+	if n < 3 do return out
+	sign: f32 = 1.0 if keep_le else -1.0
+	eps :: f32(1e-5)
+
+	prev := pts[n - 1]
+	prev_d := linalg.dot(prev - origin, normal) * sign
+	prev_in := prev_d <= eps
+	for i in 0 ..< n {
+		cur := pts[i]
+		cur_d := linalg.dot(cur - origin, normal) * sign
+		cur_in := cur_d <= eps
+		if cur_in {
+			if !prev_in {
+				denom := prev_d - cur_d
+				t := clamp(prev_d / denom, 0.0, 1.0) if abs(denom) > 1e-7 else f32(0.5)
+				append(&out, prev + (cur - prev) * t)
+			}
+			append(&out, cur)
+		} else if prev_in {
+			denom := prev_d - cur_d
+			t := clamp(prev_d / denom, 0.0, 1.0) if abs(denom) > 1e-7 else f32(0.5)
+			append(&out, prev + (cur - prev) * t)
+		}
+		prev = cur
+		prev_d = cur_d
+		prev_in = cur_in
+	}
+	return out
+}
+
+@(private = "file")
+_glass_finalize_poly2d :: proc(pts: ^[dynamic][2]f32) {
+	if pts == nil || len(pts^) < 3 do return
+	for i := len(pts^) - 1; i >= 0; i -= 1 {
+		next_i := (i + 1) % len(pts^)
+		if len(pts^) > 3 && linalg.length(pts^[i] - pts^[next_i]) < 1e-4 {
+			ordered_remove(pts, i)
+		}
+	}
+	if len(pts^) >= 3 && _glass_poly2d_signed_area(pts^[:]) < 0 {
+		for i in 0 ..< len(pts^) / 2 {
+			j := len(pts^) - 1 - i
+			pts^[i], pts^[j] = pts^[j], pts^[i]
+		}
+	}
+}
+
+@(private = "file")
+_glass_push_shard_if_valid :: proc(
+	dst:         ^[dynamic]CSG_Glass_Shard,
+	pts:         [dynamic][2]f32,
+	allow_split: bool,
+	seed:        u32,
+	alloc:       runtime.Allocator,
+) {
+	p := pts
+	_glass_finalize_poly2d(&p)
+	if len(p) < 3 {
+		delete(p)
+		return
+	}
+	area, w, h, centroid := _glass_poly2d_stats(p[:])
+	if !_glass_shard_meets_min_size(area, w, h) {
+		delete(p)
+		return
+	}
+	if allow_split && area > 0.35 && len(dst^) < 40 {
+		split_ang := (f32((seed * 29 + u32(len(dst^)) * 97) % 360) / 360.0) * math.PI
+		n_split := [2]f32{-math.sin(split_ang), math.cos(split_ang)}
+		left_p  := _glass_clip_poly2d(p[:], centroid, n_split, true, alloc)
+		right_p := _glass_clip_poly2d(p[:], centroid, n_split, false, alloc)
+		_glass_finalize_poly2d(&left_p)
+		_glass_finalize_poly2d(&right_p)
+		la, lw, lh, _ := _glass_poly2d_stats(left_p[:])
+		ra, rw, rh, _ := _glass_poly2d_stats(right_p[:])
+		if len(left_p) >= 3 && len(right_p) >= 3 &&
+		   _glass_shard_meets_min_size(la, lw, lh) && _glass_shard_meets_min_size(ra, rw, rh) {
+			delete(p)
+			append(dst, CSG_Glass_Shard{verts = left_p, area = la})
+			append(dst, CSG_Glass_Shard{verts = right_p, area = ra})
+			return
+		}
+		delete(left_p)
+		delete(right_p)
+	}
+	append(dst, CSG_Glass_Shard{verts = p, area = area})
+}
+
+// Carves a rotated 2D diamond CSG pattern out of a glass pane's surviving convex 2D shards,
+// optionally splits oversized surviving fragments into crisp shards, and deletes any shard below minimum size.
+csg_glass_pane_shatter_diamond :: proc(gp: ^CSG_Glass_Pane, hit_uv: [2]f32, radius: f32, seed: u32) -> (shards_affected: int) {
+	if gp == nil || gp.completely_shattered do return 0
+	alloc := runtime.default_allocator()
+	half_u := max(gp.size_2d.x * 0.5, 0.12)
+	half_v := max(gp.size_2d.y * 0.5, 0.12)
+
+	if len(gp.shards) == 0 {
+		if gp.shards == nil {
+			gp.shards = make([dynamic]CSG_Glass_Shard, 0, 8, alloc)
+		}
+		init_pts := make([dynamic][2]f32, 0, max(len(gp.poly_points_2d), 4), alloc)
+		if len(gp.poly_points_2d) >= 3 {
+			for pt in gp.poly_points_2d do append(&init_pts, pt)
+		} else {
+			append(&init_pts, [2]f32{-half_u, -half_v}, [2]f32{half_u, -half_v}, [2]f32{half_u, half_v}, [2]f32{-half_u, half_v})
+		}
+		_glass_finalize_poly2d(&init_pts)
+		area0, w0, h0, _ := _glass_poly2d_stats(init_pts[:])
+		if len(init_pts) >= 3 && _glass_shard_meets_min_size(area0, w0, h0) {
+			append(&gp.shards, CSG_Glass_Shard{verts = init_pts, area = area0})
+		} else {
+			delete(init_pts)
+			gp.completely_shattered = true
+			return 0
+		}
+	}
+
+	rx := max(radius * 0.90, 0.14)
+	ry := max(radius * 1.12, 0.16)
+	ang_j := (f32(seed % 360) / 360.0 - 0.5) * 0.56
+	ca := math.cos(ang_j)
+	sa := math.sin(ang_j)
+	raw_d := [4][2]f32{{rx, 0}, {0, ry}, {-rx, 0}, {0, -ry}}
+	dia_pts: [4][2]f32
+	dia_lo := [2]f32{ 1e9,  1e9}
+	dia_hi := [2]f32{-1e9, -1e9}
+	for k in 0 ..< 4 {
+		p := hit_uv + [2]f32{raw_d[k].x * ca - raw_d[k].y * sa, raw_d[k].x * sa + raw_d[k].y * ca}
+		dia_pts[k] = p
+		dia_lo = linalg.min(dia_lo, p)
+		dia_hi = linalg.max(dia_hi, p)
+	}
+	dia_norms: [4][2]f32
+	for k in 0 ..< 4 {
+		e := dia_pts[(k + 1) % 4] - dia_pts[k]
+		dia_norms[k] = linalg.normalize0([2]f32{e.y, -e.x})
+	}
+
+	next_shards := make([dynamic]CSG_Glass_Shard, 0, max(len(gp.shards) + 8, 16), alloc)
+	for &sh in gp.shards {
+		if len(sh.verts) < 3 {
+			if sh.verts != nil do delete(sh.verts)
+			sh.verts = nil
+			continue
+		}
+		s_lo := sh.verts[0]
+		s_hi := sh.verts[0]
+		for v in sh.verts[1:] {
+			s_lo = linalg.min(s_lo, v)
+			s_hi = linalg.max(s_hi, v)
+		}
+		if s_hi.x < dia_lo.x || s_lo.x > dia_hi.x || s_hi.y < dia_lo.y || s_lo.y > dia_hi.y {
+			append(&next_shards, sh)
+			sh.verts = nil
+			continue
+		}
+
+		inter := make([dynamic][2]f32, len(sh.verts), context.temp_allocator)
+		copy(inter[:], sh.verts[:])
+		for k in 0 ..< 4 {
+			inter = _glass_clip_poly2d(inter[:], dia_pts[k], dia_norms[k], true, context.temp_allocator)
+			if len(inter) < 3 do break
+		}
+		inter_area, _, _, _ := _glass_poly2d_stats(inter[:])
+		if len(inter) < 3 || inter_area <= 1e-5 {
+			append(&next_shards, sh)
+			sh.verts = nil
+			continue
+		}
+
+		shards_affected += 1
+		rem := make([dynamic][2]f32, len(sh.verts), context.temp_allocator)
+		copy(rem[:], sh.verts[:])
+		delete(sh.verts)
+		sh.verts = nil
+
+		for k in 0 ..< 4 {
+			if len(rem) < 3 do break
+			out_piece := _glass_clip_poly2d(rem[:], dia_pts[k], dia_norms[k], false, alloc)
+			_glass_push_shard_if_valid(&next_shards, out_piece, true, seed + u32(k * 17), alloc)
+			rem = _glass_clip_poly2d(rem[:], dia_pts[k], dia_norms[k], true, context.temp_allocator)
+		}
+	}
+
+	for len(next_shards) > GLASS_MAX_SHARDS {
+		min_i := 0
+		for i in 1 ..< len(next_shards) {
+			if next_shards[i].area < next_shards[min_i].area {
+				min_i = i
+			}
+		}
+		if next_shards[min_i].verts != nil do delete(next_shards[min_i].verts)
+		ordered_remove(&next_shards, min_i)
+	}
+
+	if gp.shards != nil do delete(gp.shards)
+	gp.shards = next_shards
+	gp.completely_shattered = (len(gp.shards) == 0)
+
+	if gp.shatter_impacts == nil {
+		gp.shatter_impacts = make([dynamic][4]f32, 0, 8, alloc)
+	}
+	if shards_affected > 0 && len(gp.shatter_impacts) < 16 {
+		append(&gp.shatter_impacts, [4]f32{hit_uv.x, hit_uv.y, max(rx, ry), f32(seed % 1024)})
+	}
+	return shards_affected
+}
+
 @(private = "package")
 _damage_volume_glass_panes_local :: proc(
 	vol:           ^CSGVolume,
@@ -591,9 +837,8 @@ _damage_volume_glass_panes_local :: proc(
 	rad := max(impact_radius, 0.20)
 
 	for &gp, gp_idx in vol.glass_panes {
+		if gp.completely_shattered do continue
 		row := csg_get_material_row(gp.material_preset)
-		// Consult Material Properties DataTable: if impulse is below `row.yield_blast_force`,
-		// the glass/ice pane resists shattering (e.g. Reinforced_Glass requires >= 6.5 impulse!)
 		if impulse < row.yield_blast_force {
 			continue
 		}
@@ -607,7 +852,6 @@ _damage_volume_glass_panes_local :: proc(
 			gp.shattered_cells = make([dynamic]bool, total_c, runtime.default_allocator())
 		}
 
-		// Check perpendicular distance from `local_pos` to the glass pane plane
 		rel := local_pos - gp.center
 		plane_d := abs(linalg.dot(rel, gp.normal))
 		if plane_d > eff_rad + 0.35 do continue
@@ -618,33 +862,13 @@ _damage_volume_glass_panes_local :: proc(
 		half_v := gp.size_2d.y * 0.5
 		if abs(u_coord) > half_u + eff_rad || abs(v_coord) > half_v + eff_rad do continue
 
+		hit_u := clamp(u_coord, -half_u * 0.92, half_u * 0.92)
+		hit_v := clamp(v_coord, -half_v * 0.92, half_v * 0.92)
+		shards_hit := csg_glass_pane_shatter_diamond(&gp, {hit_u, hit_v}, eff_rad, seed + u32(gp_idx * 37))
+
 		cell_w := gp.size_2d.x / f32(cx)
 		cell_h := gp.size_2d.y / f32(cy)
 		pane_broken_now := 0
-
-		// Record a localized radial spiderweb fracture hole in `gp.shatter_impacts`
-		// so shattering glass punches a realistic jagged spiderweb hole with perimeter shards
-		// instead of deleting the entire glass pane from existence!
-		hit_u := clamp(u_coord, -half_u * 0.78, half_u * 0.78)
-		hit_v := clamp(v_coord, -half_v * 0.78, half_v * 0.78)
-		hole_r := clamp(eff_rad * 0.58, 0.16, min(half_u, half_v) * 0.68)
-		if gp.shatter_impacts == nil {
-			gp.shatter_impacts = make([dynamic][4]f32, 0, 8, runtime.default_allocator())
-		}
-		merged_existing := false
-		for &imp in gp.shatter_impacts {
-			du := imp.x - hit_u
-			dv := imp.y - hit_v
-			if math.sqrt(du * du + dv * dv) < 0.18 {
-				imp.z = min(imp.z + hole_r * 0.35, min(half_u, half_v) * 0.76)
-				merged_existing = true
-				break
-			}
-		}
-		if !merged_existing && len(gp.shatter_impacts) < 10 {
-			append(&gp.shatter_impacts, [4]f32{hit_u, hit_v, hole_r, f32((seed + u32(len(gp.shatter_impacts) * 73)) % 1024)})
-		}
-
 		for iy in 0 ..< cy {
 			for ix in 0 ..< cx {
 				c_idx := iy * cx + ix
@@ -654,10 +878,7 @@ _damage_volume_glass_panes_local :: proc(
 				dist_2d := math.sqrt((cu - u_coord) * (cu - u_coord) + (cv - v_coord) * (cv - v_coord))
 				if dist_2d <= eff_rad + max(cell_w, cell_h) * 0.45 {
 					gp.shattered_cells[c_idx] = true
-					newly_broken += 1
 					pane_broken_now += 1
-
-					// Spawn up to 6 falling cosmetic glass shards per impact on `LAYER_DEBRIS_COSMETIC`!
 					if vol.spawn_debris && physics3d._state.world_ready && pane_broken_now <= 6 {
 						cell_local := gp.center + gp.u_axis * cu + gp.v_axis * cv
 						cell_world := (model * [4]f32{cell_local.x, cell_local.y, cell_local.z, 1.0}).xyz
@@ -675,16 +896,8 @@ _damage_volume_glass_panes_local :: proc(
 			}
 		}
 
-		if pane_broken_now == 0 {
-			// Ensure at least 1 broken cell count is returned when a spiderweb impact is added
-			newly_broken += 1
-			pane_broken_now = 1
-		}
-
-		if pane_broken_now > 0 {
-			// Keep `gp.completely_shattered = false` so the jagged perimeter shards & spiderweb cracks
-			// remain visibly mounted in the window frame instead of deleting the glass from existence!
-			gp.completely_shattered = false
+		if shards_hit > 0 || pane_broken_now > 0 {
+			newly_broken += max(shards_hit, pane_broken_now)
 			csg_sync_glass_pane_physics(vol, &gp)
 		}
 	}
@@ -788,7 +1001,7 @@ _csg_apply_blast_to_instances_and_glass :: proc(
 }
 
 // Restores all `CSG_Detail_Instance` (`destroyed_in_ram = false`) and all `CSG_Glass_Pane`
-// (`shattered_cells = false`, `completely_shattered = false`, re-adds Jolt `LAYER_GLASS_FENESTRATION` collider)
+// (`shattered_cells = false`, `completely_shattered = false`, re-adds `LAYER_GLASS_FENESTRATION` physics collider)
 // back to their pristine `.scene` recipe state in RAM!
 csg_volume_restore_ram_state :: proc(vol: ^CSGVolume) {
 	if vol == nil do return
@@ -799,6 +1012,12 @@ csg_volume_restore_ram_state :: proc(vol: ^CSGVolume) {
 		gp.completely_shattered = false
 		if gp.shatter_impacts != nil {
 			clear(&gp.shatter_impacts)
+		}
+		for &sh in gp.shards {
+			if sh.verts != nil do delete(sh.verts)
+		}
+		if gp.shards != nil {
+			clear(&gp.shards)
 		}
 		cx := max(int(gp.cells_x), 2)
 		cy := max(int(gp.cells_y), 2)
@@ -1035,31 +1254,14 @@ _append_glass_panes_to_gpu_mesh :: proc(
 
 		row := csg_get_material_row(gp.material_preset)
 		base_col := gp.color
-		if base_col.a > 125 {
-			base_col.a = u8(clamp(row.opacity * 255.0, 52.0, 96.0))
+		if base_col.a > 64 {
+			base_col.a = u8(clamp(row.opacity * 255.0, 26.0, 48.0))
 		}
-		// Front Specular Fresnel sheet color (crisp sky-cyan specular tint, ~28% alpha -> 100% see-through)
-		front_center_col := [4]u8{base_col.r, base_col.g, base_col.b, clamp(base_col.a, 48, 86)}
-		front_edge_col   := [4]u8{
-			u8(min(int(base_col.r) + 45, 245)),
-			u8(min(int(base_col.g) + 32, 252)),
-			255,
-			clamp(base_col.a + 26, 74, 118),
-		}
-		// Back Refracted Sheet color (deep sea-green internal refraction tint, shifted UVs for parallax depth!)
-		back_refract_col := [4]u8{
-			u8(clamp(int(base_col.r) - 70, 24, 140)),
-			u8(clamp(int(base_col.g) - 10, 145, 225)),
-			u8(clamp(int(base_col.b) - 15, 155, 235)),
-			clamp(base_col.a - 10, 38, 72),
-		}
-		// Dense Sea-Green Cut-Glass Edge Bevel (visible inside the 3D thickness of the glass sheet & broken rims)
-		cut_glass_edge_col := [4]u8{44, 214, 198, 178}
-		// Bright crystalline fracture border & spiderweb crack line color
-		crack_col := [4]u8{215, 250, 255, 215}
-		// Specular diagonal reflection ribbon color
-		glint_col := [4]u8{238, 252, 255, 112}
-		// Outer structural window frame / mullion border color
+		// Subtle clear architectural glass palette (24..72 alpha -> crisp transparency)
+		front_center_col := [4]u8{220, 236, 242, clamp(base_col.a, 24, 48)}
+		front_edge_col   := [4]u8{236, 248, 252, clamp(base_col.a + 16, 42, 72)}
+		back_refract_col := [4]u8{192, 224, 226, clamp(base_col.a, 20, 42)}
+		cut_glass_edge_col := [4]u8{112, 204, 198, 165}
 		frame_col := [4]u8{46, 58, 70, 235}
 
 		n := linalg.normalize0(gp.normal)
@@ -1122,8 +1324,15 @@ _append_glass_panes_to_gpu_mesh :: proc(
 			append(indices, bv_rim + 0, bv_rim + 1, bv_rim + 2, bv_rim + 0, bv_rim + 2, bv_rim + 3)
 		}
 
-		// Check if the pane has any shatter damage (`gp.shatter_impacts` or legacy `gp.shattered_cells`)
-		has_damage := len(gp.shatter_impacts) > 0
+		uv_from_2d :: #force_inline proc(pt: [2]f32, hu, hv: f32) -> [2]f32 {
+			return {
+				clamp((pt.x + hu) / max(hu * 2.0, 0.01), 0.0, 1.0),
+				clamp(1.0 - (pt.y + hv) / max(hv * 2.0, 0.01), 0.0, 1.0),
+			}
+		}
+		refract_uv_shift :: [2]f32{0.042, -0.032}
+
+		has_damage := len(gp.shards) > 0 || len(gp.shatter_impacts) > 0
 		if !has_damage {
 			for b in gp.shattered_cells {
 				if b {
@@ -1133,21 +1342,8 @@ _append_glass_panes_to_gpu_mesh :: proc(
 			}
 		}
 
-		// 2A. INTACT GLASS: Continuous Double-Glazed Parallax Sheet (Zero Z-Fighting, Zero Grid Squares!)
+		// 2A. INTACT GLASS: Clean Double-Glazed Parallax Sheet (No opaque stripes)
 		if !has_damage {
-			// Helper to map 2D local point -> normalized [0..1] UV
-			uv_from_2d :: #force_inline proc(pt: [2]f32, hu, hv: f32) -> [2]f32 {
-				return {
-					clamp((pt.x + hu) / max(hu * 2.0, 0.01), 0.0, 1.0),
-					clamp(1.0 - (pt.y + hv) / max(hv * 2.0, 0.01), 0.0, 1.0),
-				}
-			}
-
-			// Layer 1: Back Refracted Surface at `-n * half_t` with Snell-law shifted UVs (`+0.065, -0.048`)
-			// Because `cull_mode = .NONE` in the renderer, emitting ONE triangle fan at `-n * half_t` and ONE
-			// triangle fan at `+n * half_t` (separated by `2 * half_t = 3.6 cm`) guarantees ZERO z-fighting
-			// from both viewing sides while creating true 3D double-walled glass depth & parallax refraction!
-			refract_uv_shift :: [2]f32{0.065, -0.048}
 			bv_back := u32(len(verts))
 			append(verts, gfx.Vertex{
 				position = gp.center - n * half_t,
@@ -1162,7 +1358,7 @@ _append_glass_panes_to_gpu_mesh :: proc(
 					position = gp.center + u * pt.x + v * pt.y - n * half_t,
 					normal   = -n,
 					uv       = uv_p,
-					color    = cut_glass_edge_col,
+					color    = back_refract_col,
 				})
 			}
 			for i in 0 ..< num_pts {
@@ -1170,7 +1366,6 @@ _append_glass_panes_to_gpu_mesh :: proc(
 				append(indices, bv_back, bv_back + 1 + u32(next_i), bv_back + 1 + u32(i))
 			}
 
-			// Layer 2: Front Specular Fresnel Surface at `+n * half_t`
 			bv_front := u32(len(verts))
 			append(verts, gfx.Vertex{
 				position = gp.center + n * half_t,
@@ -1192,190 +1387,78 @@ _append_glass_panes_to_gpu_mesh :: proc(
 				next_i := (i + 1) % num_pts
 				append(indices, bv_front, bv_front + 1 + u32(i), bv_front + 1 + u32(next_i))
 			}
-
-			// Layer 3: Two crisp diagonal specular reflection ribbons across the front glass face
-			// (offset by +0.0025m outside `+n * half_t` so they never z-fight with the front sheet)
-			glint_z := half_t + 0.0025
-			for ribbon_i in 0 ..< 2 {
-				ru_off := (-0.22 if ribbon_i == 0 else 0.24) * half_u
-				rw     := (0.11  if ribbon_i == 0 else 0.055) * half_u
-				r_bot_u := clamp(ru_off - half_u * 0.32, -half_u * 0.88, half_u * 0.88)
-				r_top_u := clamp(ru_off + half_u * 0.32, -half_u * 0.88, half_u * 0.88)
-				r_bot_v := -half_v * 0.86
-				r_top_v :=  half_v * 0.86
-
-				g0 := gp.center + u * (r_bot_u - rw) + v * r_bot_v + n * glint_z
-				g1 := gp.center + u * (r_bot_u + rw) + v * r_bot_v + n * glint_z
-				g2 := gp.center + u * (r_top_u + rw) + v * r_top_v + n * glint_z
-				g3 := gp.center + u * (r_top_u - rw) + v * r_top_v + n * glint_z
-				bvg := u32(len(verts))
-				append(verts,
-					gfx.Vertex{position = g0, normal = n, uv = {0.35, 0.9}, color = glint_col},
-					gfx.Vertex{position = g1, normal = n, uv = {0.38, 0.9}, color = glint_col},
-					gfx.Vertex{position = g2, normal = n, uv = {0.65, 0.1}, color = glint_col},
-					gfx.Vertex{position = g3, normal = n, uv = {0.62, 0.1}, color = glint_col},
-				)
-				append(indices, bvg + 0, bvg + 1, bvg + 2, bvg + 0, bvg + 2, bvg + 3)
-			}
 			continue
 		}
 
-		// 2B. SHATTERED GLASS: Radial Spiderweb Fracture & Jagged Perimeter Shards
-		// Instead of deleting the glass pane from existence, each impact punches a 12-sector jagged hole
-		// surrounded by a 3D crystalline cut-glass rim, concentric collar shards, and radial spiderweb cracks!
-		imp_center := [2]f32{0, 0}
-		imp_rad    := min(half_u, half_v) * 0.42
-		imp_seed   := f32(137.0)
-		if len(gp.shatter_impacts) > 0 {
-			last_imp := gp.shatter_impacts[len(gp.shatter_impacts) - 1]
-			imp_center = {last_imp.x, last_imp.y}
-			imp_rad    = clamp(last_imp.z, 0.15, min(half_u, half_v) * 0.72)
-			imp_seed   = last_imp.w
-		}
+		// 2B. CSG DIAMOND-SHATTERED GLASS SHARDS (Convex 2D Shards + Crystalline Cut-Glass Bevels)
+		for sh in gp.shards {
+			m := len(sh.verts)
+			if m < 3 do continue
+			c2d := [2]f32{0, 0}
+			for pt in sh.verts do c2d += pt
+			c2d /= f32(m)
+			c_uv := uv_from_2d(c2d, half_u, half_v)
 
-		SECTORS :: 12
-		for s_i in 0 ..< SECTORS {
-			a0 := (f32(s_i) / f32(SECTORS)) * math.TAU
-			a1 := (f32(s_i + 1) / f32(SECTORS)) * math.TAU
-			dir0 := [2]f32{math.cos(a0), math.sin(a0)}
-			dir1 := [2]f32{math.cos(a1), math.sin(a1)}
-
-			// Deterministic per-sector jaggedness so the hole looks like fractured plate glass
-			jitter0 := 0.78 + 0.42 * abs(math.sin(f32(s_i) * 2.73 + imp_seed))
-			jitter1 := 0.78 + 0.42 * abs(math.sin(f32((s_i + 1) % SECTORS) * 2.73 + imp_seed))
-
-			// Ray-cast from `imp_center` along `dir` to the pane boundary polygon
-			ray_to_poly :: proc(orig, d: [2]f32, pts: [][2]f32, hu, hv: f32) -> [2]f32 {
-				best_t := f32(1e6)
-				n_pts := len(pts)
-				for k in 0 ..< n_pts {
-					a := pts[k]
-					b := pts[(k + 1) % n_pts]
-					e := b - a
-					denom := d.x * e.y - d.y * e.x
-					if abs(denom) < 1e-6 do continue
-					diff := a - orig
-					t := (diff.x * e.y - diff.y * e.x) / denom
-					u_seg := (diff.x * d.y - diff.y * d.x) / denom
-					if t > 0.01 && u_seg >= -0.01 && u_seg <= 1.01 && t < best_t {
-						best_t = t
-					}
-				}
-				if best_t > 1e5 {
-					return {clamp(orig.x + d.x * hu, -hu, hu), clamp(orig.y + d.y * hv, -hv, hv)}
-				}
-				return orig + d * (best_t * 0.985)
+			bv_b := u32(len(verts))
+			append(verts, gfx.Vertex{
+				position = gp.center + u * c2d.x + v * c2d.y - n * half_t,
+				normal   = -n,
+				uv       = c_uv + refract_uv_shift,
+				color    = back_refract_col,
+			})
+			for pt in sh.verts {
+				append(verts, gfx.Vertex{
+					position = gp.center + u * pt.x + v * pt.y - n * half_t,
+					normal   = -n,
+					uv       = uv_from_2d(pt, half_u, half_v) + refract_uv_shift,
+					color    = back_refract_col,
+				})
+			}
+			for k in 0 ..< m {
+				nk := (k + 1) % m
+				append(indices, bv_b, bv_b + 1 + u32(nk), bv_b + 1 + u32(k))
 			}
 
-			outer0 := ray_to_poly(imp_center, dir0, poly_pts, half_u, half_v)
-			outer1 := ray_to_poly(imp_center, dir1, poly_pts, half_u, half_v)
-			dist_out0 := linalg.length(outer0 - imp_center)
-			dist_out1 := linalg.length(outer1 - imp_center)
+			bv_f := u32(len(verts))
+			append(verts, gfx.Vertex{
+				position = gp.center + u * c2d.x + v * c2d.y + n * half_t,
+				normal   = n,
+				uv       = c_uv,
+				color    = front_center_col,
+			})
+			for pt in sh.verts {
+				append(verts, gfx.Vertex{
+					position = gp.center + u * pt.x + v * pt.y + n * half_t,
+					normal   = n,
+					uv       = uv_from_2d(pt, half_u, half_v),
+					color    = front_edge_col,
+				})
+			}
+			for k in 0 ..< m {
+				nk := (k + 1) % m
+				append(indices, bv_f, bv_f + 1 + u32(k), bv_f + 1 + u32(nk))
+			}
 
-			r_hole0 := min(imp_rad * jitter0, dist_out0 * 0.72)
-			r_hole1 := min(imp_rad * jitter1, dist_out1 * 0.72)
-			hole0   := imp_center + dir0 * r_hole0
-			hole1   := imp_center + dir1 * r_hole1
-
-			r_mid0  := math.lerp(r_hole0, dist_out0, f32(0.46))
-			r_mid1  := math.lerp(r_hole1, dist_out1, f32(0.46))
-			mid0    := imp_center + dir0 * r_mid0
-			mid1    := imp_center + dir1 * r_mid1
-
-			// 1) Outer Perimeter Ring (`mid0..mid1` -> `outer1..outer0`): always survives anchored to the frame!
-			//    Emit both Back Refracted layer (`-n * half_t`) and Front Specular layer (`+n * half_t`)
-			p_m0_f := gp.center + u * mid0.x   + v * mid0.y   + n * half_t
-			p_m1_f := gp.center + u * mid1.x   + v * mid1.y   + n * half_t
-			p_o1_f := gp.center + u * outer1.x + v * outer1.y + n * half_t
-			p_o0_f := gp.center + u * outer0.x + v * outer0.y + n * half_t
-
-			p_m0_b := gp.center + u * mid0.x   + v * mid0.y   - n * half_t
-			p_m1_b := gp.center + u * mid1.x   + v * mid1.y   - n * half_t
-			p_o1_b := gp.center + u * outer1.x + v * outer1.y - n * half_t
-			p_o0_b := gp.center + u * outer0.x + v * outer0.y - n * half_t
-
-			bv_out := u32(len(verts))
-			append(verts,
-				// Back refracted shard quad
-				gfx.Vertex{position = p_m0_b, normal = -n, uv = {0.35, 0.35}, color = back_refract_col},
-				gfx.Vertex{position = p_m1_b, normal = -n, uv = {0.65, 0.35}, color = back_refract_col},
-				gfx.Vertex{position = p_o1_b, normal = -n, uv = {0.85, 0.10}, color = cut_glass_edge_col},
-				gfx.Vertex{position = p_o0_b, normal = -n, uv = {0.15, 0.10}, color = cut_glass_edge_col},
-				// Front specular shard quad
-				gfx.Vertex{position = p_m0_f, normal =  n, uv = {0.30, 0.40}, color = crack_col},
-				gfx.Vertex{position = p_m1_f, normal =  n, uv = {0.60, 0.40}, color = crack_col},
-				gfx.Vertex{position = p_o1_f, normal =  n, uv = {0.90, 0.05}, color = front_edge_col},
-				gfx.Vertex{position = p_o0_f, normal =  n, uv = {0.10, 0.05}, color = front_edge_col},
-			)
-			append(indices,
-				bv_out + 0, bv_out + 2, bv_out + 1, bv_out + 0, bv_out + 3, bv_out + 2,
-				bv_out + 4, bv_out + 5, bv_out + 6, bv_out + 4, bv_out + 6, bv_out + 7,
-			)
-
-			// 2) Inner Jagged Collar Ring (`hole0..hole1` -> `mid1..mid0`):
-			//    Every 3rd sector breaks completely out to make a dramatic jagged tooth silhouette;
-			//    surviving teeth tilt slightly (`tilt_n`) to catch specular glints!
-			collar_survives := ((s_i + int(imp_seed)) % 3) != 0
-			if collar_survives {
-				tilt_n := n * (0.008 * math.sin(f32(s_i) * 1.9 + imp_seed))
-				p_h0_f := gp.center + u * hole0.x + v * hole0.y + n * half_t + tilt_n
-				p_h1_f := gp.center + u * hole1.x + v * hole1.y + n * half_t + tilt_n
-				bv_col := u32(len(verts))
+			// Thin 3D cut-glass bevel along each fractured shard edge
+			for k in 0 ..< m {
+				pa := sh.verts[k]
+				pb := sh.verts[(k + 1) % m]
+				ed := pb - pa
+				if linalg.length2(ed) < 1e-6 do continue
+				en2 := linalg.normalize0([2]f32{ed.y, -ed.x})
+				bevel_n := linalg.normalize0(u * en2.x + v * en2.y)
+				pa_f := gp.center + u * pa.x + v * pa.y + n * half_t
+				pb_f := gp.center + u * pb.x + v * pb.y + n * half_t
+				pb_b := gp.center + u * pb.x + v * pb.y - n * half_t
+				pa_b := gp.center + u * pa.x + v * pa.y - n * half_t
+				bv_e := u32(len(verts))
 				append(verts,
-					gfx.Vertex{position = p_h0_f, normal = n, uv = {0.45, 0.55}, color = crack_col},
-					gfx.Vertex{position = p_h1_f, normal = n, uv = {0.55, 0.55}, color = crack_col},
-					gfx.Vertex{position = p_m1_f, normal = n, uv = {0.65, 0.35}, color = front_center_col},
-					gfx.Vertex{position = p_m0_f, normal = n, uv = {0.35, 0.35}, color = front_center_col},
+					gfx.Vertex{position = pa_f, normal = bevel_n, uv = {0, 0}, color = cut_glass_edge_col},
+					gfx.Vertex{position = pb_f, normal = bevel_n, uv = {1, 0}, color = cut_glass_edge_col},
+					gfx.Vertex{position = pb_b, normal = bevel_n, uv = {1, 1}, color = cut_glass_edge_col},
+					gfx.Vertex{position = pa_b, normal = bevel_n, uv = {0, 1}, color = cut_glass_edge_col},
 				)
-				append(indices, bv_col + 0, bv_col + 1, bv_col + 2, bv_col + 0, bv_col + 2, bv_col + 3)
-			}
-
-			// 3) 3D Crystalline Cut-Glass Hole Rim along the broken inner edge (`hole0 -> hole1` or `mid0 -> mid1`)
-			rim_a := hole0 if collar_survives else mid0
-			rim_b := hole1 if collar_survives else mid1
-			ra_f := gp.center + u * rim_a.x + v * rim_a.y + n * half_t
-			rb_f := gp.center + u * rim_b.x + v * rim_b.y + n * half_t
-			rb_b := gp.center + u * rim_b.x + v * rim_b.y - n * half_t
-			ra_b := gp.center + u * rim_a.x + v * rim_a.y - n * half_t
-			bv_hr := u32(len(verts))
-			append(verts,
-				gfx.Vertex{position = ra_f, normal = -u * dir0.x - v * dir0.y, uv = {0, 0}, color = crack_col},
-				gfx.Vertex{position = rb_f, normal = -u * dir1.x - v * dir1.y, uv = {1, 0}, color = crack_col},
-				gfx.Vertex{position = rb_b, normal = -u * dir1.x - v * dir1.y, uv = {1, 1}, color = cut_glass_edge_col},
-				gfx.Vertex{position = ra_b, normal = -u * dir0.x - v * dir0.y, uv = {0, 1}, color = cut_glass_edge_col},
-			)
-			append(indices, bv_hr + 0, bv_hr + 1, bv_hr + 2, bv_hr + 0, bv_hr + 2, bv_hr + 3)
-
-			// 4) Radial Spiderweb Crack Spoke from the broken rim (`rim_a`) out to the frame (`outer0`)
-			spoke_2d := outer0 - rim_a
-			spoke_len := linalg.length(spoke_2d)
-			if spoke_len > 0.04 {
-				spoke_u := linalg.normalize0(u * spoke_2d.x + v * spoke_2d.y)
-				spoke_v := linalg.normalize0(linalg.cross(n, spoke_u))
-				spoke_mid := gp.center + u * ((rim_a.x + outer0.x) * 0.5) + v * ((rim_a.y + outer0.y) * 0.5)
-				_append_oriented_box(
-					verts, indices,
-					spoke_mid,
-					spoke_u, spoke_v, n,
-					{spoke_len * 0.5, 0.006, half_t * 1.08},
-					crack_col, sun_dir,
-				)
-			}
-
-			// 5) Concentric Spiderweb Crack Arc connecting `mid0 -> mid1`
-			arc_2d := mid1 - mid0
-			arc_len := linalg.length(arc_2d)
-			if arc_len > 0.03 {
-				arc_u := linalg.normalize0(u * arc_2d.x + v * arc_2d.y)
-				arc_v := linalg.normalize0(linalg.cross(n, arc_u))
-				arc_mid := gp.center + u * ((mid0.x + mid1.x) * 0.5) + v * ((mid0.y + mid1.y) * 0.5)
-				_append_oriented_box(
-					verts, indices,
-					arc_mid,
-					arc_u, arc_v, n,
-					{arc_len * 0.5, 0.0055, half_t * 1.06},
-					crack_col, sun_dir,
-				)
+				append(indices, bv_e + 0, bv_e + 1, bv_e + 2, bv_e + 0, bv_e + 2, bv_e + 3)
 			}
 		}
 	}
@@ -1392,7 +1475,7 @@ _append_glass_panes_to_gpu_mesh :: proc(
 //    so the Mesh Instance `A` fits inside the CSGVolume `B`.
 // 4. Visibility & Deformation Rule:
 //    - While `A` is inside `B`, `A` is rendered as a fast GPU Mesh Instance.
-//    - When `B` is sliced, blasted, or dented, `B`'s Jolt collider updates and interior cut surfaces / dents transfer!
+//    - When `B` is sliced, blasted, or dented, `B`'s SDF collider updates and interior cut surfaces / dents transfer!
 
 // Computes the local-space AABB `[bmin, bmax]` of a `CSGVolume` across all its `runtime_hulls`, `chunks`, or `brushes`.
 csg_get_volume_local_aabb :: proc(vol: ^CSGVolume) -> (bmin, bmax: [3]f32, ok: bool) {
@@ -1450,7 +1533,7 @@ csg_autofit_faker_mesh_to_volume :: proc(vol: ^CSGVolume) {
 	csg_min, csg_max, csg_ok := csg_get_volume_local_aabb(vol)
 	if !csg_ok do return
 
-	mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid}}
+	mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid, local_id = vol.faker_mesh_local_id}}
 	mesh, m_ok := engine.mesh_load_filter(&mf)
 	if !m_ok do return
 
@@ -1473,6 +1556,73 @@ csg_autofit_faker_mesh_to_volume :: proc(vol: ^CSGVolume) {
 
 	mesh_center := (mesh.aabb_min + mesh.aabb_max) * 0.5
 	vol.faker_mesh_offset = csg_center - mesh_center * vol.faker_mesh_scale
+}
+
+@(private = "file")
+_Faker_SDF_Key :: struct {
+	guid:     engine.Asset_GUID,
+	local_id: engine.Local_ID,
+}
+
+@(private = "file")
+_faker_sdf_cache_mutex: sync.Mutex
+@(private = "file")
+_faker_mesh_sdf_cache: map[_Faker_SDF_Key]^sdf.SDF_Brickmap
+
+// Shared Mesh -> SDF_Brickmap cache for `.fmesh` bodies (baked once per mesh GUID + local_id, shared across all instances).
+csg_get_or_bake_faker_mesh_sdf :: proc(mesh_guid: engine.Asset_GUID, local_id: engine.Local_ID = 0) -> ^sdf.SDF_Brickmap {
+	if engine.asset_guid_is_empty(mesh_guid) do return nil
+
+	cache_key := _Faker_SDF_Key{guid = mesh_guid, local_id = local_id}
+	sync.mutex_lock(&_faker_sdf_cache_mutex)
+	if bm, ok := _faker_mesh_sdf_cache[cache_key]; ok {
+		sync.mutex_unlock(&_faker_sdf_cache_mutex)
+		return bm
+	}
+	sync.mutex_unlock(&_faker_sdf_cache_mutex)
+
+	tmp_mf := engine.MeshFilter{mesh = engine.PPtr{guid = mesh_guid, local_id = local_id}}
+	part, pok := engine.mesh_filter_part(&tmp_mf)
+	if !pok do return nil
+	if gfx.device() != nil {
+		_, _ = engine.mesh_load(mesh_guid, part)
+	}
+	src_verts, src_inds, ok := engine.mesh_read_cpu_geometry(&tmp_mf, context.temp_allocator)
+	if !ok || len(src_verts) < 3 || len(src_inds) < 3 {
+		return nil
+	}
+	pts := make([][3]f32, len(src_verts), runtime.default_allocator())
+	defer delete(pts, runtime.default_allocator())
+	for v, i in src_verts do pts[i] = v.position
+
+	clean_inds := make([dynamic]u32, 0, len(src_inds), runtime.default_allocator())
+	defer delete(clean_inds)
+	n_pts := len(pts)
+	tri_n := len(src_inds) / 3
+	for ti in 0 ..< tri_n {
+		i0 := src_inds[ti * 3 + 0]
+		i1 := src_inds[ti * 3 + 1]
+		i2 := src_inds[ti * 3 + 2]
+		if int(i0) >= n_pts || int(i1) >= n_pts || int(i2) >= n_pts do continue
+		append(&clean_inds, i0, i1, i2)
+	}
+	if len(clean_inds) < 3 do return nil
+
+	bm := sdf.sdf_bake_mesh_brickmap(pts, clean_inds[:], 24, 3.0, true, runtime.default_allocator())
+	if bm == nil do return nil
+
+	sync.mutex_lock(&_faker_sdf_cache_mutex)
+	if existing, found := _faker_mesh_sdf_cache[cache_key]; found {
+		sync.mutex_unlock(&_faker_sdf_cache_mutex)
+		sdf.sdf_brickmap_destroy(bm, runtime.default_allocator())
+		return existing
+	}
+	if _faker_mesh_sdf_cache == nil {
+		_faker_mesh_sdf_cache = make(map[_Faker_SDF_Key]^sdf.SDF_Brickmap, 16, runtime.default_allocator())
+	}
+	_faker_mesh_sdf_cache[cache_key] = bm
+	sync.mutex_unlock(&_faker_sdf_cache_mutex)
+	return bm
 }
 
 // Ensures a `CSGVolume` configured as a Faker CSG has valid CSG geometry:
@@ -1499,7 +1649,7 @@ csg_update_faker_mesh_envelope :: proc(vol: ^CSGVolume) {
 	half_ext := [3]f32{0.5, 0.5, 0.5}
 	center_off := [3]f32{0, 0, 0}
 	if !engine.asset_guid_is_empty(vol.faker_mesh_guid) {
-		mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid}}
+		mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid, local_id = vol.faker_mesh_local_id}}
 		if mesh, ok := engine.mesh_load_filter(&mf); ok {
 			ext := (mesh.aabb_max - mesh.aabb_min) * 0.5
 			if linalg.length2(ext) > 1e-4 {
@@ -1521,7 +1671,7 @@ csg_update_faker_mesh_envelope :: proc(vol: ^CSGVolume) {
 		vol,
 		"FakerCSG_Hull",
 		.Add,
-		.Bevel_Box,
+		.Box,
 		b_center,
 		padded_size,
 		0.0,
@@ -1573,58 +1723,6 @@ csg_attach_mesh_instance_to_csg :: proc(
 	}
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return true
-}
-
-// Wraps an entity (`target_h`) that already has a `CSGVolume` (or `MeshFilter`) as a **Faker CSG**.
-csg_wrap_mesh_as_faker_csg :: proc(
-	target_h:   engine.Transform_Handle,
-	shape_kind: CSG_Faker_Shape     = .Auto_Convex_Hull,
-	margin:     f32                 = 0.035,
-	mat_preset: CSG_Material_Preset = .Steel_Plate,
-) -> engine.Transform_Handle {
-	w := engine.ctx_world()
-	if w == nil || target_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(target_h)) {
-		return {}
-	}
-
-	mesh_guid: engine.Asset_GUID = {}
-	mat_guid:  engine.Asset_GUID = {}
-	if _, mf := engine.transform_get_comp(target_h, engine.MeshFilter); mf != nil {
-		mesh_guid = mf.mesh.guid
-		if _, mr := engine.transform_get_comp(target_h, engine.MeshRenderer); mr != nil {
-			if len(mr.materials) > 0 {
-				mat_guid = mr.materials[0]
-			}
-			mr.enabled = false
-		}
-	}
-
-	_, vol := engine.transform_get_comp(target_h, CSGVolume)
-	if vol == nil {
-		_, ptr := engine.transform_add_comp(target_h, .CSGVolume)
-		vol = cast(^CSGVolume)ptr
-		if vol != nil {
-			reset_CSGVolume(vol)
-		}
-	}
-	if vol == nil do return {}
-
-	if engine.asset_guid_is_empty(mesh_guid) {
-		mesh_guid = vol.faker_mesh_guid
-	}
-
-	vol.faker_shape_kind = shape_kind
-	vol.faker_margin     = clamp(margin, 0.005, 0.50)
-	vol.material_preset  = mat_preset
-	vol.spawn_debris     = true
-	if !engine.asset_guid_is_empty(mesh_guid) {
-		_ = csg_attach_mesh_instance_to_csg(vol, mesh_guid, mat_guid, false)
-	} else {
-		vol.is_faker_mesh = true
-		csg_update_faker_mesh_envelope(vol)
-	}
-	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	return target_h
 }
 
 // ============================================================================
@@ -1963,10 +2061,12 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 	rot_m := linalg.matrix4_from_quaternion_f32(rot_q)
 	local_m := linalg.matrix4_translate_f32(off) * rot_m * linalg.matrix4_scale_f32(scale)
 
+	tmp_mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid, local_id = vol.faker_mesh_local_id}}
 	if gfx.device() != nil {
-		_, _ = engine.mesh_load(vol.faker_mesh_guid, 0)
+		if part, pok := engine.mesh_filter_part(&tmp_mf); pok {
+			_, _ = engine.mesh_load(vol.faker_mesh_guid, part)
+		}
 	}
-	tmp_mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid, local_id = 0}}
 	src_verts, src_inds, ok := engine.mesh_read_cpu_geometry(&tmp_mf, context.temp_allocator)
 	if !ok || len(src_verts) == 0 || len(src_inds) < 3 {
 		src_verts, src_inds = _build_unit_cube_fallback_geometry(context.temp_allocator)
@@ -2003,14 +2103,95 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 		append(&hulls, ..vol.runtime_hulls[:])
 	}
 	if len(hulls) == 0 {
+		vol.faker_clipped_empty = true
 		engine.mesh_remove_procedural(a_guid)
 		engine.mesh_remove_procedural(b_cap_guid)
 		return
 	}
 
+	// Helper to clip any triangle soup strictly against the union of `hulls` AND `vol.faker_slice_planes`
+	// so `has_cut64` / `has_voxel_cuts` never leak unclipped mesh triangles or crater caps outside CSG `B`!
+	clip_soup_to_hulls_and_slices :: proc(
+		in_v:   []gfx.Vertex,
+		in_i:   []u32,
+		hulls:  []CSG_Convex,
+		slices: [][4]f32,
+	) -> (out_v: [dynamic]gfx.Vertex, out_i: [dynamic]u32) {
+		out_v = make([dynamic]gfx.Vertex, 0, len(in_v), context.temp_allocator)
+		out_i = make([dynamic]u32,        0, len(in_i), context.temp_allocator)
+		if len(in_v) < 3 || len(in_i) < 3 || len(hulls) == 0 do return
+		p_cur := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+		p_nxt := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+		nt := len(in_i) / 3
+		for ti in 0 ..< nt {
+			i0, i1, i2 := in_i[ti * 3 + 0], in_i[ti * 3 + 1], in_i[ti * 3 + 2]
+			if int(i0) >= len(in_v) || int(i1) >= len(in_v) || int(i2) >= len(in_v) do continue
+			v0, v1, v2 := in_v[i0], in_v[i1], in_v[i2]
+			tmin := linalg.min(v0.position, linalg.min(v1.position, v2.position))
+			tmax := linalg.max(v0.position, linalg.max(v1.position, v2.position))
+			for h in hulls {
+				if !aabb_overlaps(tmin, tmax, h.aabb_min, h.aabb_max, 2e-3) do continue
+				rej := false
+				all_in := true
+				for p in h.planes {
+					d0 := linalg.dot(p.normal, v0.position) - p.dist
+					d1 := linalg.dot(p.normal, v1.position) - p.dist
+					d2 := linalg.dot(p.normal, v2.position) - p.dist
+					if d0 > 1e-4 && d1 > 1e-4 && d2 > 1e-4 { rej = true; break }
+					if d0 > 1e-4 || d1 > 1e-4 || d2 > 1e-4 do all_in = false
+				}
+				if rej do continue
+				for sp in slices {
+					sn := [3]f32{sp.x, sp.y, sp.z}
+					d0 := linalg.dot(sn, v0.position) - sp.w
+					d1 := linalg.dot(sn, v1.position) - sp.w
+					d2 := linalg.dot(sn, v2.position) - sp.w
+					if d0 > 1e-4 && d1 > 1e-4 && d2 > 1e-4 { rej = true; break }
+					if d0 > 1e-4 || d1 > 1e-4 || d2 > 1e-4 do all_in = false
+				}
+				if rej do continue
+				if all_in {
+					bv := u32(len(out_v))
+					append(&out_v, v0, v1, v2)
+					append(&out_i, bv, bv + 1, bv + 2)
+				} else {
+					clear(&p_cur)
+					append(&p_cur, v0, v1, v2)
+					for p in h.planes {
+						_clip_vertex_poly_by_plane(p_cur[:], p, &p_nxt)
+						p_cur, p_nxt = p_nxt, p_cur
+						if len(p_cur) < 3 do break
+					}
+					if len(p_cur) >= 3 {
+						for sp in slices {
+							_clip_vertex_poly_by_plane(p_cur[:], CSG_Plane{normal = {sp.x, sp.y, sp.z}, dist = sp.w}, &p_nxt)
+							p_cur, p_nxt = p_nxt, p_cur
+							if len(p_cur) < 3 do break
+						}
+					}
+					if len(p_cur) >= 3 {
+						bv := u32(len(out_v))
+						for pv in p_cur do append(&out_v, pv)
+						fn := u32(len(p_cur) - 2)
+						for k in 0 ..< fn do append(&out_i, bv, bv + k + 1, bv + k + 2)
+					}
+				}
+				if len(hulls) == 1 do break
+			}
+		}
+		return
+	}
+
 	has_deform := (vol.soft_deform_enabled && len(vol.soft_deform_stamps) > 0) || vol.deform_debug_heatmap
-	has_voxel_cuts := csg_volume_has_voxel_cuts(vol)
-	all_inside_hulls := !has_deform && len(vol.recorded_blasts) == 0 && !has_voxel_cuts
+	has_voxel_cuts := false
+	for _, ch in vol.chunks {
+		if ch != nil && ch.voxel_grid64 != nil && ch.voxel_grid64.has_cuts {
+			has_voxel_cuts = true
+			break
+		}
+	}
+	has_cut64 := vol.faker_cut_grid64 != nil && vol.faker_cut_grid64.has_cuts
+	all_inside_hulls := len(a_verts) > 0 && !has_deform && len(vol.recorded_blasts) == 0 && !has_voxel_cuts && !has_cut64 && len(vol.faker_slice_planes) == 0
 	if all_inside_hulls {
 		for v in a_verts {
 			inside_any := false
@@ -2036,8 +2217,182 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 	}
 	if all_inside_hulls {
 		// Fast Path: `A` is 100% inside undamaged `B` (single-hull OR multi-hull!) -> draw hardware-instanced `vol.faker_mesh_guid`!
+		vol.faker_clipped_empty = false
 		engine.mesh_remove_procedural(a_guid)
 		engine.mesh_remove_procedural(b_cap_guid)
+		return
+	}
+
+	// =========================================================================
+	// SPARSE 64^3 MESH-SDF CUT CLIPPER (`has_cut64 == true`)
+	// 1-cycle sparse brick bitmask reject skips 95%+ triangles untouched;
+	// crater interior is emitted directly by crater-only 64^3 Surface Nets!
+	// =========================================================================
+	if has_cut64 {
+		g64 := vol.faker_cut_grid64
+		vox_sz64 := max(g64.voxel_size, f32(0.02))
+
+		vox64_lerp_vert :: #force_inline proc(a, b: gfx.Vertex, t: f32) -> gfx.Vertex {
+			tc := clamp(t, 0.0, 1.0)
+			return gfx.Vertex{
+				position = linalg.lerp(a.position, b.position, tc),
+				normal   = linalg.normalize0(linalg.lerp(a.normal, b.normal, tc)),
+				uv       = linalg.lerp(a.uv, b.uv, tc),
+				color    = {
+					u8(clamp(f32(a.color.r) + (f32(b.color.r) - f32(a.color.r)) * tc, 0.0, 255.0)),
+					u8(clamp(f32(a.color.g) + (f32(b.color.g) - f32(a.color.g)) * tc, 0.0, 255.0)),
+					u8(clamp(f32(a.color.b) + (f32(b.color.b) - f32(a.color.b)) * tc, 0.0, 255.0)),
+					u8(clamp(f32(a.color.a) + (f32(b.color.a) - f32(a.color.a)) * tc, 0.0, 255.0)),
+				},
+			}
+		}
+
+		vox64_clip_or_subdiv_tri :: proc(
+			v0, v1, v2: gfx.Vertex,
+			depth:      int,
+			vox_sz:     f32,
+			g64:        ^CSG_Voxel_Grid64,
+			out_v:      ^[dynamic]gfx.Vertex,
+			out_i:      ^[dynamic]u32,
+		) {
+			t_min := linalg.min(v0.position, linalg.min(v1.position, v2.position))
+			t_max := linalg.max(v0.position, linalg.max(v1.position, v2.position))
+			if !csg_voxel64_aabb_has_cut(g64, t_min, t_max) {
+				bv := u32(len(out_v^))
+				append(out_v, v0, v1, v2)
+				append(out_i, bv, bv + 1, bv + 2)
+				return
+			}
+
+			s0, c0 := csg_voxel64_sample_cut_sdf_trilinear(g64, v0.position)
+			s1, c1 := csg_voxel64_sample_cut_sdf_trilinear(g64, v1.position)
+			s2, c2 := csg_voxel64_sample_cut_sdf_trilinear(g64, v2.position)
+			if !c0 && !c1 && !c2 {
+				cm_pos := (v0.position + v1.position + v2.position) * (1.0 / 3.0)
+				_, cm_c := csg_voxel64_sample_cut_sdf_trilinear(g64, cm_pos)
+				if !cm_c {
+					e01 := linalg.length(v1.position - v0.position)
+					e12 := linalg.length(v2.position - v1.position)
+					e20 := linalg.length(v0.position - v2.position)
+					if max(e01, max(e12, e20)) <= vox_sz * 1.45 || depth >= 2 {
+						bv := u32(len(out_v^))
+						append(out_v, v0, v1, v2)
+						append(out_i, bv, bv + 1, bv + 2)
+						return
+					}
+				}
+			}
+
+			if depth < 2 {
+				e01 := linalg.length(v1.position - v0.position)
+				e12 := linalg.length(v2.position - v1.position)
+				e20 := linalg.length(v0.position - v2.position)
+				if max(e01, max(e12, e20)) > vox_sz * 1.45 {
+					m01 := vox64_lerp_vert(v0, v1, 0.5)
+					m12 := vox64_lerp_vert(v1, v2, 0.5)
+					m20 := vox64_lerp_vert(v2, v0, 0.5)
+					vox64_clip_or_subdiv_tri(v0,  m01, m20, depth + 1, vox_sz, g64, out_v, out_i)
+					vox64_clip_or_subdiv_tri(m01, v1,  m12, depth + 1, vox_sz, g64, out_v, out_i)
+					vox64_clip_or_subdiv_tri(m20, m12, v2,  depth + 1, vox_sz, g64, out_v, out_i)
+					vox64_clip_or_subdiv_tri(m01, m12, m20, depth + 1, vox_sz, g64, out_v, out_i)
+					return
+				}
+			}
+
+			if s0 > 0.0 && s1 > 0.0 && s2 > 0.0 {
+				return
+			}
+			if s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0 {
+				bv := u32(len(out_v^))
+				append(out_v, v0, v1, v2)
+				append(out_i, bv, bv + 1, bv + 2)
+				return
+			}
+
+			in_verts := [3]gfx.Vertex{v0, v1, v2}
+			in_sds   := [3]f32{s0, s1, s2}
+			clipped_poly: [6]gfx.Vertex
+			poly_len := 0
+			for ei in 0 ..< 3 {
+				ej := (ei + 1) % 3
+				va, sa := in_verts[ei], in_sds[ei]
+				vb, sb := in_verts[ej], in_sds[ej]
+				a_in := sa <= 0.0
+				b_in := sb <= 0.0
+				if a_in && b_in {
+					clipped_poly[poly_len] = vb
+					poly_len += 1
+				} else if a_in && !b_in {
+					denom := sa - sb
+					t := sa / denom if abs(denom) > 1e-6 else 0.5
+					clipped_poly[poly_len] = vox64_lerp_vert(va, vb, t)
+					poly_len += 1
+				} else if !a_in && b_in {
+					denom := sa - sb
+					t := sa / denom if abs(denom) > 1e-6 else 0.5
+					clipped_poly[poly_len] = vox64_lerp_vert(va, vb, t)
+					poly_len += 1
+					clipped_poly[poly_len] = vb
+					poly_len += 1
+				}
+			}
+			if poly_len >= 3 {
+				bv := u32(len(out_v^))
+				for k in 0 ..< poly_len {
+					append(out_v, clipped_poly[k])
+				}
+				for k in 0 ..< u32(poly_len - 2) {
+					append(out_i, bv, bv + k + 1, bv + k + 2)
+				}
+			}
+		}
+
+		clipped_a_verts := make([dynamic]gfx.Vertex, 0, len(a_verts) * 2, context.temp_allocator)
+		clipped_a_inds  := make([dynamic]u32,        0, len(src_inds) * 2, context.temp_allocator)
+		tri_n := len(src_inds) / 3
+		for ti in 0 ..< tri_n {
+			i0, i1, i2 := src_inds[ti * 3 + 0], src_inds[ti * 3 + 1], src_inds[ti * 3 + 2]
+			if int(i0) >= len(a_verts) || int(i1) >= len(a_verts) || int(i2) >= len(a_verts) do continue
+			vox64_clip_or_subdiv_tri(
+				a_verts[i0],
+				a_verts[i1],
+				a_verts[i2],
+				0,
+				vox_sz64,
+				g64,
+				&clipped_a_verts,
+				&clipped_a_inds,
+			)
+		}
+
+		cap_b_verts := make([dynamic]gfx.Vertex, 0, 256, context.temp_allocator)
+		cap_b_inds  := make([dynamic]u32,        0, 512, context.temp_allocator)
+		if vol.faker_render_cut_interior {
+			_ = csg_voxel64_extract_mesh_incremental(g64, &cap_b_verts, &cap_b_inds)
+		}
+
+		clipped_a_verts, clipped_a_inds = clip_soup_to_hulls_and_slices(clipped_a_verts[:], clipped_a_inds[:], hulls[:], vol.faker_slice_planes[:])
+		if len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3 {
+			cap_b_verts, cap_b_inds = clip_soup_to_hulls_and_slices(cap_b_verts[:], cap_b_inds[:], hulls[:], vol.faker_slice_planes[:])
+		}
+
+		has_out_a := len(clipped_a_verts) >= 3 && len(clipped_a_inds) >= 3
+		has_out_b := len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3
+		vol.faker_clipped_empty = !has_out_a && !has_out_b
+
+		if has_out_a {
+			_upload_faker_piece_with_deform(vol, a_guid, clipped_a_verts[:], clipped_a_inds[:], has_deform && vol.faker_transfer_dents, true, !vol.is_dynamic_rigidbody)
+		} else {
+			csg_gpu_deform_free_guid(a_guid)
+			engine.mesh_remove_procedural(a_guid)
+		}
+
+		if has_out_b {
+			_upload_faker_piece_with_deform(vol, b_cap_guid, cap_b_verts[:], cap_b_inds[:], has_deform, true, !vol.is_dynamic_rigidbody)
+		} else {
+			csg_gpu_deform_free_guid(b_cap_guid)
+			engine.mesh_remove_procedural(b_cap_guid, !vol.is_dynamic_rigidbody)
+		}
 		return
 	}
 
@@ -2047,22 +2402,23 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 	// and caps interior craters using the chunk's `mat_slot == 1` Surface Nets mesh!
 	// =========================================================================
 	if has_voxel_cuts {
-		active_grids := make([dynamic]^CSG_Voxel_Grid, 0, len(vol.chunks), context.temp_allocator)
+		active_grids64 := make([dynamic]^CSG_Voxel_Grid64, 0, len(vol.chunks), context.temp_allocator)
 		min_vox_sz: f32 = 0.08
 		for _, ch in vol.chunks {
-			if ch != nil && ch.voxel_grid != nil && ch.voxel_grid.has_cuts {
-				append(&active_grids, ch.voxel_grid)
-				if ch.voxel_grid.voxel_size > 1e-4 && ch.voxel_grid.voxel_size < min_vox_sz {
-					min_vox_sz = ch.voxel_grid.voxel_size
+			if ch == nil do continue
+			if ch.voxel_grid64 != nil && ch.voxel_grid64.has_cuts {
+				append(&active_grids64, ch.voxel_grid64)
+				if ch.voxel_grid64.voxel_size > 1e-4 && ch.voxel_grid64.voxel_size < min_vox_sz {
+					min_vox_sz = ch.voxel_grid64.voxel_size
 				}
 			}
 		}
 
-		vox_eval_cut_sdf :: proc(pos: [3]f32, grids: []^CSG_Voxel_Grid) -> (sd: f32, is_cut: bool) {
+		vox_eval_cut_sdf :: proc(pos: [3]f32, grids64: []^CSG_Voxel_Grid64) -> (sd: f32, is_cut: bool) {
 			best_sd: f32 = -1.0
 			any_cut := false
-			for g in grids {
-				if s, cut := csg_voxel_sample_cut_sdf_trilinear(g, pos); cut {
+			for g64 in grids64 {
+				if s, cut := csg_voxel64_sample_cut_sdf_trilinear(g64, pos); cut {
 					if !any_cut || s > best_sd {
 						best_sd = s
 						any_cut = true
@@ -2091,16 +2447,16 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			v0, v1, v2: gfx.Vertex,
 			depth:      int,
 			min_vox_sz: f32,
-			grids:      []^CSG_Voxel_Grid,
+			grids64:    []^CSG_Voxel_Grid64,
 			blasts:     []CSG_Recorded_Blast,
 			out_v:      ^[dynamic]gfx.Vertex,
 			out_i:      ^[dynamic]u32,
 		) {
-			s0, c0 := vox_eval_cut_sdf(v0.position, grids)
-			s1, c1 := vox_eval_cut_sdf(v1.position, grids)
-			s2, c2 := vox_eval_cut_sdf(v2.position, grids)
+			s0, c0 := vox_eval_cut_sdf(v0.position, grids64)
+			s1, c1 := vox_eval_cut_sdf(v1.position, grids64)
+			s2, c2 := vox_eval_cut_sdf(v2.position, grids64)
 			cm_pos := (v0.position + v1.position + v2.position) * (1.0 / 3.0)
-			sm, cm_c := vox_eval_cut_sdf(cm_pos, grids)
+			sm, cm_c := vox_eval_cut_sdf(cm_pos, grids64)
 			_ = sm
 
 			near_cut := c0 || c1 || c2 || cm_c
@@ -2134,10 +2490,10 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 					m01 := vox_lerp_vert(v0, v1, 0.5)
 					m12 := vox_lerp_vert(v1, v2, 0.5)
 					m20 := vox_lerp_vert(v2, v0, 0.5)
-					vox_clip_or_subdiv_tri(v0,  m01, m20, depth + 1, min_vox_sz, grids, blasts, out_v, out_i)
-					vox_clip_or_subdiv_tri(m01, v1,  m12, depth + 1, min_vox_sz, grids, blasts, out_v, out_i)
-					vox_clip_or_subdiv_tri(m20, m12, v2,  depth + 1, min_vox_sz, grids, blasts, out_v, out_i)
-					vox_clip_or_subdiv_tri(m01, m12, m20, depth + 1, min_vox_sz, grids, blasts, out_v, out_i)
+					vox_clip_or_subdiv_tri(v0,  m01, m20, depth + 1, min_vox_sz, grids64, blasts, out_v, out_i)
+					vox_clip_or_subdiv_tri(m01, v1,  m12, depth + 1, min_vox_sz, grids64, blasts, out_v, out_i)
+					vox_clip_or_subdiv_tri(m20, m12, v2,  depth + 1, min_vox_sz, grids64, blasts, out_v, out_i)
+					vox_clip_or_subdiv_tri(m01, m12, m20, depth + 1, min_vox_sz, grids64, blasts, out_v, out_i)
 					return
 				}
 			}
@@ -2203,7 +2559,7 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 				a_verts[i2],
 				0,
 				min_vox_sz,
-				active_grids[:],
+				active_grids64[:],
 				vol.recorded_blasts[:],
 				&clipped_a_verts,
 				&clipped_a_inds,
@@ -2268,8 +2624,9 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			c_poly_a := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
 			c_poly_b := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
 			for _, ch in vol.chunks {
-				if ch == nil || ch.voxel_grid == nil || !ch.voxel_grid.has_cuts || len(ch.submeshes) < 2 do continue
-				// In `csg_voxel_triangulate_chunk`, `ch.submeshes[1]` is the `slot == 1` crater submesh
+				if ch == nil || len(ch.submeshes) < 2 do continue
+				if ch.voxel_grid64 == nil || !ch.voxel_grid64.has_cuts do continue
+				// In `csg_voxel64_triangulate_fcsg_chunk`, `ch.submeshes[1]` is the `slot == 1` crater submesh
 				sm := ch.submeshes[1]
 				end_idx := int(sm.first_index + sm.index_count)
 				if end_idx > len(ch.indices) do end_idx = len(ch.indices)
@@ -2321,211 +2678,37 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			}
 		}
 
-		if len(clipped_a_verts) >= 3 && len(clipped_a_inds) >= 3 {
-			up_v: []gfx.Vertex = clipped_a_verts[:]
-			up_i: []u32        = clipped_a_inds[:]
-			if has_deform && vol.faker_transfer_dents {
-				up_v, up_i, _ = csg_tessellate_and_deform_mesh(vol, up_v, up_i, nil, context.temp_allocator)
-			}
-			engine.mesh_upsert_procedural(a_guid, up_v, up_i, nil, keep_cpu_buffers = true)
+		clipped_a_verts, clipped_a_inds = clip_soup_to_hulls_and_slices(clipped_a_verts[:], clipped_a_inds[:], hulls[:], vol.faker_slice_planes[:])
+		if len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3 {
+			cap_b_verts, cap_b_inds = clip_soup_to_hulls_and_slices(cap_b_verts[:], cap_b_inds[:], hulls[:], vol.faker_slice_planes[:])
+		}
+
+		has_out_a := len(clipped_a_verts) >= 3 && len(clipped_a_inds) >= 3
+		has_out_b := len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3
+		vol.faker_clipped_empty = !has_out_a && !has_out_b
+
+		if has_out_a {
+			_upload_faker_piece_with_deform(vol, a_guid, clipped_a_verts[:], clipped_a_inds[:], has_deform && vol.faker_transfer_dents, true, !vol.is_dynamic_rigidbody)
 		} else {
+			csg_gpu_deform_free_guid(a_guid)
 			engine.mesh_remove_procedural(a_guid)
 		}
 
-		if len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3 {
-			up_v: []gfx.Vertex = cap_b_verts[:]
-			up_i: []u32        = cap_b_inds[:]
-			if has_deform {
-				up_v, up_i, _ = csg_tessellate_and_deform_mesh(vol, up_v, up_i, nil, context.temp_allocator)
-			}
-			engine.mesh_upsert_procedural(b_cap_guid, up_v, up_i, nil, keep_cpu_buffers = true)
+		if has_out_b {
+			_upload_faker_piece_with_deform(vol, b_cap_guid, cap_b_verts[:], cap_b_inds[:], has_deform, true, !vol.is_dynamic_rigidbody)
 		} else {
-			engine.mesh_remove_procedural(b_cap_guid)
+			csg_gpu_deform_free_guid(b_cap_guid)
+			engine.mesh_remove_procedural(b_cap_guid, !vol.is_dynamic_rigidbody)
 		}
 		return
 	}
 
 	// =========================================================================
-	// EMPTY LIP PRUNER & HULL TIGHTENER ("Hey, you got this complex lip,
-	// but there is barely or no mesh in it, well time to slice it off!")
+	// EMPTY LIP PRUNER & HULL TIGHTENER & STANDARD CLIPPER
 	// =========================================================================
 	if vol.faker_prune_empty_lips {
-		s2_lip :: f32(0.70710678)
-		s3_lip :: f32(0.57735027)
-		lip_dirs := [14][3]f32{
-			{+1, 0, 0}, {-1, 0, 0},
-			{0, +1, 0}, {0, -1, 0},
-			{0, 0, +1}, {0, 0, -1},
-			{+s3_lip, +s3_lip, +s3_lip}, {-s3_lip, +s3_lip, +s3_lip},
-			{+s3_lip, -s3_lip, +s3_lip}, {-s3_lip, -s3_lip, +s3_lip},
-			{+s3_lip, +s3_lip, -s3_lip}, {-s3_lip, +s3_lip, -s3_lip},
-			{+s3_lip, -s3_lip, -s3_lip}, {-s3_lip, -s3_lip, -s3_lip},
-		}
-		_ = s2_lip
-
-		prune_poly_a := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
-		prune_poly_b := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
-		tri_total := len(src_inds) / 3
-
-		eval_and_tighten_hull :: proc(
-			h:         ^CSG_Convex,
-			a_verts:   []gfx.Vertex,
-			src_inds:  []u32,
-			tri_total: int,
-			lip_dirs:  [14][3]f32,
-			poly_a:    ^[dynamic]gfx.Vertex,
-			poly_b:    ^[dynamic]gfx.Vertex,
-		) -> (keep_hull: bool, modified_hull: bool) {
-			m_min := [3]f32{ 1e30,  1e30,  1e30}
-			m_max := [3]f32{-1e30, -1e30, -1e30}
-			dop_max: [14]f32
-			for di in 0 ..< 14 do dop_max[di] = -1e30
-
-			tri_cnt := 0
-			mesh_area: f32 = 0.0
-
-			for ti in 0 ..< tri_total {
-				i0, i1, i2 := src_inds[ti * 3 + 0], src_inds[ti * 3 + 1], src_inds[ti * 3 + 2]
-				if int(i0) >= len(a_verts) || int(i1) >= len(a_verts) || int(i2) >= len(a_verts) do continue
-				v0, v1, v2 := a_verts[i0], a_verts[i1], a_verts[i2]
-				t_min := linalg.min(v0.position, linalg.min(v1.position, v2.position))
-				t_max := linalg.max(v0.position, linalg.max(v1.position, v2.position))
-				if !aabb_overlaps(t_min, t_max, h.aabb_min, h.aabb_max, 1e-3) do continue
-
-				rejected := false
-				all_in   := true
-				for p in h.planes {
-					d0 := linalg.dot(p.normal, v0.position) - p.dist
-					d1 := linalg.dot(p.normal, v1.position) - p.dist
-					d2 := linalg.dot(p.normal, v2.position) - p.dist
-					if d0 > 1e-4 && d1 > 1e-4 && d2 > 1e-4 {
-						rejected = true
-						break
-					}
-					if d0 > 1e-4 || d1 > 1e-4 || d2 > 1e-4 {
-						all_in = false
-					}
-				}
-				if rejected do continue
-
-				if all_in {
-					e1 := v1.position - v0.position
-					e2 := v2.position - v0.position
-					a := 0.5 * linalg.length(linalg.cross(e1, e2))
-					if a > 1e-7 {
-						tri_cnt += 1
-						mesh_area += a
-						for vp in ([3][3]f32{v0.position, v1.position, v2.position}) {
-							m_min = linalg.min(m_min, vp)
-							m_max = linalg.max(m_max, vp)
-							for d, di in lip_dirs {
-								pr := linalg.dot(d, vp)
-								if pr > dop_max[di] do dop_max[di] = pr
-							}
-						}
-					}
-				} else {
-					clear(poly_a)
-					append(poly_a, v0, v1, v2)
-					for p in h.planes {
-						_clip_vertex_poly_by_plane(poly_a[:], p, poly_b)
-						poly_a^, poly_b^ = poly_b^, poly_a^
-						if len(poly_a) < 3 do break
-					}
-					if len(poly_a) >= 3 {
-						p0 := poly_a[0].position
-						poly_a_area: f32 = 0.0
-						for k in 1 ..< len(poly_a) - 1 {
-							e1 := poly_a[k].position - p0
-							e2 := poly_a[k + 1].position - p0
-							poly_a_area += 0.5 * linalg.length(linalg.cross(e1, e2))
-						}
-						if poly_a_area > 1e-7 {
-							tri_cnt += 1
-							mesh_area += poly_a_area
-							for pv in poly_a^ {
-								vp := pv.position
-								m_min = linalg.min(m_min, vp)
-								m_max = linalg.max(m_max, vp)
-								for d, di in lip_dirs {
-									pr := linalg.dot(d, vp)
-									if pr > dop_max[di] do dop_max[di] = pr
-								}
-							}
-						}
-					}
-				}
-			}
-
-			// 1. If there is no mesh (or barely a microscopic sliver `< 2e-5 m^2`) inside this hull, slice the hull off completely!
-			if tri_cnt == 0 || mesh_area < 2e-5 {
-				return false, true
-			}
-
-			// 2. If this hull has an empty lip hanging off past the actual mesh inside `h` by > 1.4cm, slice off that lip!
-			hull_span := [6]f32{
-				 h.aabb_max.x, -h.aabb_min.x,
-				 h.aabb_max.y, -h.aabb_min.y,
-				 h.aabb_max.z, -h.aabb_min.z,
-			}
-			for di in 0 ..< 6 {
-				if hull_span[di] - dop_max[di] > 0.014 {
-					d := lip_dirs[di]
-					tight_dist := dop_max[di] + 0.004
-					found_aligned := false
-					for &p in h.planes {
-						if linalg.dot(p.normal, d) > 0.985 && p.mat_slot == 0 {
-							if tight_dist < p.dist - 0.004 {
-								p.dist = tight_dist
-								modified_hull = true
-							}
-							found_aligned = true
-							break
-						}
-					}
-					if !found_aligned && len(h.planes) < 40 {
-						append(&h.planes, CSG_Plane{normal = d, dist = tight_dist, mat_slot = 0, uv_scale = 0.5})
-						modified_hull = true
-					}
-				}
-			}
-			if modified_hull {
-				if !convex_rebuild_bounds_and_prune(h, prune_redundant = false) {
-					return false, true
-				}
-			}
-			return true, modified_hull
-		}
-
-		any_chunk_pruned := false
-		for _, ch in vol.chunks {
-			if ch == nil do continue
-			ch_mod := false
-			for hi := len(ch.destructible_hulls) - 1; hi >= 0; hi -= 1 {
-				keep, mod := eval_and_tighten_hull(
-					&ch.destructible_hulls[hi],
-					a_verts,
-					src_inds,
-					tri_total,
-					lip_dirs,
-					&prune_poly_a,
-					&prune_poly_b,
-				)
-				if !keep {
-					convex_destroy(&ch.destructible_hulls[hi])
-					ordered_remove(&ch.destructible_hulls, hi)
-					ch_mod = true
-				} else if mod {
-					ch_mod = true
-				}
-			}
-			if ch_mod {
-				ch.dirty_physics = true
-				any_chunk_pruned = true
-			}
-		}
-
-		if any_chunk_pruned {
+		modified_any := _prune_empty_hull_lips_vol(vol, a_verts, src_inds)
+		if modified_any {
 			clear(&hulls)
 			for _, ch in vol.chunks {
 				if ch == nil do continue
@@ -2533,6 +2716,7 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 				append(&hulls, ..ch.indestructible_hulls[:])
 			}
 			if len(hulls) == 0 {
+				vol.faker_clipped_empty = true
 				engine.mesh_remove_procedural(a_guid)
 				engine.mesh_remove_procedural(b_cap_guid)
 				return
@@ -2540,11 +2724,260 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 		}
 	}
 
-	// =========================================================================
-	// Pre-classify each hull plane:
-	// - Bit 1 (`1`): Internal hull-to-hull partition seam shared between two touching hulls of `B`.
-	// - Bit 2 (`2`): True interior cut plane of `B` that slices strictly through `A` (with vertices of `A` on both sides).
-	// =========================================================================
+	clipped_a_verts, clipped_a_inds, cap_b_verts, cap_b_inds := _run_faker_standard_clip_and_caps(
+		a_verts,
+		a_min,
+		a_max,
+		src_inds,
+		hulls[:],
+		vol.faker_render_cut_interior,
+	)
+
+	has_final_a := len(clipped_a_verts) >= 3 && len(clipped_a_inds) >= 3
+	has_final_b := len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3
+	vol.faker_clipped_empty = !has_final_a && !has_final_b
+
+	has_distinct_cut_mat := !engine.asset_guid_is_empty(vol.faker_cut_material_guid)
+	keep_cpu := (gfx.device() == nil)
+	if gfx.device() != nil && has_final_a && has_final_b && !has_deform {
+		// Merge clipped A and interior cut cap B into ONE mesh (1 or 2 submeshes) to halve draw calls!
+		merged_v, merged_i, merged_s := _pack_merged_faker_mesh(
+			clipped_a_verts[:],
+			clipped_a_inds[:],
+			cap_b_verts[:],
+			cap_b_inds[:],
+			has_distinct_cut_mat,
+			context.temp_allocator,
+		)
+		engine.mesh_upsert_procedural(a_guid, merged_v[:], merged_i[:], merged_s[:], keep_cpu_buffers = false, mark_sdf_dirty = !vol.is_dynamic_rigidbody)
+		engine.mesh_remove_procedural(b_cap_guid, !vol.is_dynamic_rigidbody)
+		return
+	}
+
+	if has_final_a {
+		_upload_faker_piece_with_deform(vol, a_guid, clipped_a_verts[:], clipped_a_inds[:], has_deform && vol.faker_transfer_dents, keep_cpu, !vol.is_dynamic_rigidbody)
+	} else {
+		csg_gpu_deform_free_guid(a_guid)
+		engine.mesh_remove_procedural(a_guid)
+	}
+
+	if has_final_b {
+		_upload_faker_piece_with_deform(vol, b_cap_guid, cap_b_verts[:], cap_b_inds[:], has_deform, keep_cpu, !vol.is_dynamic_rigidbody)
+	} else {
+		csg_gpu_deform_free_guid(b_cap_guid)
+		engine.mesh_remove_procedural(b_cap_guid)
+	}
+}
+
+@(private = "file")
+_upload_faker_piece_with_deform :: proc(
+	vol:            ^CSGVolume,
+	guid:           engine.Asset_GUID,
+	verts:          []gfx.Vertex,
+	inds:           []u32,
+	apply_deform:   bool,
+	keep_cpu:       bool,
+	mark_sdf_dirty: bool,
+) {
+	if apply_deform && gfx.device() != nil {
+		if csg_gpu_deform_upload_and_dispatch(vol, guid, verts, inds, nil, mark_sdf_dirty) {
+			return
+		}
+	}
+	csg_gpu_deform_free_guid(guid)
+	up_v := verts
+	up_i := inds
+	up_s: []engine.Mesh_Submesh = nil
+	if apply_deform {
+		up_v, up_i, up_s = csg_tessellate_and_deform_mesh(vol, up_v, up_i, nil, context.temp_allocator)
+	}
+	engine.mesh_upsert_procedural(guid, up_v, up_i, up_s, keep_cpu_buffers = keep_cpu, mark_sdf_dirty = mark_sdf_dirty)
+}
+
+@(private = "file")
+_eval_and_tighten_single_hull :: proc(
+	h:         ^CSG_Convex,
+	a_verts:   []gfx.Vertex,
+	src_inds:  []u32,
+	tri_total: int,
+	lip_dirs:  [14][3]f32,
+	poly_a:    ^[dynamic]gfx.Vertex,
+	poly_b:    ^[dynamic]gfx.Vertex,
+) -> (keep_hull: bool, modified_hull: bool) {
+	m_min := [3]f32{ 1e30,  1e30,  1e30}
+	m_max := [3]f32{-1e30, -1e30, -1e30}
+	dop_max: [14]f32
+	for di in 0 ..< 14 do dop_max[di] = -1e30
+
+	tri_cnt := 0
+	mesh_area: f32 = 0.0
+
+	for ti in 0 ..< tri_total {
+		i0, i1, i2 := src_inds[ti * 3 + 0], src_inds[ti * 3 + 1], src_inds[ti * 3 + 2]
+		if int(i0) >= len(a_verts) || int(i1) >= len(a_verts) || int(i2) >= len(a_verts) do continue
+		v0, v1, v2 := a_verts[i0], a_verts[i1], a_verts[i2]
+		t_min := linalg.min(v0.position, linalg.min(v1.position, v2.position))
+		t_max := linalg.max(v0.position, linalg.max(v1.position, v2.position))
+		if !aabb_overlaps(t_min, t_max, h.aabb_min, h.aabb_max, 1e-3) do continue
+
+		rejected := false
+		all_in   := true
+		for p in h.planes {
+			d0 := linalg.dot(p.normal, v0.position) - p.dist
+			d1 := linalg.dot(p.normal, v1.position) - p.dist
+			d2 := linalg.dot(p.normal, v2.position) - p.dist
+			if d0 > 1e-4 && d1 > 1e-4 && d2 > 1e-4 {
+				rejected = true
+				break
+			}
+			if d0 > 1e-4 || d1 > 1e-4 || d2 > 1e-4 {
+				all_in = false
+			}
+		}
+		if rejected do continue
+
+		if all_in {
+			e1 := v1.position - v0.position
+			e2 := v2.position - v0.position
+			a := 0.5 * linalg.length(linalg.cross(e1, e2))
+			if a > 1e-7 {
+				tri_cnt += 1
+				mesh_area += a
+				for vp in ([3][3]f32{v0.position, v1.position, v2.position}) {
+					m_min = linalg.min(m_min, vp)
+					m_max = linalg.max(m_max, vp)
+					for d, di in lip_dirs {
+						pr := linalg.dot(d, vp)
+						if pr > dop_max[di] do dop_max[di] = pr
+					}
+				}
+			}
+		} else {
+			clear(poly_a)
+			append(poly_a, v0, v1, v2)
+			for p in h.planes {
+				_clip_vertex_poly_by_plane(poly_a[:], p, poly_b)
+				poly_a^, poly_b^ = poly_b^, poly_a^
+				if len(poly_a) < 3 do break
+			}
+			if len(poly_a) >= 3 {
+				p0 := poly_a[0].position
+				poly_a_area: f32 = 0.0
+				for k in 1 ..< len(poly_a) - 1 {
+					e1 := poly_a[k].position - p0
+					e2 := poly_a[k + 1].position - p0
+					poly_a_area += 0.5 * linalg.length(linalg.cross(e1, e2))
+				}
+				if poly_a_area > 1e-7 {
+					tri_cnt += 1
+					mesh_area += poly_a_area
+					for pv in poly_a^ {
+						vp := pv.position
+						m_min = linalg.min(m_min, vp)
+						m_max = linalg.max(m_max, vp)
+						for d, di in lip_dirs {
+							pr := linalg.dot(d, vp)
+							if pr > dop_max[di] do dop_max[di] = pr
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if tri_cnt == 0 || mesh_area < 2e-5 {
+		return false, true
+	}
+
+	hull_span := [6]f32{
+		 h.aabb_max.x, -h.aabb_min.x,
+		 h.aabb_max.y, -h.aabb_min.y,
+		 h.aabb_max.z, -h.aabb_min.z,
+	}
+	for di in 0 ..< 6 {
+		if hull_span[di] - dop_max[di] > 0.014 {
+			d := lip_dirs[di]
+			tight_dist := dop_max[di] + 0.004
+			found_aligned := false
+			for &p in h.planes {
+				if linalg.dot(p.normal, d) > 0.985 && p.mat_slot == 0 {
+					if tight_dist < p.dist - 0.004 {
+						p.dist = tight_dist
+						modified_hull = true
+					}
+					found_aligned = true
+					break
+				}
+			}
+			if !found_aligned && len(h.planes) < 40 {
+				append(&h.planes, CSG_Plane{normal = d, dist = tight_dist, mat_slot = 0, uv_scale = 0.5})
+				modified_hull = true
+			}
+		}
+	}
+	if modified_hull {
+		if !convex_rebuild_bounds_and_prune(h, prune_redundant = false) {
+			return false, true
+		}
+	}
+	return true, modified_hull
+}
+
+@(private = "file")
+_lip_prune_dirs :: #force_inline proc() -> [14][3]f32 {
+	s3_lip :: f32(0.57735027)
+	return [14][3]f32{
+		{+1, 0, 0}, {-1, 0, 0},
+		{0, +1, 0}, {0, -1, 0},
+		{0, 0, +1}, {0, 0, -1},
+		{+s3_lip, +s3_lip, +s3_lip}, {-s3_lip, +s3_lip, +s3_lip},
+		{+s3_lip, -s3_lip, +s3_lip}, {-s3_lip, -s3_lip, +s3_lip},
+		{+s3_lip, +s3_lip, -s3_lip}, {-s3_lip, +s3_lip, -s3_lip},
+		{+s3_lip, -s3_lip, -s3_lip}, {-s3_lip, -s3_lip, -s3_lip},
+	}
+}
+
+@(private = "file")
+_prune_empty_hull_lips_vol :: proc(vol: ^CSGVolume, a_verts: []gfx.Vertex, src_inds: []u32) -> bool {
+	lip_dirs := _lip_prune_dirs()
+	prune_poly_a := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+	prune_poly_b := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+	tri_total := len(src_inds) / 3
+	any_chunk_pruned := false
+	for _, ch in vol.chunks {
+		if ch == nil do continue
+		ch_mod := false
+		for hi := len(ch.destructible_hulls) - 1; hi >= 0; hi -= 1 {
+			keep, mod := _eval_and_tighten_single_hull(&ch.destructible_hulls[hi], a_verts, src_inds, tri_total, lip_dirs, &prune_poly_a, &prune_poly_b)
+			if !keep {
+				convex_destroy(&ch.destructible_hulls[hi])
+				ordered_remove(&ch.destructible_hulls, hi)
+				ch_mod = true
+			} else if mod {
+				ch_mod = true
+			}
+		}
+		if ch_mod {
+			ch.dirty_physics = true
+			any_chunk_pruned = true
+		}
+	}
+	return any_chunk_pruned
+}
+
+@(private = "file")
+_run_faker_standard_clip_and_caps :: proc(
+	a_verts:                   []gfx.Vertex,
+	a_min, a_max:              [3]f32,
+	src_inds:                  []u32,
+	hulls:                     []CSG_Convex,
+	faker_render_cut_interior: bool,
+) -> (
+	clipped_a_verts: [dynamic]gfx.Vertex,
+	clipped_a_inds:  [dynamic]u32,
+	cap_b_verts:     [dynamic]gfx.Vertex,
+	cap_b_inds:      [dynamic]u32,
+) {
 	PLANE_FLAG_INTERNAL_SEAM :: u8(1)
 	PLANE_FLAG_INTERIOR_CUT  :: u8(2)
 
@@ -2562,8 +2995,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 		for pi in 0 ..< len(h.planes) {
 			p := h.planes[pi]
 			is_seam := false
-			// Only uncut partition planes (`p.mat_slot == 0`) can be purely internal seams;
-			// cut/slice/blast planes (`p.mat_slot != 0`) must NEVER be ignored as internal seams!
 			if p.mat_slot == 0 {
 				for hj in 0 ..< len(hulls) {
 					if hj == hi do continue
@@ -2580,7 +3011,7 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			}
 			if is_seam {
 				hull_plane_flags[hi][pi] |= PLANE_FLAG_INTERNAL_SEAM
-			} else if vol.faker_render_cut_interior {
+			} else if faker_render_cut_interior {
 				is_cut_plane := (p.mat_slot != 0)
 				if !is_cut_plane {
 					has_front := false
@@ -2601,14 +3032,8 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 		}
 	}
 
-	// =========================================================================
-	// RULE 1: "If A is inside of B, render A"
-	// Clip every triangle of `A` against the active convex hulls of `B`.
-	// Triangles that bridge across an internal hull-to-hull seam without crossing any exterior/cut plane
-	// are emitted unclipped once so zero 1-pixel cracks ever appear along internal hull boundaries!
-	// =========================================================================
-	clipped_a_verts := make([dynamic]gfx.Vertex, 0, len(a_verts) * 2, context.temp_allocator)
-	clipped_a_inds  := make([dynamic]u32,        0, len(src_inds) * 2, context.temp_allocator)
+	clipped_a_verts = make([dynamic]gfx.Vertex, 0, len(a_verts) * 2, context.temp_allocator)
+	clipped_a_inds  = make([dynamic]u32,        0, len(src_inds) * 2, context.temp_allocator)
 	poly_curr := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
 	poly_next := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
 
@@ -2620,9 +3045,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 		t_min := linalg.min(v0.position, linalg.min(v1.position, v2.position))
 		t_max := linalg.max(v0.position, linalg.max(v1.position, v2.position))
 
-		// Seam-free bridge check for multi-hull volumes:
-		// If all 3 vertices lie inside the union of `hulls` and never cross any non-seam plane of an overlapping hull,
-		// emit the original triangle unsplit so internal hull partitions never create a 1-pixel seam!
 		if len(hulls) > 1 {
 			tv_pos := [3][3]f32{v0.position, v1.position, v2.position}
 			verts_in_union := true
@@ -2709,8 +3131,7 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 						append(&clipped_a_inds, bv, bv + k + 1, bv + k + 2)
 					}
 
-					// Record exact clipped boundary segments lying on any active interior cut plane of `h`
-					if vol.faker_render_cut_interior {
+					if faker_render_cut_interior {
 						pn := len(poly_curr)
 						for m in 0 ..< pn {
 							pa := poly_curr[m].position
@@ -2730,18 +3151,10 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 		}
 	}
 
-	// =========================================================================
-	// RULE 2: "If any part of B cuts inside A, render that part as B"
-	// Extracts the solid 3D cut & Geo-Mod blast crater faces of `B` (after exact sibling-hull seam subtraction)
-	// and clips their outer perimeter tightly to `A`'s surface envelope so:
-	//   1. Both 2-Point Slices AND 3D concave Geo-Mod Blast Craters are 100% SOLIDLY FILLED IN with texture
-	//      (even when `A` is a hollow thin-shell mesh like `DamagedHelmet.glb`!), and
-	//   2. Zero outer fin ever protrudes past `A`'s outer surface!
-	// =========================================================================
-	cap_b_verts := make([dynamic]gfx.Vertex, 0, 128, context.temp_allocator)
-	cap_b_inds  := make([dynamic]u32,        0, 256, context.temp_allocator)
+	cap_b_verts = make([dynamic]gfx.Vertex, 0, 128, context.temp_allocator)
+	cap_b_inds  = make([dynamic]u32,        0, 256, context.temp_allocator)
 
-	if vol.faker_render_cut_interior {
+	if faker_render_cut_interior {
 		planar_uv_for_plane :: proc(pos: [3]f32, n: [3]f32, uv_scale: f32) -> [2]f32 {
 			s := uv_scale if uv_scale > 1e-4 else 0.5
 			an := [3]f32{abs(n.x), abs(n.y), abs(n.z)}
@@ -2753,7 +3166,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			return {pos.x * s, pos.y * s}
 		}
 
-		// 1. Precompute Global 26-DOP support planes of surviving `A` (`clipped_a_verts` if non-empty, else `a_verts`, inset by `-0.002m`)
 		surviving_a := clipped_a_verts[:] if len(clipped_a_verts) >= 3 else a_verts
 		s2 :: f32(0.70710678)
 		s3 :: f32(0.57735027)
@@ -2783,7 +3195,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			a_unit_dirs[vi] = linalg.normalize0(va.position - a_center)
 		}
 
-		// 2. Extract all visible, seam-subtracted polygons of `B` across `hulls`
 		clean_b_faces := make([dynamic]CSG_Face_Poly, 0, len(hulls) * 6, context.temp_allocator)
 		csg_extract_clean_polygons_from_hulls(hulls[:], &clean_b_faces, context.temp_allocator)
 
@@ -2795,7 +3206,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			if len(fp.verts) < 3 do continue
 			fp_dist := linalg.dot(fp.normal, fp.verts[0])
 
-			// Gather any exact clipped boundary points of `A` lying on `(fp.normal, fp_dist)`
 			clear(&slice_pts)
 			for hi in 0 ..< len(hulls) {
 				h := hulls[hi]
@@ -2809,14 +3219,11 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 				}
 			}
 
-			// Include this face if it is an explicit cut/slice/blast face (`fp.mat_slot != 0`)
-			// OR if it actively sliced `A`'s triangles (`len(slice_pts) >= 4`).
 			if fp.mat_slot == 0 && len(slice_pts) < 4 do continue
 
 			clear(&poly_buf_a)
 			append(&poly_buf_a, ..fp.verts[:])
 
-			// Filter A: Clip against Global 26-DOP of `A`
 			for dp in dop_planes {
 				clip_polygon_by_plane(poly_buf_a[:], dp, &poly_buf_b)
 				poly_buf_a, poly_buf_b = poly_buf_b, poly_buf_a
@@ -2824,9 +3231,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			}
 			if len(poly_buf_a) < 3 do continue
 
-			// Filter B: If `(fp.normal, fp_dist)` is an outer slice plane of `B` (no hull of `B` lies in front of it)
-			// and we have exact clipped perimeter points `slice_pts` of `A` on that slice plane, clip `poly_buf_a`
-			// against the tight 24-direction 2D cross-section support envelope of `slice_pts`!
 			is_outer_slice_plane := true
 			outer_plane_chk: for h in hulls {
 				if linalg.dot(fp.normal, h.centroid) - fp_dist > 0.02 {
@@ -2851,9 +3255,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			}
 			if len(poly_buf_a) < 3 do continue
 
-			// Filter C: Local Radial Cone Support from `a_center`
-			// Trims any outer `+faker_margin` overhang on curved or concave surfaces (like the helmet dome/cheek/visor)
-			// while keeping 100% of the concave 3D Geo-Mod crater interior inside `A`!
 			sample_dirs := make([dynamic][3]f32, 0, len(poly_buf_a) * 2, context.temp_allocator)
 			pn_cur := len(poly_buf_a)
 			for k in 0 ..< pn_cur {
@@ -2884,8 +3285,6 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			}
 
 			if len(poly_buf_a) >= 3 && polygon_area(poly_buf_a[:]) > 1e-5 {
-				// Emit solid triangulated cut/crater polygon with pure neutral white vertex color `{255, 255, 255, 255}`
-				// so the assigned Cut Texture (or fallback Mesh Texture) renders cleanly without muddy vertex darkening!
 				bv := u32(len(cap_b_verts))
 				for pt in poly_buf_a {
 					append(&cap_b_verts, gfx.Vertex{
@@ -2902,28 +3301,390 @@ _upload_faker_clipped_meshes_now :: proc(vol: ^CSGVolume) {
 			}
 		}
 	}
+	return
+}
 
-	if len(clipped_a_verts) >= 3 && len(clipped_a_inds) >= 3 {
-		up_v: []gfx.Vertex = clipped_a_verts[:]
-		up_i: []u32        = clipped_a_inds[:]
-		if has_deform && vol.faker_transfer_dents {
-			up_v, up_i, _ = csg_tessellate_and_deform_mesh(vol, up_v, up_i, nil, context.temp_allocator)
+@(private = "file")
+_pack_merged_faker_mesh :: proc(
+	a_verts:              []gfx.Vertex,
+	a_inds:               []u32,
+	b_verts:              []gfx.Vertex,
+	b_inds:               []u32,
+	has_distinct_cut_mat: bool,
+	alloc := context.temp_allocator,
+) -> (verts: [dynamic]gfx.Vertex, inds: [dynamic]u32, subs: [dynamic]engine.Mesh_Submesh) {
+	verts = make([dynamic]gfx.Vertex, 0, len(a_verts) + len(b_verts), alloc)
+	inds  = make([dynamic]u32,        0, len(a_inds) + len(b_inds), alloc)
+	subs  = make([dynamic]engine.Mesh_Submesh, 0, 2, alloc)
+	append(&verts, ..a_verts)
+	append(&inds, ..a_inds)
+	if len(b_verts) > 0 && len(b_inds) > 0 {
+		base_v := u32(len(verts))
+		append(&verts, ..b_verts)
+		first_b := u32(len(inds))
+		for idx in b_inds {
+			append(&inds, base_v + idx)
 		}
-		engine.mesh_upsert_procedural(a_guid, up_v, up_i, nil, keep_cpu_buffers = true)
+		if has_distinct_cut_mat {
+			append(&subs, engine.Mesh_Submesh{first_index = 0, index_count = u32(len(a_inds))})
+			append(&subs, engine.Mesh_Submesh{first_index = first_b, index_count = u32(len(b_inds))})
+		} else {
+			append(&subs, engine.Mesh_Submesh{first_index = 0, index_count = u32(len(inds))})
+		}
 	} else {
-		engine.mesh_remove_procedural(a_guid)
+		append(&subs, engine.Mesh_Submesh{first_index = 0, index_count = u32(len(inds))})
+	}
+	return
+}
+
+@(private = "file")
+_Faker_Src_Key :: struct {
+	guid:     engine.Asset_GUID,
+	local_id: engine.Local_ID,
+}
+
+_Faker_Src_Entry :: struct {
+	verts: []gfx.Vertex,
+	inds:  []u32,
+}
+
+@(private = "file")
+_faker_src_cache: map[_Faker_Src_Key]_Faker_Src_Entry
+@(private = "file")
+_faker_src_cache_mu: sync.Mutex
+
+@(private = "file")
+_get_or_cache_faker_src :: proc(guid: engine.Asset_GUID, local_id: engine.Local_ID) -> (verts: []gfx.Vertex, inds: []u32, ok: bool) {
+	if engine.asset_guid_is_empty(guid) do return nil, nil, false
+	key := _Faker_Src_Key{guid = guid, local_id = local_id}
+	sync.mutex_lock(&_faker_src_cache_mu)
+	if existing, found := _faker_src_cache[key]; found {
+		sync.mutex_unlock(&_faker_src_cache_mu)
+		return existing.verts, existing.inds, len(existing.verts) > 0 && len(existing.inds) >= 3
+	}
+	sync.mutex_unlock(&_faker_src_cache_mu)
+
+	tmp_mf := engine.MeshFilter{mesh = engine.PPtr{guid = guid, local_id = local_id}}
+	if gfx.device() != nil {
+		if part, pok := engine.mesh_filter_part(&tmp_mf); pok {
+			_, _ = engine.mesh_load(guid, part)
+		}
+	}
+	raw_v, raw_i, rok := engine.mesh_read_cpu_geometry(&tmp_mf, context.temp_allocator)
+	if !rok || len(raw_v) == 0 || len(raw_i) < 3 do return nil, nil, false
+
+	alloc := runtime.default_allocator()
+	v_copy := make([]gfx.Vertex, len(raw_v), alloc)
+	copy(v_copy, raw_v)
+	i_copy := make([]u32, len(raw_i), alloc)
+	copy(i_copy, raw_i)
+
+	sync.mutex_lock(&_faker_src_cache_mu)
+	if existing, found := _faker_src_cache[key]; found {
+		sync.mutex_unlock(&_faker_src_cache_mu)
+		delete(v_copy, alloc)
+		delete(i_copy, alloc)
+		return existing.verts, existing.inds, true
+	}
+	_faker_src_cache[key] = _Faker_Src_Entry{verts = v_copy, inds = i_copy}
+	sync.mutex_unlock(&_faker_src_cache_mu)
+	return v_copy, i_copy, true
+}
+
+@(private = "package")
+csg_faker_src_cache_shutdown :: proc() {
+	sync.mutex_lock(&_faker_src_cache_mu)
+	alloc := runtime.default_allocator()
+	for _, entry in _faker_src_cache {
+		if entry.verts != nil do delete(entry.verts, alloc)
+		if entry.inds != nil  do delete(entry.inds, alloc)
+	}
+	delete(_faker_src_cache)
+	_faker_src_cache = nil
+	sync.mutex_unlock(&_faker_src_cache_mu)
+}
+
+@(private = "file")
+_Async_Faker_Clip_Job :: struct {
+	world_id:            u64,
+	owner:               engine.Transform_Handle,
+	clip_gen:            u32,
+	is_dynamic:          bool,
+	render_cut_interior: bool,
+	prune_empty_lips:    bool,
+	has_distinct_cut:    bool,
+	owns_src:            bool,
+	a_guid:              engine.Asset_GUID,
+	b_cap_guid:          engine.Asset_GUID,
+	local_m:             matrix[4, 4]f32,
+	rot_m:               matrix[4, 4]f32,
+	inv_scale:           [3]f32,
+	src_verts:           []gfx.Vertex,
+	src_inds:            []u32,
+	hulls:               [dynamic]CSG_Convex,
+	out_verts:           [dynamic]gfx.Vertex,
+	out_inds:            [dynamic]u32,
+	out_subs:            [dynamic]engine.Mesh_Submesh,
+	out_empty:           bool,
+}
+
+@(private = "file")
+_pending_faker_commits: [dynamic]^_Async_Faker_Clip_Job
+@(private = "file")
+_pending_faker_commits_mu: sync.Mutex
+
+@(private = "file")
+_enqueue_faker_commit :: proc(job: ^_Async_Faker_Clip_Job) {
+	if job == nil do return
+	sync.mutex_lock(&_pending_faker_commits_mu)
+	append(&_pending_faker_commits, job)
+	sync.mutex_unlock(&_pending_faker_commits_mu)
+}
+
+@(private = "package")
+csg_pump_faker_commits :: proc(max_jobs := 4, budget_ms := f64(1.5)) -> int {
+	t0 := time.tick_now()
+	committed := 0
+	for committed < max_jobs {
+		sync.mutex_lock(&_pending_faker_commits_mu)
+		if len(_pending_faker_commits) == 0 {
+			sync.mutex_unlock(&_pending_faker_commits_mu)
+			break
+		}
+		job := _pending_faker_commits[0]
+		ordered_remove(&_pending_faker_commits, 0)
+		sync.mutex_unlock(&_pending_faker_commits_mu)
+
+		_commit_async_faker_clip(job)
+		committed += 1
+		if time.duration_milliseconds(time.tick_since(t0)) >= budget_ms {
+			break
+		}
+	}
+	return committed
+}
+
+@(private = "package")
+csg_flush_faker_commits_shutdown :: proc() {
+	sync.mutex_lock(&_pending_faker_commits_mu)
+	alloc := runtime.default_allocator()
+	for job in _pending_faker_commits {
+		if job == nil do continue
+		_free_async_faker_clip_inputs(job)
+		delete(job.out_verts)
+		delete(job.out_inds)
+		delete(job.out_subs)
+		free(job, alloc)
+	}
+	delete(_pending_faker_commits)
+	_pending_faker_commits = nil
+	sync.mutex_unlock(&_pending_faker_commits_mu)
+}
+
+@(private = "file")
+_free_async_faker_clip_inputs :: proc(job: ^_Async_Faker_Clip_Job) {
+	alloc := runtime.default_allocator()
+	if job.owns_src {
+		if job.src_verts != nil { delete(job.src_verts, alloc) }
+		if job.src_inds != nil  { delete(job.src_inds, alloc) }
+	}
+	job.src_verts = nil
+	job.src_inds = nil
+	for &h in job.hulls do convex_destroy(&h)
+	delete(job.hulls)
+	job.hulls = nil
+}
+
+@(private = "file")
+_commit_async_faker_clip :: proc(raw: rawptr) {
+	job := cast(^_Async_Faker_Clip_Job)raw
+	if job == nil do return
+	alloc := runtime.default_allocator()
+	defer {
+		delete(job.out_verts)
+		delete(job.out_inds)
+		delete(job.out_subs)
+		free(job, alloc)
 	}
 
-	if len(cap_b_verts) >= 3 && len(cap_b_inds) >= 3 {
-		up_v: []gfx.Vertex = cap_b_verts[:]
-		up_i: []u32        = cap_b_inds[:]
-		if has_deform {
-			up_v, up_i, _ = csg_tessellate_and_deform_mesh(vol, up_v, up_i, nil, context.temp_allocator)
-		}
-		engine.mesh_upsert_procedural(b_cap_guid, up_v, up_i, nil, keep_cpu_buffers = true)
+	w := engine.ctx_world()
+	if w == nil || w.id != job.world_id || !engine.pool_valid(&w.transforms, engine.Handle(job.owner)) do return
+	_, vol := engine.transform_get_comp(job.owner, CSGVolume)
+	if vol == nil || vol.faker_async_clip_gen != job.clip_gen do return
+
+	vol.faker_async_in_flight = false
+	vol.gpu_dirty = false
+	vol.faker_clipped_empty = job.out_empty
+	vol.faker_stale_pivot_offset = {}
+	vol.faker_hide_until_clipped = false
+	was_held := vol.faker_hold_physics_until_clipped
+	vol.faker_hold_physics_until_clipped = false
+
+	if !job.out_empty && len(job.out_verts) >= 3 && len(job.out_inds) >= 3 {
+		engine.mesh_upsert_procedural(
+			job.a_guid,
+			job.out_verts[:],
+			job.out_inds[:],
+			job.out_subs[:],
+			keep_cpu_buffers = false,
+			mark_sdf_dirty   = !job.is_dynamic,
+		)
 	} else {
-		engine.mesh_remove_procedural(b_cap_guid)
+		engine.mesh_remove_procedural(job.a_guid, !job.is_dynamic)
 	}
+	engine.mesh_remove_procedural(job.b_cap_guid, !job.is_dynamic)
+
+	if was_held {
+		csg_volume_sync_colliders_only(vol)
+	}
+}
+
+@(private = "file")
+_async_faker_clip_worker :: proc(raw: rawptr) {
+	job := cast(^_Async_Faker_Clip_Job)raw
+	if job == nil do return
+
+	alloc := runtime.default_allocator()
+	a_verts := make([]gfx.Vertex, len(job.src_verts), context.temp_allocator)
+	a_min := [3]f32{ 1e30,  1e30,  1e30}
+	a_max := [3]f32{-1e30, -1e30, -1e30}
+	for v, i in job.src_verts {
+		p4 := job.local_m * [4]f32{v.position.x, v.position.y, v.position.z, 1.0}
+		ns := v.normal * job.inv_scale
+		n4 := job.rot_m * [4]f32{ns.x, ns.y, ns.z, 0.0}
+		nl := linalg.normalize0(n4.xyz)
+		if linalg.length2(nl) < 1e-4 do nl = {0, 1, 0}
+		a_verts[i]          = v
+		a_verts[i].position = p4.xyz
+		a_verts[i].normal   = nl
+		a_min = linalg.min(a_min, p4.xyz)
+		a_max = linalg.max(a_max, p4.xyz)
+	}
+
+	if job.prune_empty_lips && len(job.hulls) > 0 {
+		lip_dirs := _lip_prune_dirs()
+		prune_poly_a := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+		prune_poly_b := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+		tri_total := len(job.src_inds) / 3
+		for hi := len(job.hulls) - 1; hi >= 0; hi -= 1 {
+			keep, _ := _eval_and_tighten_single_hull(&job.hulls[hi], a_verts, job.src_inds, tri_total, lip_dirs, &prune_poly_a, &prune_poly_b)
+			if !keep {
+				convex_destroy(&job.hulls[hi])
+				ordered_remove(&job.hulls, hi)
+			}
+		}
+	}
+
+	if len(job.hulls) == 0 {
+		job.out_empty = true
+	} else {
+		ca_v, ca_i, cb_v, cb_i := _run_faker_standard_clip_and_caps(
+			a_verts,
+			a_min,
+			a_max,
+			job.src_inds,
+			job.hulls[:],
+			job.render_cut_interior,
+		)
+		has_a := len(ca_v) >= 3 && len(ca_i) >= 3
+		has_b := len(cb_v) >= 3 && len(cb_i) >= 3
+		if !has_a && !has_b {
+			job.out_empty = true
+		} else if has_a {
+			job.out_verts, job.out_inds, job.out_subs = _pack_merged_faker_mesh(
+				ca_v[:],
+				ca_i[:],
+				cb_v[:] if has_b else nil,
+				cb_i[:] if has_b else nil,
+				job.has_distinct_cut,
+				alloc,
+			)
+		} else {
+			job.out_verts = make([dynamic]gfx.Vertex, len(cb_v), alloc)
+			copy(job.out_verts[:], cb_v[:])
+			job.out_inds = make([dynamic]u32, len(cb_i), alloc)
+			copy(job.out_inds[:], cb_i[:])
+			job.out_subs = make([dynamic]engine.Mesh_Submesh, 1, alloc)
+			job.out_subs[0] = engine.Mesh_Submesh{first_index = 0, index_count = u32(len(cb_i))}
+		}
+	}
+
+	_free_async_faker_clip_inputs(job)
+	_enqueue_faker_commit(job)
+}
+
+// Dispatches clipped Faker CSG + cut-cap construction onto Jobs V2 `.Background` lane
+// and commits the GPU mesh on the main thread with zero frame hitch and zero CSG cube pop.
+@(private = "package")
+csg_dispatch_async_faker_clip :: proc(vol: ^CSGVolume) -> bool {
+	if vol == nil || vol.owner == {} || gfx.device() == nil do return false
+	if !vol.is_faker_mesh || engine.asset_guid_is_empty(vol.faker_mesh_guid) do return false
+	has_deform := (vol.soft_deform_enabled && len(vol.soft_deform_stamps) > 0) || vol.deform_debug_heatmap
+	has_vox64_cuts := false
+	for _, ch in vol.chunks {
+		if ch != nil && ch.voxel_grid64 != nil && ch.voxel_grid64.has_cuts {
+			has_vox64_cuts = true
+			break
+		}
+	}
+	if has_deform || has_vox64_cuts || (vol.faker_cut_grid64 != nil && vol.faker_cut_grid64.has_cuts) {
+		return false
+	}
+	if len(vol.faker_slice_planes) == 0 && len(vol.recorded_blasts) == 0 {
+		return false
+	}
+	w := engine.ctx_world()
+	if w == nil do return false
+
+	src_verts, src_inds, ok := _get_or_cache_faker_src(vol.faker_mesh_guid, vol.faker_mesh_local_id)
+	if !ok || len(src_verts) == 0 || len(src_inds) < 3 do return false
+
+	scale := vol.faker_mesh_scale
+	if linalg.length2(scale) < 1e-4 do scale = {1, 1, 1}
+	rot_deg := vol.faker_mesh_rot_deg
+	rot_q := linalg.quaternion_from_euler_angles_f32(math.to_radians(rot_deg.y), math.to_radians(rot_deg.x), math.to_radians(rot_deg.z), .YXZ)
+	rot_m := linalg.matrix4_from_quaternion_f32(rot_q)
+	local_m := linalg.matrix4_translate_f32(vol.faker_mesh_offset) * rot_m * linalg.matrix4_scale_f32(scale)
+	inv_scale := [3]f32{
+		1.0 / (scale.x if abs(scale.x) > 1e-4 else 1.0),
+		1.0 / (scale.y if abs(scale.y) > 1e-4 else 1.0),
+		1.0 / (scale.z if abs(scale.z) > 1e-4 else 1.0),
+	}
+
+	alloc := runtime.default_allocator()
+	job := new(_Async_Faker_Clip_Job, alloc)
+	vol.faker_async_clip_gen += 1
+	vol.faker_async_in_flight = true
+	job.world_id            = w.id
+	job.owner               = vol.owner
+	job.clip_gen            = vol.faker_async_clip_gen
+	job.is_dynamic          = vol.is_dynamic_rigidbody
+	job.render_cut_interior = vol.faker_render_cut_interior
+	job.prune_empty_lips    = vol.faker_prune_empty_lips
+	job.has_distinct_cut    = !engine.asset_guid_is_empty(vol.faker_cut_material_guid)
+	job.owns_src            = false
+	job.a_guid              = make_faker_clipped_guid(vol.owner)
+	job.b_cap_guid          = make_faker_cut_cap_guid(vol.owner)
+	job.local_m             = local_m
+	job.rot_m               = rot_m
+	job.inv_scale           = inv_scale
+
+	job.src_verts = src_verts
+	job.src_inds  = src_inds
+
+	job.hulls = make([dynamic]CSG_Convex, 0, max(len(vol.runtime_hulls), 4), alloc)
+	for _, ch in vol.chunks {
+		if ch == nil do continue
+		for &h in ch.destructible_hulls   do append(&job.hulls, convex_clone(h, alloc))
+		for &h in ch.indestructible_hulls do append(&job.hulls, convex_clone(h, alloc))
+	}
+	if len(job.hulls) == 0 && len(vol.runtime_hulls) > 0 {
+		for &h in vol.runtime_hulls do append(&job.hulls, convex_clone(h, alloc))
+	}
+
+	fence := _csg_worker_fence()
+	engine.job_dispatch(_async_faker_clip_worker, job, fence, lane = .Background)
+	return true
 }
 
 // Emits render commands for a `CSGVolume` configured as a **Faker CSG** (`vol.is_faker_mesh == true`):
@@ -2945,11 +3706,27 @@ _collect_faker_mesh_commands :: proc(
 		return false
 	}
 
-	// Resolve materials slice for inner mesh `A`
+	// Resolve materials slice for inner mesh `A` (plus optional cut-cap / strain-damage submesh slot `[1]`)
+	slot1_mat := vol.faker_cut_material_guid
+	if vol.soft_deform_enabled && len(vol.soft_deform_stamps) > 0 && !engine.asset_guid_is_empty(vol.damage_material_guid) {
+		slot1_mat = vol.damage_material_guid
+	}
 	mats_a := var_mats
 	if !engine.asset_guid_is_empty(vol.faker_material_guid) {
-		custom_slice := make([]engine.Asset_GUID, 1, context.temp_allocator)
-		custom_slice[0] = vol.faker_material_guid
+		if !engine.asset_guid_is_empty(slot1_mat) {
+			custom_slice := make([]engine.Asset_GUID, 2, context.temp_allocator)
+			custom_slice[0] = vol.faker_material_guid
+			custom_slice[1] = slot1_mat
+			mats_a = custom_slice
+		} else {
+			custom_slice := make([]engine.Asset_GUID, 1, context.temp_allocator)
+			custom_slice[0] = vol.faker_material_guid
+			mats_a = custom_slice
+		}
+	} else if !engine.asset_guid_is_empty(slot1_mat) && len(var_mats) > 0 {
+		custom_slice := make([]engine.Asset_GUID, 2, context.temp_allocator)
+		custom_slice[0] = var_mats[0]
+		custom_slice[1] = slot1_mat
 		mats_a = custom_slice
 	}
 
@@ -2959,13 +3736,17 @@ _collect_faker_mesh_commands :: proc(
 	has_cut_cap_b := !engine.asset_guid_is_empty(b_cap_guid) && engine.mesh_is_cached(b_cap_guid)
 
 	if has_clipped_a || has_cut_cap_b {
+		draw_model := model_mat
+		if linalg.length2(vol.faker_stale_pivot_offset) > 1e-8 {
+			draw_model = model_mat * linalg.matrix4_translate_f32(vol.faker_stale_pivot_offset)
+		}
 		if has_clipped_a {
 			append(out, engine.Render_Command{
 				owner   = owner_h,
 				variant = engine.Draw_Mesh{
 					mesh          = a_guid,
 					part          = 0,
-					model         = model_mat,
+					model         = draw_model,
 					materials     = mats_a,
 					unlit_heatmap = vol.deform_debug_heatmap,
 					no_shadow     = !vol.cast_planar_shadows,
@@ -2973,9 +3754,6 @@ _collect_faker_mesh_commands :: proc(
 			})
 		}
 		if has_cut_cap_b {
-			// Cut / Crater Interior Material Resolution:
-			// 1. If an explicit override cut material/texture is set (`vol.faker_cut_material_guid`, e.g. Magic Sword slash or burn), use it!
-			// 2. Otherwise (Default Fallback), use `mats_a` (the Faker Mesh's own material/texture, e.g. white marble wall or helmet texture)!
 			mats_b := mats_a
 			if !engine.asset_guid_is_empty(vol.faker_cut_material_guid) {
 				cut_slice := make([]engine.Asset_GUID, 1, context.temp_allocator)
@@ -2987,13 +3765,19 @@ _collect_faker_mesh_commands :: proc(
 				variant = engine.Draw_Mesh{
 					mesh          = b_cap_guid,
 					part          = 0,
-					model         = model_mat,
+					model         = draw_model,
 					materials     = mats_b,
 					unlit_heatmap = vol.deform_debug_heatmap,
 					no_shadow     = !vol.cast_planar_shadows,
 				},
 			})
 		}
+		return vol.faker_hide_outer_shell
+	}
+
+	// Keep newly spawned slice piece hidden until its first clipped mesh commits,
+	// while the surviving piece holds the continuous pre-slice silhouette via intact `faker_mesh_guid`.
+	if vol.faker_clipped_empty || vol.faker_hide_until_clipped {
 		return vol.faker_hide_outer_shell
 	}
 
@@ -3010,12 +3794,16 @@ _collect_faker_mesh_commands :: proc(
 	local_m := linalg.matrix4_translate_f32(off) * linalg.matrix4_from_quaternion_f32(rot_q) * linalg.matrix4_scale_f32(scale)
 	inst_world_m := model_mat * local_m
 
+	tmp_mf := engine.MeshFilter{mesh = engine.PPtr{guid = vol.faker_mesh_guid, local_id = vol.faker_mesh_local_id}}
+	inst_part, part_ok := engine.mesh_filter_part(&tmp_mf)
+	if !part_ok do inst_part = 0
+
 	// Emit Hardware-Instanced `Draw_Mesh` command for undamaged visual mesh `A`!
 	append(out, engine.Render_Command{
 		owner   = owner_h,
 		variant = engine.Draw_Mesh{
 			mesh          = vol.faker_mesh_guid,
-			part          = 0,
+			part          = inst_part,
 			model         = inst_world_m,
 			materials     = mats_a,
 			unlit_heatmap = vol.deform_debug_heatmap,

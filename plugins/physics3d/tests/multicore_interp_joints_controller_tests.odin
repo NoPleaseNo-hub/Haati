@@ -5,6 +5,7 @@ import "core:testing"
 import "haati:engine"
 import common "haati:tests/common"
 import physics3d "haati:packages/physics3d"
+import sdf "haati:packages/physics_sdf"
 
 @(test)
 test_physics3d_pose_interpolation_and_joints_controllers :: proc(t: ^testing.T) {
@@ -27,7 +28,7 @@ test_physics3d_pose_interpolation_and_joints_controllers :: proc(t: ^testing.T) 
 	alpha := engine.fixed_interpolation_alpha()
 	testing.expect(t, alpha >= 0.0 && alpha <= 1.0, "expected fixed_interpolation_alpha within [0, 1]")
 
-	// 2. Live Jolt world with CharacterController3D + PhysicsJoint3D (Hinge) across 3 fixed steps.
+	// 2. Live SDF physics world with CharacterController3D + PhysicsJoint3D (Hinge) across 3 fixed steps.
 	tc := new(common.TestCtx)
 	defer free(tc)
 	common.setup(tc)
@@ -75,8 +76,8 @@ test_physics3d_pose_interpolation_and_joints_controllers :: proc(t: ^testing.T) 
 	for _ in 0 ..< 3 {
 		physics3d.physics_step(1.0 / 60.0)
 	}
-	testing.expect(t, jnt.constraint != nil, "expected live Jolt Hinge constraint")
-	testing.expect(t, cc.character != nil, "expected live Jolt CharacterVirtual")
+	testing.expect(t, jnt.constraint != nil, "expected live SDF Hinge joint")
+	testing.expect(t, cc.character != nil, "expected live SDF Character")
 	testing.expect(t, engine.pool_valid(&tc.world.transforms, engine.Handle(pendulum)), "pendulum survived physics steps")
 	testing.expect(t, engine.pool_valid(&tc.world.transforms, engine.Handle(player)), "character controller survived physics steps")
 }
@@ -123,7 +124,7 @@ test_character_controller_inner_body_raycast_and_nav_bridge :: proc(t: ^testing.
 	for _ in 0 ..< 4 {
 		physics3d.physics_step(1.0 / 60.0)
 	}
-	testing.expect(t, c1.character != nil && c2.character != nil && acc.character != nil, "characters should be live in Jolt")
+	testing.expect(t, c1.character != nil && c2.character != nil && acc.character != nil, "characters should be live in SDF physics")
 
 	p1 := engine.transform_world_position(c1_t)
 	p2 := engine.transform_world_position(c2_t)
@@ -143,4 +144,65 @@ test_character_controller_inner_body_raycast_and_nav_bridge :: proc(t: ^testing.
 
 	// Fixed-step character pose interpolation runs safely after physics step
 	physics3d.physics_interpolate_update(1.0 / 120.0)
+}
+
+@(test)
+test_physics3d_sleeping_writeback_and_sign_invariant_quat :: proc(t: ^testing.T) {
+	tc := new(common.TestCtx)
+	defer free(tc)
+	common.setup(tc)
+	context.user_ptr = &tc.uc
+	defer common.teardown(tc)
+
+	floor := engine.transform_new("SleepFloor")
+	engine.transform_set_world_position(floor, {0, -0.5, 0})
+	_, fcol_ptr := engine.transform_add_comp(floor, .BoxCollider)
+	fcol := cast(^physics3d.BoxCollider)fcol_ptr
+	fcol.enabled = true
+	fcol.size = {20, 1, 20}
+
+	ball := engine.transform_new("SleepBall")
+	engine.transform_set_world_position(ball, {0, 0.5, 0})
+	_, bcol_ptr := engine.transform_add_comp(ball, .SphereCollider)
+	bcol := cast(^physics3d.SphereCollider)bcol_ptr
+	bcol.enabled = true
+	bcol.radius = 0.5
+	_, rb_ptr := engine.transform_add_comp(ball, .Rigidbody)
+	rb := cast(^physics3d.Rigidbody)rb_ptr
+	rb.enabled = true
+	rb.use_gravity = true
+	rb.interpolate = true
+
+	physics3d.physics_step(1.0 / 60.0)
+	testing.expect(t, physics3d.is_body_valid(rb.body), "ball rigidbody must be created")
+
+	sw := physics3d._state.world
+	sid := physics3d.body_id_to_sdf(rb.body)
+	testing.expect(t, sw != nil && sdf.sdf_body_is_valid(sw, sid), "SDF body must be valid")
+	if sw == nil || !sdf.sdf_body_is_valid(sw, sid) do return
+
+	// Put body to sleep cleanly after settling and step once so prev_pos == curr_pos.
+	sw.bodies[sid].vel = {}
+	sw.bodies[sid].ang_vel = {}
+	sw.bodies[sid].sleeping = true
+	physics3d.physics_step(1.0 / 60.0)
+	testing.expect(t, sw.bodies[sid].sleeping, "stationary resting body should stay asleep")
+
+	// Flipping quaternion sign (-q) represents the exact same orientation and must NOT wake the sleeping body.
+	tr := engine.pool_get(&tc.world.transforms, engine.Handle(ball))
+	testing.expect(t, tr != nil, "ball transform must exist")
+	if tr == nil do return
+	ver_before := tr._world_ver
+	tr.rotation = -tr.rotation
+	physics3d.physics_step(1.0 / 60.0)
+	testing.expect(t, sw.bodies[sid].sleeping, "-q sign flip must not falsely wake sleeping rigidbody")
+
+	// Settled sleeping write-back + interpolation must skip dirtying the resting transform.
+	_ = ver_before
+	engine.transform_world(ball)
+	tr_after_sync := engine.pool_get(&tc.world.transforms, engine.Handle(ball))
+	v_idle_0 := tr_after_sync._world_ver
+	physics3d.physics_step(1.0 / 60.0)
+	physics3d.physics_interpolate_update(1.0 / 120.0)
+	testing.expect_value(t, tr_after_sync._world_ver, v_idle_0)
 }

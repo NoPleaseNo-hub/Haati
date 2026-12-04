@@ -18,6 +18,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import "core:odin/ast"
 import "core:odin/tokenizer"
 import "core:os"
 import "core:path/filepath"
@@ -30,6 +31,7 @@ import "haati:engine"
 import crash_journal "haati:engine/crash_journal"
 
 DEFAULT_PROBLEM_CHECK_DELAY_MS :: i64(900)
+SCOPED_NODE_DECL_VIRTUAL_FILE  :: "mh_scoped_node_decl.odin"
 
 @(private = "file")
 _problem_check_delay_ms: i64 = DEFAULT_PROBLEM_CHECK_DELAY_MS
@@ -182,7 +184,7 @@ _norm_path :: proc(p: string, allocator := context.temp_allocator) -> string {
 _norm_path_key :: proc(p: string, allocator := context.temp_allocator) -> string {
 	norm := _norm_path(p, context.temp_allocator)
 	norm = strings.trim_suffix(norm, "/")
-	when ODIN_OS == .Windows {
+	when ODIN_OS == .Windows || ODIN_OS == .Darwin {
 		return strings.to_lower(norm, allocator)
 	} else {
 		return strings.clone(norm, allocator)
@@ -382,6 +384,7 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 		_stage_a_diags = {}
 	}
 
+	immut_diags: []Studio_Diagnostic = nil
 	{
 		prev_alloc := context.allocator
 		context.allocator = mem.dynamic_arena_allocator(&arena)
@@ -396,10 +399,23 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 			_stage_a_line_offset = is_scoped_body ? 2 : 0
 		}
 		clear(&_stage_a_diags)
-		_, _, _ = parse_odin_in_arena(parse_src, "in_ram_buffer.odin", is_scoped_body, &arena, _stage_a_err_cb)
+		parsed_file, _, parsed_used_src := parse_odin_in_arena(parse_src, "in_ram_buffer.odin", is_scoped_body, &arena, _stage_a_err_cb)
+		context.allocator = prev_alloc
+		immut_diags = _lint_immutable_param_assignments_from_ast(&parsed_file, parsed_used_src, _stage_a_line_offset, "in_ram_buffer.odin", context.temp_allocator)
+	}
+
+	typo_diags := lint_odin_keyword_typos(code, "in_ram_buffer.odin", context.temp_allocator)
+	typo_lines := make(map[int]bool, len(typo_diags) + 1, context.temp_allocator)
+	for td in typo_diags {
+		typo_lines[td.line] = true
 	}
 
 	for d in _stage_a_diags {
+		// Supersede cryptic parser fallback errors (e.g. "expected ';'" on `bob :: struck {a:f32}`)
+		// when our keyword typo linter has an exact actionable diagnostic for the same line.
+		if typo_lines[d.line] {
+			continue
+		}
 		append(&local_out, Studio_Diagnostic{
 			file       = strings.clone(d.file, allocator),
 			line       = d.line,
@@ -407,6 +423,16 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 			end_column = d.end_column,
 			is_warning = d.is_warning,
 			message    = strings.clone(d.message, allocator),
+		})
+	}
+	for td in typo_diags {
+		append(&local_out, Studio_Diagnostic{
+			file       = strings.clone(td.file, allocator),
+			line       = td.line,
+			column     = td.column,
+			end_column = td.end_column,
+			is_warning = td.is_warning,
+			message    = strings.clone(td.message, allocator),
 		})
 	}
 
@@ -431,6 +457,9 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 			})
 		}
 	}
+	if len(immut_diags) > 0 {
+		_merge_diagnostics_no_dup_line(&local_out, immut_diags, allocator)
+	}
 	_refine_diag_end_columns(local_out[:], "", code)
 	if len(local_out) == 0 {
 		hazards := predict_unsafe_odin_hazards(code, "in_ram_buffer.odin", allocator)
@@ -443,7 +472,519 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 		leg := lint_legacy_moonhug_imports(code, "in_ram_buffer.odin", "", context.temp_allocator)
 		_merge_diagnostics_no_dup_line(&local_out, leg, allocator)
 	}
+	if !is_scoped_body && strings.contains(code, "@(component") {
+		comp_diags := lint_missing_component_base(code, "in_ram_buffer.odin", context.temp_allocator)
+		_merge_diagnostics_no_dup_line(&local_out, comp_diags, allocator)
+	}
 	return local_out[:], ms
+}
+
+@(private = "file")
+_silent_lint_tok_err :: proc(_pos: tokenizer.Pos, _fmt: string, _args: ..any) {}
+
+@(private = "file")
+_match_decl_kw_typo :: proc(txt: string) -> (correct_kw: string, extra_hint: string, ok: bool) {
+	lo := strings.to_lower(txt, context.temp_allocator)
+	switch lo {
+	case "struck", "struc", "sturct", "strcut", "strct", "stuct", "structt", "srtruct",
+	     "strcutu", "strctu", "sruct", "srtuct", "strutc", "strcu":
+		return "struct", "Example: `My_Data :: struct { a: f32 }`", true
+	case "class":
+		return "struct", "Odin has no `class` keyword — use `struct` for data and standalone `proc`s for behavior.", true
+	case "func", "fn", "function", "def", "void", "porc", "prco", "procc",
+	     "pro", "proced", "fucn", "functin", "funtion", "meth", "method", "sub":
+		return "proc", "Odin uses `proc` for procedures (e.g. `my_proc :: proc(x: f32) -> f32 { return x }`).", true
+	case "enm", "enmu", "emun", "eunm", "enu", "enumm", "eumn":
+		return "enum", "Example: `Kind :: enum u8 { A, B }`", true
+	case "unoin", "unio", "unino", "unnion", "unon":
+		return "union", "Example: `Value :: union { f32, string }`", true
+	case "bit_ste", "bitset", "bit_sett", "bt_set", "bitste":
+		return "bit_set", "Example: `Flags :: bit_set[Flag; u32]`", true
+	}
+	return "", "", false
+}
+
+// Fast token-based Stage-A linter that catches common Odin keyword typos (`struck` -> `struct`,
+// `func` -> `proc`, `retrun` -> `return`, `bob : struct` -> `bob :: struct`) with clear guidance.
+lint_odin_keyword_typos :: proc(code, file_label: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
+	if strings.trim_space(code) == "" do return nil
+	toks := make([dynamic]tokenizer.Token, 0, 128, context.temp_allocator)
+	t: tokenizer.Tokenizer
+	tokenizer.init(&t, code, file_label, _silent_lint_tok_err)
+	for {
+		tk := tokenizer.scan(&t)
+		if tk.kind == .EOF do break
+		if tk.kind == .Comment do continue
+		append(&toks, tk)
+	}
+	if len(toks) == 0 do return nil
+
+	out := make([dynamic]Studio_Diagnostic, 0, 4, allocator)
+	emitted_lines := make(map[int]bool, 8, context.temp_allocator)
+
+	_emit :: proc(out: ^[dynamic]Studio_Diagnostic, emitted: ^map[int]bool, file_label: string, tk: tokenizer.Token, msg: string, alloc: mem.Allocator) {
+		if emitted^[tk.pos.line] do return
+		emitted^[tk.pos.line] = true
+		col := max(tk.pos.column, 1)
+		append(out, Studio_Diagnostic{
+			file       = strings.clone(file_label, alloc),
+			line       = max(tk.pos.line, 1),
+			column     = col,
+			end_column = col + max(len(tk.text), 1),
+			is_warning = false,
+			message    = strings.clone(msg, alloc),
+		})
+	}
+
+	is_odin_decl_kw :: proc(txt: string) -> bool {
+		return txt == "struct" || txt == "proc" || txt == "enum" || txt == "union" || txt == "bit_set" || txt == "distinct"
+	}
+
+	for i := 0; i < len(toks); i += 1 {
+		tk := toks[i]
+		prev1 := i >= 1 ? toks[i - 1] : tokenizer.Token{}
+		prev2 := i >= 2 ? toks[i - 2] : tokenizer.Token{}
+		next1 := i + 1 < len(toks) ? toks[i + 1] : tokenizer.Token{}
+
+		next2 := i + 2 < len(toks) ? toks[i + 2] : tokenizer.Token{}
+
+		// 1. `name : struct` / `name : proc` / `name : struck` (single `:` instead of `::`)
+		if prev2.kind == .Ident && prev1.kind == .Colon && prev2.pos.line == prev1.pos.line && prev1.pos.line == tk.pos.line {
+			if tk.kind != .String && tk.kind != .Rune {
+				if is_odin_decl_kw(tk.text) {
+					msg := fmt.tprintf("Use `::` (constant declaration) instead of `:` to define `%s`: `%s :: %s { ... }`", tk.text, prev2.text, tk.text)
+					_emit(&out, &emitted_lines, file_label, prev1, msg, allocator)
+					continue
+				}
+				if tk.kind == .Ident {
+					if correct_kw, hint, ok := _match_decl_kw_typo(tk.text); ok {
+						msg := fmt.tprintf("Typo & syntax: use `:: %s` instead of `: %s`. %s", correct_kw, tk.text, hint)
+						_emit(&out, &emitted_lines, file_label, tk, msg, allocator)
+						continue
+					}
+				}
+			}
+		}
+
+		// 2. `name :: struck` / `name :: func` / `name :: class`
+		if prev1.kind == .Colon && prev2.kind == .Colon && prev1.pos.line == tk.pos.line && tk.kind == .Ident {
+			if correct_kw, hint, ok := _match_decl_kw_typo(tk.text); ok {
+				msg := fmt.tprintf("Typo: did you mean `%s` instead of `%s`? %s", correct_kw, tk.text, hint)
+				_emit(&out, &emitted_lines, file_label, tk, msg, allocator)
+				continue
+			}
+		}
+
+		// 2b. Missing quotes on `import foo` (`import "foo"` / `import "core:foo"`)
+		if tk.kind == .Import && next1.kind == .Ident && next1.pos.line == tk.pos.line {
+			has_string_path := next2.kind == .String && next2.pos.line == tk.pos.line
+			if !has_string_path {
+				_emit(&out, &emitted_lines, file_label, next1, fmt.tprintf("Odin imports require quotes: e.g. `import \"%s\"` or `import \"core:%s\"`", next1.text, next1.text), allocator)
+				continue
+			}
+		}
+
+		// 2c. C/C#/GLSL type typos in `: Type` / `^Type` / `[]Type` / `-> Type` positions
+		in_type_pos := prev1.pos.line == tk.pos.line && (prev1.kind == .Colon || prev1.kind == .Pointer || prev1.kind == .Close_Bracket || prev1.text == "->")
+		if in_type_pos && tk.kind == .Ident && next1.kind != .Colon && prev1.kind != .Period {
+			odin_ty := ""
+			switch tk.text {
+			case "float", "float32": odin_ty = "f32"
+			case "double", "float64": odin_ty = "f64"
+			case "boolean": odin_ty = "bool"
+			case "String": odin_ty = "string"
+			case "vec2", "float2": odin_ty = "[2]f32"
+			case "vec3", "float3": odin_ty = "[3]f32"
+			case "vec4", "float4": odin_ty = "[4]f32"
+			}
+			if odin_ty != "" && !strings.contains(code, fmt.tprintf("%s ::", tk.text)) && !strings.contains(code, fmt.tprintf("%s::", tk.text)) {
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `%s` instead of `%s`? (Odin primitive/vector type)", odin_ty, tk.text), allocator)
+				continue
+			}
+		}
+
+		// 2d. Inline expression typos (`ture`, `flase`, `null`/`nullptr`)
+		if tk.kind == .Ident && prev1.kind != .Period && next1.kind != .Colon && next1.kind != .Eq {
+			lo_expr := strings.to_lower(tk.text, context.temp_allocator)
+			switch lo_expr {
+			case "ture", "trur":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `true` instead of `%s`?", tk.text), allocator)
+				continue
+			case "flase", "fasle", "fales", "flse":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `false` instead of `%s`?", tk.text), allocator)
+				continue
+			case "null", "nullptr":
+				if !strings.contains(code, fmt.tprintf("%s ::", tk.text)) {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `nil` instead of `%s`? (Odin uses `nil`)", tk.text), allocator)
+					continue
+				}
+			}
+		}
+
+		// 3. Statement-start typos & foreign-language keywords (`retrun`, `swtich`, `improt`, `while`, `elif`, `func foo`, `var x`)
+		at_stmt_start := i == 0 || prev1.kind == .Semicolon || prev1.kind == .Open_Brace || prev1.kind == .Close_Brace || prev1.kind == .Do || prev1.pos.line != tk.pos.line
+		if at_stmt_start && tk.kind == .Ident {
+			lo := strings.to_lower(tk.text, context.temp_allocator)
+			not_decl := next1.kind != .Colon && next1.kind != .Eq && next1.kind != .Period
+			switch lo {
+			case "retrun", "reutrn", "retun", "retrn":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `return` instead of `%s`?", tk.text), allocator)
+			case "breka", "braek", "brek", "breeak":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `break` instead of `%s`?", tk.text), allocator)
+			case "cotinue", "conitnue", "contnue", "contiune", "conitinue":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `continue` instead of `%s`?", tk.text), allocator)
+			case "improt", "imoprt", "imprt", "impotr", "importt":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `import` instead of `%s`?", tk.text), allocator)
+			case "pakcage", "pacakge", "packge", "pacage", "pakcgae", "pckg", "packae", "packgae":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `package` instead of `%s`?", tk.text), allocator)
+			case "swtich", "siwtch", "swicth":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `switch` instead of `%s`?", tk.text), allocator)
+			case "deferr", "dfeer", "defre", "defr":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `defer` instead of `%s`?", tk.text), allocator)
+			case "esle":
+				_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `else` instead of `%s`?", tk.text), allocator)
+			case "els":
+				if next1.kind == .Open_Brace || next1.kind == .If || next1.kind == .Do {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `else` instead of `%s`?", tk.text), allocator)
+				}
+			case "whlie", "whiel", "while":
+				if not_decl {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `for` instead of `%s`? (Odin uses `for` for all loops)", tk.text), allocator)
+				}
+			case "fro":
+				if not_decl && (next1.kind == .Ident || next1.kind == .Open_Brace || next1.kind == .Semicolon || next1.kind == .Do) {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `for` instead of `%s`?", tk.text), allocator)
+				}
+			case "elif", "elsif", "elseif":
+				if not_decl {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `else if` instead of `%s`? (Odin uses `else if`)", tk.text), allocator)
+				}
+			case "foreach":
+				if not_decl {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Typo: did you mean `for` instead of `%s`? (Odin uses `for elem in items`)", tk.text), allocator)
+				}
+			case "class":
+				if next1.kind == .Ident && next1.pos.line == tk.pos.line {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin has no `class` keyword — declare a struct instead: `%s :: struct { ... }`", next1.text), allocator)
+				}
+			case "func", "fn", "function", "def":
+				if next1.kind == .Ident && next1.pos.line == tk.pos.line {
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin declares procedures as `%s :: proc(...) { ... }` (not `%s %s`).", next1.text, tk.text, next1.text), allocator)
+				}
+			case "var", "let", "const":
+				if next1.kind == .Ident && next1.pos.line == tk.pos.line {
+					ex := lo == "const" ? fmt.tprintf("`%s :: value` (constant)", next1.text) : fmt.tprintf("`%s := value` (or `%s: Type`)", next1.text, next1.text)
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin does not use `%s` — declare variables with %s.", tk.text, ex), allocator)
+				}
+			}
+		}
+	}
+	return out[:]
+}
+
+@(private = "file")
+_ast_type_slice :: proc(src: string, n: ^ast.Node) -> string {
+	if n == nil do return ""
+	s := clamp(n.pos.offset, 0, len(src))
+	e := clamp(n.end.offset, s, len(src))
+	return strings.trim_space(src[s:e])
+}
+
+@(private = "file")
+_str_in_slice :: proc(arr: []string, target: string) -> bool {
+	for s in arr do if s == target do return true
+	return false
+}
+
+@(private = "file")
+_collect_immut_param_assigns_in_stmt :: proc(
+	stmt: ^ast.Stmt,
+	used_src: string,
+	line_offset: int,
+	file_label: string,
+	params: ^map[string]string,
+	shadowed: ^[dynamic]string,
+	out: ^[dynamic]Studio_Diagnostic,
+	alloc: mem.Allocator,
+) {
+	if stmt == nil do return
+	#partial switch s in stmt.derived_stmt {
+	case ^ast.Block_Stmt:
+		saved := len(shadowed^)
+		for sub in s.stmts {
+			_collect_immut_param_assigns_in_stmt(sub, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		}
+		resize(shadowed, saved)
+	case ^ast.If_Stmt:
+		saved := len(shadowed^)
+		_collect_immut_param_assigns_in_stmt(s.init, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		_collect_immut_param_assigns_in_stmt(s.body, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		_collect_immut_param_assigns_in_stmt(s.else_stmt, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		resize(shadowed, saved)
+	case ^ast.For_Stmt:
+		saved := len(shadowed^)
+		_collect_immut_param_assigns_in_stmt(s.init, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		_collect_immut_param_assigns_in_stmt(s.body, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		resize(shadowed, saved)
+	case ^ast.Range_Stmt:
+		saved := len(shadowed^)
+		for v in s.vals {
+			if v != nil {
+				if id, ok := v.derived_expr.(^ast.Ident); ok && id.name != "_" {
+					append(shadowed, id.name)
+				}
+			}
+		}
+		_collect_immut_param_assigns_in_stmt(s.body, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		resize(shadowed, saved)
+	case ^ast.Switch_Stmt:
+		saved := len(shadowed^)
+		_collect_immut_param_assigns_in_stmt(s.init, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		_collect_immut_param_assigns_in_stmt(s.body, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		resize(shadowed, saved)
+	case ^ast.Type_Switch_Stmt:
+		saved := len(shadowed^)
+		_collect_immut_param_assigns_in_stmt(s.body, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		resize(shadowed, saved)
+	case ^ast.Case_Clause:
+		saved := len(shadowed^)
+		for sub in s.body {
+			_collect_immut_param_assigns_in_stmt(sub, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		}
+		resize(shadowed, saved)
+	case ^ast.Defer_Stmt:
+		_collect_immut_param_assigns_in_stmt(s.stmt, used_src, line_offset, file_label, params, shadowed, out, alloc)
+	case ^ast.When_Stmt:
+		_collect_immut_param_assigns_in_stmt(s.body, used_src, line_offset, file_label, params, shadowed, out, alloc)
+		_collect_immut_param_assigns_in_stmt(s.else_stmt, used_src, line_offset, file_label, params, shadowed, out, alloc)
+	case ^ast.Value_Decl:
+		for ne in s.names {
+			if ne != nil {
+				if id, ok := ne.derived_expr.(^ast.Ident); ok && id.name != "_" {
+					append(shadowed, id.name)
+				}
+			}
+		}
+		for val in s.values {
+			if val != nil {
+				if pl, ok := val.derived_expr.(^ast.Proc_Lit); ok {
+					_check_proc_lit_immut_params(pl, used_src, line_offset, file_label, out, alloc)
+				}
+			}
+		}
+	case ^ast.Assign_Stmt:
+		for lhs in s.lhs {
+			if lhs == nil do continue
+			id, is_id := lhs.derived_expr.(^ast.Ident)
+			if !is_id || id.name == "_" do continue
+			pt, is_param := params^[id.name]
+			if !is_param || _str_in_slice(shadowed^[:], id.name) do continue
+
+			ln := max(id.pos.line - line_offset, 1)
+			col := max(id.pos.column, 1)
+			msg: string
+			if strings.has_prefix(pt, "^") {
+				msg = fmt.tprintf("Cannot assign to procedure parameter `%s` (Odin parameters are immutable). Dereference the pointer to mutate it: `%s^ = ...`.", id.name, id.name)
+			} else if pt != "" {
+				msg = fmt.tprintf("Cannot assign to procedure parameter `%s: %s` (Odin parameters are immutable copies). Use a local variable (e.g. `res := ...`), or pass a pointer `%s: ^%s` and write `%s^ = ...`.", id.name, pt, id.name, pt, id.name)
+			} else {
+				msg = fmt.tprintf("Cannot assign to procedure parameter `%s` (Odin parameters are immutable copies). Use a local variable or pass a pointer (`^T`) and dereference `%s^ = ...`.", id.name, id.name)
+			}
+			append(out, Studio_Diagnostic{
+				file       = strings.clone(file_label, alloc),
+				line       = ln,
+				column     = col,
+				end_column = col + max(len(id.name), 1),
+				is_warning = false,
+				message    = strings.clone(msg, alloc),
+			})
+		}
+	}
+}
+
+@(private = "file")
+_check_proc_lit_immut_params :: proc(
+	pl: ^ast.Proc_Lit,
+	used_src: string,
+	line_offset: int,
+	file_label: string,
+	out: ^[dynamic]Studio_Diagnostic,
+	alloc: mem.Allocator,
+) {
+	if pl == nil || pl.body == nil || pl.type == nil || pl.type.params == nil do return
+	params := make(map[string]string, 8, context.temp_allocator)
+	for field in pl.type.params.list {
+		if field == nil do continue
+		pt := field.type != nil ? _ast_type_slice(used_src, field.type) : ""
+		for pn in field.names {
+			if pn == nil do continue
+			if id, ok := pn.derived_expr.(^ast.Ident); ok && id.name != "_" {
+				params[id.name] = pt
+			}
+		}
+	}
+	if len(params) == 0 do return
+	shadowed := make([dynamic]string, 0, 8, context.temp_allocator)
+	_collect_immut_param_assigns_in_stmt(pl.body, used_src, line_offset, file_label, &params, &shadowed, out, alloc)
+}
+
+@(private = "file")
+_lint_immutable_param_assignments_from_ast :: proc(
+	f: ^ast.File,
+	used_src: string,
+	line_offset: int,
+	file_label: string,
+	allocator := context.temp_allocator,
+) -> []Studio_Diagnostic {
+	if f == nil || len(f.decls) == 0 do return nil
+	out := make([dynamic]Studio_Diagnostic, 0, 4, allocator)
+	for decl in f.decls {
+		if decl == nil do continue
+		vd, is_vd := decl.derived_stmt.(^ast.Value_Decl)
+		if !is_vd do continue
+		for val in vd.values {
+			if val == nil do continue
+			if pl, ok := val.derived_expr.(^ast.Proc_Lit); ok {
+				_check_proc_lit_immut_params(pl, used_src, line_offset, file_label, &out, allocator)
+			}
+		}
+	}
+	return out[:]
+}
+
+// AST linter catching direct assignments to immutable Odin procedure parameters (`x = ...`)
+// with immediate guidance to use a local variable or pointer dereference (`x: ^T`, `x^ = ...`).
+lint_immutable_param_assignments :: proc(
+	code: string,
+	is_scoped_body: bool = false,
+	file_label: string = "in_ram_buffer.odin",
+	allocator := context.temp_allocator,
+) -> []Studio_Diagnostic {
+	if strings.trim_space(code) == "" do return nil
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+
+	parse_src := code
+	line_offset := is_scoped_body ? 2 : 0
+	if !is_scoped_body && !odin_source_has_package_decl(code) {
+		parse_src = strings.concatenate({"package _ram_immut\n", code}, mem.dynamic_arena_allocator(&arena))
+		line_offset = 1
+	}
+	f, _, used_src := parse_odin_in_arena(parse_src, file_label, is_scoped_body, &arena)
+	return _lint_immutable_param_assignments_from_ast(&f, used_src, line_offset, file_label, allocator)
+}
+
+// Lints an `.odin` file's `package <name>` declaration against its containing folder and sibling `.odin` files:
+// - Missing `package` declaration -> Error on line 1.
+// - Conflicts with sibling `.odin` file(s) in the same directory -> Error on the `package` line.
+// - Standalone file whose package name doesn't match the folder name -> Warning on the `package` line.
+lint_odin_package_for_file :: proc(code: string, file_abs: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
+	if file_abs == "" || len(strings.trim_space(code)) == 0 do return nil
+	low_f := strings.to_lower(file_abs, context.temp_allocator)
+	if !strings.has_suffix(low_f, ".odin") do return nil
+	if is_protected_readonly_script_path(file_abs) do return nil
+
+	dir := filepath.dir(file_abs)
+	if dir == "" || dir == "." do return nil
+	expected_pkg, from_sibling := engine.expected_odin_package_for_dir(dir, file_abs, context.temp_allocator)
+	if expected_pkg == "" do return nil
+	dir_base := filepath.base(dir)
+	if dir_base == "" || dir_base == "." do dir_base = expected_pkg
+
+	actual_pkg, pkg_line, found_pkg := engine.extract_odin_package_name(code, context.temp_allocator)
+	out := make([dynamic]Studio_Diagnostic, 0, 1, allocator)
+	if !found_pkg {
+		append(&out, Studio_Diagnostic{
+			file       = strings.clone(file_abs, allocator),
+			line       = 1,
+			column     = 1,
+			end_column = 16,
+			is_warning = false,
+			message    = fmt.aprintf("Missing package declaration: add 'package %s' for folder '%s' (Alt+Enter to fix).", expected_pkg, dir_base, allocator = allocator),
+		})
+	} else if actual_pkg == "" {
+		append(&out, Studio_Diagnostic{
+			file       = strings.clone(file_abs, allocator),
+			line       = max(pkg_line, 1),
+			column     = 1,
+			end_column = 16,
+			is_warning = false,
+			message    = fmt.aprintf("Incomplete package declaration: expected 'package %s' for folder '%s' (Alt+Enter to fix).", expected_pkg, dir_base, allocator = allocator),
+		})
+	} else if actual_pkg != expected_pkg {
+		ln_str, _ := _line_slice_1based(code, pkg_line)
+		col := 1
+		if pi := strings.index(ln_str, actual_pkg); pi >= 0 do col = pi + 1
+		if from_sibling {
+			append(&out, Studio_Diagnostic{
+				file       = strings.clone(file_abs, allocator),
+				line       = max(pkg_line, 1),
+				column     = col,
+				end_column = col + len(actual_pkg),
+				is_warning = false,
+				message    = fmt.aprintf("Package mismatch: 'package %s' must be 'package %s' for folder '%s' (Alt+Enter to fix).", actual_pkg, expected_pkg, dir_base, allocator = allocator),
+			})
+		} else {
+			append(&out, Studio_Diagnostic{
+				file       = strings.clone(file_abs, allocator),
+				line       = max(pkg_line, 1),
+				column     = col,
+				end_column = col + len(actual_pkg),
+				is_warning = true,
+				message    = fmt.aprintf("Package name '%s' does not match folder '%s' — expected 'package %s' (Alt+Enter to fix).", actual_pkg, dir_base, expected_pkg, allocator = allocator),
+			})
+		}
+	}
+	return out[:]
+}
+
+// Emits a diagnostic on `@(component)` structs that omit `using base: [engine.]CompData` as their first field.
+lint_missing_component_base :: proc(code, file_label: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
+	if code == "" || !strings.contains(code, "@(component") do return nil
+	out := make([dynamic]Studio_Diagnostic, 0, 2, allocator)
+	lines := strings.split_lines(code, context.temp_allocator)
+	for i := 0; i < len(lines); i += 1 {
+		tr := strings.trim_space(lines[i])
+		if tr == "" || strings.has_prefix(tr, "//") do continue
+		if !strings.contains(tr, "@(component") do continue
+		// Find struct declaration within next few lines
+		struct_line_idx := -1
+		for j := i; j < min(len(lines), i + 5); j += 1 {
+			jt := strings.trim_space(lines[j])
+			if strings.contains(jt, "struct") && strings.contains(jt, "{") {
+				struct_line_idx = j
+				break
+			}
+		}
+		if struct_line_idx < 0 do continue
+		has_comp_data := false
+		for k := struct_line_idx + 1; k < min(len(lines), struct_line_idx + 6); k += 1 {
+			kt := strings.trim_space(lines[k])
+			if kt == "" || strings.has_prefix(kt, "//") do continue
+			if strings.has_prefix(kt, "}") do break
+			if strings.contains(kt, "CompData") {
+				has_comp_data = true
+			}
+			break
+		}
+		if !has_comp_data {
+			raw_line := lines[struct_line_idx]
+			col := 1
+			for col <= len(raw_line) && (raw_line[col - 1] == ' ' || raw_line[col - 1] == '\t') {
+				col += 1
+			}
+			append(&out, Studio_Diagnostic{
+				file       = strings.clone(file_label, allocator),
+				line       = struct_line_idx + 1,
+				column     = col,
+				end_column = max(col + 6, len(strings.trim_right_space(raw_line)) + 1),
+				is_warning = false,
+				message    = strings.clone("Missing component base: `@(component)` struct must declare `using base: engine.CompData` as its first field.", allocator),
+			})
+		}
+	}
+	return out[:]
 }
 
 @(private = "file")
@@ -562,7 +1103,11 @@ predict_unsafe_odin_hazards :: proc(code: string, file_label: string = "buffer.o
 	}
 
 	stack_locals := make(map[string]int, 8, context.temp_allocator)
+	stack_arrays := make(map[string]int, 8, context.temp_allocator)
 	slice_views  := make(map[string]int, 8, context.temp_allocator)
+	brace_depth      := 0
+	type_brace_depth := 0
+	pending_type_blk := false
 
 	lines := strings.split_lines(code, context.temp_allocator)
 	for raw_ln, idx in lines {
@@ -570,11 +1115,48 @@ predict_unsafe_odin_hazards :: proc(code: string, file_label: string = "buffer.o
 		ln := raw_ln
 		if cm := strings.index(ln, "//"); cm >= 0 do ln = ln[:cm]
 		trimmed := strings.trim_space(ln)
+
+		prev_brace_depth := brace_depth
+		for bi := 0; bi < len(ln); bi += 1 {
+			if ln[bi] == '{' {
+				brace_depth += 1
+				if pending_type_blk && type_brace_depth == 0 {
+					type_brace_depth = brace_depth
+					pending_type_blk = false
+				}
+			} else if ln[bi] == '}' {
+				if type_brace_depth > 0 && brace_depth <= type_brace_depth {
+					type_brace_depth = 0
+				}
+				if brace_depth > 0 {
+					brace_depth -= 1
+				}
+			}
+		}
+
 		if trimmed == "" do continue
 
-		if strings.contains(trimmed, ":: proc") && !strings.has_prefix(trimmed, "\t") && !strings.has_prefix(trimmed, " ") {
+		if (strings.contains(trimmed, ":: struct") || strings.contains(trimmed, ":: enum") || strings.contains(trimmed, ":: union")) && !strings.contains(trimmed, "}") {
+			if type_brace_depth == 0 {
+				if strings.contains(trimmed, "{") {
+					type_brace_depth = max(brace_depth, 1)
+				} else {
+					pending_type_blk = true
+				}
+			}
+			continue
+		}
+
+		if strings.contains(trimmed, ":: proc") && prev_brace_depth == 0 {
 			clear(&stack_locals)
+			clear(&stack_arrays)
 			clear(&slice_views)
+			pending_type_blk = false
+			continue
+		}
+
+		if prev_brace_depth == 0 || type_brace_depth > 0 {
+			continue
 		}
 
 		if col_eq := strings.index(trimmed, ":="); col_eq > 0 {
@@ -583,18 +1165,34 @@ predict_unsafe_odin_hazards :: proc(code: string, file_label: string = "buffer.o
 			if lhs != "" {
 				if strings.has_prefix(rhs, "[") && !strings.has_prefix(rhs, "[dynamic]") && !strings.has_prefix(rhs, "[]") {
 					stack_locals[lhs] = ln_no
-				} else if !strings.has_prefix(rhs, "[") && !strings.contains(rhs, "make(") && !strings.contains(rhs, "new(") {
+					stack_arrays[lhs] = ln_no
+				} else if !strings.has_prefix(rhs, "[") &&
+				          !strings.has_prefix(rhs, "^") &&
+				          !strings.has_prefix(rhs, "&") &&
+				          !strings.has_prefix(rhs, "rawptr") &&
+				          !strings.contains(rhs, "make(") &&
+				          !strings.contains(rhs, "new(") &&
+				          !strings.contains(rhs, "cast(^") &&
+				          !strings.contains(rhs, "_ref(") &&
+				          !strings.contains(rhs, "_ptr(") {
 					stack_locals[lhs] = ln_no
 				}
 				if src_arr := _slice_alias_source(rhs); src_arr != "" {
 					slice_views[src_arr] = ln_no
 				}
 			}
-		} else if colon := strings.index_byte(trimmed, ':'); colon > 0 && colon + 1 < len(trimmed) && trimmed[colon + 1] != ':' {
+		} else if colon := strings.index_byte(trimmed, ':'); colon > 0 && colon + 1 < len(trimmed) && trimmed[colon + 1] != ':' && trimmed[colon + 1] != '=' {
 			lhs := _first_ident(trimmed[:colon])
 			rhs := strings.trim_space(trimmed[colon + 1:])
-			if lhs != "" && rhs != "" && !strings.contains(trimmed, "proc(") && !strings.has_prefix(rhs, "[dynamic]") && !strings.has_prefix(rhs, "[]") {
+			// Only record fixed-size array or value variable declarations inside proc bodies (skip struct fields, pointers, slices, procs)
+			is_fixed_arr := strings.has_prefix(rhs, "[") && !strings.has_prefix(rhs, "[dynamic]") && !strings.has_prefix(rhs, "[]")
+			is_ptr_or_slice := strings.has_prefix(rhs, "^") || strings.has_prefix(rhs, "[dynamic]") || strings.has_prefix(rhs, "[]") || strings.has_prefix(rhs, "rawptr") || rhs == "string" || rhs == "cstring"
+			is_proc_sig := strings.contains(trimmed, "proc(") || strings.contains(trimmed, "proc \"")
+			if lhs != "" && rhs != "" && !is_proc_sig && !is_ptr_or_slice {
 				stack_locals[lhs] = ln_no
+				if is_fixed_arr {
+					stack_arrays[lhs] = ln_no
+				}
 			}
 		}
 
@@ -614,7 +1212,7 @@ predict_unsafe_odin_hazards :: proc(code: string, file_label: string = "buffer.o
 				}
 			} else if br := strings.index_byte(ret_e, '['); br > 0 && strings.contains(ret_e[br:], ":") {
 				nm := _first_ident(ret_e[:br])
-				if _, is_local := stack_locals[nm]; is_local {
+				if _, is_arr := stack_arrays[nm]; is_arr {
 					append(&out, Studio_Diagnostic{
 						file       = strings.clone(file_label, allocator),
 						line       = ln_no,
@@ -880,7 +1478,7 @@ _unlink_junctions_in_dir :: proc(dir_abs: string) {
 			for e in entries {
 				if e.name == "." || e.name == ".." do continue
 				full, _ := filepath.join({dir_abs, e.name}, context.temp_allocator)
-				if e.type == .Directory {
+				if e.type == .Directory || e.type == .Symlink {
 					_ = engine.os_remove_dir_link(full)
 				}
 			}
@@ -893,6 +1491,8 @@ _unlink_junctions_in_dir :: proc(dir_abs: string) {
 _unlink_checker_env_junctions :: proc(repo_root: string) {
 	if repo_root == "" do return
 	env_root, _ := filepath.join({repo_root, "builds", "_studio_check_env"}, context.temp_allocator)
+	sandbox_dir, _ := filepath.join({env_root, "pkg_sandbox"}, context.temp_allocator)
+	_unlink_junctions_in_dir(sandbox_dir)
 	haati_col, _ := filepath.join({env_root, "haati_col"}, context.temp_allocator)
 	if !os.is_dir(haati_col) do return
 
@@ -903,7 +1503,7 @@ _unlink_checker_env_junctions :: proc(repo_root: string) {
 		if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
 			for e in entries {
 				if e.name == "." || e.name == ".." || e.name == "packages" do continue
-				if e.type == .Directory {
+				if e.type == .Directory || e.type == .Symlink {
 					full, _ := filepath.join({haati_col, e.name}, context.temp_allocator)
 					_ = engine.os_remove_dir_link(full)
 				}
@@ -917,6 +1517,11 @@ _unlink_checker_env_junctions :: proc(repo_root: string) {
 _sync_dir_link :: proc(link_path, target_dir: string) {
 	if target_dir == "" || !os.is_dir(target_dir) do return
 	if os.is_dir(link_path) do return
+	when ODIN_OS != .Windows {
+		if linfo, lerr := os.lstat(link_path, context.temp_allocator); lerr == nil && linfo.type == .Symlink {
+			_ = os.remove(link_path)
+		}
+	}
 	_ = engine.os_create_dir_link(link_path, target_dir)
 }
 
@@ -944,10 +1549,28 @@ _ensure_haati_col_links :: proc(repo_root, env_root: string, proj_slug: string) 
 		if dh, derr := os.open(src_pkgs); derr == nil {
 			if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
 				for e in entries {
-					if e.type != .Directory do continue
+					if e.type != .Directory && e.type != .Symlink do continue
 					// Keep active project pointed at `proj_mirror/<slug>` rather than `haati/packages/`
-					if proj_slug != "" && strings.equal_fold(e.name, proj_slug) do continue
+					if proj_slug != "" && engine.paths_equal(e.name, proj_slug) do continue
 					src_d, _ := filepath.join({src_pkgs, e.name}, context.temp_allocator)
+					if !os.is_dir(src_d) do continue
+					dst_d, _ := filepath.join({pkgs_col_dir, e.name}, context.temp_allocator)
+					_sync_dir_link(dst_d, src_d)
+				}
+			}
+			os.close(dh)
+		}
+	}
+
+	// Fallback: also link any `plugins/<name>` not yet present in `haati_col/packages/` (e.g. fresh/copied workspace with spaces)
+	src_plugins, _ := filepath.join({repo_root, "plugins"}, context.temp_allocator)
+	if os.is_dir(src_plugins) {
+		if dh, derr := os.open(src_plugins); derr == nil {
+			if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
+				for e in entries {
+					if e.type != .Directory && e.type != .Symlink do continue
+					if proj_slug != "" && engine.paths_equal(e.name, proj_slug) do continue
+					src_d, _ := filepath.join({src_plugins, e.name}, context.temp_allocator)
 					if !os.is_dir(src_d) do continue
 					dst_d, _ := filepath.join({pkgs_col_dir, e.name}, context.temp_allocator)
 					_sync_dir_link(dst_d, src_d)
@@ -960,9 +1583,7 @@ _ensure_haati_col_links :: proc(repo_root, env_root: string, proj_slug: string) 
 	// Unlink stale project mirror junction when switching active projects
 	if _chk.linked_proj_slug != "" && _chk.linked_proj_slug != proj_slug {
 		old_link, _ := filepath.join({pkgs_col_dir, _chk.linked_proj_slug}, context.temp_allocator)
-		if os.is_dir(old_link) {
-			_ = engine.os_remove_dir_link(old_link)
-		}
+		_ = engine.os_remove_dir_link(old_link)
 		delete(_chk.linked_proj_slug, runtime.default_allocator())
 		_chk.linked_proj_slug = ""
 	}
@@ -987,19 +1608,27 @@ _sync_proj_mirror_tree :: proc(
 	for e in entries {
 		if strings.has_prefix(e.name, ".") do continue
 		if e.type == .Directory {
-			if e.name == "builds" || e.name == "cache" || e.name == "Library" || e.name == "Temp" do continue
+			if strings.equal_fold(e.name, "builds") ||
+			   strings.equal_fold(e.name, "cache") ||
+			   strings.equal_fold(e.name, "library") ||
+			   strings.equal_fold(e.name, "temp") ||
+			   strings.equal_fold(e.name, "logs") ||
+			   strings.equal_fold(e.name, "usersettings") ||
+			   strings.equal_fold(e.name, "projectsettings") {
+				continue
+			}
 			sub_src, _ := filepath.join({src_dir, e.name}, context.temp_allocator)
 			sub_dst, _ := filepath.join({dst_dir, e.name}, context.temp_allocator)
-			live_names[strings.to_lower(e.name, context.temp_allocator)] = true
+			live_names[_norm_path_key(e.name, context.temp_allocator)] = true
 			_sync_proj_mirror_tree(sub_src, sub_dst, prev_overlaid, staged_map)
 			continue
 		}
-		if e.type != .Regular || !strings.has_suffix(e.name, ".odin") do continue
+		if e.type != .Regular || !strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") do continue
 
 		src_f, _ := filepath.join({src_dir, e.name}, context.temp_allocator)
 		dst_f, _ := filepath.join({dst_dir, e.name}, context.temp_allocator)
 		dst_key := _norm_path_key(dst_f, context.temp_allocator)
-		live_names[strings.to_lower(e.name, context.temp_allocator)] = true
+		live_names[_norm_path_key(e.name, context.temp_allocator)] = true
 		staged_map^[dst_key] = _norm_path(src_f, context.temp_allocator)
 
 		need_copy := dst_key in prev_overlaid^
@@ -1024,7 +1653,7 @@ _sync_proj_mirror_tree :: proc(
 		if dentries, drerr := os.read_dir(ddh, -1, context.temp_allocator); drerr == nil {
 			for de in dentries {
 				if de.name == "." || de.name == ".." do continue
-				if !(strings.to_lower(de.name, context.temp_allocator) in live_names) {
+				if !(_norm_path_key(de.name, context.temp_allocator) in live_names) {
 					rm_p, _ := filepath.join({dst_dir, de.name}, context.temp_allocator)
 					if de.type == .Regular {
 						_ = os.remove(rm_p)
@@ -1073,6 +1702,174 @@ _write_overlay_file :: proc(
 	staged_map^[dst_key] = _norm_path(orig_abs, context.temp_allocator)
 	new_overlaid^[dst_key] = true
 	return true
+}
+
+@(private = "file")
+_pkg_dir_uses_parent_rel_import :: proc(abs_pkg_dir: string) -> bool {
+	if abs_pkg_dir == "" || !os.is_dir(abs_pkg_dir) do return false
+	dh, derr := os.open(abs_pkg_dir)
+	if derr != nil do return false
+	defer os.close(dh)
+	entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
+	if rerr != nil do return false
+	for e in entries {
+		if e.type != .Regular || !strings.has_suffix(e.name, ".odin") do continue
+		fp, _ := filepath.join({abs_pkg_dir, e.name}, context.temp_allocator)
+		if raw, rerr2 := os.read_entire_file(fp, context.temp_allocator); rerr2 == nil {
+			if strings.contains(string(raw), "\"../") do return true
+		}
+	}
+	return false
+}
+
+// Stages built-in `@(bp_node)` / `@(hot_proc)` helper sources from `haati/hot_scripts/` into
+// `target_dir` so `.bodin` scripts (`package hot_scripts`) resolve `__bpwrap_*` and runtime helpers.
+stage_bodin_check_helpers :: proc(repo_root, target_dir: string, staged_map: ^map[string]string = nil) {
+	if repo_root == "" || target_dir == "" do return
+	hot_dir, _ := filepath.join({repo_root, "haati", "hot_scripts"}, context.temp_allocator)
+	if !os.is_dir(hot_dir) do return
+	_ = os.make_directory_all(target_dir)
+	for fname in ([3]string{"builtin_bp_nodes.odin", "bp_nodes_wrappers_generated.odin", "builtin_hot_scripts.odin"}) {
+		src_f, _ := filepath.join({hot_dir, fname}, context.temp_allocator)
+		dst_f, _ := filepath.join({target_dir, fname}, context.temp_allocator)
+		if os.exists(dst_f) || !os.exists(src_f) do continue
+		if raw, err := os.read_entire_file(src_f, context.temp_allocator); err == nil {
+			if os.write_entire_file(dst_f, raw) == nil && staged_map != nil {
+				staged_map^[_norm_path_key(dst_f, context.temp_allocator)] = _norm_path(src_f, context.temp_allocator)
+			}
+		}
+	}
+}
+
+@(private = "file")
+_is_safe_stage_b_bp_var_type :: proc(t: string) -> bool {
+	tr := strings.trim_space(t)
+	if tr == "" || strings.contains_any(tr, " ()\t\r\n") do return false
+	switch tr {
+	case "f32", "f64", "int", "uint", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "bool", "string", "cstring", "rawptr",
+	     "[2]f32", "[3]f32", "[4]f32", "quaternion128", "hot.Hot_Entity":
+		return true
+	}
+	return false
+}
+
+// Builds the synthetic package/import/scope header prepended during Stage-B `odin check`
+// for both scoped node bodies (`is_scoped = true`) and standalone Blueprint `Odin_Function_Node`
+// declarations (`is_scoped = false`, no `package` line). Returns the exact newline count so
+// compiler diagnostics map 1:1 back to the user's buffer lines.
+build_scoped_stage_b_header :: proc(
+	sandbox_pkg: string,
+	ram_code: string,
+	is_scoped: bool,
+	allocator := context.temp_allocator,
+) -> (header: string, line_count: int) {
+	pkg := sandbox_pkg != "" ? sandbox_pkg : "hot_scripts"
+	sb := strings.builder_make(0, 384, allocator)
+	fmt.sbprintf(&sb, "package %s\n", pkg)
+
+	has_user_imports := strings.contains(ram_code, "import ")
+	if !has_user_imports || !strings.contains(ram_code, "\"core:math\"") {
+		strings.write_string(&sb, "@(require) import \"core:math\"\n")
+	}
+	if !has_user_imports || !strings.contains(ram_code, "\"core:math/linalg\"") {
+		strings.write_string(&sb, "@(require) import \"core:math/linalg\"\n")
+	}
+	if !has_user_imports || !strings.contains(ram_code, "\"haati:engine/hot_api\"") {
+		strings.write_string(&sb, "@(require) import hot \"haati:engine/hot_api\"\n")
+	}
+
+	bp_vars := _snapshot_bp_vars_for_checker(context.temp_allocator)
+	bp_fields_sb := strings.builder_make(0, 128, context.temp_allocator)
+	bp_field_cnt := 0
+	for v in bp_vars {
+		nm := strings.trim_space(v.name)
+		if nm == "" || nm == "api" || nm == "self" || nm == "dt" || nm == "bp" || strings.contains_any(nm, " ()\t\r\n") {
+			continue
+		}
+		ft := _is_safe_stage_b_bp_var_type(v.odin_type) ? strings.trim_space(v.odin_type) : "rawptr"
+		if bp_field_cnt > 0 do strings.write_string(&bp_fields_sb, ", ")
+		fmt.sbprintf(&bp_fields_sb, "%s: %s", nm, ft)
+		bp_field_cnt += 1
+	}
+	bp_fields := strings.to_string(bp_fields_sb)
+
+	if is_scoped {
+		if bp_field_cnt > 0 {
+			strings.write_string(&sb, "_MH_StageB_BP :: struct { ")
+			strings.write_string(&sb, bp_fields)
+			strings.write_string(&sb, " }\n")
+			strings.write_string(&sb, "_mh_stage_b_scoped :: proc(api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, using bp: ^_MH_StageB_BP, dt: f32) {\n")
+		} else {
+			strings.write_string(&sb, "_mh_stage_b_scoped :: proc(api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32) {\n")
+		}
+	} else {
+		strings.write_string(&sb, "@(private = \"file\") api: ^hot.Engine_Hot_API\n")
+		strings.write_string(&sb, "@(private = \"file\") self: hot.Hot_Entity\n")
+		strings.write_string(&sb, "@(private = \"file\") dt: f32\n")
+		if bp_field_cnt > 0 {
+			strings.write_string(&sb, "@(private = \"file\") _MH_StageB_BP :: struct { ")
+			strings.write_string(&sb, bp_fields)
+			strings.write_string(&sb, " }; @(private = \"file\") bp: ^_MH_StageB_BP\n")
+		}
+	}
+
+	header = strings.to_string(sb)
+	for i := 0; i < len(header); i += 1 {
+		if header[i] == '\n' do line_count += 1
+	}
+	return header, line_count
+}
+
+// Returns the `-collection:haati` directory to pass to `odin check`. When checking an
+// in-repo `haati/...` package directly against the repo root, pointing `-collection:haati`
+// at `<repo_root>/haati` ensures relative imports (like `"core"`) and `"haati:..."`
+// imports canonicalize to the exact same directory instead of duplicating `package core`
+// across Windows junctions in `builds/_studio_check_env/haati_col/`.
+@(private = "file")
+_dir_has_any_odin_file :: proc(abs_dir: string) -> bool {
+	if abs_dir == "" || !os.is_dir(abs_dir) do return false
+	dh, derr := os.open(abs_dir)
+	if derr != nil do return false
+	defer os.close(dh)
+	entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
+	if rerr != nil do return false
+	for e in entries {
+		if e.type == .Regular && strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_repo_relative_if_inside :: proc(repo_root, target_path: string, allocator := context.temp_allocator) -> string {
+	norm_t := _norm_path(target_path, context.temp_allocator)
+	if repo_root == "" || !filepath.is_abs(norm_t) {
+		return strings.clone(norm_t, allocator)
+	}
+	rk := _norm_path_key(repo_root, context.temp_allocator)
+	tk := _norm_path_key(norm_t, context.temp_allocator)
+	pref := fmt.tprintf("%s/", rk)
+	if strings.has_prefix(tk, pref) && len(norm_t) > len(pref) {
+		return strings.clone(norm_t[len(pref):], allocator)
+	}
+	return strings.clone(norm_t, allocator)
+}
+
+stage_effective_haati_collection :: proc(repo_root, haati_col_dir, check_target, pkg_dir: string, allocator := context.temp_allocator) -> string {
+	norm_ct  := _repo_relative_if_inside(repo_root, check_target, context.temp_allocator)
+	norm_pkg := _repo_relative_if_inside(repo_root, pkg_dir, context.temp_allocator)
+	use_repo_haati := haati_col_dir == "" ||
+		strings.has_prefix(norm_ct, "haati/") ||
+		strings.has_prefix(norm_ct, "plugins/") ||
+		strings.has_prefix(norm_pkg, "haati/engine") ||
+		strings.has_prefix(norm_pkg, "haati/editor") ||
+		strings.has_prefix(norm_pkg, "plugins/")
+	if use_repo_haati && repo_root != "" {
+		joined, _ := filepath.join({repo_root, "haati"}, allocator)
+		return joined
+	}
+	return strings.clone(haati_col_dir, allocator)
 }
 
 @(private = "file")
@@ -1134,9 +1931,10 @@ _stage_check_environment :: proc(
 			}
 		}
 
-		// If the currently focused buffer is inside the active project, check its mirrored dir!
+		// If the currently focused buffer is inside the active project, check its mirrored dir
+		// (except `.bodin`, which lives in `package hot_scripts` and needs built-in wrapper isolation).
 		file_key := _norm_path_key(file_abs, context.temp_allocator)
-		if !is_scoped && file_abs != "" && strings.has_prefix(file_key, norm_proj_key) {
+		if !is_scoped && !is_bodin && file_abs != "" && strings.has_prefix(file_key, norm_proj_key) {
 			rel_sub := strings.trim_prefix(_norm_path(file_abs, context.temp_allocator)[len(norm_proj_key):], "/")
 			rel_dir := _dir_of_temp(rel_sub)
 			dst_active: string
@@ -1153,33 +1951,80 @@ _stage_check_environment :: proc(
 		}
 	}
 
-	// Packages using relative `"../..."` imports (like `haati/editor`) check their real pkg_dir
-	// against `haati_col` so relative paths resolve naturally.
-	uses_rel_parent := pkg_dir == "haati/editor" || strings.contains(ram_code, "\"../")
-	if !is_scoped && uses_rel_parent && abs_pkg_dir != "" && os.is_dir(abs_pkg_dir) && !is_bodin {
-		return strings.clone(pkg_dir, allocator), haati_col_dir, proj_mirror_slug, proj_root, proj_slug, staged_map, new_overlaid, "", 0, true
+	// Packages using relative `"../..."` imports (like `haati/editor`, or sibling `.odin` files with `"../"`)
+	// or built-in engine/editor/plugin packages check their real `pkg_dir` against `haati_col`
+	// so both sibling (`"../..."`) and child (`"core"`, `"hot_api"`) relative imports resolve naturally.
+	// Resolve missing/unlinked `haati/packages/<plugin>` to `plugins/<plugin>` or the real file directory
+	// so copied engine folders with spaces (e.g. `Haati_Engine - Copy`) never check an empty directory!
+	eff_abs_pkg_dir := abs_pkg_dir
+	eff_pkg_dir     := pkg_dir
+	if !_dir_has_any_odin_file(eff_abs_pkg_dir) {
+		if strings.has_prefix(eff_pkg_dir, "haati/packages/") {
+			alt_rel := fmt.tprintf("plugins/%s", eff_pkg_dir[len("haati/packages/"):])
+			alt_abs, _ := filepath.join({repo_root, alt_rel}, context.temp_allocator)
+			if _dir_has_any_odin_file(alt_abs) {
+				eff_pkg_dir     = alt_rel
+				eff_abs_pkg_dir = alt_abs
+			}
+		}
+		if !_dir_has_any_odin_file(eff_abs_pkg_dir) && file_abs != "" {
+			fdir := _dir_of_temp(file_abs)
+			if _dir_has_any_odin_file(fdir) {
+				eff_abs_pkg_dir = fdir
+				eff_pkg_dir     = _repo_relative_if_inside(repo_root, fdir, context.temp_allocator)
+			}
+		}
+	}
+
+	is_in_repo_haati := strings.has_prefix(eff_pkg_dir, "haati/") || strings.has_prefix(eff_pkg_dir, "plugins/")
+	is_standalone_decl := !is_scoped && !is_bodin && strings.trim_space(ram_code) != "" &&
+		(!odin_source_has_package_decl(ram_code) || filepath.base(file_abs) == SCOPED_NODE_DECL_VIRTUAL_FILE)
+	uses_rel_parent := eff_pkg_dir == "haati/editor" || strings.contains(ram_code, "\"../") || is_in_repo_haati || _pkg_dir_uses_parent_rel_import(eff_abs_pkg_dir)
+	if !is_standalone_decl && (!is_scoped || is_in_repo_haati) && uses_rel_parent && eff_abs_pkg_dir != "" && _dir_has_any_odin_file(eff_abs_pkg_dir) && !is_bodin {
+		check_rel := _repo_relative_if_inside(repo_root, eff_pkg_dir != "" ? eff_pkg_dir : eff_abs_pkg_dir, context.temp_allocator)
+		if is_scoped && strings.has_prefix(check_rel, "haati/engine") {
+			// Scoped popups on `haati/engine*` check the real package without duplicating `package core` in `pkg_sandbox/`.
+			return strings.clone(check_rel, allocator), haati_col_dir, proj_mirror_slug, proj_root, proj_slug, staged_map, new_overlaid, "", 0, true
+		}
+		if !is_scoped {
+			return strings.clone(check_rel, allocator), haati_col_dir, proj_mirror_slug, proj_root, proj_slug, staged_map, new_overlaid, "", 0, true
+		}
 	}
 
 	// Stage any other workspace/plugin/sandbox `.odin`/`.bodin` package in `pkg_sandbox/`
 	sandbox_dir, _ := filepath.join({env_root, "pkg_sandbox"}, context.temp_allocator)
 	_ = os.make_directory_all(sandbox_dir)
+	_unlink_junctions_in_dir(sandbox_dir)
 	_clean_dir_regular_files(sandbox_dir)
 
 	sandbox_pkg := "hot_scripts"
+	active_bodin_gen_name := is_bodin ? _staged_bodin_odin_filename(file_abs, context.temp_allocator) : ""
 	active_is_test := file_abs != "" && strings.has_suffix(file_abs, "_test.odin")
-	if abs_pkg_dir != "" && os.is_dir(abs_pkg_dir) {
-		if dh, derr := os.open(abs_pkg_dir); derr == nil {
+	if eff_abs_pkg_dir != "" && os.is_dir(eff_abs_pkg_dir) {
+		if dh, derr := os.open(eff_abs_pkg_dir); derr == nil {
 			if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
 				for e in entries {
-					if e.type != .Regular || !strings.has_suffix(e.name, ".odin") do continue
-					if strings.has_suffix(e.name, "_test.odin") && !active_is_test do continue
-					src_f, _ := filepath.join({abs_pkg_dir, e.name}, context.temp_allocator)
+					if strings.has_prefix(e.name, ".") do continue
+					src_f, _ := filepath.join({eff_abs_pkg_dir, e.name}, context.temp_allocator)
 					dst_f, _ := filepath.join({sandbox_dir, e.name}, context.temp_allocator)
+					if e.type == .Directory || (e.type == .Symlink && os.is_dir(src_f)) {
+						if e.name != "tests" && e.name != "builds" && e.name != "library" {
+							_sync_dir_link(dst_f, src_f)
+						}
+						continue
+					}
+					if e.type != .Regular || !strings.has_suffix(e.name, ".odin") do continue
+					if is_bodin && active_bodin_gen_name != "" && strings.equal_fold(e.name, active_bodin_gen_name) do continue
+					// Skip previously baked Blueprint graph files when checking a standalone node declaration
+					// or scoped body so editing `MyNode :: proc(...)` never collides with its baked copy!
+					if (is_scoped || is_standalone_decl) && strings.has_suffix(e.name, "_mhgraph_generated.odin") do continue
+					if strings.has_suffix(e.name, "_test.odin") && !active_is_test do continue
 					if raw, rerr2 := os.read_entire_file(src_f, context.temp_allocator); rerr2 == nil {
 						raw_txt := string(raw)
-						if odin_source_has_package_decl(raw_txt) {
-							pn := extract_odin_package_name(raw_txt)
-							if pn != "" do sandbox_pkg = pn
+						file_pkg := odin_source_has_package_decl(raw_txt) ? extract_odin_package_name(raw_txt) : ""
+						if is_bodin && file_pkg != "" && file_pkg != "hot_scripts" do continue
+						if !is_bodin && file_pkg != "" {
+							sandbox_pkg = file_pkg
 						}
 						if os.write_entire_file(dst_f, raw) == nil {
 							staged_map[_norm_path_key(dst_f, context.temp_allocator)] = _norm_path(src_f, context.temp_allocator)
@@ -1195,6 +2040,9 @@ _stage_check_environment :: proc(
 	for ov in overlays {
 		ov_dir_key := _norm_path_key(_dir_of_temp(ov.abs_path), context.temp_allocator)
 		if norm_pkg_key != "" && ov_dir_key == norm_pkg_key {
+			if is_bodin && !ov.is_bodin && odin_source_has_package_decl(ov.code) && extract_odin_package_name(ov.code) != "hot_scripts" {
+				continue
+			}
 			ov_name := ov.is_bodin ? _staged_bodin_odin_filename(ov.abs_path, context.temp_allocator) : filepath.base(ov.abs_path)
 			dst_ov, _ := filepath.join({sandbox_dir, ov_name}, context.temp_allocator)
 			tmp_overlaid := make(map[string]bool, 4, context.temp_allocator)
@@ -1207,20 +2055,15 @@ _stage_check_environment :: proc(
 		ov_name := is_bodin ? _staged_bodin_odin_filename(file_abs, context.temp_allocator) : (file_abs != "" ? filepath.base(file_abs) : "in_ram_script.odin")
 		orig_label := file_abs != "" ? file_abs : "in_ram_buffer.odin"
 		if is_scoped {
-			ov_name = "__mh_scoped_body_sandbox.odin"
-			header := fmt.tprintf("package %s\nimport \"core:math\"\nimport \"core:math/linalg\"\nimport hot \"haati:engine/hot_api\"\n_mh_stage_b_scoped :: proc(api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32) {\n", sandbox_pkg)
+			ov_name = "mh_scoped_body_sandbox.odin"
+			header, hdr_lines := build_scoped_stage_b_header(sandbox_pkg, ram_code, true, context.temp_allocator)
 			write_code = strings.concatenate({header, ram_code, "\n}\n"}, context.temp_allocator)
-			synthetic_header_lines = 5
+			synthetic_header_lines = hdr_lines
 		} else if !is_bodin && !odin_source_has_package_decl(ram_code) {
-			if strings.contains(ram_code, "import ") {
-				header := fmt.tprintf("package %s\n", sandbox_pkg)
-				write_code = strings.concatenate({header, ram_code}, context.temp_allocator)
-				synthetic_header_lines = 1
-			} else {
-				header := fmt.tprintf("package %s\nimport \"core:math\"\nimport \"core:math/linalg\"\nimport hot \"haati:engine/hot_api\"\n", sandbox_pkg)
-				write_code = strings.concatenate({header, ram_code}, context.temp_allocator)
-				synthetic_header_lines = 4
-			}
+			ov_name = "mh_scoped_node_decl_sandbox.odin"
+			header, hdr_lines := build_scoped_stage_b_header(sandbox_pkg, ram_code, false, context.temp_allocator)
+			write_code = strings.concatenate({header, ram_code}, context.temp_allocator)
+			synthetic_header_lines = hdr_lines
 		}
 		staged_target_file = strings.clone(orig_label, allocator)
 		dst_ov, _ := filepath.join({sandbox_dir, ov_name}, context.temp_allocator)
@@ -1228,6 +2071,10 @@ _stage_check_environment :: proc(
 		if !_write_overlay_file(dst_ov, orig_label, write_code, is_bodin, &staged_map, &tmp_overlaid) {
 			return "", "", "", "", "", staged_map, new_overlaid, "", 0, false
 		}
+	}
+
+	if is_bodin || sandbox_pkg == "hot_scripts" {
+		stage_bodin_check_helpers(repo_root, sandbox_dir, &staged_map)
 	}
 
 	return strings.clone("builds/_studio_check_env/pkg_sandbox", allocator), haati_col_dir, proj_mirror_slug, proj_root, proj_slug, staged_map, new_overlaid, staged_target_file, synthetic_header_lines, true
@@ -1333,11 +2180,20 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			is_scoped   := _chk.req_is_scoped
 			sync.mutex_unlock(&_chk.mu)
 
-			diags, syn_ms := check_odin_syntax_in_ram(code_copy, is_scoped, context.temp_allocator)
+			diags_raw, syn_ms := check_odin_syntax_in_ram(code_copy, is_scoped, context.temp_allocator)
+			diags_buf := make([dynamic]Studio_Diagnostic, 0, len(diags_raw) + 2, context.temp_allocator)
+			for d in diags_raw do append(&diags_buf, d)
+			if !is_scoped && file_copy != "" {
+				pkg_diags := lint_odin_package_for_file(code_copy, file_copy, context.temp_allocator)
+				_merge_diagnostics_no_dup_line(&diags_buf, pkg_diags, context.temp_allocator)
+			}
+			diags := diags_buf[:]
 			last_syntax_rev = cur_rev
+			skip_hazards_a := is_protected_readonly_script_path(file_copy)
 			has_syn_errors := false
 			first_err_line := 1
 			for d in diags {
+				if skip_hazards_a && strings.has_prefix(d.message, "[UNSAFE]") do continue
 				if !d.is_warning {
 					if !has_syn_errors do first_err_line = d.line
 					has_syn_errors = true
@@ -1351,6 +2207,7 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 				prev_a := context.allocator
 				context.allocator = runtime.default_allocator()
 				for d in diags {
+					if skip_hazards_a && strings.has_prefix(d.message, "[UNSAFE]") do continue
 					df := (d.file == "in_ram_buffer.odin" && file_copy != "") ? file_copy : d.file
 					append(&_chk.pub_diags, Studio_Diagnostic{
 						file       = strings.clone(df),
@@ -1386,6 +2243,9 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 				}
 				_chk.pub_revision  = cur_rev
 				_chk.pub_syntax_ms = syn_ms
+				if has_syn_errors || !has_pkg {
+					_chk.req_force_stage_b = false
+				}
 				if has_syn_errors {
 					_chk.pub_stage = .Syntax_Error
 					_set_pub_summary_locked(fmt.tprintf("Syntax Error (Line %d) — %.2f ms", first_err_line, syn_ms))
@@ -1458,29 +2318,46 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			comp_diags: []Studio_Diagnostic = nil
 			comp_exit := 0
 			if stage_ok && check_target != "" {
-				cmd := make([dynamic]string, context.temp_allocator)
-				if check_target == "haati/editor" {
-					append(&cmd, odin_exe, "check", "haati/editor")
-				} else {
-					append(&cmd, odin_exe, "check", check_target, "-no-entry-point")
+				check_arg := _repo_relative_if_inside(repo_root, check_target, context.temp_allocator)
+				check_abs := filepath.is_abs(check_arg) ? check_arg : _join_path({repo_root, check_arg}, context.temp_allocator)
+				if !_dir_has_any_odin_file(check_abs) {
+					stage_ok = false
 				}
+			}
+			if stage_ok && check_target != "" {
+				check_arg := _repo_relative_if_inside(repo_root, check_target, context.temp_allocator)
+				cmd := make([dynamic]string, context.temp_allocator)
+				if check_arg == "haati/editor" {
+					append(&cmd, odin_exe, "check", "haati/editor", "-vet-unused")
+				} else {
+					// Isolated `-no-entry-point` packages must not use `-vet-unused` so uninstantiated
+					// polymorphic procs / helper imports do not emit false unused-import errors.
+					append(&cmd, odin_exe, "check", check_arg, "-no-entry-point")
+				}
+				eff_haati_abs := stage_effective_haati_collection(repo_root, haati_col_dir, check_arg, pkg_dir, context.temp_allocator)
+				if !os.is_dir(eff_haati_abs) {
+					eff_haati_abs = _join_path({repo_root, "haati"}, context.temp_allocator)
+				}
+				eff_haati_col := _repo_relative_if_inside(repo_root, eff_haati_abs, context.temp_allocator)
 				append(&cmd,
 					"-thread-count:2",
-					fmt.tprintf("-collection:haati=%s", haati_col_dir),
-					fmt.tprintf("-collection:moonhug=%s", haati_col_dir),
+					fmt.tprintf("-collection:haati=%s", eff_haati_col),
+					fmt.tprintf("-collection:moonhug=%s", eff_haati_col),
 				)
 				if proj_mirror_slug != "" && proj_slug != "" {
+					rel_pm := _repo_relative_if_inside(repo_root, proj_mirror_slug, context.temp_allocator)
 					append(&cmd,
-						fmt.tprintf("-collection:project=%s", proj_mirror_slug),
-						fmt.tprintf("-collection:%s=%s", proj_slug, proj_mirror_slug),
+						fmt.tprintf("-collection:project=%s", rel_pm),
+						fmt.tprintf("-collection:%s=%s", proj_slug, rel_pm),
 					)
-				} else if proj_root != "" && proj_slug != "" {
+				} else if proj_root != "" && proj_slug != "" && _dir_has_any_odin_file(proj_root) {
+					rel_pr := _repo_relative_if_inside(repo_root, proj_root, context.temp_allocator)
 					append(&cmd,
-						fmt.tprintf("-collection:project=%s", proj_root),
-						fmt.tprintf("-collection:%s=%s", proj_slug, proj_root),
+						fmt.tprintf("-collection:project=%s", rel_pr),
+						fmt.tprintf("-collection:%s=%s", proj_slug, rel_pr),
 					)
 				}
-				append(&cmd, "-vet-unused", "-ignore-unknown-attributes", "-json-errors")
+				append(&cmd, "-ignore-unknown-attributes", "-json-errors")
 
 				if p_h, started := engine.bg_process_start_to_file(repo_root, cmd[:], nil, json_out_path, true); started {
 					exited, exit_code := engine.bg_process_wait(&p_h, 25000)
@@ -1506,8 +2383,10 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			last_compiler_rev = cur_rev
 
 			display_file := file_abs != "" ? file_abs : "in_ram_buffer.odin"
-			hazards_b := predict_unsafe_odin_hazards(ram_code, display_file, context.temp_allocator)
+			is_bodin_b := strings.has_suffix(strings.to_lower(display_file, context.temp_allocator), ".bodin")
+			hazards_b := !is_protected_readonly_script_path(display_file) ? predict_unsafe_odin_hazards(ram_code, display_file, context.temp_allocator) : nil
 			legacy_b  := strings.contains(ram_code, "moonhug:") ? lint_legacy_moonhug_imports(ram_code, display_file, proj_slug, context.temp_allocator) : nil
+			immut_b   := !is_bodin_b ? lint_immutable_param_assignments(ram_code, comp_is_scoped, display_file, context.temp_allocator) : nil
 
 			// Map staged compiler diagnostics back to exact workspace/project file paths and count real errors.
 			final_diags := make([dynamic]Studio_Diagnostic, 0, len(comp_diags) + len(hazards_b) + len(legacy_b), context.temp_allocator)
@@ -1521,7 +2400,8 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			for d in comp_diags {
 				df := _remap_checker_diag_path(d.file, repo_root, proj_root, proj_slug, &staged_map, context.temp_allocator)
 				adj_line := d.line
-				if synthetic_header_lines > 0 && staged_target_key != "" && _norm_path_key(df, context.temp_allocator) == staged_target_key {
+				is_target_file := staged_target_key != "" && _norm_path_key(df, context.temp_allocator) == staged_target_key
+				if synthetic_header_lines > 0 && is_target_file {
 					if d.line <= synthetic_header_lines && (strings.contains(d.message, "imported") || strings.contains(d.message, "not used")) {
 						continue
 					}
@@ -1535,18 +2415,32 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 				} else {
 					warn_count += 1
 				}
+				msg_out := d.message
+				if len(immut_b) > 0 && (is_target_file || _norm_path_key(df, context.temp_allocator) == _norm_path_key(display_file, context.temp_allocator)) && strings.contains(d.message, "Cannot assign") {
+					for ib in immut_b {
+						if ib.line == adj_line {
+							msg_out = ib.message
+							break
+						}
+					}
+				}
 				append(&final_diags, Studio_Diagnostic{
 					file       = df,
 					line       = adj_line,
 					column     = d.column,
 					end_column = d.end_column,
 					is_warning = d.is_warning,
-					message    = d.message,
+					message    = msg_out,
 				})
 			}
 			_merge_diagnostics_no_dup_line(&final_diags, hazards_b, context.temp_allocator)
 			if len(legacy_b) > 0 {
 				_merge_diagnostics_no_dup_line(&final_diags, legacy_b, context.temp_allocator)
+			}
+			if !comp_is_scoped && file_abs != "" {
+				if pkg_b := lint_odin_package_for_file(ram_code, file_abs, context.temp_allocator); len(pkg_b) > 0 {
+					_merge_diagnostics_no_dup_line(&final_diags, pkg_b, context.temp_allocator)
+				}
 			}
 			_refine_diag_end_columns(final_diags[:], display_file, ram_code)
 
@@ -1674,8 +2568,29 @@ shutdown_checker :: proc() {
 	if _chk.req_pkg_dir      != "" do delete(_chk.req_pkg_dir)
 	if _chk.req_file_abs     != "" do delete(_chk.req_file_abs)
 	if _chk.req_file_filter  != "" do delete(_chk.req_file_filter)
+	if _chk.pub_stage_b_file != "" do delete(_chk.pub_stage_b_file)
 	if _chk.pub_summary      != "" do delete(_chk.pub_summary)
-	_chk = {}
+	_chk.started           = false
+	_chk.stop_requested    = false
+	_chk.worker_thread     = nil
+	_chk.req_revision      = 0
+	_chk.req_code          = ""
+	_chk.req_pkg_dir       = ""
+	_chk.req_file_abs      = ""
+	_chk.req_file_filter   = ""
+	_chk.req_is_scoped     = false
+	_chk.req_force_stage_b = false
+	_chk.req_edit_tick     = {}
+	_chk.req_overlays      = nil
+	_chk.linked_proj_slug  = ""
+	_chk.pub_stage         = .Idle
+	_chk.pub_revision      = 0
+	_chk.pub_syntax_ms     = 0
+	_chk.pub_compiler_ms   = 0
+	_chk.pub_diags         = nil
+	_chk.pub_stage_b_diags = nil
+	_chk.pub_stage_b_file  = ""
+	_chk.pub_summary       = ""
 	context.allocator = prev_alloc
 	sync.mutex_unlock(&_chk.mu)
 }

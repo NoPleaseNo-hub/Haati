@@ -10,7 +10,6 @@ import "core:strings"
 import im "haati:external/odin-imgui"
 import "../engine"
 import "../engine/input"
-import "../engine/log"
 import sim "./simulate"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
@@ -49,6 +48,9 @@ sim_host_is :: proc(name: string) -> bool {
 
 // Runs a Play queued by request_start — one call per frame, before the views.
 sim_start_pending :: proc() {
+    if sim.start_pending() {
+        wolf_guard_flush_now()
+    }
     sim.tick_pending()
 }
 
@@ -113,15 +115,7 @@ game_popped_for_play: bool
 @(private = "file")
 _play_start :: proc() {
     if editor_settings.play_mode == .Standalone {
-        if sel := _selected_run_config(); sel != nil {
-            mode := _run_mode_from_modifiers()
-            if mode == .Build_And_Run {
-                mode = .Dev
-            }
-            run_app_play(sel.id, sel.source, with_current_scene = true, mode = mode)
-        } else {
-            log.warning("Standalone play: no run config found (packages/*/run_configs/*.odin)")
-        }
+        start_standalone_package_build(launch_after = true)
         return
     }
     // Deferred by one frame so editor previews unwind first (see
@@ -169,6 +163,7 @@ _play_mode_exit :: proc() {
 _sim_fire_phase :: proc(p: sim.Phase) {
     switch p {
     case .ExitingEditMode:
+        wolf_guard_flush_now()
         console_clear_on_play()
         phase_editor_run(.ExitingEditMode)
     case .EnteredPlayMode:

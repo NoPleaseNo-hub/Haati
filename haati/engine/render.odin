@@ -10,6 +10,7 @@ import gfx "gfx"
 import "base:runtime"
 import "core:math"
 import "core:math/linalg"
+import "core:simd"
 import "core:slice"
 
 PIXELS_PER_UNIT :: 100.0
@@ -162,7 +163,26 @@ render_view_frustum_test_aabb :: proc(view: Render_View, aabb_min, aabb_max: [3]
 	wy  := abs(model[1, 0]) * local_extents.x + abs(model[1, 1]) * local_extents.y + abs(model[1, 2]) * local_extents.z
 	wz  := abs(model[2, 0]) * local_extents.x + abs(model[2, 1]) * local_extents.y + abs(model[2, 2]) * local_extents.z
 
-	for p in view.frustum_planes {
+	// 4-wide SIMD test across L, R, B, T side planes.
+	p0, p1, p2, p3 := view.frustum_planes[0], view.frustum_planes[1], view.frustum_planes[2], view.frustum_planes[3]
+	px4 := #simd[4]f32{p0.x, p1.x, p2.x, p3.x}
+	py4 := #simd[4]f32{p0.y, p1.y, p2.y, p3.y}
+	pz4 := #simd[4]f32{p0.z, p1.z, p2.z, p3.z}
+	pw4 := #simd[4]f32{p0.w, p1.w, p2.w, p3.w}
+	wx4 := #simd[4]f32{wx, wx, wx, wx}
+	wy4 := #simd[4]f32{wy, wy, wy, wy}
+	wz4 := #simd[4]f32{wz, wz, wz, wz}
+	cx4 := #simd[4]f32{wc.x, wc.x, wc.x, wc.x}
+	cy4 := #simd[4]f32{wc.y, wc.y, wc.y, wc.y}
+	cz4 := #simd[4]f32{wc.z, wc.z, wc.z, wc.z}
+	z4  := #simd[4]f32{0, 0, 0, 0}
+	r4 := simd.abs(px4) * wx4 + simd.abs(py4) * wy4 + simd.abs(pz4) * wz4
+	s4 := px4 * cx4 + py4 * cy4 + pz4 * cz4 + pw4
+	if simd.reduce_or(simd.lanes_lt(s4 + r4, z4)) != 0 {
+		return false
+	}
+	for pi in 4 ..< 6 {
+		p := view.frustum_planes[pi]
 		r := abs(p.x) * wx + abs(p.y) * wy + abs(p.z) * wz
 		s := p.x * wc.x + p.y * wc.y + p.z * wc.z + p.w
 		if s + r < 0 do return false
@@ -260,12 +280,27 @@ render_register_collector :: proc(c: Render_Collector) {
 	append(&_render_collectors, c)
 }
 
+@(private = "file")
+_frame_probe_mesh_cache: struct {
+	frame_idx:     u64,
+	world_ptr:     rawptr,
+	view_kind:     View_Kind,
+	cmds:          []Render_Command,
+	xform_frame:   u64,
+	xform_world:   rawptr,
+}
+
 // Appends commands for every renderer visible to `view`: the engine's
 // built-in collectors, then every registered one. meshes=false leaves out the
 // engine's mesh and skinned mesh renderers: the editor's quad queries need
 // neither, and collecting skinned meshes poses them for the frame.
-render_collect_commands :: proc(view: Render_View, out: ^[dynamic]Render_Command, meshes := true, canvases := true) {
-	transform_update_world_parallel(ctx_world())
+render_collect_commands :: proc(view: Render_View, out: ^[dynamic]Render_Command, meshes := true, canvases := true, collectors := true) {
+	w := ctx_world()
+	transform_update_world_parallel(w)
+	if gfx.device() != nil && gfx.frame_index > 0 && w != nil {
+		_frame_probe_mesh_cache.xform_frame = gfx.frame_index
+		_frame_probe_mesh_cache.xform_world = rawptr(w)
+	}
 	if meshes {
 		_collect_mesh_renderers(view, out)
 		skinned_mesh_collect(out, view) // component_SkinnedMeshRenderer.odin
@@ -273,7 +308,77 @@ render_collect_commands :: proc(view: Render_View, out: ^[dynamic]Render_Command
 	if canvases {
 		canvas_collect_graphics(view, out) // the canvas tree (ui_canvas.odin)
 	}
-	for c in _render_collectors do c(view, out)
+	if collectors {
+		for c in _render_collectors do c(view, out)
+	}
+}
+
+// Collects all opaque scene meshes (MeshRenderer, SkinnedMeshRenderer, CSG, etc.) ONCE
+// per frame without view frustum culling so shadow cascades and reflection probe faces share
+// a single unculled mesh list instead of re-traversing the ECS world multiple times per frame.
+render_collect_probe_meshes :: proc(view_kind: View_Kind, out: ^[dynamic]Render_Command) {
+	w := ctx_world()
+	if w == nil do return
+	if gfx.device() != nil && gfx.frame_index > 0 {
+		same_world_view := _frame_probe_mesh_cache.view_kind == view_kind ||
+		                   (_frame_probe_mesh_cache.view_kind != .Preview && view_kind != .Preview)
+		if _frame_probe_mesh_cache.frame_idx == gfx.frame_index &&
+		   _frame_probe_mesh_cache.world_ptr == rawptr(w) &&
+		   same_world_view {
+			append(out, .._frame_probe_mesh_cache.cmds)
+			return
+		}
+	}
+	if !(gfx.device() != nil && gfx.frame_index > 0 &&
+	     _frame_probe_mesh_cache.xform_frame == gfx.frame_index &&
+	     _frame_probe_mesh_cache.xform_world == rawptr(w)) {
+		transform_update_world_parallel(w)
+		if gfx.device() != nil && gfx.frame_index > 0 {
+			_frame_probe_mesh_cache.xform_frame = gfx.frame_index
+			_frame_probe_mesh_cache.xform_world = rawptr(w)
+		}
+	}
+	start_len := len(out^)
+	probe_view := Render_View{
+		layer_mask  = ~u32(0),
+		kind        = view_kind,
+		has_frustum = false,
+	}
+	_collect_mesh_renderers(probe_view, out)
+	skinned_mesh_collect(out, probe_view)
+	for c in _render_collectors do c(probe_view, out)
+
+	if gfx.device() != nil && gfx.frame_index > 0 {
+		added := out^[start_len:]
+		mesh_only := make([dynamic]Render_Command, 0, len(added), context.temp_allocator)
+		for &cmd in added {
+			if _, is_mesh := cmd.variant.(Draw_Mesh); is_mesh {
+				append(&mesh_only, cmd)
+			}
+		}
+		_frame_probe_mesh_cache.frame_idx = gfx.frame_index
+		_frame_probe_mesh_cache.world_ptr = rawptr(w)
+		_frame_probe_mesh_cache.view_kind = view_kind
+		_frame_probe_mesh_cache.cmds      = mesh_only[:]
+	}
+}
+
+// Filters pre-collected `all_cmds` against `view`'s frustum into `out`.
+render_filter_probe_commands :: proc(view: Render_View, all_cmds: []Render_Command, out: ^[dynamic]Render_Command) {
+	for &cmd in all_cmds {
+		dm, is_mesh := cmd.variant.(Draw_Mesh)
+		if !is_mesh do continue
+		if dm.skinned == nil && view.has_frustum && len(mesh_cache) > 0 {
+			if m, ok := &mesh_cache[Mesh_Key{dm.mesh, dm.part}]; ok {
+				if m.aabb_max != m.aabb_min {
+					if !render_view_frustum_test_aabb(view, m.aabb_min, m.aabb_max, dm.model) {
+						continue
+					}
+				}
+			}
+		}
+		append(out, cmd)
+	}
 }
 
 @(private = "file")
@@ -288,10 +393,10 @@ _Mesh_Collect_Item :: struct {
 
 @(private = "file")
 _Mesh_Collect_Ctx :: struct {
-	view:           Render_View,
-	items:          []_Mesh_Collect_Item,
-	buckets:        [MAX_WORKER_THREADS + 1][dynamic]Render_Command,
-	active_workers: int,
+	view:     Render_View,
+	items:    []_Mesh_Collect_Item,
+	out_cmds: []Render_Command,
+	out_vis:  []u8,
 }
 
 @(private = "file")
@@ -326,22 +431,17 @@ _build_mesh_render_command :: proc(view: Render_View, item: _Mesh_Collect_Item) 
 @(private = "file")
 _collect_mesh_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
 	ctx := (^_Mesh_Collect_Ctx)(user_data)
-	slot := job_current_worker_index()
-	if slot < 0 || slot > ctx.active_workers {
-		slot = ctx.active_workers
-	}
-	bucket := &ctx.buckets[slot]
 	for i in start_idx ..< end_idx {
 		if cmd, ok := _build_mesh_render_command(ctx.view, ctx.items[i]); ok {
-			append(bucket, cmd)
+			ctx.out_cmds[i] = cmd
+			ctx.out_vis[i] = 1
 		}
 	}
 }
 
 _collect_mesh_renderers :: proc(view: Render_View, out: ^[dynamic]Render_Command) {
 	world := ctx_world()
-	items := make([dynamic]_Mesh_Collect_Item, 0, min(mesh_renderers(world).count, 512), runtime.default_allocator())
-	defer delete(items)
+	items := make([dynamic]_Mesh_Collect_Item, 0, min(mesh_renderers(world).count, 512), context.temp_allocator)
 
 	mr_it := pool_iterator(mesh_renderers(world))
 	for mr, _ in pool_next(&mr_it) {
@@ -375,24 +475,19 @@ _collect_mesh_renderers :: proc(view: Render_View, out: ^[dynamic]Render_Command
 		return
 	}
 
-	active_workers := clamp(job_system_worker_count(), 1, MAX_WORKER_THREADS)
-	slot_count := min(active_workers + 1, MAX_WORKER_THREADS + 1)
-	cctx: _Mesh_Collect_Ctx
-	cctx.view = view
-	cctx.items = items[:]
-	cctx.active_workers = active_workers
-	for bi in 0 ..< slot_count {
-		cctx.buckets[bi] = make([dynamic]Render_Command, 0, 32, runtime.default_allocator())
+	out_cmds := make([]Render_Command, len(items), context.temp_allocator)
+	out_vis  := make([]u8, len(items), context.temp_allocator)
+	cctx := _Mesh_Collect_Ctx{
+		view     = view,
+		items    = items[:],
+		out_cmds = out_cmds,
+		out_vis  = out_vis,
 	}
-	defer for bi in 0 ..< slot_count {
-		delete(cctx.buckets[bi])
-	}
-
 	job_parallel_for(len(items), 16, _collect_mesh_worker, &cctx)
 
-	for bi in 0 ..< slot_count {
-		for cmd in cctx.buckets[bi] {
-			append(out, cmd)
+	for v, i in out_vis {
+		if v != 0 {
+			append(out, out_cmds[i])
 		}
 	}
 }
@@ -421,6 +516,60 @@ scene_collect_lights :: proc(buf: []gfx.Light) -> (n: int, ambient: f32) {
 	return n, ambient
 }
 
+@(private = "file")
+_frame_light_cache: struct {
+	frame_idx: u64,
+	world_ptr: rawptr,
+	count:     int,
+	ambient:   f32,
+	buf:       [gfx.MAX_LIGHTS]gfx.Light,
+}
+
+// Per-frame cached light query during active GPU frames (`gfx.frame_index > 0`),
+// collapsing 7-10 redundant `lights(world)` pool scans per frame into 1 while staying
+// completely uncached in headless unit tests (`gfx.frame_index == 0`).
+scene_collect_lights_cached :: proc() -> (lights_slice: []gfx.Light, ambient: f32) {
+	w := ctx_world()
+	if w == nil do return nil, 0.0
+	if gfx.device() != nil && gfx.frame_index > 0 {
+		if _frame_light_cache.frame_idx == gfx.frame_index && _frame_light_cache.world_ptr == rawptr(w) {
+			return _frame_light_cache.buf[:_frame_light_cache.count], _frame_light_cache.ambient
+		}
+		n, amb := scene_collect_lights(_frame_light_cache.buf[:])
+		_frame_light_cache.frame_idx = gfx.frame_index
+		_frame_light_cache.world_ptr = rawptr(w)
+		_frame_light_cache.count     = n
+		_frame_light_cache.ambient   = amb
+		return _frame_light_cache.buf[:n], amb
+	}
+	tmp := make([]gfx.Light, gfx.MAX_LIGHTS, context.temp_allocator)
+	n, amb := scene_collect_lights(tmp)
+	return tmp[:n], amb
+}
+
+// Returns the view-space unit direction pointing TOWARD the primary directional light for SSCS.
+render_primary_directional_light_view_dir :: proc(view_mat: matrix[4, 4]f32) -> (dir_vs: [3]f32, ok: bool) {
+	ls, _ := scene_collect_lights_cached()
+	world_dir := [3]f32{}
+	found := false
+	for l in ls {
+		if l.kind == .Directional {
+			world_dir = -l.direction
+			found = true
+			break
+		}
+	}
+	if !found && render_effective_scene_lighting_mode() == .FakeLight {
+		world_dir = -render_fake_studio_light().direction
+		found = true
+	}
+	if !found do return {}, false
+	v4 := view_mat * [4]f32{world_dir.x, world_dir.y, world_dir.z, 0.0}
+	v3 := [3]f32{v4.x, v4.y, v4.z}
+	if linalg.length2(v3) < 1e-8 do return {}, false
+	return linalg.normalize0(v3), true
+}
+
 // Scene-view lighting override modes (`Game` views ignore this and always render true `Lit`).
 Scene_Lighting_Mode :: enum u8 {
 	Lit,       // Real-time scene lighting (0 lights = true pitch black)
@@ -447,16 +596,66 @@ render_effective_scene_lighting_mode :: proc() -> Scene_Lighting_Mode {
 	return render_scene_lighting_mode
 }
 
-// Studio fake directional key light used by `Scene_Lighting_Mode.FakeLight`:
-// matches the classic angled directional light with real 3-cascade CSM shadows enabled.
+// Studio fake directional key light used by `Scene_Lighting_Mode.FakeLight`.
+Fake_Light_Settings :: struct {
+	azimuth_deg:   f32,  // -180..180 yaw around Y
+	elevation_deg: f32,  // 5..89 pitch above horizon
+	intensity:     f32,  // default 1.0
+	ambient:       f32,  // default 0.35
+	cast_shadows:  bool, // default true
+	follow_camera: bool, // default false
+}
+
+fake_light_settings := Fake_Light_Settings{
+	azimuth_deg   = -141.34,
+	elevation_deg = 57.38,
+	intensity     = 1.0,
+	ambient       = 0.35,
+	cast_shadows  = true,
+	follow_camera = false,
+}
+
+@(private = "file")
+_fake_light_cam_fwd: [3]f32 = {0.4, -0.5, -0.7}
+
+render_reset_fake_light_settings :: proc() {
+	fake_light_settings = Fake_Light_Settings{
+		azimuth_deg   = -141.34,
+		elevation_deg = 57.38,
+		intensity     = 1.0,
+		ambient       = 0.35,
+		cast_shadows  = true,
+		follow_camera = false,
+	}
+}
+
+render_set_scene_camera_forward :: proc(fwd: [3]f32) {
+	if linalg.length2(fwd) > 1e-6 {
+		_fake_light_cam_fwd = linalg.normalize0(fwd)
+	}
+}
+
+render_fake_light_direction :: proc() -> [3]f32 {
+	if fake_light_settings.follow_camera {
+		d := linalg.normalize0(_fake_light_cam_fwd + [3]f32{0, -0.25, 0})
+		if linalg.length2(d) > 1e-6 do return d
+	}
+	az := math.to_radians(fake_light_settings.azimuth_deg)
+	el := math.to_radians(clamp(fake_light_settings.elevation_deg, 5.0, 89.0))
+	ce := math.cos(el)
+	d := [3]f32{-ce * math.cos(az), -math.sin(el), -ce * math.sin(az)}
+	return linalg.length2(d) > 1e-6 ? linalg.normalize0(d) : linalg.normalize([3]f32{-0.5, -1.0, -0.4})
+}
+
 render_fake_studio_light :: proc() -> gfx.Light {
+	sh := fake_light_settings.cast_shadows
 	return gfx.Light{
 		kind            = .Directional,
-		direction       = linalg.normalize([3]f32{-0.5, -1.0, -0.4}),
+		direction       = render_fake_light_direction(),
 		color           = {1, 1, 1},
-		intensity       = 1.0,
-		cast_shadows    = true,
-		shadow_strength = 0.65,
+		intensity       = clamp(fake_light_settings.intensity, 0.05, 8.0),
+		cast_shadows    = sh,
+		shadow_strength = sh ? clamp(graphics_settings.default_shadow_strength, 0.0, 1.0) : 0.0,
 		shadow_bias     = 0.0015,
 	}
 }
@@ -480,7 +679,7 @@ render_resolve_view_lighting_mode :: proc(kind: View_Kind, scene_light_count: in
 		case .Unlit:
 			return true, 0, 1.0, false
 		case .FakeLight:
-			return true, 1, 0.35, true
+			return true, 1, clamp(fake_light_settings.ambient, 0.0, 1.0), true
 		}
 	}
 	if scene_light_count > 0 do return true, scene_light_count, scene_ambient, false
@@ -490,16 +689,16 @@ render_resolve_view_lighting_mode :: proc(kind: View_Kind, scene_light_count: in
 // Enabled Lights drive the pass's lit-shader uniforms; without any, Lit SceneView
 // and Game views render true pitch black (0 lights, 0.0 ambient).
 _apply_scene_light :: proc(kind: View_Kind) {
-	buf: [gfx.MAX_LIGHTS]gfx.Light
-	n, ambient := scene_collect_lights(buf[:])
+	ls, ambient := scene_collect_lights_cached()
+	n := len(ls)
 	mode := render_effective_scene_lighting_mode()
 	apply, use_n, out_amb, use_fake := render_resolve_view_lighting_mode(kind, n, ambient, mode)
 	if !apply do return
 	if use_fake {
-		buf[0] = render_fake_studio_light()
-		gfx.set_lights(buf[:1], out_amb)
+		fl := [1]gfx.Light{render_fake_studio_light()}
+		gfx.set_lights(fl[:], out_amb)
 	} else if use_n > 0 {
-		gfx.set_lights(buf[:use_n], out_amb)
+		gfx.set_lights(ls[:use_n], out_amb)
 	} else {
 		gfx.set_lights(nil, out_amb)
 	}
@@ -509,42 +708,123 @@ _apply_scene_light :: proc(kind: View_Kind) {
 @(thread_local)
 _sort_cam_pos: [3]f32
 
+@(private = "file")
+@(thread_local)
+_sort_cmds_ref: []Render_Command
+
+_Cmd_Sort_Slot :: struct {
+	mat0:    u128,
+	mesh:    u128,
+	dist_sq: f32,
+	part:    i32,
+	idx:     u32,
+	is_mesh: bool,
+}
+
 // Sorts render commands: opaque meshes first (grouped by first material GUID
 // and ordered front-to-back by distance squared to reduce overdraw), then quads
-// by deterministic back-to-front sort keys.
+// by deterministic back-to-front sort keys. For >= 16 commands, sorts compact key
+// slots in L1/L2 cache instead of swapping full 160+ byte Render_Command values.
 render_sort_commands :: proc(commands: []Render_Command, cam_pos: [3]f32) {
-	_sort_cam_pos = cam_pos
-	slice.sort_by(commands, proc(a, b: Render_Command) -> bool {
-		am, a_mesh := a.variant.(Draw_Mesh)
-		bm, b_mesh := b.variant.(Draw_Mesh)
-		if a_mesh != b_mesh do return a_mesh // meshes first
-		if a_mesh {
-			// Group by first material, then mesh+part so VBO/IBO/sampler binds coalesce, then front-to-back.
-			ak: u128 = len(am.materials) > 0 ? transmute(u128)am.materials[0] : 0
-			bk: u128 = len(bm.materials) > 0 ? transmute(u128)bm.materials[0] : 0
-			if ak != bk do return ak < bk
-			amk := transmute(u128)am.mesh
-			bmk := transmute(u128)bm.mesh
-			if amk != bmk do return amk < bmk
-			if am.part != bm.part do return am.part < bm.part
-			ap := [3]f32{am.model[0, 3], am.model[1, 3], am.model[2, 3]} - _sort_cam_pos
-			bp := [3]f32{bm.model[0, 3], bm.model[1, 3], bm.model[2, 3]} - _sort_cam_pos
-			da := ap.x * ap.x + ap.y * ap.y + ap.z * ap.z
-			db := bp.x * bp.x + bp.y * bp.y + bp.z * bp.z
-			return da < db
+	n := len(commands)
+	if n < 2 do return
+	if n < 16 {
+		_sort_cam_pos = cam_pos
+		slice.sort_by(commands, proc(a, b: Render_Command) -> bool {
+			am, a_mesh := a.variant.(Draw_Mesh)
+			bm, b_mesh := b.variant.(Draw_Mesh)
+			if a_mesh != b_mesh do return a_mesh
+			if a_mesh {
+				ak: u128 = len(am.materials) > 0 ? transmute(u128)am.materials[0] : 0
+				bk: u128 = len(bm.materials) > 0 ? transmute(u128)bm.materials[0] : 0
+				if ak != bk do return ak < bk
+				amk := transmute(u128)am.mesh
+				bmk := transmute(u128)bm.mesh
+				if amk != bmk do return amk < bmk
+				if am.part != bm.part do return am.part < bm.part
+				ap := [3]f32{am.model[0, 3], am.model[1, 3], am.model[2, 3]} - _sort_cam_pos
+				bp := [3]f32{bm.model[0, 3], bm.model[1, 3], bm.model[2, 3]} - _sort_cam_pos
+				return (ap.x*ap.x + ap.y*ap.y + ap.z*ap.z) < (bp.x*bp.x + bp.y*bp.y + bp.z*bp.z)
+			}
+			return sort_key_less(a.key, b.key)
+		})
+		return
+	}
+
+	slots := make([]_Cmd_Sort_Slot, n, context.temp_allocator)
+	for &cmd, i in commands {
+		s := &slots[i]
+		s.idx = u32(i)
+		if dm, is_mesh := cmd.variant.(Draw_Mesh); is_mesh {
+			s.is_mesh = true
+			s.mat0 = len(dm.materials) > 0 ? transmute(u128)dm.materials[0] : 0
+			s.mesh = transmute(u128)dm.mesh
+			s.part = dm.part
+			dp := [3]f32{dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]} - cam_pos
+			s.dist_sq = dp.x*dp.x + dp.y*dp.y + dp.z*dp.z
 		}
-		return sort_key_less(a.key, b.key)
+	}
+
+	_sort_cmds_ref = commands
+	slice.sort_by(slots, proc(a, b: _Cmd_Sort_Slot) -> bool {
+		if a.is_mesh != b.is_mesh do return a.is_mesh
+		if a.is_mesh {
+			if a.mat0 != b.mat0 do return a.mat0 < b.mat0
+			if a.mesh != b.mesh do return a.mesh < b.mesh
+			if a.part != b.part do return a.part < b.part
+			return a.dist_sq < b.dist_sq
+		}
+		return sort_key_less(_sort_cmds_ref[a.idx].key, _sort_cmds_ref[b.idx].key)
 	})
+	_sort_cmds_ref = nil
+
+	already_sorted := true
+	for &s, out_i in slots {
+		if int(s.idx) != out_i {
+			already_sorted = false
+			break
+		}
+	}
+	if already_sorted do return
+
+	orig := make([]Render_Command, n, context.temp_allocator)
+	copy(orig, commands)
+	for &s, out_i in slots {
+		commands[out_i] = orig[s.idx]
+	}
 }
 
 render_execute :: proc(view: Render_View, commands: []Render_Command, render_shadows: bool = true) {
+	_render_execute_internal(view, commands, render_shadows, apply_lights = true, viewport = nil)
+}
+
+// Executes pre-filtered probe face commands without re-collecting lights unless `apply_lights` is true,
+// optionally scoping the draws to a sub-viewport inside an active multi-face strip pass.
+render_execute_probe_face :: proc(view: Render_View, commands: []Render_Command, apply_lights: bool = false, viewport: Maybe([4]f32) = nil) {
+	_render_execute_internal(view, commands, render_shadows = false, apply_lights = apply_lights, viewport = viewport)
+}
+
+@(private = "file")
+_render_execute_internal :: proc(
+	view: Render_View,
+	commands: []Render_Command,
+	render_shadows: bool,
+	apply_lights: bool,
+	viewport: Maybe([4]f32),
+) {
 	// A command without its owner is a collector's bug: the editor could
 	// neither pick nor outline what it draws.
 	for c in commands do assert(c.owner != {}, "render_execute: a render command names no owner (its collector must set Render_Command.owner)")
-	_apply_scene_light(view.kind)
+	if apply_lights {
+		_apply_scene_light(view.kind)
+	}
 	render_sort_commands(commands, view.cam_pos)
 
-	gfx.set_view_proj(view.view_proj, view.cam_pos)
+	if vp, has_vp := viewport.?; has_vp {
+		gfx.set_view_proj_viewport(view.view_proj, view.cam_pos, vp.x, vp.y, vp.z, vp.w)
+	} else {
+		gfx.set_view_proj(view.view_proj, view.cam_pos)
+	}
 
 	// One resolve per material guid: equal-material quads then share the
 	// SAME packed property slice, which is what lets their draws merge in
@@ -555,7 +835,8 @@ render_execute :: proc(view: Render_View, commands: []Render_Command, render_sha
 		data:   []u8,
 		extra:  []^gfx.Texture, // sampler bindings 1+ (binding 0 is the quad's own texture)
 	}
-	quad_mats := make(map[Asset_GUID]Quad_Mat, context.temp_allocator)
+	quad_mats_init := false
+	quad_mats: map[Asset_GUID]Quad_Mat
 	Mesh_Mat :: struct {
 		shader:       string,
 		gpu_tex:      ^gfx.Texture,
@@ -565,12 +846,22 @@ render_execute :: proc(view: Render_View, commands: []Render_Command, render_sha
 		double_sided: bool,
 	}
 	mesh_mats := make(map[Asset_GUID]Mesh_Mat, 64, context.temp_allocator)
+	last_mesh_key: Mesh_Key
+	last_mesh: ^Mesh
+	has_last_mesh := false
+	last_mat_guid: Asset_GUID
+	last_mm: Mesh_Mat
+	has_last_mm := false
 
 	for &cmd in commands {
 		switch d in cmd.variant {
 		case Draw_Quad:
 			tex, ok := texture_load(d.texture)
 			if !ok do continue
+			if !quad_mats_init {
+				quad_mats = make(map[Asset_GUID]Quad_Mat, 16, context.temp_allocator)
+				quad_mats_init = true
+			}
 			sm, cached := quad_mats[d.material]
 			if !cached {
 				shader, _, mcolor, mdata, mextra := _resolve_material(d.material) // material texture ignored: quads use their own
@@ -582,7 +873,22 @@ render_execute :: proc(view: Render_View, commands: []Render_Command, render_sha
 			normal := linalg.normalize0(linalg.cross(d.corners[1] - d.corners[0], d.corners[3] - d.corners[0]))
 			gfx.draw_quad(d.corners, d.uvs, d.color * sm.color, tex.gfx, sm.shader, sm.data, normal, sm.extra)
 		case Draw_Mesh:
-			mesh, ok := mesh_load(d.mesh, d.part)
+			mkey := Mesh_Key{d.mesh, d.part}
+			mesh: ^Mesh
+			ok: bool
+			if has_last_mesh && mkey == last_mesh_key {
+				mesh = last_mesh
+				ok = true
+			} else {
+				mesh, ok = mesh_load(d.mesh, d.part)
+				if ok {
+					last_mesh_key = mkey
+					last_mesh = mesh
+					has_last_mesh = true
+				} else {
+					has_last_mesh = false
+				}
+			}
 			if !ok do continue
 			gpu := d.skinned != nil ? d.skinned^ : mesh.gpu
 			bounds_center: [3]f32
@@ -607,18 +913,27 @@ render_execute :: proc(view: Render_View, commands: []Render_Command, render_sha
 				} else {
 					mat_guid: Asset_GUID
 					if i < len(d.materials) do mat_guid = d.materials[i]
-					mm, cached := mesh_mats[mat_guid]
-					if !cached {
-						shader, gpu_tex, color, mat_data, extra_tex, double_sided := _resolve_material_ex(mat_guid, .Lit)
-						mm = Mesh_Mat{
-							shader       = shader,
-							gpu_tex      = gpu_tex,
-							color        = color,
-							mat_data     = mat_data,
-							extra_tex    = extra_tex,
-							double_sided = double_sided,
+					mm: Mesh_Mat
+					if has_last_mm && mat_guid == last_mat_guid {
+						mm = last_mm
+					} else {
+						cached: bool
+						mm, cached = mesh_mats[mat_guid]
+						if !cached {
+							shader, gpu_tex, color, mat_data, extra_tex, double_sided := _resolve_material_ex(mat_guid, .Lit)
+							mm = Mesh_Mat{
+								shader       = shader,
+								gpu_tex      = gpu_tex,
+								color        = color,
+								mat_data     = mat_data,
+								extra_tex    = extra_tex,
+								double_sided = double_sided,
+							}
+							mesh_mats[mat_guid] = mm
 						}
-						mesh_mats[mat_guid] = mm
+						last_mat_guid = mat_guid
+						last_mm = mm
+						has_last_mm = true
 					}
 					gfx.draw_mesh(gpu, mm.gpu_tex, d.model, mm.color, mm.shader, sub.first_index, sub.index_count, mm.mat_data, mm.extra_tex, no_shadow = d.no_shadow, bounds_center = bounds_center, bounds_radius = bounds_radius, double_sided = mm.double_sided)
 				}
@@ -628,8 +943,99 @@ render_execute :: proc(view: Render_View, commands: []Render_Command, render_sha
 			}
 		}
 	}
+	sdf_test_balls_render(view)
 	if render_shadows && gfx.command_buffer() != nil {
-		gfx.shadow_render_pass(view.cam_pos)
+		render_submit_shadow_casters(view.kind, view.cam_pos)
+		cam_fwd := linalg.normalize0([3]f32{-view.view[2, 0], -view.view[2, 1], -view.view[2, 2]})
+		gfx.shadow_render_pass(view.cam_pos, cam_fwd)
+	}
+}
+
+render_view_has_shadow_casters :: proc(kind: View_Kind) -> bool {
+	ls, ambient := scene_collect_lights_cached()
+	mode := render_effective_scene_lighting_mode()
+	apply, use_n, _, use_fake := render_resolve_view_lighting_mode(kind, len(ls), ambient, mode)
+	if !apply do return false
+	if use_fake {
+		return render_fake_studio_light().cast_shadows
+	}
+	for i in 0 ..< use_n {
+		if ls[i].cast_shadows do return true
+	}
+	return false
+}
+
+// Collects all shadow-casting meshes and CSG chunks 360 degrees around `cam_pos`
+// (without camera frustum culling) so walls/roofs behind the camera still block light.
+render_submit_shadow_casters :: proc(view_kind: View_Kind, cam_pos: [3]f32) {
+	if ctx_world() == nil || gfx.command_buffer() == nil do return
+	if !render_view_has_shadow_casters(view_kind) do return
+	shadow_cmds := make([dynamic]Render_Command, 0, 64, context.temp_allocator)
+	render_collect_probe_meshes(view_kind, &shadow_cmds)
+	max_r := gfx.SHADOW_CASCADE_SPLITS[2] + 64.0
+	Mesh_Key :: struct {
+		guid: Asset_GUID,
+		part: i32,
+	}
+	has_last_mesh := false
+	last_mesh_key: Mesh_Key
+	last_mesh: ^Mesh
+	mat_ds_cache := make(map[Asset_GUID]bool, 32, context.temp_allocator)
+
+	for &cmd in shadow_cmds {
+		dm, is_mesh := cmd.variant.(Draw_Mesh)
+		if !is_mesh || dm.no_shadow do continue
+		mkey := Mesh_Key{dm.mesh, dm.part}
+		mesh: ^Mesh
+		mok: bool
+		if has_last_mesh && mkey == last_mesh_key {
+			mesh = last_mesh
+			mok = true
+		} else {
+			mesh, mok = mesh_load(dm.mesh, dm.part)
+			if mok {
+				last_mesh_key = mkey
+				last_mesh = mesh
+				has_last_mesh = true
+			} else {
+				has_last_mesh = false
+			}
+		}
+		if !mok do continue
+		gpu := dm.skinned != nil ? dm.skinned^ : mesh.gpu
+		if gpu.vbuf == nil || gpu.ibuf == nil || gpu.index_count == 0 do continue
+
+		bounds_center: [3]f32
+		bounds_radius: f32
+		if mesh.aabb_min != mesh.aabb_max {
+			local_center := (mesh.aabb_min + mesh.aabb_max) * 0.5
+			local_half := (mesh.aabb_max - mesh.aabb_min) * 0.5
+			wc := dm.model * [4]f32{local_center.x, local_center.y, local_center.z, 1.0}
+			bounds_center = wc.xyz
+			sx := abs(dm.model[0, 0]) * local_half.x + abs(dm.model[0, 1]) * local_half.y + abs(dm.model[0, 2]) * local_half.z
+			sy := abs(dm.model[1, 0]) * local_half.x + abs(dm.model[1, 1]) * local_half.y + abs(dm.model[1, 2]) * local_half.z
+			sz := abs(dm.model[2, 0]) * local_half.x + abs(dm.model[2, 1]) * local_half.y + abs(dm.model[2, 2]) * local_half.z
+			bounds_radius = math.sqrt(sx * sx + sy * sy + sz * sz) * (dm.skinned != nil ? 2.5 : 1.05)
+			delta := bounds_center - cam_pos
+			limit := max_r + bounds_radius
+			if linalg.dot(delta, delta) > limit * limit do continue
+		}
+		for sub, si in mesh.submeshes {
+			if sub.index_count == 0 do continue
+			double_sided := false
+			if si < len(dm.materials) && dm.materials[si] != {} {
+				mguid := dm.materials[si]
+				if cached_ds, found := mat_ds_cache[mguid]; found {
+					double_sided = cached_ds
+				} else {
+					if mat, ok := material_load(mguid); ok {
+						double_sided = mat.double_sided
+					}
+					mat_ds_cache[mguid] = double_sided
+				}
+			}
+			gfx.draw_shadow_caster(gpu, dm.model, sub.first_index, sub.index_count, bounds_center, bounds_radius, double_sided)
+		}
 	}
 }
 
@@ -659,6 +1065,15 @@ render_world_cameras :: proc(target: ^gfx.Render_Target = nil) -> bool {
 	clear_color := [4]f32{0, 0, 0, 1}
 	if len(cams) > 0 do clear_color = cams[0].clear_color
 
+	primary_cam_fwd := [3]f32{0, 0, -1}
+	if len(cams) > 0 {
+		primary_tw := transform_world(Transform_Handle(cams[0].owner))
+		rot := quat_to_matrix3(primary_tw.rotation)
+		primary_cam_fwd = linalg.normalize0([3]f32{-rot[0, 2], -rot[1, 2], -rot[2, 2]})
+		world_sdf_update(primary_tw.position, .Game)
+		reflection_probes_step_and_capture(primary_tw.position, .Game, primary_cam_fwd, gfx.delta_time())
+	}
+
 	width, height: f32
 	if target != nil {
 		gfx.pass_begin_target(target, clear_color)
@@ -669,7 +1084,29 @@ render_world_cameras :: proc(target: ^gfx.Render_Target = nil) -> bool {
 		width, height = f32(ws.x), f32(ws.y)
 	}
 	if len(cams) > 0 {
-		gfx.set_post_fx(camera_post_fx_config(cams[0]))
+		pfx := camera_post_fx_config(cams[0])
+		primary_view := camera_render_view(cams[0], width, height)
+		pfx.proj = primary_view.proj
+		pfx.inv_proj = linalg.inverse(primary_view.proj)
+		pfx.has_inv_proj = true
+		pfx.view_proj = primary_view.view_proj
+		pfx.inv_view = linalg.inverse(primary_view.view)
+		pfx.has_world_xform = true
+		pfx.cam_pos = primary_view.cam_pos
+		if pfx.lumen_mode != 0 {
+			emit_dyn := make([dynamic]gfx.Lumen_Emitter, 0, gfx.LUMEN_MAX_EMITTERS, context.temp_allocator)
+			lumen_collect_dynamic_emitters(primary_view.cam_pos, &emit_dyn)
+			n_emit := min(len(emit_dyn), gfx.LUMEN_MAX_EMITTERS)
+			for ei in 0 ..< n_emit {
+				pfx.emitters[ei] = emit_dyn[ei]
+			}
+			pfx.emitter_count = i32(n_emit)
+		}
+		if ldir_vs, has_ldir := render_primary_directional_light_view_dir(primary_view.view); has_ldir {
+			pfx.key_light_view_dir = ldir_vs
+			pfx.has_key_light = true
+		}
+		gfx.set_post_fx(pfx)
 	} else {
 		gfx.set_post_fx(gfx.POST_FX_DEFAULT)
 	}
@@ -684,7 +1121,8 @@ render_world_cameras :: proc(target: ^gfx.Render_Target = nil) -> bool {
 		render_execute(view, commands[:], render_shadows = false)
 	}
 	if len(cams) > 0 && gfx.command_buffer() != nil {
-		gfx.shadow_render_pass(primary_cam_pos)
+		render_submit_shadow_casters(.Game, primary_cam_pos)
+		gfx.shadow_render_pass(primary_cam_pos, primary_cam_fwd)
 	}
 	return true
 }

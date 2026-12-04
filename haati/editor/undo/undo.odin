@@ -298,10 +298,52 @@ current_scene_mutation_seq :: proc() -> u64 {
 }
 
 @(private = "file")
+_mark_wolf_guard_dirty_for_cmd :: proc(cmd: ^Command) {
+	if cmd == nil do return
+	w := engine.ctx_world()
+	switch v in cmd {
+	case Value_Command:
+		if v.target.kind != .Pooled || w == nil do return
+		h := v.target.handle
+		if h == {} {
+			if sc := resolve_scene(v.target.scene); sc != nil {
+				if rh, ok := engine.bimap_get(&sc.local_ids, v.target.local_id); ok {
+					h = rh
+				}
+			}
+		}
+		if h == {} {
+			engine.wg_mark_scene_all_dirty()
+			return
+		}
+		if engine.pool_valid(&w.transforms, h) {
+			engine.wg_mark_transform_dirty(h)
+		} else if raw := engine.world_pool_get(w, h); raw != nil {
+			base := cast(^engine.CompData)raw
+			if base.owner != {} {
+				engine.wg_mark_transform_dirty(engine.Handle(base.owner))
+			} else {
+				engine.wg_mark_scene_all_dirty()
+			}
+		} else {
+			engine.wg_mark_scene_all_dirty()
+		}
+	case Structural_Command, Dropdown_Revert_Command, Prefab_Apply_Command, Record_Override_Command:
+		engine.wg_mark_scene_all_dirty()
+	case Group_Command:
+		for i in 0 ..< len(v.subs) {
+			_mark_wolf_guard_dirty_for_cmd(&v.subs[i])
+		}
+	case Selection_Command:
+	}
+}
+
+@(private = "file")
 _bump_scene_mutation_seq :: proc(s: ^Undo_Stack, cmd: ^Command) {
 	if s == nil || cmd == nil || s.playing do return
 	if _, is_sel := cmd.(Selection_Command); is_sel do return
 	s.scene_mutation_seq += 1
+	_mark_wolf_guard_dirty_for_cmd(cmd)
 }
 
 init :: proc(s: ^Undo_Stack) {
@@ -1039,27 +1081,6 @@ record_override_created :: proc(
 		target_lid    = target_lid,
 		property_path = strings.clone(property_path),
 		op            = .Created,
-	})
-}
-
-// Attaches "this edit removed a prefab-instance component" to the undo step
-// that just recorded the component removal, so undo retracts the removal record
-// along with re-creating the component.
-record_component_removed_on_instance :: proc(
-	s: ^engine.Scene,
-	host_tH: engine.Transform_Handle,
-	comp_lid: engine.Local_ID,
-) {
-	u := get()
-	if u == nil || !u.recording || u.applying do return
-	w := engine.ctx_world()
-	ht := engine.pool_get(&w.transforms, engine.Handle(host_tH))
-	if ht == nil do return
-	_override_cmd_attach(u, Record_Override_Command{
-		scene         = scene_ref(s),
-		host_local_id = ht.local_id,
-		target_lid    = comp_lid,
-		op            = .Comp_Removed,
 	})
 }
 

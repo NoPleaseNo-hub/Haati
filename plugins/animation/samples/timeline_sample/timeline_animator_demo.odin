@@ -21,7 +21,7 @@ import anim_seq "haati:packages/animation/sequencer"
 @(component={menu="Demo/TimelineAnimatorDemo"})
 @(typ_guid={guid = "7c7a5a92-7ea8-4409-a913-2252a0f48a21"})
 TimelineAnimatorDemo :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	// Cross-fade duration the buttons ask for. -1 means "whatever the state
 	// was authored with", which is the normal call.

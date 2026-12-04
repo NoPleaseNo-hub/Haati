@@ -159,13 +159,13 @@ scene_rig_controls_clear_if_any :: proc() -> bool {
 // The transform tool's frame, from the gizmo pass after the handle hooks: the
 // gizmo on the active object in W E R, and the end of a drag whose gizmo went
 // away (Q or T pressed mid-drag, the selection emptied).
-gizmo_tool_frame :: proc() {
+gizmo_tool_frame :: proc(suppress_trs: bool = false) {
 	if req_tool, has_req := control_rig_editor.consume_requested_gizmo_tool(); has_req {
 		gizmo_mode = req_tool
 	}
 	control_rig_editor.current_gizmo_tool = gizmo_mode
 
-	if scene_2d_ruler_active || cad_csg_editor.is_cad_tool_active() || cad_csg_editor.is_editing_csg_brush() || cad_csg_editor.mesh_editor_owns_viewport() {
+	if suppress_trs || scene_2d_ruler_active || cad_csg_editor.is_cad_tool_active() || cad_csg_editor.is_editing_csg_brush() || cad_csg_editor.mesh_editor_owns_viewport() {
 		gizmo_end_drag_if_any()
 		return
 	}

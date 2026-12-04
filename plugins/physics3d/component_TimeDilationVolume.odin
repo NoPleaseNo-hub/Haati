@@ -10,9 +10,9 @@ package physics3d
 //   is set to `target_time_scale` (e.g. `0.15x` slow-mo or `0.0x` stasis).
 // - When the entity exits the volume (`on_overlap_end`), its `custom_time_scale`
 //   is restored to `1.0x` (or combined with any other overlapping volumes).
-// - Supports both Jolt `sensor_begin_events` / `sensor_end_events` (when a
+// - Supports both SDF `sensor_begin_events` / `sensor_end_events` (when a
 //   Trigger Collider is attached) AND analytic 3D OBB / Sphere / Capsule
-//   containment (so character pawns without a Jolt Rigidbody or objects spawned
+//   containment (so character pawns without a physics Rigidbody or objects spawned
 //   inside the field on frame 0 are also dilated immediately).
 
 import "base:runtime"
@@ -33,7 +33,7 @@ Time_Dilation_Shape_Mode :: enum u8 {
 @(component={menu="Physics/TimeDilationVolume"})
 @(typ_guid={guid = "d4e5f6a7-8b9c-4d0e-9f1a-2b3c4d5e6f70"})
 TimeDilationVolume :: struct {
-	using base:             engine.CompData `inspect:"-"`,
+	using base:             engine.CompData,
 
 	// Target custom time dilation applied to overlapping objects (0.0 = stasis, 0.15 = slow-mo, 1.0 = normal, 2.0 = haste)
 	target_time_scale:      f32 `decor:range(0, 10)`,
@@ -54,7 +54,7 @@ TimeDilationVolume :: struct {
 	affect_pawns:           bool,
 	apply_to_self_hierarchy:bool,
 
-	// Runtime tracking of entities currently overlapping via Jolt Sensor events
+	// Runtime tracking of entities currently overlapping via SDF Sensor events
 	sensor_visitors:        [dynamic]engine.Transform_Handle `json:"-" inspect:"-"`,
 	active_visitors:        [dynamic]engine.Transform_Handle `json:"-" inspect:"-"`,
 }
@@ -253,7 +253,7 @@ _remove_handle :: proc(list: ^[dynamic]engine.Transform_Handle, h: engine.Transf
 }
 
 // Ensures any collider on a `TimeDilationVolume` transform (without its own Rigidbody)
-// is marked `is_trigger = true` and `channel = .Trigger_Sensor` so Jolt emits sensor overlap events
+// is marked `is_trigger = true` and `channel = .Trigger_Sensor` so `physics_sdf` emits sensor overlap events
 // instead of physically blocking players and projectiles at the slow-mo boundary!
 @(private = "file")
 _ensure_volume_colliders_are_triggers :: proc(w: ^engine.World, vol: ^TimeDilationVolume) {
@@ -267,7 +267,7 @@ _ensure_volume_colliders_are_triggers :: proc(w: ^engine.World, vol: ^TimeDilati
 			if c := engine.pool_get(pool, owned.handle); c != nil && !c.is_trigger {
 				c.is_trigger = true
 				c.channel    = .Trigger_Sensor
-				_destroy_shape(&c.shape, &c.static_body)
+				_destroy_body(&c.static_body)
 			}
 		}
 	}
@@ -276,7 +276,7 @@ _ensure_volume_colliders_are_triggers :: proc(w: ^engine.World, vol: ^TimeDilati
 			if c := engine.pool_get(pool, owned.handle); c != nil && !c.is_trigger {
 				c.is_trigger = true
 				c.channel    = .Trigger_Sensor
-				_destroy_shape(&c.shape, &c.static_body)
+				_destroy_body(&c.static_body)
 			}
 		}
 	}
@@ -285,13 +285,13 @@ _ensure_volume_colliders_are_triggers :: proc(w: ^engine.World, vol: ^TimeDilati
 			if c := engine.pool_get(pool, owned.handle); c != nil && !c.is_trigger {
 				c.is_trigger = true
 				c.channel    = .Trigger_Sensor
-				_destroy_shape(&c.shape, &c.static_body)
+				_destroy_body(&c.static_body)
 			}
 		}
 	}
 }
 
-// Evaluates all `TimeDilationVolume` components, processes Jolt sensor begin/end overlap events
+// Evaluates all `TimeDilationVolume` components, processes SDF sensor begin/end overlap events
 // plus analytic 3D volume containment, and updates `custom_time_scale` on overlapping entities.
 time_dilation_volumes_step :: proc(w: ^engine.World, raw_dt: f32) {
 	context.allocator = runtime.default_allocator()
@@ -308,7 +308,7 @@ time_dilation_volumes_step :: proc(w: ^engine.World, raw_dt: f32) {
 		_dilation_tracker.entities = make(map[engine.Transform_Handle]_Dilated_Entity_Entry)
 	}
 
-	// 1. Pre-pass: ensure volume colliders are triggers and consume Jolt sensor_begin / sensor_end events
+	// 1. Pre-pass: ensure volume colliders are triggers and consume SDF sensor_begin / sensor_end events
 	s_begin := sensor_begin_events()
 	s_end   := sensor_end_events()
 
@@ -329,7 +329,7 @@ time_dilation_volumes_step :: proc(w: ^engine.World, raw_dt: f32) {
 			engine.transform_set_custom_time_scale(vol.owner, vol.target_time_scale)
 		}
 
-		// Process Jolt sensor begin events where `a` or `b` belongs to `vol.owner`
+		// Process sensor begin events where `a` or `b` belongs to `vol.owner`
 		for ev in s_begin {
 			visitor: engine.Transform_Handle = {}
 			if _is_transform_or_descendant(w, ev.a, vol.owner) && !_is_transform_or_descendant(w, ev.b, vol.owner) {
@@ -342,7 +342,7 @@ time_dilation_volumes_step :: proc(w: ^engine.World, raw_dt: f32) {
 			}
 		}
 
-		// Process Jolt sensor end events
+		// Process sensor end events
 		for ev in s_end {
 			visitor: engine.Transform_Handle = {}
 			if _is_transform_or_descendant(w, ev.a, vol.owner) && !_is_transform_or_descendant(w, ev.b, vol.owner) {
@@ -409,7 +409,7 @@ time_dilation_volumes_step :: proc(w: ^engine.World, raw_dt: f32) {
 			if cand_is_rb && !vol.affect_rigidbodies do continue
 			if !cand_is_rb && !vol.affect_pawns do continue
 
-			// Check Jolt sensor overlap OR analytic 3D containment
+			// Check SDF sensor overlap OR analytic 3D containment
 			overlapping := _contains_handle(vol.sensor_visitors[:], cand)
 			if !overlapping {
 				cw := engine.transform_world(cand)

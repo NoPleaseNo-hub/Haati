@@ -70,11 +70,15 @@ gizmo_pass :: proc() {
 			for h in sel_scene_items() do draw_selection_outline(h, quads)
 		}
 		__scene_handles()
-		gizmo_tool_frame()
+		vec3_owns_gizmo := vec3_gizmo_scene_frame()
+		gizmo_tool_frame(vec3_owns_gizmo)
 		cad_csg_editor.cad_csg_draw_gizmos(gizmo_mode)
+		engine.eqs_set_debug_capture(nav_debug.show_eqs && scene_gizmos)
 		if scene_gizmos {
 			gizmos.with_channel(.Editor)
 			__draw_gizmos()
+			nav_debug_draw_overlay(view, is_scene_view = true)
+			probe_debug_draw_overlay(view, is_scene_view = true)
 		}
 		handles.frame_end()
 	}
@@ -86,6 +90,12 @@ gizmo_pass :: proc() {
 			gizmos.with_view(v)
 			gizmos.with_channel(.Editor_Game)
 			__draw_gizmos()
+			if nav_debug.show_in_game_view {
+				nav_debug_draw_overlay(v, is_scene_view = false)
+			}
+			if probe_debug.show_in_game_view {
+				probe_debug_draw_overlay(v, is_scene_view = false)
+			}
 		}
 	}
 }

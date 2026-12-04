@@ -1,0 +1,1159 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct LumenEmitter
+{
+    float4 pos_radius;
+    float4 rad_kind;
+};
+
+struct LumenSPGatherUBO
+{
+    float4x4 u_inv_proj;
+    float4x4 u_inv_view;
+    float4x4 u_view_proj;
+    float4 grid_info;
+    float4 full_size;
+    float4 sdf_info;
+    float4 sdf_near_origin_step;
+    float4 sdf_far_origin_step;
+    float4 bm_origin_voxel;
+    float4 bm_info;
+    int4 sdfgi_origin_cell[2];
+    float4 sdfgi_spacings;
+    float4 gi_params;
+    float4 cam_pos;
+    LumenEmitter emitters[32];
+};
+
+struct SuperGrid
+{
+    uint2 bm_super[1];
+};
+
+struct BrickGrid
+{
+    uint bm_grid[1];
+};
+
+struct BrickGeom
+{
+    uint4 occ_coord;
+    float4 albedo_rough;
+    float4 emissive_pad;
+};
+
+struct BrickGeomBuf
+{
+    BrickGeom bm_geom[1];
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+};
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+static inline __attribute__((always_inline))
+float3 view_pos_fast(thread const float2& tex_uv, thread const float& raw_d, constant LumenSPGatherUBO& v_221)
+{
+    float2 ndc_xy = float2((tex_uv.x * 2.0) - 1.0, 1.0 - (tex_uv.y * 2.0));
+    float w_den = (v_221.u_inv_proj[2].w * raw_d) + v_221.u_inv_proj[3].w;
+    float inv_w = 1.0 / ((abs(w_den) > 9.9999999747524270787835121154785e-07) ? w_den : 9.9999999747524270787835121154785e-07);
+    return float3((((v_221.u_inv_proj[0].x * ndc_xy.x) + (v_221.u_inv_proj[2].x * raw_d)) + v_221.u_inv_proj[3].x) * inv_w, (((v_221.u_inv_proj[1].y * ndc_xy.y) + (v_221.u_inv_proj[2].y * raw_d)) + v_221.u_inv_proj[3].y) * inv_w, ((v_221.u_inv_proj[2].z * raw_d) + v_221.u_inv_proj[3].z) * inv_w);
+}
+
+static inline __attribute__((always_inline))
+float3 view_pos_at_px(thread const float2& px_i, thread float& raw_d, constant LumenSPGatherUBO& v_221, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    float2 clamped = fast::clamp(px_i, float2(0.0), fast::max(v_221.full_size.xy - float2(1.0), float2(0.0)));
+    float2 tex_uv = (clamped + float2(0.5)) * v_221.full_size.zw;
+    raw_d = u_depth.sample(u_depthSmplr, tex_uv).x;
+    float2 param = tex_uv;
+    float param_1 = raw_d;
+    return view_pos_fast(param, param_1, v_221);
+}
+
+static inline __attribute__((always_inline))
+float3 reconstruct_view_normal(thread const float2& center_px, thread const float3& P, constant LumenSPGatherUBO& v_221, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    float2 param = center_px + float2(1.0, 0.0);
+    float param_1;
+    float3 _325 = view_pos_at_px(param, param_1, v_221, u_depth, u_depthSmplr);
+    float dr = param_1;
+    float3 Pr = _325;
+    float2 param_2 = center_px + float2(-1.0, 0.0);
+    float param_3;
+    float3 _334 = view_pos_at_px(param_2, param_3, v_221, u_depth, u_depthSmplr);
+    float dl = param_3;
+    float3 Pl = _334;
+    float2 param_4 = center_px + float2(0.0, -1.0);
+    float param_5;
+    float3 _343 = view_pos_at_px(param_4, param_5, v_221, u_depth, u_depthSmplr);
+    float dt = param_5;
+    float3 Pt = _343;
+    float2 param_6 = center_px + float2(0.0, 1.0);
+    float param_7;
+    float3 _352 = view_pos_at_px(param_6, param_7, v_221, u_depth, u_depthSmplr);
+    float db = param_7;
+    float3 Pb = _352;
+    float3 _358;
+    if (center_px.x <= 0.5)
+    {
+        _358 = Pr - P;
+    }
+    else
+    {
+        float3 _372;
+        if (center_px.x >= (v_221.full_size.x - 1.5))
+        {
+            _372 = P - Pl;
+        }
+        else
+        {
+            float3 _392;
+            if (abs(Pr.z - P.z) < abs(P.z - Pl.z))
+            {
+                _392 = Pr - P;
+            }
+            else
+            {
+                _392 = P - Pl;
+            }
+            _372 = _392;
+        }
+        _358 = _372;
+    }
+    float3 dx = _358;
+    float3 _409;
+    if (center_px.y <= 0.5)
+    {
+        _409 = Pb - P;
+    }
+    else
+    {
+        float3 _422;
+        if (center_px.y >= (v_221.full_size.y - 1.5))
+        {
+            _422 = P - Pt;
+        }
+        else
+        {
+            float3 _442;
+            if (abs(Pb.z - P.z) < abs(P.z - Pt.z))
+            {
+                _442 = Pb - P;
+            }
+            else
+            {
+                _442 = P - Pt;
+            }
+            _422 = _442;
+        }
+        _409 = _422;
+    }
+    float3 dy = _409;
+    float lx2 = dot(dx, dx);
+    float ly2 = dot(dy, dy);
+    float p2 = dot(P, P);
+    float3 _471;
+    if (p2 > 9.9999999600419720025001879548654e-13)
+    {
+        _471 = (-P) * rsqrt(p2);
+    }
+    else
+    {
+        _471 = float3(0.0, 0.0, 1.0);
+    }
+    float3 fallback_n = _471;
+    if ((lx2 <= 1.0000000031710768509710513471353e-28) || (ly2 <= 1.0000000031710768509710513471353e-28))
+    {
+        return fallback_n;
+    }
+    float3 n = cross(dx * rsqrt(lx2), dy * rsqrt(ly2));
+    float l2 = dot(n, n);
+    if (l2 <= 9.9999999392252902907785028219223e-09)
+    {
+        return fallback_n;
+    }
+    n *= rsqrt(l2);
+    if (dot(n, P) > 0.0)
+    {
+        n = -n;
+    }
+    return n;
+}
+
+static inline __attribute__((always_inline))
+float eval_sh_geomerics(thread const float4& sh, thread const float3& N)
+{
+    float R0 = fast::max(sh.x, 0.0);
+    if (R0 <= 9.9999999747524270787835121154785e-07)
+    {
+        return 0.0;
+    }
+    float3 R1_geo = sh.yzw * 0.5;
+    float len_r1 = length(R1_geo);
+    float dark_calm = smoothstep(0.0040000001899898052215576171875, 0.054999999701976776123046875, R0);
+    float r = fast::clamp(len_r1 / fast::max(R0, 9.9999997473787516355514526367188e-05), 0.0, 1.0) * dark_calm;
+    float p = 1.0 + (2.0 * r);
+    float a = (1.0 - r) / (1.0 + r);
+    float _2169;
+    if (len_r1 > 9.9999999747524270787835121154785e-07)
+    {
+        _2169 = fast::clamp(0.5 * (1.0 + dot(R1_geo / float3(len_r1), N)), 0.0, 1.0);
+    }
+    else
+    {
+        _2169 = 0.5;
+    }
+    float q = _2169;
+    return (R0 * (a + (((1.0 - a) * (p + 1.0)) * pow(q, p)))) * 0.86000001430511474609375;
+}
+
+static inline __attribute__((always_inline))
+void accum_probe(thread const int2& probe_rc, thread const float2& tile_org_px, thread const float2& cur_full_px, thread const float3& P_world, thread const float3& N_world, thread const float3& N_sh, thread const float& inv_sig2, thread const float& base_w, thread float3& sp_acc, thread float& w_sum, thread texture2d<float> u_sp_pos, thread const sampler u_sp_posSmplr, thread texture2d<float> u_sp_norm, thread const sampler u_sp_normSmplr, thread texture2d<float> u_sp_sh, thread const sampler u_sp_shSmplr)
+{
+    float4 p4 = u_sp_pos.read(uint2(probe_rc), 0);
+    float4 nm4 = u_sp_norm.read(uint2(probe_rc), 0);
+    bool _2214 = p4.w < 0.0;
+    bool _2221;
+    if (!_2214)
+    {
+        _2221 = nm4.w < 0.5;
+    }
+    else
+    {
+        _2221 = _2214;
+    }
+    if (_2221)
+    {
+        return;
+    }
+    float pd = abs(dot(p4.xyz - P_world, N_world));
+    float w_plane = exp((-(pd * pd)) * inv_sig2);
+    float w_norm = pow(fast::max(dot(normalize(nm4.xyz), N_world), 0.0), 8.0);
+    float enc = fast::max(nm4.w - 1.0, 0.0);
+    float2 p_px = tile_org_px + float2(mod(enc, 16.0), floor(enc / 16.0));
+    float d2_px = dot(p_px - cur_full_px, p_px - cur_full_px);
+    float w_px = exp((-d2_px) / 264.5);
+    float w = ((base_w * w_px) * w_plane) * w_norm;
+    if (w > 9.9999997473787516355514526367188e-06)
+    {
+        float4 sh_r = u_sp_sh.read(uint2(int2((probe_rc.x * 3) + 0, probe_rc.y)), 0);
+        float4 sh_g = u_sp_sh.read(uint2(int2((probe_rc.x * 3) + 1, probe_rc.y)), 0);
+        float4 sh_b = u_sp_sh.read(uint2(int2((probe_rc.x * 3) + 2, probe_rc.y)), 0);
+        float4 param = sh_r;
+        float3 param_1 = N_sh;
+        float4 param_2 = sh_g;
+        float3 param_3 = N_sh;
+        float4 param_4 = sh_b;
+        float3 param_5 = N_sh;
+        float3 rad = fast::max(float3(eval_sh_geomerics(param, param_1), eval_sh_geomerics(param_2, param_3), eval_sh_geomerics(param_4, param_5)), float3(0.0));
+        sp_acc += (rad * w);
+        w_sum += w;
+    }
+}
+
+static inline __attribute__((always_inline))
+bool brick_bit_is_set(thread const uint2& occ, thread const int& bit)
+{
+    bool _630;
+    if (bit < 32)
+    {
+        _630 = ((occ.x >> uint(bit)) & 1u) != 0u;
+    }
+    else
+    {
+        _630 = ((occ.y >> uint(bit - 32)) & 1u) != 0u;
+    }
+    return _630;
+}
+
+static inline __attribute__((always_inline))
+bool bm_point_is_solid(thread const float3& wp, constant LumenSPGatherUBO& v_221, const device SuperGrid& v_820, const device BrickGrid& v_866, const device BrickGeomBuf& v_903)
+{
+    if (v_221.bm_info.x <= 0.5)
+    {
+        return false;
+    }
+    int3 iv = int3(floor((wp - v_221.bm_origin_voxel.xyz) * v_221.bm_info.z));
+    bool _782 = any(iv < int3(0));
+    bool _792;
+    if (!_782)
+    {
+        _792 = any(iv >= int3(512, 256, 512));
+    }
+    else
+    {
+        _792 = _782;
+    }
+    if (_792)
+    {
+        return false;
+    }
+    int3 bc = iv >> int3(2);
+    int3 sc = bc >> int3(2);
+    int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
+    uint2 sm = v_820.bm_super[s_idx];
+    int s_bit = (((bc.z & 3) << 4) | ((bc.y & 3) << 2)) | (bc.x & 3);
+    uint2 param = sm;
+    int param_1 = s_bit;
+    if (!brick_bit_is_set(param, param_1))
+    {
+        return false;
+    }
+    uint bm_gi = uint((((bc.z * 64) + bc.y) * 128) + bc.x);
+    uint bi1 = (v_866.bm_grid[bm_gi >> 1u] >> ((bm_gi & 1u) * 16u)) & 65535u;
+    if (bi1 == 0u)
+    {
+        return false;
+    }
+    int vbit = (((iv.z & 3) << 4) | ((iv.y & 3) << 2)) | (iv.x & 3);
+    uint2 param_2 = v_903.bm_geom[bi1 - 1u].occ_coord.xy;
+    int param_3 = vbit;
+    return brick_bit_is_set(param_2, param_3);
+}
+
+static inline __attribute__((always_inline))
+float3 bm_safe_vis_origin(thread const float3& P, thread const float3& N, thread const float3& V, constant LumenSPGatherUBO& v_221, const device SuperGrid& v_820, const device BrickGrid& v_866, const device BrickGeomBuf& v_903)
+{
+    float3 c0 = (P + (N * 0.14000000059604644775390625)) + (V * 0.0599999986588954925537109375);
+    float3 param = c0;
+    if (!bm_point_is_solid(param, v_221, v_820, v_866, v_903))
+    {
+        return c0;
+    }
+    float3 c1 = (P + (N * 0.0599999986588954925537109375)) + (V * 0.1599999964237213134765625);
+    float3 param_1 = c1;
+    if (!bm_point_is_solid(param_1, v_221, v_820, v_866, v_903))
+    {
+        return c1;
+    }
+    return P + (V * 0.23999999463558197021484375);
+}
+
+static inline __attribute__((always_inline))
+float2 oct_sign_nz(thread const float2& v)
+{
+    return float2((v.x >= 0.0) ? 1.0 : (-1.0), (v.y >= 0.0) ? 1.0 : (-1.0));
+}
+
+static inline __attribute__((always_inline))
+float2 oct_encode(thread const float3& n)
+{
+    float l1 = (abs(n.x) + abs(n.y)) + abs(n.z);
+    float2 p = n.xy / float2(fast::max(l1, 9.9999999747524270787835121154785e-07));
+    if (n.z < 0.0)
+    {
+        float2 param = p;
+        p = (float2(1.0) - abs(p.yx)) * oct_sign_nz(param);
+    }
+    return p;
+}
+
+static inline __attribute__((always_inline))
+int pos_mod(thread const int& a, thread const int& n)
+{
+    int m = a % n;
+    int _136;
+    if (m < 0)
+    {
+        _136 = m + n;
+    }
+    else
+    {
+        _136 = m;
+    }
+    return _136;
+}
+
+static inline __attribute__((always_inline))
+float slab_exit_t(thread const float3& ro_v, thread const float3& rd, thread const float3& inv_rd, thread const int3& iv, thread const int& cell_sz)
+{
+    int3 cmin = (iv / int3(cell_sz)) * int3(cell_sz);
+    float _667;
+    if (rd.x >= 0.0)
+    {
+        _667 = float(cell_sz);
+    }
+    else
+    {
+        _667 = 0.0;
+    }
+    float _677;
+    if (rd.y >= 0.0)
+    {
+        _677 = float(cell_sz);
+    }
+    else
+    {
+        _677 = 0.0;
+    }
+    float _687;
+    if (rd.z >= 0.0)
+    {
+        _687 = float(cell_sz);
+    }
+    else
+    {
+        _687 = 0.0;
+    }
+    float3 bnd = float3(cmin) + float3(_667, _677, _687);
+    float _701;
+    if (abs(rd.x) > 9.9999999747524270787835121154785e-07)
+    {
+        _701 = (bnd.x - ro_v.x) * inv_rd.x;
+    }
+    else
+    {
+        _701 = 1000000015047466219876688855040.0;
+    }
+    float tx = _701;
+    float _720;
+    if (abs(rd.y) > 9.9999999747524270787835121154785e-07)
+    {
+        _720 = (bnd.y - ro_v.y) * inv_rd.y;
+    }
+    else
+    {
+        _720 = 1000000015047466219876688855040.0;
+    }
+    float ty = _720;
+    float _738;
+    if (abs(rd.z) > 9.9999999747524270787835121154785e-07)
+    {
+        _738 = (bnd.z - ro_v.z) * inv_rd.z;
+    }
+    else
+    {
+        _738 = 1000000015047466219876688855040.0;
+    }
+    float tz = _738;
+    return fast::max(fast::min(tx, fast::min(ty, tz)), 0.0);
+}
+
+static inline __attribute__((always_inline))
+float segment_brickmap_visible(thread const float3& p_surf, thread const float3& p_probe, thread const bool& skip_emissive, constant LumenSPGatherUBO& v_221, const device SuperGrid& v_820, const device BrickGrid& v_866, const device BrickGeomBuf& v_903)
+{
+    float3 seg = p_probe - p_surf;
+    float seg_len = length(seg);
+    if (seg_len <= 0.039999999105930328369140625)
+    {
+        return 1.0;
+    }
+    float3 rd = seg / float3(seg_len);
+    float inv_vx = v_221.bm_info.z;
+    float3 ro_v = (p_surf - v_221.bm_origin_voxel.xyz) * inv_vx;
+    float t_cur = 0.0199999995529651641845703125;
+    float t_end = fast::max(seg_len - 0.039999999105930328369140625, 0.0) * inv_vx;
+    if (t_end <= t_cur)
+    {
+        return 1.0;
+    }
+    float _1005;
+    if (abs(rd.x) > 9.9999999747524270787835121154785e-07)
+    {
+        _1005 = 1.0 / rd.x;
+    }
+    else
+    {
+        _1005 = 1000000015047466219876688855040.0;
+    }
+    float _1017;
+    if (abs(rd.y) > 9.9999999747524270787835121154785e-07)
+    {
+        _1017 = 1.0 / rd.y;
+    }
+    else
+    {
+        _1017 = 1000000015047466219876688855040.0;
+    }
+    float _1029;
+    if (abs(rd.z) > 9.9999999747524270787835121154785e-07)
+    {
+        _1029 = 1.0 / rd.z;
+    }
+    else
+    {
+        _1029 = 1000000015047466219876688855040.0;
+    }
+    float3 inv_rd = float3(_1005, _1017, _1029);
+    for (int _step = 0; _step < 48; _step++)
+    {
+        if (t_cur >= t_end)
+        {
+            break;
+        }
+        float3 p = ro_v + (rd * t_cur);
+        int3 iv = int3(floor(p));
+        bool _1065 = any(iv < int3(0));
+        bool _1072;
+        if (!_1065)
+        {
+            _1072 = any(iv >= int3(512, 256, 512));
+        }
+        else
+        {
+            _1072 = _1065;
+        }
+        if (_1072)
+        {
+            break;
+        }
+        int3 bc = iv >> int3(2);
+        int3 sc = bc >> int3(2);
+        int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
+        uint2 sm = v_820.bm_super[s_idx];
+        int step_sz = 1;
+        if ((sm.x | sm.y) == 0u)
+        {
+            step_sz = 16;
+        }
+        else
+        {
+            int s_bit = (((bc.z & 3) << 4) | ((bc.y & 3) << 2)) | (bc.x & 3);
+            uint2 param = sm;
+            int param_1 = s_bit;
+            if (!brick_bit_is_set(param, param_1))
+            {
+                step_sz = 4;
+            }
+            else
+            {
+                uint bm_gi = uint((((bc.z * 64) + bc.y) * 128) + bc.x);
+                uint bi1 = (v_866.bm_grid[bm_gi >> 1u] >> ((bm_gi & 1u) * 16u)) & 65535u;
+                if (bi1 == 0u)
+                {
+                    step_sz = 4;
+                }
+                else
+                {
+                    bool _1160 = !skip_emissive;
+                    bool _1169;
+                    if (!_1160)
+                    {
+                        _1169 = ((device float*)&v_903.bm_geom[bi1 - 1u].emissive_pad)[3u] < 0.5;
+                    }
+                    else
+                    {
+                        _1169 = _1160;
+                    }
+                    if (_1169)
+                    {
+                        uint2 occ = v_903.bm_geom[bi1 - 1u].occ_coord.xy;
+                        int vbit = (((iv.z & 3) << 4) | ((iv.y & 3) << 2)) | (iv.x & 3);
+                        uint2 param_2 = occ;
+                        int param_3 = vbit;
+                        if (brick_bit_is_set(param_2, param_3))
+                        {
+                            return 0.0;
+                        }
+                    }
+                    step_sz = 1;
+                }
+            }
+        }
+        float3 param_4 = ro_v;
+        float3 param_5 = rd;
+        float3 param_6 = inv_rd;
+        int3 param_7 = iv;
+        int param_8 = step_sz;
+        t_cur = fast::max(slab_exit_t(param_4, param_5, param_6, param_7, param_8) + 0.001000000047497451305389404296875, t_cur + 0.0500000007450580596923828125);
+    }
+    return 1.0;
+}
+
+static inline __attribute__((always_inline))
+float sample_sdf_dist_only(thread const float3& wp, constant LumenSPGatherUBO& v_221, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+{
+    if (v_221.sdf_info.x <= 0.5)
+    {
+        return 100.0;
+    }
+    float3 n_uvw = (wp - v_221.sdf_near_origin_step.xyz) * v_221.sdf_info.z;
+    bool _574 = all(n_uvw >= float3(0.0199999995529651641845703125));
+    bool _582;
+    if (_574)
+    {
+        _582 = all(n_uvw <= float3(0.980000019073486328125));
+    }
+    else
+    {
+        _582 = _574;
+    }
+    if (_582)
+    {
+        return u_world_sdf_near.sample(u_world_sdf_nearSmplr, n_uvw, level(0.0)).x;
+    }
+    float3 f_uvw = (wp - v_221.sdf_far_origin_step.xyz) * v_221.sdf_info.w;
+    bool _608 = all(f_uvw >= float3(0.00999999977648258209228515625));
+    bool _616;
+    if (_608)
+    {
+        _616 = all(f_uvw <= float3(0.9900000095367431640625));
+    }
+    else
+    {
+        _616 = _608;
+    }
+    if (_616)
+    {
+        return u_world_sdf_far.sample(u_world_sdf_farSmplr, f_uvw, level(0.0)).x;
+    }
+    return 100.0;
+}
+
+static inline __attribute__((always_inline))
+float segment_wall_visibility(thread const float3& p_surf, thread const float3& p_probe, constant LumenSPGatherUBO& v_221, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr, const device SuperGrid& v_820, const device BrickGrid& v_866, const device BrickGeomBuf& v_903)
+{
+    if (v_221.bm_info.x > 0.5)
+    {
+        float3 param = p_surf;
+        float3 param_1 = p_probe;
+        bool param_2 = false;
+        return segment_brickmap_visible(param, param_1, param_2, v_221, v_820, v_866, v_903);
+    }
+    if (v_221.sdf_info.x <= 0.5)
+    {
+        return 1.0;
+    }
+    float3 seg = p_probe - p_surf;
+    float seg_len = length(seg);
+    if (seg_len <= 0.1599999964237213134765625)
+    {
+        return 1.0;
+    }
+    float3 dir = seg / float3(seg_len);
+    float t = 0.07999999821186065673828125;
+    float t_end = seg_len - 0.14000000059604644775390625;
+    float min_d = 100.0;
+    for (int s = 0; s < 8; s++)
+    {
+        if (t >= t_end)
+        {
+            break;
+        }
+        float3 param_3 = p_surf + (dir * t);
+        float d = sample_sdf_dist_only(param_3, v_221, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        min_d = fast::min(min_d, d);
+        if (d <= 0.0)
+        {
+            return 0.0;
+        }
+        t += fast::max(d * 0.85000002384185791015625, 0.07999999821186065673828125);
+    }
+    return smoothstep(0.0, 0.100000001490116119384765625, min_d);
+}
+
+static inline __attribute__((always_inline))
+float3 sample_sdfgi_fallback(thread const float3& P_world, thread const float3& N_world, thread const float3& V_world, constant LumenSPGatherUBO& v_221, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr, const device SuperGrid& v_820, const device BrickGrid& v_866, const device BrickGeomBuf& v_903, thread texture2d<float> u_sdfgi_meta, thread const sampler u_sdfgi_metaSmplr, thread texture2d<float> u_sdfgi_vis, thread const sampler u_sdfgi_visSmplr, thread texture2d<float> u_sdfgi_rad, thread const sampler u_sdfgi_radSmplr)
+{
+    float sp = v_221.sdfgi_spacings.x;
+    int3 org = v_221.sdfgi_origin_cell[0].xyz;
+    float3 grid_pos = ((P_world / float3(sp)) - float3(0.5)) - float3(org);
+    bool _1329 = any(grid_pos < float3(-0.5));
+    bool _1339;
+    if (!_1329)
+    {
+        _1339 = any(grid_pos > float3(15.5, 7.5, 15.5));
+    }
+    else
+    {
+        _1339 = _1329;
+    }
+    if (_1339)
+    {
+        return float3(0.0);
+    }
+    float3 clamped_pos = fast::clamp(grid_pos, float3(0.0), float3(15.0, 7.0, 15.0));
+    int3 base_c = int3(floor(clamped_pos));
+    float3 alpha = clamped_pos - float3(base_c);
+    float3 bias_p = (P_world + (N_world * fast::min(sp * 0.10999999940395355224609375, 0.20000000298023223876953125))) + (V_world * fast::min(sp * 0.039999999105930328369140625, 0.07999999821186065673828125));
+    float3 param = P_world;
+    float3 param_1 = N_world;
+    float3 param_2 = V_world;
+    float3 vis_start = bm_safe_vis_origin(param, param_1, param_2, v_221, v_820, v_866, v_903);
+    float3 param_3 = N_world;
+    float2 n_oct = (oct_encode(param_3) * 0.5) + float2(0.5);
+    float3 sum_irr = float3(0.0);
+    float sum_w = 0.0;
+    float3 _1480;
+    float3 _1553;
+    for (int i = 0; i < 8; i++)
+    {
+        int3 off = int3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        int3 cell = clamp(base_c + off, int3(0), int3(15, 7, 15));
+        int3 wc = org + cell;
+        int param_4 = wc.y;
+        int param_5 = 8;
+        int param_6 = wc.z;
+        int param_7 = 16;
+        int param_8 = wc.x;
+        int param_9 = 16;
+        int p_idx = ((pos_mod(param_4, param_5) * 256) + (pos_mod(param_6, param_7) * 16)) + pos_mod(param_8, param_9);
+        int2 pc = int2(p_idx & 63, p_idx >> 6);
+        float4 meta = u_sdfgi_meta.read(uint2(pc), 0);
+        if (meta.w < 0.0)
+        {
+            continue;
+        }
+        float3 p_pos = ((float3(wc) + float3(0.5)) * sp) + meta.xyz;
+        float3 to_p = p_pos - P_world;
+        float dist_p = length(to_p);
+        if (dist_p > 9.9999997473787516355514526367188e-05)
+        {
+            _1480 = to_p / float3(dist_p);
+        }
+        else
+        {
+            _1480 = N_world;
+        }
+        float3 dir_to_p = _1480;
+        float ndp = dot(dir_to_p, N_world);
+        float smooth_wrap = pow(fast::clamp((ndp + 1.0) * 0.5, 0.0, 1.0), 2.0) + 0.20000000298023223876953125;
+        float front_gate = smoothstep(-0.119999997317790985107421875, 0.0599999986588954925537109375, ndp);
+        float w_dir = smooth_wrap * front_gate;
+        if (w_dir <= 9.9999997473787516355514526367188e-05)
+        {
+            continue;
+        }
+        float3 eff_bias_p = bias_p;
+        float p_height = dot(p_pos - P_world, N_world);
+        bool _1523 = p_height > 0.0199999995529651641845703125;
+        bool _1532;
+        if (_1523)
+        {
+            _1532 = dot(p_pos - eff_bias_p, N_world) <= 0.0199999995529651641845703125;
+        }
+        else
+        {
+            _1532 = _1523;
+        }
+        if (_1532)
+        {
+            eff_bias_p = P_world + (N_world * fast::min(0.07999999821186065673828125, p_height * 0.449999988079071044921875));
+        }
+        float3 to_b = p_pos - eff_bias_p;
+        float b_dist = length(to_b);
+        if (b_dist > 9.9999997473787516355514526367188e-05)
+        {
+            _1553 = to_b / float3(b_dist);
+        }
+        else
+        {
+            _1553 = -N_world;
+        }
+        float3 dir_b = _1553;
+        float3 param_10 = -dir_b;
+        float2 vis_px = (float2(pc * int2(8)) + float2(1.0)) + (((oct_encode(param_10) * 0.5) + float2(0.5)) * 6.0);
+        float4 vis_s = u_sdfgi_vis.sample(u_sdfgi_visSmplr, (vis_px / float2(512.0)), level(0.0));
+        float w_cheb = 1.0;
+        bool _1592 = vis_s.w > 0.25;
+        bool _1599;
+        if (_1592)
+        {
+            _1599 = b_dist > vis_s.x;
+        }
+        else
+        {
+            _1599 = _1592;
+        }
+        if (_1599)
+        {
+            float var = abs(vis_s.y - (vis_s.x * vis_s.x));
+            float dd = b_dist - vis_s.x;
+            float ch = fast::clamp(var / fast::max(var + (dd * dd), 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+            w_cheb = ch * ch;
+        }
+        float3 param_11 = vis_start;
+        float3 param_12 = p_pos;
+        float w_wall = segment_wall_visibility(param_11, param_12, v_221, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr, v_820, v_866, v_903);
+        float3 tri_v = mix(float3(1.0) - alpha, alpha, float3(off));
+        float w = ((fast::max((tri_v.x * tri_v.y) * tri_v.z, 9.9999997473787516355514526367188e-05) * w_dir) * w_cheb) * w_wall;
+        if (w < 0.20000000298023223876953125)
+        {
+            w *= ((w * w) / 0.039999999105930328369140625);
+        }
+        if (w > 9.9999997473787516355514526367188e-06)
+        {
+            float2 irr_px = (float2(pc * int2(8)) + float2(1.0)) + (n_oct * 6.0);
+            float3 irr = fast::max(u_sdfgi_rad.sample(u_sdfgi_radSmplr, (irr_px / float2(512.0)), level(0.0)).xyz, float3(0.0));
+            sum_irr += (sqrt(irr) * w);
+            sum_w += w;
+        }
+    }
+    if (sum_w <= 9.9999997473787516355514526367188e-05)
+    {
+        return float3(0.0);
+    }
+    float3 avg_sqrt = sum_irr / float3(sum_w);
+    return avg_sqrt * avg_sqrt;
+}
+
+static inline __attribute__((always_inline))
+float view_z_from_depth(thread const float& d, constant LumenSPGatherUBO& v_221)
+{
+    float w_den = (v_221.u_inv_proj[2].w * d) + v_221.u_inv_proj[3].w;
+    return ((v_221.u_inv_proj[2].z * d) + v_221.u_inv_proj[3].z) / ((abs(w_den) > 9.9999999747524270787835121154785e-07) ? w_den : 9.9999999747524270787835121154785e-07);
+}
+
+static inline __attribute__((always_inline))
+float trace_screen_shadow(thread const float3& ro_world, thread const float3& L_dir, thread const float& max_dist, constant LumenSPGatherUBO& v_221, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    if (max_dist <= 0.119999997317790985107421875)
+    {
+        return 1.0;
+    }
+    float4 clip_0 = v_221.u_view_proj * float4(ro_world + (L_dir * 0.14000000059604644775390625), 1.0);
+    float4 clip_1 = v_221.u_view_proj * float4(ro_world + (L_dir * max_dist), 1.0);
+    for (int s = 1; s <= 6; s++)
+    {
+        float frac = float(s) / 7.0;
+        float4 clip = mix(clip_0, clip_1, float4(frac));
+        if (clip.w <= 9.9999997473787516355514526367188e-05)
+        {
+            break;
+        }
+        float3 ndc = clip.xyz / float3(clip.w);
+        float2 suv = float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5));
+        bool _1796 = any(suv < float2(0.00999999977648258209228515625));
+        bool _1804;
+        if (!_1796)
+        {
+            _1804 = any(suv > float2(0.9900000095367431640625));
+        }
+        else
+        {
+            _1804 = _1796;
+        }
+        if (_1804)
+        {
+            continue;
+        }
+        float scene_d = u_depth.sample(u_depthSmplr, suv).x;
+        if (scene_d >= 0.99989998340606689453125)
+        {
+            continue;
+        }
+        float param = scene_d;
+        float param_1 = ndc.z;
+        float thickness = view_z_from_depth(param, v_221) - view_z_from_depth(param_1, v_221);
+        if ((thickness > 0.02500000037252902984619140625) && (thickness < 0.85000002384185791015625))
+        {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
+
+static inline __attribute__((always_inline))
+float3 eval_dynamic_emitters(thread const float3& P_world, thread const float3& N_world, thread const int& n_emit, constant LumenSPGatherUBO& v_221, thread texture2d<float> u_depth, thread const sampler u_depthSmplr, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr, const device SuperGrid& v_820, const device BrickGrid& v_866, const device BrickGeomBuf& v_903)
+{
+    float near_step = fast::max(v_221.sdf_near_origin_step.w, 0.100000001490116119384765625);
+    float3 sh_origin_sdf = P_world + (N_world * fast::max(near_step * 0.85000002384185791015625, 0.2199999988079071044921875));
+    float3 sh_origin_ss = P_world + (N_world * 0.0500000007450580596923828125);
+    float sh_min_step = fast::max(near_step * 0.449999988079071044921875, 0.100000001490116119384765625);
+    float slab_margin = near_step * 0.300000011920928955078125;
+    float3 emit_gi = float3(0.0);
+    for (int ei = 0; ei < n_emit; ei++)
+    {
+        float3 to_light = v_221.emitters[ei].pos_radius.xyz - P_world;
+        float radius = fast::max(v_221.emitters[ei].pos_radius.w, 0.3499999940395355224609375);
+        float d2 = dot(to_light, to_light);
+        if (d2 >= (radius * radius))
+        {
+            continue;
+        }
+        float dist = sqrt(fast::max(d2, 9.9999997473787516355514526367188e-05));
+        float3 L = to_light / float3(dist);
+        float ndotl = fast::clamp(dot(N_world, L), 0.0, 1.0);
+        if (ndotl <= 0.00200000009499490261077880859375)
+        {
+            continue;
+        }
+        float norm_d = dist / radius;
+        float win = fast::clamp(1.0 - (((norm_d * norm_d) * norm_d) * norm_d), 0.0, 1.0);
+        win *= win;
+        float src_r = fast::max(v_221.emitters[ei].rad_kind.w, 0.25);
+        float att = win / (1.0 + (d2 * 0.37999999523162841796875));
+        float clear_r = fast::max((src_r * 2.400000095367431640625) + 0.449999988079071044921875, 1.14999997615814208984375);
+        float vis = 1.0;
+        bool _1962 = v_221.bm_info.x <= 0.5;
+        bool _1971;
+        if (_1962)
+        {
+            _1971 = dist > ((src_r * 2.099999904632568359375) + 0.3499999940395355224609375);
+        }
+        else
+        {
+            _1971 = _1962;
+        }
+        bool _1979;
+        if (!_1971)
+        {
+            _1979 = dist > (clear_r + 0.5);
+        }
+        else
+        {
+            _1979 = _1971;
+        }
+        if (_1979)
+        {
+            float3 param = sh_origin_ss;
+            float3 param_1 = L;
+            float param_2 = fast::max(dist - clear_r, 0.0);
+            vis = trace_screen_shadow(param, param_1, param_2, v_221, u_depth, u_depthSmplr);
+        }
+        bool _1993 = vis > 0.00999999977648258209228515625;
+        bool _2001;
+        if (_1993)
+        {
+            _2001 = dist > (src_r + 0.1500000059604644775390625);
+        }
+        else
+        {
+            _2001 = _1993;
+        }
+        if (_2001)
+        {
+            if (v_221.bm_info.x > 0.5)
+            {
+                float3 end_pt = v_221.emitters[ei].pos_radius.xyz - (L * fast::max(src_r * 1.4500000476837158203125, 0.449999988079071044921875));
+                float3 param_3 = P_world + (N_world * 0.1599999964237213134765625);
+                float3 param_4 = end_pt;
+                bool param_5 = true;
+                vis = fast::min(vis, segment_brickmap_visible(param_3, param_4, param_5, v_221, v_820, v_866, v_903));
+            }
+            else
+            {
+                if (v_221.sdf_info.x > 0.5)
+                {
+                    float sh_end = fast::max(dist - fast::max(src_r * 1.10000002384185791015625, 0.319999992847442626953125), 0.119999997317790985107421875);
+                    float t_s = fast::max(near_step * 0.550000011920928955078125, 0.14000000059604644775390625);
+                    for (int s = 0; s < 12; s++)
+                    {
+                        if (t_s >= sh_end)
+                        {
+                            break;
+                        }
+                        float3 param_6 = sh_origin_sdf + (L * t_s);
+                        float sd = sample_sdf_dist_only(param_6, v_221, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                        float sd_eff = sd - slab_margin;
+                        if (sd_eff <= 0.0)
+                        {
+                            vis = 0.0;
+                            break;
+                        }
+                        vis = fast::min(vis, fast::clamp((4.19999980926513671875 * sd_eff) / fast::max(t_s, 0.1500000059604644775390625), 0.0, 1.0));
+                        if (vis <= 0.00999999977648258209228515625)
+                        {
+                            break;
+                        }
+                        t_s += fast::max(sd * 0.85000002384185791015625, sh_min_step);
+                    }
+                }
+            }
+        }
+        emit_gi += (fast::max(v_221.emitters[ei].rad_kind.xyz, float3(0.0)) * ((ndotl * att) * vis));
+    }
+    return emit_gi * 1.25;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant LumenSPGatherUBO& v_221 [[buffer(0)]], const device SuperGrid& v_820 [[buffer(10)]], const device BrickGrid& v_866 [[buffer(11)]], const device BrickGeomBuf& v_903 [[buffer(12)]], texture2d<float> u_depth [[texture(0)]], texture2d<float> u_sp_pos [[texture(1)]], texture2d<float> u_sp_norm [[texture(2)]], texture2d<float> u_sp_sh [[texture(3)]], texture2d<float> u_sdfgi_rad [[texture(4)]], texture2d<float> u_sdfgi_vis [[texture(5)]], texture2d<float> u_sdfgi_meta [[texture(6)]], texture3d<float> u_world_sdf_near [[texture(7)]], texture3d<float> u_world_sdf_far [[texture(8)]], texture2d<float> u_bent_norm [[texture(9)]], sampler u_depthSmplr [[sampler(0)]], sampler u_sp_posSmplr [[sampler(1)]], sampler u_sp_normSmplr [[sampler(2)]], sampler u_sp_shSmplr [[sampler(3)]], sampler u_sdfgi_radSmplr [[sampler(4)]], sampler u_sdfgi_visSmplr [[sampler(5)]], sampler u_sdfgi_metaSmplr [[sampler(6)]], sampler u_world_sdf_nearSmplr [[sampler(7)]], sampler u_world_sdf_farSmplr [[sampler(8)]], sampler u_bent_normSmplr [[sampler(9)]])
+{
+    main0_out out = {};
+    float2 center_px = fast::clamp(floor(in.frag_uv * v_221.full_size.xy), float2(0.0), fast::max(v_221.full_size.xy - float2(1.0), float2(0.0)));
+    float2 param = center_px;
+    float param_1;
+    float3 _2371 = view_pos_at_px(param, param_1, v_221, u_depth, u_depthSmplr);
+    float raw_d = param_1;
+    float3 P_view = _2371;
+    if (raw_d >= 0.99989998340606689453125)
+    {
+        out.out_color = float4(0.0, 0.0, 0.0, 1.0);
+        return out;
+    }
+    float depth_key = fast::clamp(fast::max(-P_view.z, 0.1500000059604644775390625) / 100.0, 0.0, 1.0);
+    float2 param_2 = center_px;
+    float3 param_3 = P_view;
+    float3 N_view = reconstruct_view_normal(param_2, param_3, v_221, u_depth, u_depthSmplr);
+    float3 P_world = (v_221.u_inv_view * float4(P_view, 1.0)).xyz;
+    float3 N_world = normalize((v_221.u_inv_view * float4(N_view, 0.0)).xyz);
+    float3 V_world = normalize(v_221.cam_pos.xyz - P_world);
+    float3 N_sh = N_world;
+    if (v_221.gi_params.z > 0.5)
+    {
+        float3 bn_vs = u_bent_norm.sample(u_bent_normSmplr, in.frag_uv).xyz;
+        if (dot(bn_vs, bn_vs) > 9.9999997473787516355514526367188e-05)
+        {
+            float3 N_bent_w = normalize((v_221.u_inv_view * float4(bn_vs, 0.0)).xyz);
+            if (dot(N_bent_w, N_world) > 0.0500000007450580596923828125)
+            {
+                N_sh = normalize(mix(N_world, N_bent_w, float3(0.7200000286102294921875)));
+            }
+        }
+    }
+    int sp_cols = max(int(v_221.grid_info.z + 0.5), 1);
+    int sp_rows = max(int(v_221.grid_info.w + 0.5), 1);
+    int2 sp_max = max((int2(sp_cols, sp_rows) - int2(1)), int2(0));
+    int fmod = int(v_221.gi_params.y + 0.5) & 3;
+    float ign0 = fract(52.98291778564453125 * fract(dot(center_px + float2(float(fmod) * 5.230000019073486328125, float(fmod) * 3.1700000762939453125), float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+    float ign1 = fract(52.98291778564453125 * fract(dot(center_px + float2(19.0 + (float(fmod) * 3.7000000476837158203125), 37.0 + (float(fmod) * 7.099999904632568359375)), float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+    float2 sp_jitter = (float2(ign0, ign1) - float2(0.5)) * 0.36000001430511474609375;
+    float2 sp_coord = (((in.frag_uv * v_221.grid_info.xy) / float2(8.0)) - float2(0.5)) + sp_jitter;
+    int2 sp_base = int2(floor(sp_coord));
+    float2 sp_f = fast::clamp(sp_coord - float2(sp_base), float2(0.0), float2(1.0));
+    float plane_sig = fast::max(abs(P_view.z) * 0.04500000178813934326171875, 0.07999999821186065673828125);
+    float inv_sig2 = 1.0 / (plane_sig * plane_sig);
+    float2 cur_full_px = in.frag_uv * v_221.full_size.xy;
+    float3 sp_acc = float3(0.0);
+    float w_sum = 0.0;
+    float _2590;
+    float _2611;
+    for (int oy = 0; oy <= 1; oy++)
+    {
+        if (oy == 0)
+        {
+            _2590 = 1.0 - sp_f.y;
+        }
+        else
+        {
+            _2590 = sp_f.y;
+        }
+        float wy = _2590;
+        for (int ox = 0; ox <= 1; ox++)
+        {
+            if (ox == 0)
+            {
+                _2611 = 1.0 - sp_f.x;
+            }
+            else
+            {
+                _2611 = sp_f.x;
+            }
+            float wx = _2611;
+            float b_w = fast::max(wx * wy, 0.0199999995529651641845703125);
+            int2 sc = clamp(sp_base + int2(ox, oy), int2(0), sp_max);
+            float2 tile_org_px = float2(sc * int2(16));
+            int2 param_4 = int2(sc.x, sc.y);
+            float2 param_5 = tile_org_px;
+            float2 param_6 = cur_full_px;
+            float3 param_7 = P_world;
+            float3 param_8 = N_world;
+            float3 param_9 = N_sh;
+            float param_10 = inv_sig2;
+            float param_11 = b_w;
+            float3 param_12 = sp_acc;
+            float param_13 = w_sum;
+            accum_probe(param_4, param_5, param_6, param_7, param_8, param_9, param_10, param_11, param_12, param_13, u_sp_pos, u_sp_posSmplr, u_sp_norm, u_sp_normSmplr, u_sp_sh, u_sp_shSmplr);
+            sp_acc = param_12;
+            w_sum = param_13;
+            int2 param_14 = int2(sc.x, sc.y + sp_rows);
+            float2 param_15 = tile_org_px;
+            float2 param_16 = cur_full_px;
+            float3 param_17 = P_world;
+            float3 param_18 = N_world;
+            float3 param_19 = N_sh;
+            float param_20 = inv_sig2;
+            float param_21 = b_w * 0.949999988079071044921875;
+            float3 param_22 = sp_acc;
+            float param_23 = w_sum;
+            accum_probe(param_14, param_15, param_16, param_17, param_18, param_19, param_20, param_21, param_22, param_23, u_sp_pos, u_sp_posSmplr, u_sp_norm, u_sp_normSmplr, u_sp_sh, u_sp_shSmplr);
+            sp_acc = param_22;
+            w_sum = param_23;
+        }
+    }
+    if (w_sum < 0.0599999986588954925537109375)
+    {
+        int2 nearest_p = clamp(int2(round(sp_coord)), int2(0), sp_max);
+        for (int oy_1 = -1; oy_1 <= 1; oy_1++)
+        {
+            for (int ox_1 = -1; ox_1 <= 1; ox_1++)
+            {
+                int2 sc_1 = clamp(nearest_p + int2(ox_1, oy_1), int2(0), sp_max);
+                float2 tile_org_px_1 = float2(sc_1 * int2(16));
+                float w_dist = 0.25 / (1.0 + float((ox_1 * ox_1) + (oy_1 * oy_1)));
+                int2 param_24 = int2(sc_1.x, sc_1.y);
+                float2 param_25 = tile_org_px_1;
+                float2 param_26 = cur_full_px;
+                float3 param_27 = P_world;
+                float3 param_28 = N_world;
+                float3 param_29 = N_sh;
+                float param_30 = inv_sig2;
+                float param_31 = w_dist;
+                float3 param_32 = sp_acc;
+                float param_33 = w_sum;
+                accum_probe(param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32, param_33, u_sp_pos, u_sp_posSmplr, u_sp_norm, u_sp_normSmplr, u_sp_sh, u_sp_shSmplr);
+                sp_acc = param_32;
+                w_sum = param_33;
+                int2 param_34 = int2(sc_1.x, sc_1.y + sp_rows);
+                float2 param_35 = tile_org_px_1;
+                float2 param_36 = cur_full_px;
+                float3 param_37 = P_world;
+                float3 param_38 = N_world;
+                float3 param_39 = N_sh;
+                float param_40 = inv_sig2;
+                float param_41 = w_dist;
+                float3 param_42 = sp_acc;
+                float param_43 = w_sum;
+                accum_probe(param_34, param_35, param_36, param_37, param_38, param_39, param_40, param_41, param_42, param_43, u_sp_pos, u_sp_posSmplr, u_sp_norm, u_sp_normSmplr, u_sp_sh, u_sp_shSmplr);
+                sp_acc = param_42;
+                w_sum = param_43;
+            }
+        }
+    }
+    float3 _2815;
+    if (w_sum > 9.9999997473787516355514526367188e-05)
+    {
+        _2815 = sp_acc / float3(w_sum);
+    }
+    else
+    {
+        _2815 = float3(0.0);
+    }
+    float3 sp_gi = _2815;
+    if (w_sum < 0.0599999986588954925537109375)
+    {
+        float3 param_44 = P_world;
+        float3 param_45 = N_world;
+        float3 param_46 = V_world;
+        float3 fb = sample_sdfgi_fallback(param_44, param_45, param_46, v_221, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr, v_820, v_866, v_903, u_sdfgi_meta, u_sdfgi_metaSmplr, u_sdfgi_vis, u_sdfgi_visSmplr, u_sdfgi_rad, u_sdfgi_radSmplr);
+        float3 _2838;
+        if (w_sum > 9.9999997473787516355514526367188e-05)
+        {
+            _2838 = mix(fb, sp_gi, float3(fast::clamp(w_sum / 0.0599999986588954925537109375, 0.0, 1.0)));
+        }
+        else
+        {
+            _2838 = fb;
+        }
+        sp_gi = _2838;
+    }
+    int n_emit = min(int(v_221.gi_params.x + 0.5), 32);
+    if (n_emit > 0)
+    {
+        float3 param_47 = P_world;
+        float3 param_48 = N_world;
+        int param_49 = n_emit;
+        sp_gi += eval_dynamic_emitters(param_47, param_48, param_49, v_221, u_depth, u_depthSmplr, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr, v_820, v_866, v_903);
+    }
+    out.out_color = float4(fast::max(sp_gi, float3(0.0)), depth_key);
+    return out;
+}
+

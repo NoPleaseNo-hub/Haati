@@ -13,20 +13,19 @@ import "core:testing"
 import "../engine"
 
 @(private = "file")
-_collect_non_void_odin_files :: proc(dir: string, out: ^[dynamic]string, alloc := context.temp_allocator) {
+_collect_repo_odin_files :: proc(dir: string, out: ^[dynamic]string, alloc := context.temp_allocator) {
 	handle, oerr := os.open(dir)
 	if oerr != nil do return
 	entries, rerr := os.read_dir(handle, -1, alloc)
 	os.close(handle)
 	if rerr != nil do return
 	for e in entries {
-		if strings.has_prefix(e.name, ".") || e.name == "external" || e.name == "builds" || e.name == "void_odin" || e.name == "packages" {
+		if strings.has_prefix(e.name, ".") || e.name == "external" || e.name == "builds" || e.name == "packages" {
 			continue
 		}
 		full := strings.concatenate({dir, "/", e.name}, alloc)
-		if strings.contains(full, "void_odin") do continue
 		if e.type == .Directory || (e.type == .Symlink && os.is_dir(full)) {
-			_collect_non_void_odin_files(full, out, alloc)
+			_collect_repo_odin_files(full, out, alloc)
 		} else if strings.has_suffix(e.name, ".odin") && !strings.has_suffix(e.name, "_generated.odin") {
 			append(out, full)
 		}
@@ -180,8 +179,8 @@ _for_each_imgui_ast_file :: proc(
 	plugins_dir, _ := filepath.join({repo_root, "plugins"}, context.temp_allocator)
 
 	files := make([dynamic]string, context.temp_allocator)
-	_collect_non_void_odin_files(haati_dir, &files, context.temp_allocator)
-	_collect_non_void_odin_files(plugins_dir, &files, context.temp_allocator)
+	_collect_repo_odin_files(haati_dir, &files, context.temp_allocator)
+	_collect_repo_odin_files(plugins_dir, &files, context.temp_allocator)
 	testing.expect(t, len(files) > 50, "expected AST scanner to discover repo .odin files")
 
 	arena: mem.Dynamic_Arena
@@ -262,7 +261,7 @@ _check_c_varargs_in_file :: proc(rel: string, af: ^ast.File, im_aliases: []strin
 
 // AST regression guard: prevents C #c_varargs ABI corruption (e.g., 16-byte Odin string
 // passed to %s across multi-line calls as in crash_15572.log) and non-literal format
-// string crashes across haati/ and plugins/ (excluding void_odin & external/).
+// string crashes across haati/ and plugins/ (excluding external/).
 @(test)
 test_no_unsafe_c_varargs_or_dynamic_fmt_in_imgui_calls :: proc(t: ^testing.T) {
 	violations := make([dynamic]string, context.temp_allocator)

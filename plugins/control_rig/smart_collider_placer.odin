@@ -2857,7 +2857,7 @@ smart_collider_build_ghoul_csg_from_bone :: proc(
 	}
 	append(&vol.runtime_hulls, hull)
 
-	// Retire/disable primitive colliders while Ghoul CSGVolume is active so Jolt & wireframe gizmos
+	// Retire/disable primitive colliders while Ghoul CSGVolume is active so physics & wireframe gizmos
 	// use ONLY the destructible Ghoul CSG hulls (and never leave floating green capsules on severed limbs!).
 	if cap != nil do cap.enabled = false
 	if box != nil do box.enabled = false

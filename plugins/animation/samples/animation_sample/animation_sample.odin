@@ -1,17 +1,11 @@
 package animation_sample
 
-// Sample content for the Animation component (docs/AnimationComponent.md) and
-// SkinnedMeshRenderer:
-// assets/animation_demo.scene is an imported glTF character — a skinned mesh
-// deformed by its armature, and an Animation component whose layer holds a
-// Locomotion blend over walk and run plus Idle, Jump and Death.
-// animation_demo.odin plays those states by name and drives the blend.
+// Sample helper script for the Animation component (AnimationDemo).
+// Drives named states ("Idle", "Locomotion", "Jump", "Death") and Blend1D speed
+// parameters on a sibling `Animation` component using existing Control Rig /
+// sample character assets (e.g. UAL1_Standard, UAL2_Standard, Mannequin_F).
 //
-// assets/character/ is the import itself: the .gltf and its buffer, the
-// material, the extracted clips, and Character3D.scene — the hierarchy the
-// importer produces, which the demo scene wraps in a camera and a light.
-//
-// The sequencer and TimelineAnimator samples are the sibling timeline_sample
+// The sequencer and TimelineAnimator samples live in the sibling `timeline_sample`
 // package.
 
 // Load-bearing: prebuild discovers packages by scanned DECLARATIONS — a file

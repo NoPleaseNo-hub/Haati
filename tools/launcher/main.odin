@@ -3,9 +3,10 @@ package haati_launcher
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
-import win "core:sys/windows"
 
 when ODIN_OS == .Windows {
+	import win "core:sys/windows"
+
 	foreign import user32 "system:User32.lib"
 
 	@(default_calling_convention = "system")
@@ -16,10 +17,12 @@ when ODIN_OS == .Windows {
 	MB_ICONERROR :: 0x00000010
 }
 
-_show_error :: proc(text_win: cstring16, text_cli: string) {
-	when ODIN_OS == .Windows {
+when ODIN_OS == .Windows {
+	_show_error :: proc(text_win: cstring16, _text_cli: string) {
 		_ = MessageBoxW(nil, text_win, "Haati Engine", MB_ICONERROR)
-	} else {
+	}
+} else {
+	_show_error :: proc(_text_win: cstring16, text_cli: string) {
 		fmt.eprintln(text_cli)
 	}
 }

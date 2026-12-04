@@ -99,6 +99,7 @@ draw_output_view :: proc() {
 	}
 	defer im.End()
 
+	wnd.scoped_window_zoom(icons.TITLE_OUTPUT)
 	wnd.decorate_floating_window(icons.TITLE_OUTPUT, &menu.show_output)
 
 	if im.Button("Clear") {

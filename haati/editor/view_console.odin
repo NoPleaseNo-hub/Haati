@@ -81,24 +81,30 @@ draw_status_bar :: proc() {
 	}
 	defer im.End()
 
-	// Right-aligned clean theme badge in status bar
+	// Right-aligned live WolfGuard V4 Shield pill + clean theme badge in status bar
+	shield_lbl, _ := wolf_guard_shield_pill_label()
+	shield_w := im.CalcTextSize(shield_lbl).x + 18
 	theme_badge := thm.display_name(thm.active())
 	badge_w := im.CalcTextSize(theme_badge).x + 24
+	right_w := shield_w + badge_w + style.ItemSpacing.x + 10
 
 	n := len(log.entries)
 	if n > 0 {
 		last := log.entries[n - 1]
-		im.PushClipRect(im.GetCursorScreenPos(), {im.GetWindowPos().x + im.GetWindowWidth() - badge_w - 8, im.GetWindowPos().y + height}, true)
+		im.PushClipRect(im.GetCursorScreenPos(), {im.GetWindowPos().x + im.GetWindowWidth() - right_w - 8, im.GetWindowPos().y + height}, true)
 		widgets.text_coloredf(_console_level_color(last.level), "%s %s  %s", _console_level_icon(last.level), _console_time_str(last.time), last.message)
 		im.PopClipRect()
 		im.SameLine()
 	}
-	im.SetCursorPosX(max(im.GetCursorPosX(), im.GetWindowWidth() - badge_w - style.WindowPadding.x))
+	im.SetCursorPosX(max(im.GetCursorPosX(), im.GetWindowWidth() - right_w - style.WindowPadding.x))
+	wolf_guard_draw_shield_pill()
+	im.SameLine(0, 10)
 	widgets.text_coloredf(p.text_muted, "%s %s", icons.ICON_MD_PALETTE, theme_badge)
 }
 
 draw_console_view :: proc() {
 	if wnd.begin(icons.TITLE_CONSOLE, &menu.show_console, {.NoCollapse}) {
+		wnd.scoped_window_zoom(icons.TITLE_CONSOLE)
 		wnd.decorate_floating_window(icons.TITLE_CONSOLE, &menu.show_console)
 		if im.Button("Clear") {
 			log.clear()
@@ -408,16 +414,7 @@ _console_count_label :: proc(icon: cstring, n: int) -> cstring {
 // color when none given). Off: the theme's NORMAL button with a dimmed label —
 // a near-black button reads as disabled/broken rather than toggled off.
 filter_toggle_button :: proc(label: cstring, on: ^bool, on_color := im.Vec4{}) {
-	if on^ {
-		col := on_color
-		if col == {} {
-			col = im.GetStyleColorVec4(im.Col.ButtonActive)^
-		}
-		im.PushStyleColorImVec4(.Button, col)
-	} else {
-		txt := im.GetStyleColorVec4(im.Col.Text)^
-		im.PushStyleColorImVec4(.Text, im.Vec4{txt.x * 0.5, txt.y * 0.5, txt.z * 0.5, txt.w})
+	if widgets.toggle_button(label, on^, {}, on_color, dim_inactive_text = true) {
+		on^ = !on^
 	}
-	if im.Button(label) do on^ = !on^
-	im.PopStyleColor()
 }

@@ -10,34 +10,91 @@ import "core:fmt"
 import engine "haati:engine"
 import input "haati:engine/input"
 
-// Computes the combined local-space AABB of all chunks in `vol`.
+// Computes (and caches in O(1)) the combined local-space AABB of all chunks in `vol`.
 csg_volume_local_aabb :: proc(vol: ^CSGVolume) -> (lo, hi: [3]f32, ok: bool) {
 	if vol == nil do return {}, {}, false
 	if !vol.compiled {
 		csg_volume_rebuild(vol)
 	}
+	if vol.has_cached_local_aabb {
+		return vol.cached_local_aabb_min, vol.cached_local_aabb_max, true
+	}
 	first := true
 	for _, ch in vol.chunks {
-		if len(ch.verts) == 0 do continue
+		if ch == nil do continue
+		has_verts := len(ch.verts) > 0
+		has_hulls := len(ch.destructible_hulls) > 0 || len(ch.indestructible_hulls) > 0
+		if !has_verts && !has_hulls do continue
+		c_lo := ch.aabb_min
+		c_hi := ch.aabb_max
+		if !has_verts && c_lo.x > c_hi.x {
+			c_lo = { 1e30,  1e30,  1e30}
+			c_hi = {-1e30, -1e30, -1e30}
+			for &h in ch.destructible_hulls {
+				c_lo = linalg.min(c_lo, h.aabb_min)
+				c_hi = linalg.max(c_hi, h.aabb_max)
+			}
+			for &h in ch.indestructible_hulls {
+				c_lo = linalg.min(c_lo, h.aabb_min)
+				c_hi = linalg.max(c_hi, h.aabb_max)
+			}
+		}
+		if c_lo.x > c_hi.x do continue
 		if first {
-			lo = ch.aabb_min
-			hi = ch.aabb_max
+			lo = c_lo
+			hi = c_hi
 			first = false
 		} else {
-			lo.x = min(lo.x, ch.aabb_min.x)
-			lo.y = min(lo.y, ch.aabb_min.y)
-			lo.z = min(lo.z, ch.aabb_min.z)
-			hi.x = max(hi.x, ch.aabb_max.x)
-			hi.y = max(hi.y, ch.aabb_max.y)
-			hi.z = max(hi.z, ch.aabb_max.z)
+			lo.x = min(lo.x, c_lo.x)
+			lo.y = min(lo.y, c_lo.y)
+			lo.z = min(lo.z, c_lo.z)
+			hi.x = max(hi.x, c_hi.x)
+			hi.y = max(hi.y, c_hi.y)
+			hi.z = max(hi.z, c_hi.z)
 		}
+	}
+	if !first {
+		vol.cached_local_aabb_min = lo
+		vol.cached_local_aabb_max = hi
+		vol.has_cached_local_aabb = true
 	}
 	return lo, hi, !first
 }
 
+_ray_hit_convex_planes :: proc(ray: engine.Ray, hull: ^CSG_Convex) -> (t_hit: f32, normal: [3]f32, hit: bool) {
+	if hull == nil || len(hull.planes) < 4 do return
+	if _, aabb_hit := engine.ray_hit_aabb(ray, hull.aabb_min, hull.aabb_max); !aabb_hit {
+		return
+	}
+	t_enter: f32 = 0.001
+	t_exit: f32 = 1e9
+	enter_n: [3]f32
+	for p in hull.planes {
+		denom := linalg.dot(p.normal, ray.direction)
+		signed_o := linalg.dot(p.normal, ray.origin) - p.dist
+		if abs(denom) < 1e-6 {
+			if signed_o > 1e-4 do return
+			continue
+		}
+		t := -signed_o / denom
+		if denom < 0.0 {
+			if t > t_enter {
+				t_enter = t
+				enter_n = p.normal
+			}
+		} else {
+			if t < t_exit do t_exit = t
+		}
+		if t_enter > t_exit do return
+	}
+	if t_enter <= t_exit && t_enter > 0.001 && linalg.length2(enter_n) > 0.25 {
+		return t_enter, linalg.normalize0(enter_n), true
+	}
+	return
+}
+
 // Exact raycast against all compiled `CSGVolume` spatial chunks in the active world.
-// Uses each 8m^3 chunk's CPU vertex/index buffers directly (with per-chunk AABB culling),
-// so it never depends on GPU buffer state or `mesh_load`.
+// Uses O(1) rotated world-AABB ray rejection BEFORE matrix inversion so 1,000+ sliced pieces cost microseconds.
 csg_raycast_world :: proc(ray: engine.Ray) -> (hit_pos: [3]f32, hit_normal: [3]f32, hit_t: f32, hit_vol: ^CSGVolume, hit_brush_idx: int, ok: bool) {
 	w := engine.ctx_world()
 	if w == nil do return {}, {0, 1, 0}, 0, nil, -1, false
@@ -48,12 +105,27 @@ csg_raycast_world :: proc(ray: engine.Ray) -> (hit_pos: [3]f32, hit_normal: [3]f
 	it := engine.pool_iterator(csg_volumes(w))
 	for vol, _ in engine.pool_next(&it) {
 		if !vol.enabled || !engine.transform_active_in_hierarchy(vol.owner) do continue
-		if !vol.compiled {
+		if !vol.compiled || len(vol.brush_aabbs) != len(vol.brushes) {
 			csg_volume_rebuild(vol)
 		}
 		if len(vol.chunks) == 0 do continue
 
 		tw := engine.transform_world(vol.owner)
+		if vlo, vhi, vok := csg_volume_local_aabb(vol); vok {
+			lc := (vlo + vhi) * 0.5 * tw.scale
+			he := (vhi - vlo) * 0.5
+			le := [3]f32{abs(he.x * tw.scale.x), abs(he.y * tw.scale.y), abs(he.z * tw.scale.z)}
+			rm := linalg.matrix3_from_quaternion_f32(engine.quat_to_native(tw.rotation))
+			wc := tw.position + rm * lc
+			we := [3]f32{
+				abs(rm[0, 0])*le.x + abs(rm[0, 1])*le.y + abs(rm[0, 2])*le.z + 0.02,
+				abs(rm[1, 0])*le.x + abs(rm[1, 1])*le.y + abs(rm[1, 2])*le.z + 0.02,
+				abs(rm[2, 0])*le.x + abs(rm[2, 1])*le.y + abs(rm[2, 2])*le.z + 0.02,
+			}
+			t_box, box_ok := engine.ray_hit_aabb(ray, wc - we, wc + we)
+			if !box_ok || t_box > best_t do continue
+		}
+
 		model := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
 		inv_m := linalg.inverse(model)
 		lo4 := inv_m * [4]f32{ray.origin.x, ray.origin.y, ray.origin.z, 1.0}
@@ -61,8 +133,44 @@ csg_raycast_world :: proc(ray: engine.Ray) -> (hit_pos: [3]f32, hit_normal: [3]f
 		local_ray := engine.Ray{origin = lo4.xyz, direction = ld4.xyz}
 
 		for _, ch in vol.chunks {
-			if len(ch.indices) < 3 do continue
 			if _, aabb_hit := engine.ray_hit_aabb(local_ray, ch.aabb_min, ch.aabb_max); !aabb_hit {
+				continue
+			}
+
+			if len(ch.indices) < 3 {
+				// Hidden-outer-shell .fmesh volumes skip outer triangulation; intersect convex hull planes directly.
+				record_hull_hit :: proc(
+					h: ^CSG_Convex,
+					local_ray: engine.Ray,
+					model: matrix[4, 4]f32,
+					vol: ^CSGVolume,
+					best_t: ^f32,
+					hit_pos: ^[3]f32,
+					hit_normal: ^[3]f32,
+					hit_t: ^f32,
+					hit_vol: ^^CSGVolume,
+					hit_brush_idx: ^int,
+					ok: ^bool,
+				) {
+					tt, ln, th := _ray_hit_convex_planes(local_ray, h)
+					if !th || tt >= best_t^ do return
+					best_t^ = tt
+					local_hit := local_ray.origin + local_ray.direction * tt
+					wh4 := model * [4]f32{local_hit.x, local_hit.y, local_hit.z, 1.0}
+					hit_pos^ = wh4.xyz
+					wn4 := model * [4]f32{ln.x, ln.y, ln.z, 0.0}
+					hit_normal^ = linalg.normalize0(wn4.xyz)
+					hit_t^ = tt
+					hit_vol^ = vol
+					hit_brush_idx^ = -1
+					ok^ = true
+				}
+				for &h in ch.destructible_hulls {
+					record_hull_hit(&h, local_ray, model, vol, &best_t, &hit_pos, &hit_normal, &hit_t, &hit_vol, &hit_brush_idx, &ok)
+				}
+				for &h in ch.indestructible_hulls {
+					record_hull_hit(&h, local_ray, model, vol, &best_t, &hit_pos, &hit_normal, &hit_t, &hit_vol, &hit_brush_idx, &ok)
+				}
 				continue
 			}
 
@@ -95,7 +203,8 @@ csg_raycast_world :: proc(ray: engine.Ray) -> (hit_pos: [3]f32, hit_normal: [3]f
 					// Identify which authored brush in `brush_aabbs` owns this surface face
 					hit_brush_idx = -1
 					best_face_err := f32(1e9)
-					for b_idx := len(vol.brush_aabbs) - 1; b_idx >= 0; b_idx -= 1 {
+					max_b := min(len(vol.brush_aabbs), len(vol.brushes))
+					for b_idx := max_b - 1; b_idx >= 0; b_idx -= 1 {
 						b_aabb := vol.brush_aabbs[b_idx]
 						if local_hit.x < b_aabb[0].x - 0.12 || local_hit.x > b_aabb[1].x + 0.12 ||
 						   local_hit.y < b_aabb[0].y - 0.12 || local_hit.y > b_aabb[1].y + 0.12 ||
@@ -140,10 +249,9 @@ csg_runtime_update :: proc(dt: f32) {
 
 	it := engine.pool_iterator(csg_volumes(w))
 	for vol, _ in engine.pool_next(&it) {
-		if !vol.enabled || !engine.transform_active_in_hierarchy(vol.owner) do continue
-		if !vol.compiled {
-			csg_volume_rebuild(vol)
-		}
+		if !vol.enabled || vol.compiled do continue
+		if !engine.transform_active_in_hierarchy(vol.owner) do continue
+		csg_volume_rebuild(vol)
 	}
 
 	// In Play Mode: pressing G or Middle-Mouse fires a Red Faction Geo-Mod Rocket from the active camera!
@@ -268,7 +376,7 @@ _clone_brush_shifted :: proc(src: CSG_Brush, offset: [3]f32) -> CSG_Brush {
 }
 
 // Detaches a single authored `CSG_Brush` (`brush_idx`) out of `vol` into its own standalone
-// `CSGVolume` GameObject in the scene hierarchy, optionally enabling Jolt Dynamic Physics
+// `CSGVolume` GameObject in the scene hierarchy, optionally enabling Dynamic Physics
 // (`is_dynamic_rigidbody = enable_dynamic_physics`) on the new CSG object!
 // Also copies any subsequent overlapping `.Subtract` boolean cutouts so doorway/window holes stay intact.
 csg_detach_brush_to_volume :: proc(

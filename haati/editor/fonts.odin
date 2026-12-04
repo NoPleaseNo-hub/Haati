@@ -2,6 +2,8 @@ package editor
 
 import im "haati:external/odin-imgui"
 import "core:math"
+import sdl "vendor:sdl3"
+import gfx "haati:engine/gfx"
 import "haati:editor/icons"
 import "haati:editor/handles"
 import "haati:editor/widgets"
@@ -48,12 +50,21 @@ PHOSPHOR_FONT_DATA := #load("haati:external/fonts/phosphor/Phosphor.ttf")
 // size). An explicit SizePixels (vs the implicit-size default font) is what lets
 // the merged icon font use GlyphOffset for baseline alignment.
 @(private = "file")
+_current_window_raster_density :: proc() -> f32 {
+	win := gfx.window()
+	if win == nil do return 1.0
+	pd := sdl.GetWindowPixelDensity(win)
+	ds := sdl.GetWindowDisplayScale(win)
+	return math.clamp(max(pd, ds), 1.0, 3.0)
+}
+
+@(private = "file")
 _font_config :: proc(size_px: f32 = FONT_SIZE) -> im.FontConfig {
 	cfg: im.FontConfig
 	cfg.OversampleH = 0
 	cfg.OversampleV = 0
 	cfg.RasterizerMultiply = 1.0
-	cfg.RasterizerDensity = 1.0
+	cfg.RasterizerDensity = _current_window_raster_density()
 	cfg.ExtraSizeScale = 1.0            // 0 => invisible glyphs
 	cfg.GlyphMaxAdvanceX = math.F32_MAX // ctor default (FLT_MAX)
 	cfg.SizePixels = size_px            // explicit ref size

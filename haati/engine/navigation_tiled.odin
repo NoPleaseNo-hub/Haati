@@ -59,28 +59,37 @@ _Nav_Bake_Stage :: enum u8 {
 
 @(private = "file")
 _Nav_Tile :: struct {
-	coord:          [2]i32,
-	polys:          [dynamic]Nav_Poly,
-	has_coarse:     bool,
-	has_fine:       bool,
-	pending_coarse: bool,
-	pending_fine:   bool,
-	in_flight:      _Nav_Bake_Stage,
+	coord:           [2]i32,
+	polys:           [dynamic]Nav_Poly,
+	has_coarse:      bool,
+	has_fine:        bool,
+	pending_coarse:  bool,
+	pending_fine:    bool,
+	invoker_managed: bool,
+	enable_3d:       bool,
+	has_3d:          bool,
+	vol_min_y:       f32,
+	vol_max_y:       f32,
+	in_flight:       _Nav_Bake_Stage,
 }
 
 @(private = "file")
 _Nav_Tile_Job :: struct {
-	coord:        [2]i32,
-	stage:        _Nav_Bake_Stage,
-	res:          i32,
-	agent_radius: f32,
-	agent_height: f32,
-	step_height:  f32,
-	min_dot_y:    f32,
-	tris:         [][3][3]f32,
-	out_polys:    [dynamic]Nav_Poly,
-	counter:      core.Job_Counter,
-	done:         bool,
+	coord:         [2]i32,
+	stage:         _Nav_Bake_Stage,
+	res:           i32,
+	agent_radius:  f32,
+	agent_height:  f32,
+	step_height:   f32,
+	min_dot_y:     f32,
+	build_3d:      bool,
+	vol_min_y:     f32,
+	vol_max_y:     f32,
+	tris:          [][3][3]f32,
+	out_polys:     [dynamic]Nav_Poly,
+	out_chunks_3d: [dynamic]Nav3D_Chunk,
+	fence:         core.Job_Fence,
+	done:          bool,
 }
 
 @(private = "file")
@@ -161,8 +170,9 @@ nav_quarantine_begin :: proc(
 	blast_radius: f32 = 0.0,
 ) {
 	_nav_tiled_ensure_defaults()
-	if nm := navmesh_get_active(); nm != nil && blast_radius > 0 {
-		_ = navmesh_set_sphere_walkable(nm, blast_center, blast_radius, false)
+	if blast_radius > 0 {
+		_ = navmesh_set_sphere_walkable_active(blast_center, blast_radius, false)
+		_ = nav3d_clear_sphere(blast_center, blast_radius)
 	}
 
 	prev_alloc := context.allocator
@@ -356,6 +366,17 @@ _nav_tile_job_worker :: proc(user_data: rawptr) {
 	if job == nil do return
 
 	defer intrinsics.atomic_store_explicit(&job.done, true, .Release)
+
+	if job.build_3d {
+		job.out_chunks_3d = nav3d_rasterize_column_from_tris(
+			job.coord,
+			job.vol_min_y,
+			job.vol_max_y,
+			job.tris,
+			job.agent_radius,
+			runtime.default_allocator(),
+		)
+	}
 	if len(job.tris) == 0 do return
 
 	res := int(job.res)
@@ -618,6 +639,12 @@ _dispatch_tile_job :: proc(w: ^World, tile: ^_Nav_Tile, stage: _Nav_Bake_Stage) 
 		_nav_tiled.active_jobs = make([dynamic]^_Nav_Tile_Job, 0, 8)
 	}
 	slope_c := clamp(_nav_tiled.max_slope_deg, 1.0, 89.0)
+	vmin_y := tile.vol_min_y
+	vmax_y := tile.vol_max_y
+	if vmax_y <= vmin_y {
+		vmin_y = -8.0
+		vmax_y = 24.0
+	}
 	job := new(_Nav_Tile_Job)
 	job.coord        = tile.coord
 	job.stage        = stage
@@ -626,6 +653,9 @@ _dispatch_tile_job :: proc(w: ^World, tile: ^_Nav_Tile, stage: _Nav_Bake_Stage) 
 	job.agent_height = _nav_tiled.agent_height
 	job.step_height  = _nav_tiled.step_height
 	job.min_dot_y    = math.cos(math.to_radians(slope_c))
+	job.build_3d     = tile.enable_3d && (stage == .Fine || !tile.has_3d)
+	job.vol_min_y    = vmin_y
+	job.vol_max_y    = vmax_y
 	job.tris         = tris
 
 	tile.in_flight = stage
@@ -635,7 +665,7 @@ _dispatch_tile_job :: proc(w: ^World, tile: ^_Nav_Tile, stage: _Nav_Bake_Stage) 
 		tile.pending_fine = false
 	}
 	append(&_nav_tiled.active_jobs, job)
-	core.job_dispatch(_nav_tile_job_worker, job, &job.counter)
+	core.job_dispatch(_nav_tile_job_worker, job, &job.fence, lane = .Background)
 }
 
 @(private = "file")
@@ -643,13 +673,17 @@ _nav_tiled_harvest_finished :: proc() {
 	for i := len(_nav_tiled.active_jobs) - 1; i >= 0; i -= 1 {
 		job := _nav_tiled.active_jobs[i]
 		if !intrinsics.atomic_load_explicit(&job.done, .Acquire) do continue
-		core.job_wait(&job.counter)
+		core.job_wait(&job.fence, assist_bg = true)
 		ordered_remove(&_nav_tiled.active_jobs, i)
 
 		if _nav_tiled.tiles != nil {
 			if tile, ok := &_nav_tiled.tiles[job.coord]; ok {
 				if tile.in_flight == job.stage {
 					tile.in_flight = .None
+				}
+				if job.build_3d && job.out_chunks_3d != nil {
+					nav3d_commit_column(job.coord, job.out_chunks_3d[:])
+					tile.has_3d = true
 				}
 				if job.stage == .Coarse {
 					tile.has_coarse = true
@@ -669,6 +703,7 @@ _nav_tiled_harvest_finished :: proc() {
 			}
 		}
 
+		if job.out_chunks_3d != nil do delete(job.out_chunks_3d)
 		if job.out_polys != nil do delete(job.out_polys)
 		if job.tris != nil do delete(job.tris, runtime.default_allocator())
 		free(job, runtime.default_allocator())
@@ -717,6 +752,344 @@ _nav_tiled_assemble_navmesh :: proc() {
 	_nav_tiled.need_rebuild = false
 }
 
+@(private = "file")
+_Invoker_Region :: struct {
+	pos:     [3]f32,
+	gen_r:   f32,
+	rem_r:   f32,
+	want_3d: bool,
+	min_y:   f32,
+	max_y:   f32,
+}
+
+@(private = "file")
+_nav_tiled_sync_invokers :: proc(w: ^World) {
+	if w == nil do return
+
+	regions := make([dynamic]_Invoker_Region, 0, 8, context.temp_allocator)
+	if ipool := nav_invokers(w); ipool != nil {
+		it := pool_iterator(ipool)
+		for inv, _ in pool_next(&it) {
+			if !inv.enabled || !pool_valid(&w.transforms, Handle(inv.owner)) do continue
+			tw := transform_world(inv.owner)
+			gr := max(inv.generation_radius, NAV_TILE_SIZE * 0.5)
+			rr := max(inv.removal_radius, gr + NAV_TILE_SIZE)
+			lo_y := tw.position.y + inv.volume_min_y
+			hi_y := tw.position.y + inv.volume_max_y
+			if hi_y <= lo_y do hi_y = lo_y + 32.0
+			append(&regions, _Invoker_Region{
+				pos     = tw.position,
+				gen_r   = gr,
+				rem_r   = rr,
+				want_3d = inv.enable_3d_volume,
+				min_y   = lo_y,
+				max_y   = hi_y,
+			})
+		}
+	}
+	if apool := nav_mesh_agents(w); apool != nil {
+		ait := pool_iterator(apool)
+		for ag, _ in pool_next(&ait) {
+			if !ag.enabled || ag.invoker_radius <= 0 || !pool_valid(&w.transforms, Handle(ag.owner)) do continue
+			tw := transform_world(ag.owner)
+			gr := ag.invoker_radius
+			rr := max(gr * 1.5, gr + NAV_TILE_SIZE)
+			append(&regions, _Invoker_Region{
+				pos     = tw.position,
+				gen_r   = gr,
+				rem_r   = rr,
+				want_3d = ag.is_flying,
+				min_y   = tw.position.y - 8.0,
+				max_y   = tw.position.y + 24.0,
+			})
+		}
+	}
+
+	if len(regions) == 0 do return
+
+	for reg in regions {
+		c0 := _world_to_tile_coord(reg.pos.x - reg.gen_r, reg.pos.z - reg.gen_r)
+		c1 := _world_to_tile_coord(reg.pos.x + reg.gen_r, reg.pos.z + reg.gen_r)
+		gen_lim := reg.gen_r + NAV_TILE_SIZE * 0.75
+		gen_lim2 := gen_lim * gen_lim
+
+		for tz in c0.y ..= c1.y {
+			for tx in c0.x ..= c1.x {
+				cx := (f32(tx) + 0.5) * NAV_TILE_SIZE
+				cz := (f32(tz) + 0.5) * NAV_TILE_SIZE
+				dx := cx - reg.pos.x
+				dz := cz - reg.pos.z
+				if dx * dx + dz * dz > gen_lim2 do continue
+
+				coord := [2]i32{tx, tz}
+				existed := _nav_tiled.tiles != nil && (coord in _nav_tiled.tiles)
+				tile := _ensure_tile(coord)
+				if !existed {
+					tile.invoker_managed = true
+				}
+				if !tile.has_coarse && !tile.has_fine {
+					tile.pending_coarse = true
+				}
+				if !tile.has_fine {
+					tile.pending_fine = true
+				}
+				if reg.want_3d {
+					if !tile.enable_3d {
+						tile.enable_3d = true
+						tile.vol_min_y = reg.min_y
+						tile.vol_max_y = reg.max_y
+						if !tile.has_3d {
+							tile.pending_fine = true
+						}
+					} else {
+						if reg.min_y < tile.vol_min_y - 4.0 {
+							tile.vol_min_y = reg.min_y
+							tile.pending_fine = true
+						}
+						if reg.max_y > tile.vol_max_y + 4.0 {
+							tile.vol_max_y = reg.max_y
+							tile.pending_fine = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if _nav_tiled.tiles != nil && len(_nav_tiled.tiles) > 0 {
+		to_evict := make([dynamic][2]i32, 0, 8, context.temp_allocator)
+		for coord, &tile in _nav_tiled.tiles {
+			if !tile.invoker_managed || tile.in_flight != .None do continue
+			cx := (f32(coord.x) + 0.5) * NAV_TILE_SIZE
+			cz := (f32(coord.y) + 0.5) * NAV_TILE_SIZE
+			keep := false
+			for reg in regions {
+				rem_lim := reg.rem_r + NAV_TILE_SIZE * 0.75
+				dx := cx - reg.pos.x
+				dz := cz - reg.pos.z
+				if dx * dx + dz * dz <= rem_lim * rem_lim {
+					keep = true
+					break
+				}
+			}
+			if !keep {
+				append(&to_evict, coord)
+			}
+		}
+		for coord in to_evict {
+			if tile, ok := &_nav_tiled.tiles[coord]; ok && tile.polys != nil {
+				delete(tile.polys)
+			}
+			delete_key(&_nav_tiled.tiles, coord)
+			nav3d_evict_column(coord.x, coord.y)
+			_nav_tiled.need_rebuild = true
+		}
+	}
+}
+
+nav_tiled_active_tile_count :: proc() -> int {
+	if _nav_tiled.tiles == nil do return 0
+	return len(_nav_tiled.tiles)
+}
+
+Nav_Tile_Debug_State :: enum u8 {
+	Pending     = 0,
+	Coarse      = 1,
+	Fine        = 2,
+	Quarantined = 3,
+}
+
+Nav_Tile_Debug_Info :: struct {
+	coord:           [2]i32,
+	min_xz:          [2]f32,
+	max_xz:          [2]f32,
+	avg_y:           f32,
+	vol_min_y:       f32,
+	vol_max_y:       f32,
+	poly_count:      i32,
+	state:           Nav_Tile_Debug_State,
+	in_flight:       bool,
+	invoker_managed: bool,
+	has_3d:          bool,
+	enable_3d:       bool,
+}
+
+// Collects a read-only debug snapshot of all active tiled NavMesh tiles for
+// viewport visualization and inspection tools.
+nav_tiled_collect_debug_info :: proc(allocator := context.temp_allocator) -> []Nav_Tile_Debug_Info {
+	if _nav_tiled.tiles == nil || len(_nav_tiled.tiles) == 0 do return nil
+	out := make([dynamic]Nav_Tile_Debug_Info, 0, len(_nav_tiled.tiles), allocator)
+	for coord, &tile in _nav_tiled.tiles {
+		min_xz, max_xz := _tile_world_bounds(coord)
+		avg_y := f32(0.0)
+		if len(tile.polys) > 0 {
+			y_sum := f32(0.0)
+			for p in tile.polys {
+				y_sum += p.center.y
+			}
+			avg_y = y_sum / f32(len(tile.polys))
+		}
+		state := Nav_Tile_Debug_State.Pending
+		if nav_is_tile_quarantined(coord) {
+			state = .Quarantined
+		} else if tile.has_fine {
+			state = .Fine
+		} else if tile.has_coarse {
+			state = .Coarse
+		}
+		append(&out, Nav_Tile_Debug_Info{
+			coord           = coord,
+			min_xz          = min_xz,
+			max_xz          = max_xz,
+			avg_y           = avg_y,
+			vol_min_y       = tile.vol_min_y,
+			vol_max_y       = tile.vol_max_y,
+			poly_count      = i32(len(tile.polys)),
+			state           = state,
+			in_flight       = tile.in_flight != .None,
+			invoker_managed = tile.invoker_managed,
+			has_3d          = tile.has_3d,
+			enable_3d       = tile.enable_3d,
+		})
+	}
+	return out[:]
+}
+
+nav_tiled_in_flight_count :: proc() -> int {
+	if _nav_tiled.active_jobs == nil do return 0
+	return len(_nav_tiled.active_jobs)
+}
+
+nav_tiled_has_pending_work :: proc() -> bool {
+	if _nav_tiled.need_rebuild do return true
+	if _nav_tiled.active_jobs != nil && len(_nav_tiled.active_jobs) > 0 do return true
+	if _nav_tiled.tiles == nil do return false
+	for coord, &tile in _nav_tiled.tiles {
+		if tile.pending_coarse do return true
+		if tile.pending_fine && !nav_is_tile_quarantined(coord) do return true
+	}
+	return false
+}
+
+// Pumps non-blocking tile harvests and worker dispatches (used by Edit-Mode preview bake).
+nav_tiled_poll_preview :: proc(w: ^World) {
+	_nav_tiled_ensure_defaults()
+	if _nav_tiled.quarantine_until != nil && len(_nav_tiled.quarantine_until) > 0 {
+		_nav_tiled.elapsed += 0.05
+		expired := make([dynamic][2]i32, 0, len(_nav_tiled.quarantine_until), context.temp_allocator)
+		for coord, until in _nav_tiled.quarantine_until {
+			if _nav_tiled.elapsed >= until {
+				append(&expired, coord)
+			}
+		}
+		for coord in expired {
+			delete_key(&_nav_tiled.quarantine_until, coord)
+			tile := _ensure_tile(coord)
+			tile.pending_fine = true
+		}
+	}
+	_nav_tiled_harvest_finished()
+
+	if w != nil && _nav_tiled.tiles != nil {
+		MAX_DISPATCH_PER_FRAME :: 4
+		dispatched := 0
+		for _, &tile in _nav_tiled.tiles {
+			if dispatched >= MAX_DISPATCH_PER_FRAME do break
+			if tile.in_flight != .None || !tile.pending_coarse do continue
+			_dispatch_tile_job(w, &tile, .Coarse)
+			dispatched += 1
+		}
+		for coord, &tile in _nav_tiled.tiles {
+			if dispatched >= MAX_DISPATCH_PER_FRAME do break
+			if tile.in_flight != .None || !tile.pending_fine do continue
+			if nav_is_tile_quarantined(coord) do continue
+			_dispatch_tile_job(w, &tile, .Fine)
+			dispatched += 1
+		}
+	}
+
+	if _nav_tiled.need_rebuild {
+		_nav_tiled_assemble_navmesh()
+	}
+}
+
+// Queues non-blocking 2.5D + 3D preview baking around active NavInvokers in Edit Mode,
+// or around `fallback_center` when no active invokers exist in the scene.
+nav_tiled_preview_bake_invokers :: proc(
+	w:                  ^World,
+	fallback_center:    [3]f32,
+	fallback_radius:    f32 = 24.0,
+	enable_3d_fallback: bool = true,
+) -> int {
+	_nav_tiled_ensure_defaults()
+	if w == nil do return 0
+
+	// Clear any stale destruction quarantines before explicit Edit-Mode preview baking.
+	if _nav_tiled.quarantine_until != nil && len(_nav_tiled.quarantine_until) > 0 {
+		clear(&_nav_tiled.quarantine_until)
+	}
+
+	invoker_count := 0
+	if ipool := nav_invokers(w); ipool != nil {
+		it := pool_iterator(ipool)
+		for inv, _ in pool_next(&it) {
+			if inv.enabled && pool_valid(&w.transforms, Handle(inv.owner)) {
+				invoker_count += 1
+			}
+		}
+	}
+	if apool := nav_mesh_agents(w); apool != nil {
+		ait := pool_iterator(apool)
+		for ag, _ in pool_next(&ait) {
+			if ag.enabled && ag.invoker_radius > 0 && pool_valid(&w.transforms, Handle(ag.owner)) {
+				invoker_count += 1
+			}
+		}
+	}
+
+	if invoker_count > 0 {
+		_nav_tiled_sync_invokers(w)
+		if _nav_tiled.tiles != nil {
+			for _, &tile in _nav_tiled.tiles {
+				tile.pending_fine = true
+			}
+		}
+	} else {
+		gr := max(fallback_radius, NAV_TILE_SIZE * 0.5)
+		c0 := _world_to_tile_coord(fallback_center.x - gr, fallback_center.z - gr)
+		c1 := _world_to_tile_coord(fallback_center.x + gr, fallback_center.z + gr)
+		gen_lim := gr + NAV_TILE_SIZE * 0.75
+		gen_lim2 := gen_lim * gen_lim
+		for tz in c0.y ..= c1.y {
+			for tx in c0.x ..= c1.x {
+				cx := (f32(tx) + 0.5) * NAV_TILE_SIZE
+				cz := (f32(tz) + 0.5) * NAV_TILE_SIZE
+				dx := cx - fallback_center.x
+				dz := cz - fallback_center.z
+				if dx * dx + dz * dz > gen_lim2 do continue
+				coord := [2]i32{tx, tz}
+				existed := _nav_tiled.tiles != nil && (coord in _nav_tiled.tiles)
+				tile := _ensure_tile(coord)
+				if !existed {
+					tile.invoker_managed = true
+				}
+				if !tile.has_coarse && !tile.has_fine {
+					tile.pending_coarse = true
+				}
+				tile.pending_fine = true
+				if enable_3d_fallback {
+					tile.enable_3d = true
+					tile.vol_min_y = fallback_center.y - 8.0
+					tile.vol_max_y = fallback_center.y + 16.0
+				}
+			}
+		}
+	}
+
+	nav_tiled_poll_preview(w)
+	return nav_tiled_active_tile_count()
+}
+
 // Per-frame tiled NavMesh driver (`order=45`, strictly before `nav_agents_update` at `50`).
 @(update={order=45})
 nav_tiled_update :: proc(dt: f32) {
@@ -748,6 +1121,8 @@ nav_tiled_update :: proc(dt: f32) {
 	_nav_tiled_harvest_finished()
 
 	w := ctx_world()
+	_nav_tiled_sync_invokers(w)
+
 	if w != nil && _nav_tiled.tiles != nil {
 		MAX_DISPATCH_PER_FRAME :: 4
 		dispatched := 0
@@ -780,7 +1155,7 @@ nav_tiled_flush_all :: proc() {
 	w := ctx_world()
 	for {
 		for i := len(_nav_tiled.active_jobs) - 1; i >= 0; i -= 1 {
-			core.job_wait(&_nav_tiled.active_jobs[i].counter)
+			core.job_wait(&_nav_tiled.active_jobs[i].fence, assist_bg = true)
 		}
 		_nav_tiled_harvest_finished()
 
@@ -823,9 +1198,12 @@ nav_tiled_rebake_bounds_sync :: proc(
 		for tz in c0.y ..= c1.y {
 			for tx in c0.x ..= c1.x {
 				tile := _ensure_tile({tx, tz})
-				// Jump straight to Fine for sync rebake calls.
+				// Jump straight to Fine for sync rebake calls and enable 3D volumetric rasterization.
 				tile.pending_coarse = false
 				tile.pending_fine = true
+				tile.enable_3d = true
+				tile.vol_min_y = min(tile.vol_min_y, bounds_min.y - 2.0)
+				tile.vol_max_y = max(tile.vol_max_y, bounds_max.y + 8.0)
 			}
 		}
 	}
@@ -846,13 +1224,16 @@ _ctx_world_swap :: proc(w: ^World) -> ^World {
 
 // Waits for any in-flight tile bake jobs and releases all tiled navmesh allocations.
 nav_tiled_reset :: proc() {
+	nav_agents_reset_async()
+
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
 
 	if _nav_tiled.active_jobs != nil {
 		for job in _nav_tiled.active_jobs {
-			core.job_wait(&job.counter)
+			core.job_wait(&job.fence, assist_bg = true)
+			if job.out_chunks_3d != nil do delete(job.out_chunks_3d)
 			if job.out_polys != nil do delete(job.out_polys)
 			if job.tris != nil do delete(job.tris, runtime.default_allocator())
 			free(job, runtime.default_allocator())
@@ -876,6 +1257,7 @@ nav_tiled_reset :: proc() {
 	_nav_tiled.next_version = 1
 	_, _, _ = navmesh_consume_dirty()
 	navmesh_clear_active()
+	nav3d_clear()
 }
 
 @(phase={key=ExitingPlayMode})

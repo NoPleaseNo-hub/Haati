@@ -5,27 +5,75 @@ package crash_journal
 // and libc `backtrace_symbols_fd` flushing over `crash_journal_common.odin`.
 
 import "core:c"
+import "core:c/libc"
 import posix "core:sys/posix"
 
-foreign import libc "system:System"
+when ODIN_OS == .Darwin {
+	foreign import libc_sym "system:System"
+} else {
+	foreign import libc_sym "system:c"
+}
 
 @(default_calling_convention = "c")
-foreign libc {
+foreign libc_sym {
 	backtrace :: proc(buffer: [^]rawptr, size: c.int) -> c.int ---
 	// Writes symbolized frames straight to an fd — the malloc-free counterpart
 	// of backtrace_symbols, and the reason we can symbolize inside a handler.
 	backtrace_symbols_fd :: proc(buffer: [^]rawptr, size: c.int, fd: c.int) ---
+	dladdr :: proc(addr: rawptr, info: ^_Posix_Dl_Info) -> c.int ---
+}
+
+@(private = "file")
+_Posix_Dl_Info :: struct {
+	dli_fname: cstring,
+	dli_fbase: rawptr,
+	dli_sname: cstring,
+	dli_saddr: rawptr,
 }
 
 @(private = "file")
 _posix_alt_stack: [posix.SIGSTKSZ]byte
 
-// Installs signal handlers. Safe to call twice — the second call is a no-op.
-init :: proc(version := "") {
-	if _crash_common_init(version) do return
+@(private = "file")
+_posix_handlers_installed: bool
 
-	// A stack-overflow SIGSEGV leaves no room to run the handler on the
-	// faulting stack, so give it its own.
+@(private = "file")
+_posix_term_hook: proc "contextless" ()
+
+@(private = "file")
+_posix_term_installed: bool
+
+@(private = "file")
+_posix_term_signal_handler :: proc "c" (sig: posix.Signal, info: ^posix.siginfo_t, ctx: rawptr) {
+	_ = info
+	_ = ctx
+	if _posix_term_hook != nil {
+		_posix_term_hook()
+	}
+	_crash_restore_default(sig)
+	posix.raise(sig)
+}
+
+// Installs a contextless SIGTERM/SIGINT/SIGHUP hook so SteamOS "Stop Game" or
+// POSIX session shutdown marks Wolf Guard `clean_exit = 1` before terminating.
+install_graceful_term_handler :: proc(fn: proc "contextless" ()) {
+	_posix_term_hook = fn
+	if _posix_term_installed do return
+	_posix_term_installed = true
+	act: posix.sigaction_t
+	act.sa_sigaction = _posix_term_signal_handler
+	act.sa_flags = {.SIGINFO}
+	posix.sigemptyset(&act.sa_mask)
+	for sig in ([?]posix.Signal{.SIGTERM, .SIGINT, .SIGHUP}) {
+		posix.sigaction(sig, &act, nil)
+	}
+}
+
+@(private = "package")
+_ensure_sandbox_veh_installed :: proc() {
+	if _posix_handlers_installed do return
+	_posix_handlers_installed = true
+
 	alt := posix.stack_t{
 		ss_sp    = raw_data(_posix_alt_stack[:]),
 		ss_size  = c.size_t(len(_posix_alt_stack)),
@@ -42,12 +90,59 @@ init :: proc(version := "") {
 	}
 }
 
+// Installs signal handlers. Safe to call twice — the second call is a no-op.
+init :: proc(version := "") {
+	if _crash_common_init(version) do return
+	_ensure_sandbox_veh_installed()
+}
+
 refresh_symbols :: proc() {}
+
+@(private = "package")
+_resolve_sandbox_fault_symbols :: proc(f: ^Sandbox_Fault_Info) {
+	if f == nil || f.fault_pc == 0 do return
+	info: _Posix_Dl_Info
+	if dladdr(rawptr(f.fault_pc), &info) != 0 {
+		if f.proc_len == 0 && info.dli_sname != nil {
+			f.proc_len = _sandbox_copy_cstr(f.proc_name[:], info.dli_sname)
+		}
+		if f.file_len == 0 && info.dli_fname != nil {
+			f.file_len = _sandbox_copy_cstr(f.file[:], info.dli_fname)
+		}
+	}
+}
 
 SIGTRAP :: posix.Signal(5)
 
 @(private = "file")
 _crash_signal_handler :: proc "c" (sig: posix.Signal, info: ^posix.siginfo_t, ctx: rawptr) {
+	// Live hot-cartridge script sandbox unwind (POSIX counterpart of Win64 VEH recovery).
+	if _sandbox_depth > 0 && !in_unrecoverable_zone() {
+		if sig == .SIGSEGV || sig == .SIGBUS || sig == .SIGILL || sig == .SIGFPE {
+			reason_str: cstring = "POSIX hardware signal"
+			#partial switch sig {
+			case .SIGSEGV: reason_str = "SIGSEGV (invalid memory access in script)"
+			case .SIGBUS:  reason_str = "SIGBUS (bus/alignment fault in script)"
+			case .SIGILL:  reason_str = "SIGILL (illegal instruction in script)"
+			case .SIGFPE:  reason_str = "SIGFPE (division by zero / float fault in script)"
+			}
+			pc, _ := _crash_fault_pc(ctx)
+			_sandbox_fault = {
+				occurred = true,
+				code     = u32(sig),
+				fault_pc = uintptr(pc),
+			}
+			_sandbox_fault.reason_len = _sandbox_copy_cstr(_sandbox_fault.reason[:], reason_str)
+			unblock: posix.sigset_t
+			posix.sigemptyset(&unblock)
+			posix.sigaddset(&unblock, sig)
+			_ = posix.sigprocmask(.UNBLOCK, &unblock, nil)
+			slot := _sandbox_depth - 1
+			_sandbox_depth = slot
+			libc.longjmp(&_sandbox_jmp_stack[slot], 1)
+		}
+	}
+
 	if _crash.in_handler {
 		_crash_restore_default(sig)
 		posix.raise(sig)
@@ -140,3 +235,14 @@ _os_flush_and_stack :: proc "contextless" (fault_pc: rawptr, fault_lr: rawptr) {
 	if fd >= 0 do backtrace_symbols_fd(raw_data(_crash.frames[:]), c.int(n), c.int(fd))
 	if fd_last >= 0 do backtrace_symbols_fd(raw_data(_crash.frames[:]), c.int(n), c.int(fd_last))
 }
+
+@(private = "package")
+_os_post_sandbox_unwind :: proc(_f: ^Sandbox_Fault_Info) {}
+
+@(private = "package")
+_os_wolf_guard_hang_arm :: proc(_timeout_ms: i32, _fault_ptr: ^Sandbox_Fault_Info) -> _OS_Wolf_Guard_Hang_Token {
+	return {}
+}
+
+@(private = "package")
+_os_wolf_guard_hang_disarm :: proc(_tok: _OS_Wolf_Guard_Hang_Token) {}

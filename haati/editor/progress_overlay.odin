@@ -51,7 +51,7 @@ _progress_pump :: proc(title, info: string, fraction: f32) {
 
 	// Keep the OS responsive (no beachball) — the backend consumes the
 	// events, input snapshots resume with the real loop.
-	gfx.poll_events(proc(e: ^sdl.Event) { im_sdl.ProcessEvent(e) })
+	gfx.poll_events(viewport_platform_process_sdl_event)
 
 	if !gfx.frame_begin() do return
 	im_sdlgpu.NewFrame()

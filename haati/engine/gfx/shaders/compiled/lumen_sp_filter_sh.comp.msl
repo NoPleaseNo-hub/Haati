@@ -1,0 +1,265 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct LumenSPFilterUBO
+{
+    float4 sp_dims;
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
+
+static inline __attribute__((always_inline))
+void build_onb(thread const float3& n, thread float3& b1, thread float3& b2)
+{
+    float s = (n.z >= 0.0) ? 1.0 : (-1.0);
+    float a = (-1.0) / (s + n.z);
+    float b = (n.x * n.y) * a;
+    b1 = float3(1.0 + (((s * n.x) * n.x) * a), s * b, (-s) * n.x);
+    b2 = float3(b, s + ((n.y * n.y) * a), -n.y);
+}
+
+static inline __attribute__((always_inline))
+float3 hemi_oct_decode(thread const float2& e)
+{
+    float2 t = float2(e.x + e.y, e.x - e.y) * 0.5;
+    float3 v = float3(t.x, t.y, (1.0 - abs(t.x)) - abs(t.y));
+    return normalize(v);
+}
+
+static inline __attribute__((always_inline))
+float2 hemi_oct_encode(thread const float3& v)
+{
+    float3 p = v / float3(fast::max((abs(v.x) + abs(v.y)) + abs(v.z), 9.9999999747524270787835121154785e-07));
+    return float2(p.x + p.y, p.x - p.y);
+}
+
+kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float> u_sp_pos [[texture(0)]], texture2d<float, access::write> u_sp_sh_out [[texture(0)]], texture2d<float> u_sp_norm [[texture(1)]], texture2d<float> u_sp_rad [[texture(2)]], sampler u_sp_posSmplr [[sampler(0)]], sampler u_sp_normSmplr [[sampler(1)]], sampler u_sp_radSmplr [[sampler(2)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+{
+    threadgroup float3 s_p_self;
+    threadgroup float3 s_n_self;
+    threadgroup float s_valid_self;
+    threadgroup float s_depth_m;
+    threadgroup float3 s_T_self;
+    threadgroup float3 s_B_self;
+    threadgroup float3 s_rad[64];
+    threadgroup float3 s_dir[64];
+    threadgroup float s_cos_w[64];
+    int2 probe_xy = int2(gl_WorkGroupID.xy);
+    int2 local_xy = int2(gl_LocalInvocationID.xy);
+    int tid = (local_xy.y * 8) + local_xy.x;
+    int sp_cols = max(int(_177.sp_dims.x + 0.5), 1);
+    int sp_rows = max(int(_177.sp_dims.y + 0.5), 1);
+    int layer = int(probe_xy.y >= sp_rows);
+    int2 tile_xy = int2(probe_xy.x, probe_xy.y - (layer * sp_rows));
+    int2 max_tile = max((int2(sp_cols, sp_rows) - int2(1)), int2(0));
+    if (tid == 0)
+    {
+        float4 p4 = u_sp_pos.read(uint2(probe_xy), 0);
+        float4 n4 = u_sp_norm.read(uint2(probe_xy), 0);
+        s_p_self = p4.xyz;
+        float3 _245;
+        if (n4.w > 0.5)
+        {
+            _245 = normalize(n4.xyz);
+        }
+        else
+        {
+            _245 = float3(0.0, 1.0, 0.0);
+        }
+        s_n_self = _245;
+        bool _258 = p4.w >= 0.0;
+        bool _264;
+        if (_258)
+        {
+            _264 = n4.w > 0.5;
+        }
+        else
+        {
+            _264 = _258;
+        }
+        s_valid_self = float(_264);
+        s_depth_m = fast::max(abs(p4.w) * 100.0, 0.25);
+        float3 param = s_n_self;
+        float3 param_1;
+        float3 param_2;
+        build_onb(param, param_1, param_2);
+        s_T_self = param_1;
+        s_B_self = param_2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_valid_self < 0.5)
+    {
+        if (tid < 3)
+        {
+            u_sp_sh_out.write(float4(0.0), uint2(int2((probe_xy.x * 3) + tid, probe_xy.y)));
+        }
+        return;
+    }
+    float2 oct_uv = (((float2(local_xy) + float2(0.5)) / float2(8.0)) * 2.0) - float2(1.0);
+    float2 param_3 = oct_uv;
+    float3 rd_loc = hemi_oct_decode(param_3);
+    float3 rd_world = normalize(((s_T_self * rd_loc.x) + (s_B_self * rd_loc.y)) + (s_n_self * rd_loc.z));
+    float4 self_r = u_sp_rad.read(uint2(((probe_xy * int2(8)) + local_xy)), 0);
+    bool self_ok = self_r.w > 0.001000000047497451305389404296875;
+    float3 _357;
+    if (self_ok)
+    {
+        _357 = fast::max(self_r.xyz, float3(0.0));
+    }
+    else
+    {
+        _357 = float3(0.0);
+    }
+    float3 acc = _357;
+    float w_sum = float(self_ok);
+    float _371;
+    if (self_ok)
+    {
+        _371 = self_r.w;
+    }
+    else
+    {
+        _371 = 4.0;
+    }
+    float self_dist = _371;
+    float3 H_self = s_p_self + (rd_world * fast::max(self_dist, 0.20000000298023223876953125));
+    float max_plane_d = fast::max(s_depth_m * 0.0500000007450580596923828125, 0.20000000298023223876953125);
+    float3 _533;
+    float3 param_5;
+    float3 param_6;
+    for (int oy = -1; oy <= 1; oy++)
+    {
+        for (int ox = -1; ox <= 1; ox++)
+        {
+            if ((ox == 0) && (oy == 0))
+            {
+                continue;
+            }
+            int2 nt = clamp(tile_xy + int2(ox, oy), int2(0), max_tile);
+            if (all(nt == tile_xy))
+            {
+                continue;
+            }
+            int2 nb_probe = int2(-1);
+            float4 np4 = float4(0.0);
+            float4 nn4 = float4(0.0);
+            float pd = 0.0;
+            float nd = 0.0;
+            for (int l = 0; l < 2; l++)
+            {
+                int2 cand_rc = int2(nt.x, nt.y + (l * sp_rows));
+                float4 cp4 = u_sp_pos.read(uint2(cand_rc), 0);
+                float4 cn4 = u_sp_norm.read(uint2(cand_rc), 0);
+                bool _470 = cp4.w < 0.0;
+                bool _477;
+                if (!_470)
+                {
+                    _477 = cn4.w < 0.5;
+                }
+                else
+                {
+                    _477 = _470;
+                }
+                if (_477)
+                {
+                    continue;
+                }
+                float cpd = abs(dot(cp4.xyz - s_p_self, s_n_self));
+                if (cpd >= max_plane_d)
+                {
+                    continue;
+                }
+                float cnd = dot(normalize(cn4.xyz), s_n_self);
+                if (cnd < 0.7799999713897705078125)
+                {
+                }
+                nb_probe = cand_rc;
+                np4 = cp4;
+                nn4 = cn4;
+                pd = cpd;
+                nd = cnd;
+                break;
+            }
+            if (nb_probe.x < 0)
+            {
+                continue;
+            }
+            float3 to_h = H_self - np4.xyz;
+            float d_nb = length(to_h);
+            if (d_nb > 9.9999997473787516355514526367188e-05)
+            {
+                _533 = to_h / float3(d_nb);
+            }
+            else
+            {
+                _533 = rd_world;
+            }
+            float3 dir_nb = _533;
+            float cos_par = dot(dir_nb, rd_world);
+            float w_par = smoothstep(0.7599999904632568359375, 0.959999978542327880859375, cos_par);
+            if (w_par <= 0.001000000047497451305389404296875)
+            {
+                continue;
+            }
+            float3 nb_N = normalize(nn4.xyz);
+            float3 param_4 = nb_N;
+            build_onb(param_4, param_5, param_6);
+            float3 nb_T = param_5;
+            float3 nb_B = param_6;
+            float3 dloc_nb = float3(dot(dir_nb, nb_T), dot(dir_nb, nb_B), dot(dir_nb, nb_N));
+            if (dloc_nb.z <= 0.0199999995529651641845703125)
+            {
+                continue;
+            }
+            float3 param_7 = dloc_nb;
+            float2 nb_uv = (hemi_oct_encode(param_7) * 0.5) + float2(0.5);
+            int2 nb_bin = clamp(int2(floor(nb_uv * 8.0)), int2(0), int2(7));
+            float4 nr = u_sp_rad.read(uint2(((nb_probe * int2(8)) + nb_bin)), 0);
+            if (nr.w <= 0.001000000047497451305389404296875)
+            {
+                continue;
+            }
+            float dist_diff = abs(nr.w - d_nb) / fast::max(self_dist * 0.64999997615814208984375, 0.75);
+            float w_hd = fast::max(exp((-dist_diff) * dist_diff), 0.23999999463558197021484375);
+            float w_sp = ((ox != 0) && (oy != 0)) ? 0.5 : 0.7799999713897705078125;
+            float w = (((w_sp * (1.0 - (pd / max_plane_d))) * nd) * fast::max(w_par, 0.25)) * w_hd;
+            acc += (fast::max(nr.xyz, float3(0.0)) * w);
+            w_sum += w;
+        }
+    }
+    float3 _680;
+    if (w_sum > 9.9999997473787516355514526367188e-05)
+    {
+        _680 = acc / float3(w_sum);
+    }
+    else
+    {
+        _680 = float3(0.0);
+    }
+    s_rad[tid] = _680;
+    s_dir[tid] = rd_world;
+    s_cos_w[tid] = fast::clamp(rd_loc.z, 0.039999999105930328369140625, 1.0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 3)
+    {
+        float c0 = 0.0;
+        float3 c1 = float3(0.0);
+        float w_tot = 0.0;
+        for (int i = 0; i < 64; i++)
+        {
+            float cw = s_cos_w[i];
+            float val = ((threadgroup float*)&s_rad[i])[tid];
+            c0 += (val * cw);
+            c1 += (s_dir[i] * (val * cw));
+            w_tot += cw;
+        }
+        float inv_w = 1.0 / fast::max(w_tot, 9.9999997473787516355514526367188e-05);
+        float4 sh = float4(c0 * (0.5 * inv_w), c1 * (0.7200000286102294921875 * inv_w));
+        u_sp_sh_out.write(sh, uint2(int2((probe_xy.x * 3) + tid, probe_xy.y)));
+    }
+}
+

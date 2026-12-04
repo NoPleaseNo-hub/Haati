@@ -514,7 +514,7 @@ claim_action :: proc(action: Action, priority: int, callback: Action_Callback, o
 	i := 0
 	for i < len(_action_listeners[idx]) {
 		b := _action_listeners[idx][i]
-		if (owner != nil && b.owner == owner) || b.callback == callback {
+		if (owner != nil && b.owner == owner) || (owner == nil && b.callback == callback) {
 			unordered_remove(&_action_listeners[idx], i)
 		} else {
 			i += 1
@@ -534,7 +534,7 @@ claim_action_by_index :: proc(idx: int, priority: int, callback: Action_Callback
 	i := 0
 	for i < len(_action_listeners[idx]) {
 		b := _action_listeners[idx][i]
-		if (owner != nil && b.owner == owner) || b.callback == callback {
+		if (owner != nil && b.owner == owner) || (owner == nil && b.callback == callback) {
 			unordered_remove(&_action_listeners[idx], i)
 		} else {
 			i += 1
@@ -596,7 +596,7 @@ claim_movement :: proc(priority: int, callback: Vector_Callback, owner: rawptr =
 	i := 0
 	for i < len(_movement_listeners) {
 		b := _movement_listeners[i]
-		if (owner != nil && b.owner == owner) || b.callback == callback {
+		if (owner != nil && b.owner == owner) || (owner == nil && b.callback == callback) {
 			unordered_remove(&_movement_listeners, i)
 		} else {
 			i += 1
@@ -627,7 +627,7 @@ claim_look :: proc(priority: int, callback: Vector_Callback, owner: rawptr = nil
 	i := 0
 	for i < len(_look_listeners) {
 		b := _look_listeners[i]
-		if (owner != nil && b.owner == owner) || b.callback == callback {
+		if (owner != nil && b.owner == owner) || (owner == nil && b.callback == callback) {
 			unordered_remove(&_look_listeners, i)
 		} else {
 			i += 1

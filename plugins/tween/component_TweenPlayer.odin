@@ -11,7 +11,7 @@ import engine "haati:engine"
 @(component={max=64, menu="Tween/TweenPlayer"})
 @(typ_guid={guid = "a66f5292-813a-493f-91c4-05eb5e4e4d97"})
 TweenPlayer :: struct {
-    using base: engine.CompData `inspect:"-"`,
+    using base: engine.CompData,
     animations: [dynamic]Authored,
 }
 

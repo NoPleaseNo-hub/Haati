@@ -162,24 +162,37 @@ _push_colored_button :: proc(bg_color, text_color: im.Vec4) -> i32 {
 	return count
 }
 
-@(private)
-_push_toggle_style :: proc(active: bool, active_bg: im.Vec4, dim_inactive_text: bool) -> i32 {
+// Pushes full hover-safe & press-responsive toggle button colors (+ 1px accent border when active).
+// Guarantees that clicking a toggle button while keeping the cursor hovered over it
+// immediately changes its visual appearance instead of staying stuck on neutral `.ButtonHovered`.
+push_toggle_button_style :: proc(active: bool, active_bg := im.Vec4{}, dim_inactive_text := false) -> (colors_pushed: i32, vars_pushed: i32) {
 	p := thm.palette()
+	default_on := thm.with_alpha(p.accent, p.is_light ? f32(0.28) : f32(0.42))
+	bg := active_bg.w > 0 ? active_bg : default_on
 	if active {
-		bg := active_bg.w > 0 ? active_bg : p.accent_soft
 		hv, act := _derive_button_states(bg)
+		bdr := active_bg.w > 0 ? thm.with_alpha(thm.lerp_col(active_bg, thm.rgb(0xFFFFFF), 0.25), 0.95) : p.accent
 		im.PushStyleColorImVec4(.Button, bg)
 		im.PushStyleColorImVec4(.ButtonHovered, hv)
 		im.PushStyleColorImVec4(.ButtonActive, act)
 		im.PushStyleColorImVec4(.Text, _contrast_button_fg(bg))
-		im.PushStyleColorImVec4(.Border, p.accent)
-		return 5
+		im.PushStyleColorImVec4(.Border, bdr)
+		im.PushStyleVar(.FrameBorderSize, 1.0)
+		return 5, 1
 	}
+	press_flash := thm.with_alpha(active_bg.w > 0 ? active_bg : p.accent, p.is_light ? f32(0.28) : f32(0.40))
+	im.PushStyleColorImVec4(.ButtonActive, press_flash)
+	colors_pushed = 1
 	if dim_inactive_text {
 		im.PushStyleColorImVec4(.Text, p.text_muted)
-		return 1
+		colors_pushed += 1
 	}
-	return 0
+	return colors_pushed, 0
+}
+
+pop_toggle_button_style :: proc(colors_pushed: i32, vars_pushed: i32) {
+	if vars_pushed > 0 do im.PopStyleVar(vars_pushed)
+	if colors_pushed > 0 do im.PopStyleColor(colors_pushed)
 }
 
 // Renders a themed colored ImGui Button safely (always pops style colors before returning).
@@ -198,7 +211,7 @@ small_button_colored :: proc(label: cstring, bg_color: im.Vec4, text_color := im
 	return clicked
 }
 
-// Renders a stateful toggle Button with 5 theme tokens when active.
+// Renders a stateful toggle Button with hover/press feedback and active border.
 toggle_button :: proc(
 	label: cstring,
 	active: bool,
@@ -206,22 +219,22 @@ toggle_button :: proc(
 	active_bg := im.Vec4{},
 	dim_inactive_text := false,
 ) -> bool {
-	n := _push_toggle_style(active, active_bg, dim_inactive_text)
+	nc, nv := push_toggle_button_style(active, active_bg, dim_inactive_text)
 	clicked := im.Button(label, size)
-	if n > 0 do im.PopStyleColor(n)
+	pop_toggle_button_style(nc, nv)
 	return clicked
 }
 
-// Renders a stateful toggle SmallButton with 5 theme tokens when active.
+// Renders a stateful toggle SmallButton with hover/press feedback and active border.
 small_toggle_button :: proc(
 	label: cstring,
 	active: bool,
 	active_bg := im.Vec4{},
 	dim_inactive_text := false,
 ) -> bool {
-	n := _push_toggle_style(active, active_bg, dim_inactive_text)
+	nc, nv := push_toggle_button_style(active, active_bg, dim_inactive_text)
 	clicked := im.SmallButton(label)
-	if n > 0 do im.PopStyleColor(n)
+	pop_toggle_button_style(nc, nv)
 	return clicked
 }
 

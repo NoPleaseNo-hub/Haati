@@ -15,7 +15,7 @@ import "haati:engine"
 @(component={menu="Physics2D/BoxCollider2D"})
 @(typ_guid={guid = "1e2d0da1-9df6-4668-9f86-f76351378394"})
 BoxCollider2D :: struct {
-	using base:  engine.CompData `inspect:"-"`,
+	using base:  engine.CompData,
 	size:        [2]f32,
 	offset:      [2]f32,
 	density:     f32,
@@ -42,7 +42,7 @@ cleanup_BoxCollider2D :: proc(comp: ^BoxCollider2D) {
 @(component={menu="Physics2D/CircleCollider2D"})
 @(typ_guid={guid = "657711b4-6689-479e-9eec-da439658cadf"})
 CircleCollider2D :: struct {
-	using base:  engine.CompData `inspect:"-"`,
+	using base:  engine.CompData,
 	radius:      f32,
 	offset:      [2]f32,
 	density:     f32,
@@ -74,7 +74,7 @@ Capsule_Direction :: enum {
 @(component={menu="Physics2D/CapsuleCollider2D"})
 @(typ_guid={guid = "11cbe045-afe7-413a-837e-167ca23b7ca1"})
 CapsuleCollider2D :: struct {
-	using base:  engine.CompData `inspect:"-"`,
+	using base:  engine.CompData,
 	size:        [2]f32, // width x height, like Unity
 	direction:   Capsule_Direction,
 	offset:      [2]f32,

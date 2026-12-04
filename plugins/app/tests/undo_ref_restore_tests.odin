@@ -16,6 +16,9 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 
+@(private = "file")
+TANK_TYPE_GUID :: "f15b003c-a491-4aec-b838-49e641a25346"
+
 @(test)
 test_undo_delete_restores_refs_outside_subtree :: proc(t: ^testing.T) {
 	dir := "haati/tests/_test_undo_outside_ref"

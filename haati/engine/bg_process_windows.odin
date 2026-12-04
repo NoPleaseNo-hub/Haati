@@ -282,6 +282,12 @@ bg_process_poll :: proc(p: ^BG_Process) -> (exited: bool, exit_code: int) {
 // Blocking wait up to `timeout_ms`. Kills and closes handle on timeout.
 bg_process_wait :: proc(p: ^BG_Process, timeout_ms: u32 = 25000) -> (exited: bool, exit_code: int) {
 	if p == nil || p.handle == nil do return true, 0
+	if timeout_ms > 250 {
+		wolf_guard_blocking_begin()
+	}
+	defer if timeout_ms > 250 {
+		wolf_guard_blocking_end()
+	}
 	h := win.HANDLE(p.handle)
 	res := win.WaitForSingleObject(h, timeout_ms)
 	if res == win.WAIT_TIMEOUT {
@@ -304,4 +310,61 @@ bg_process_kill :: proc(p: ^BG_Process) {
 	_ = win.TerminateProcess(h, 1)
 	win.CloseHandle(h)
 	p^ = {}
+}
+
+bg_process_spawn_detached :: proc(working_dir: string, command: []string, env: []string = nil) -> bool {
+	p, ok := bg_process_start_to_file(working_dir, command, env, "")
+	if !ok do return false
+	if p.handle != nil {
+		win.CloseHandle(win.HANDLE(p.handle))
+	}
+	return true
+}
+
+// Creates an NTFS directory junction (`mklink /J`) safely even when `link_path` or `target_dir`
+// contains spaces, hyphens, or parentheses (e.g. `Haati_Engine - Copy`), bypassing CRT `\"`
+// escaping which `cmd.exe` does not parse and using `cmd.exe /S /C ""mklink" /J "..." "...""`.
+bg_process_create_ntfs_junction :: proc(win_link, win_target: string) -> bool {
+	if len(win_link) == 0 || len(win_target) == 0 do return false
+	b := strings.builder_make(0, len(win_link) + len(win_target) + 48, context.temp_allocator)
+	strings.write_string(&b, `cmd.exe /S /C "mklink /J "`)
+	strings.write_string(&b, win_link)
+	strings.write_string(&b, `" "`)
+	strings.write_string(&b, win_target)
+	strings.write_string(&b, `""`)
+	cmd_w := win.utf8_to_wstring(strings.to_string(b), context.temp_allocator)
+
+	si: win.STARTUPINFOW
+	si.cb          = size_of(win.STARTUPINFOW)
+	si.dwFlags     = win.STARTF_USESHOWWINDOW
+	si.wShowWindow = u16(win.SW_HIDE)
+	pi: win.PROCESS_INFORMATION
+
+	ok := bool(win.CreateProcessW(
+		nil,
+		cmd_w,
+		nil,
+		nil,
+		win.FALSE,
+		win.CREATE_NO_WINDOW | win.CREATE_UNICODE_ENVIRONMENT,
+		nil,
+		nil,
+		&si,
+		&pi,
+	))
+	if !ok do return false
+	if pi.hThread != nil && pi.hThread != win.INVALID_HANDLE_VALUE {
+		win.CloseHandle(pi.hThread)
+	}
+	p := BG_Process{handle = rawptr(pi.hProcess), pid = int(pi.dwProcessId)}
+	exited, code := bg_process_wait(&p, 5000)
+	return exited && code == 0
+}
+
+// Removes an NTFS directory junction reparse point directly via Win32 `RemoveDirectoryW`
+// without spawning `cmd.exe` and without traversing into the target directory.
+bg_process_remove_ntfs_junction :: proc(win_link: string) -> bool {
+	if len(win_link) == 0 do return false
+	link_w := win.utf8_to_wstring(win_link, context.temp_allocator)
+	return bool(win.RemoveDirectoryW(link_w))
 }

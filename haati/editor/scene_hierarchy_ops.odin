@@ -1,7 +1,5 @@
 package editor
 
-import "core:strings"
-import im "haati:external/odin-imgui"
 import engine "../engine"
 import "undo"
 
@@ -64,42 +62,6 @@ _edit_stack_guid_present :: proc(guid: engine.Asset_GUID) -> bool {
 }
 
 @(private)
-_hierarchy_enter_scene :: proc(source_path: string, source_guid: engine.Asset_GUID) {
-	push := !_edit_stack_guid_present(source_guid)
-	if push {
-		cur := engine.sm_scene_get_active()
-		if cur != nil && len(cur.path) > 0 {
-			frame := Scene_Edit_Frame{path = strings.clone(cur.path), guid = cur.asset_guid}
-			append(&_edit_stack, frame)
-		}
-	}
-	undo.purge_scenes(undo.get())
-	sel_scene_clear()
-	scene := engine.scene_load_single_path(source_path)
-	engine.sm_scene_set_active(scene)
-}
-
-@(private)
-_hierarchy_exit_scene :: proc() {
-	if len(_edit_stack) == 0 do return
-	frame := pop(&_edit_stack)
-	defer delete(frame.path)
-	undo.purge_scenes(undo.get())
-	sel_scene_clear()
-	scene := engine.scene_load_single_path(frame.path)
-	engine.sm_scene_set_active(scene)
-}
-
-@(private)
-_hierarchy_discard_scene :: proc(scene: ^engine.Scene) {
-	if scene == nil || len(scene.path) == 0 do return
-	path := strings.clone(scene.path, context.temp_allocator)
-	undo.purge_scene(undo.get(), scene)
-	sel_scene_clear()
-	_ = engine.scene_reload_in_place_path(scene, path)
-}
-
-@(private)
 _hierarchy_open_ancestors :: proc(tH: engine.Transform_Handle) {
 	w := engine.ctx_world()
 	if w == nil do return
@@ -148,16 +110,6 @@ hierarchy_apply_pending_select :: proc() {
 		_hierarchy_scroll_to_sel = true
 		_hierarchy_open_ancestors(pending)
 	}
-}
-
-@(private)
-_push_transparent_button_bg :: proc() {
-	transparent := im.Vec4{0, 0, 0, 0}
-	hover := im.GetStyleColorVec4(im.Col.ButtonHovered)^
-	active := im.GetStyleColorVec4(im.Col.ButtonActive)^
-	im.PushStyleColorImVec4(im.Col.Button, transparent)
-	im.PushStyleColorImVec4(im.Col.ButtonHovered, hover)
-	im.PushStyleColorImVec4(im.Col.ButtonActive, active)
 }
 
 @(private)
@@ -224,6 +176,41 @@ _delete_selected :: proc() {
 _duplicate_selected :: proc() {
 	targets := sel_scene_top_level()
 	w := engine.ctx_world()
+	if w == nil do return
+
+	fallback := make([dynamic]engine.Transform_Handle, 0, 8, context.temp_allocator)
+	if len(targets) == 0 {
+		cand := engine.inspector_selection_all()
+		if len(cand) > 0 {
+			for h in cand {
+				if !_hierarchy_handle_valid(h) || _hierarchy_handle_is_root(h) || _hierarchy_handle_is_nested(h) do continue
+				dup := false
+				for ex in fallback do if ex == h { dup = true; break }
+				if !dup do append(&fallback, h)
+			}
+		}
+		if len(fallback) == 0 {
+			act := engine.inspector_active_selection()
+			if _hierarchy_handle_valid(act) && !_hierarchy_handle_is_root(act) && !_hierarchy_handle_is_nested(act) {
+				append(&fallback, act)
+			}
+		}
+		if len(fallback) > 1 {
+			for i := len(fallback) - 1; i >= 0; i -= 1 {
+				h := fallback[i]
+				has_anc := false
+				for anc in fallback {
+					if anc != h && _is_ancestor(anc, h) {
+						has_anc = true
+						break
+					}
+				}
+				if has_anc do ordered_remove(&fallback, i)
+			}
+		}
+		targets = fallback[:]
+	}
+
 	g := undo.group_begin("Duplicate Selected")
 	defer undo.group_end(&g)
 	undo.record_selection_snapshot()
@@ -234,11 +221,21 @@ _duplicate_selected :: proc() {
 		result := _duplicate_with_undo(h)
 		if result == {} do continue
 		engine._transform_append_name_suffix(result, "_copy")
+		engine.transform_ensure_unique_name(result)
 		append(&results, result)
 	}
-	if len(results) > 0 do undo.group_commit(&g)
-	sel_scene_clear()
-	for r in results do sel_scene_add(r)
+	if len(results) > 0 {
+		undo.group_commit(&g)
+		sel_scene_clear()
+		for r in results do sel_scene_add(r)
+		engine.inspector_set_selection_all(results[:])
+		last_res := results[len(results) - 1]
+		engine.inspector_set_active_selection(last_res)
+		engine.inspector_set_inspected_selection(last_res)
+		if s := engine.sm_scene_get_active(); s != nil {
+			s.dirty = true
+		}
+	}
 }
 
 @(private)

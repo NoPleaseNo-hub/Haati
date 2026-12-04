@@ -167,7 +167,7 @@ mount_project_for_compile :: proc(args: []string, explicit_only: bool = false) -
 	}
 	mount.compiled_project_dir = proj_dir
 
-	// Pre-split (`plugins/void_odin`) or existing healthy manual package dir: keep untouched.
+	// Existing healthy manual package dir: keep untouched.
 	// Remove dangling reparse points before mounting.
 	if _, lerr := os.lstat(link_path, context.temp_allocator); lerr == nil {
 		if os.is_dir(link_path) {

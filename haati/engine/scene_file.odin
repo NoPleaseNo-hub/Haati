@@ -1125,12 +1125,52 @@ _inner_chain_to_native :: proc(s: ^Scene, inner_m: ^NestedScene) -> ([dynamic]PP
 	return chain, nil, false
 }
 
-// Serializes the scene's CURRENT in-memory state to scene-file bytes without
-// touching disk or any caches. Runs the same normalization a save does
-// (override recapture, orphan pruning). Caller owns the returned bytes. Used
-// by scene_save and by Play's live-state snapshot.
-scene_serialize :: proc(s: ^Scene) -> ([]byte, bool) {
-	if s == nil do return nil, false
+@(private = "file")
+_clone_nested_scene_owned :: proc(ns: ^NestedScene, allocator: runtime.Allocator) -> NestedScene {
+	rec := ns^
+	rec.source_of_inst = nil
+	rec.overrides = make([dynamic]Override, len(ns.overrides), allocator)
+	for i in 0 ..< len(ns.overrides) {
+		src := &ns.overrides[i]
+		rec.overrides[i] = Override{
+			target        = src.target,
+			property_path = strings.clone(src.property_path, allocator),
+			value         = json.clone_value(src.value, allocator),
+		}
+	}
+	rec.removed_components = make([dynamic]Removed_Component, len(ns.removed_components), allocator)
+	for i in 0 ..< len(ns.removed_components) {
+		rec.removed_components[i] = ns.removed_components[i]
+	}
+	rec.added_components = make([dynamic]Added_Component, len(ns.added_components), allocator)
+	for i in 0 ..< len(ns.added_components) {
+		src := &ns.added_components[i]
+		rec.added_components[i] = Added_Component{
+			owner     = src.owner,
+			local_id  = src.local_id,
+			type_guid = strings.clone(src.type_guid, allocator),
+			json      = strings.clone(src.json, allocator),
+		}
+	}
+	rec.removed_objects = make([dynamic]Removed_Object, len(ns.removed_objects), allocator)
+	for i in 0 ..< len(ns.removed_objects) {
+		rec.removed_objects[i] = ns.removed_objects[i]
+	}
+	rec.added_objects = make([dynamic]Added_Object, len(ns.added_objects), allocator)
+	for i in 0 ..< len(ns.added_objects) {
+		src := &ns.added_objects[i]
+		rec.added_objects[i] = Added_Object{
+			parent   = src.parent,
+			local_id = src.local_id,
+			json     = strings.clone(src.json, allocator),
+		}
+	}
+	return rec
+}
+
+@(private = "file")
+_scene_build_file :: proc(s: ^Scene, deep_clone_ns: bool, sf_allocator: runtime.Allocator) -> (sf: SceneFile, ok: bool) {
+	if s == nil do return {}, false
 	w := ctx_world()
 	world_scrub_non_finite_transforms(w)
 
@@ -1211,13 +1251,17 @@ scene_serialize :: proc(s: ^Scene) -> ([]byte, bool) {
 		for lid, bc in s.breadcrumb_data {
 			if _, has_owner := scene_nested_scene_by_local_id(s, bc.scene_instance); !has_owner do continue
 			if ns_referenced[lid] do continue
-			if h, ok := bimap_get(&s.local_ids, lid); ok && h.type_key != INVALID_TYPE_KEY do continue
+			if h, b_ok := bimap_get(&s.local_ids, lid); b_ok && h.type_key != INVALID_TYPE_KEY do continue
 			append(&to_drop, lid)
 		}
 		for lid in to_drop do breadcrumb_remove(s, lid)
 	}
 
-	sf := SceneFile{schema_version = SCENE_SCHEMA_VERSION}
+	prev_alloc := context.allocator
+	context.allocator = sf_allocator
+	defer context.allocator = prev_alloc
+
+	sf = SceneFile{schema_version = SCENE_SCHEMA_VERSION}
 
 	// Only persist NS records that belong to this scene file. Records with
 	// `expand_parent` set were pulled in from inner prefabs during resolve
@@ -1240,7 +1284,7 @@ scene_serialize :: proc(s: ^Scene) -> ([]byte, bool) {
 				continue
 			}
 		}
-		rec := ns
+		rec := _clone_nested_scene_owned(&ns, sf_allocator) if deep_clone_ns else ns
 		// A variant's root NS is hosted by a synthesized placeholder root that
 		// is NOT persisted. Write it back in its on-disk shape: transform_parent
 		// == 0 (the variant marker) and no host breadcrumb.
@@ -1317,6 +1361,29 @@ scene_serialize :: proc(s: ^Scene) -> ([]byte, bool) {
 			break
 		}
 	}
+
+	return sf, true
+}
+
+scene_snapshot_owned_file :: proc(s: ^Scene, allocator := context.allocator) -> (sf: SceneFile, ok: bool) {
+	return _scene_build_file(s, true, allocator)
+}
+
+scene_file_destroy_with_allocator :: proc(sf: ^SceneFile, allocator := context.allocator) {
+	if sf == nil do return
+	prev_alloc := context.allocator
+	context.allocator = allocator
+	scene_file_destroy(sf)
+	context.allocator = prev_alloc
+}
+
+// Serializes the scene's CURRENT in-memory state to scene-file bytes without
+// touching disk or any caches. Runs the same normalization a save does
+// (override recapture, orphan pruning). Caller owns the returned bytes. Used
+// by scene_save and by Play's live-state snapshot.
+scene_serialize :: proc(s: ^Scene) -> ([]byte, bool) {
+	sf, sok := _scene_build_file(s, false, context.allocator)
+	if !sok do return nil, false
 
 	data, bin_ok := scene_binary_encode(&sf)
 	scene_file_destroy_shallow(&sf)

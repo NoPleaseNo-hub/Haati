@@ -17,7 +17,7 @@ import "haati:engine"
 @(component={menu="UI/Image"})
 @(typ_guid={guid = "0a7604a3-0097-4b7d-a565-7ebbdfcaa795"})
 Image :: struct {
-	using base:      engine.CompData `inspect:"-"`,
+	using base:      engine.CompData,
 	// The fields every graphic shares (color, material, raycast target),
 	// serialized under "graphic", drawn flat in the inspector.
 	using graphic:   engine.Graphic `inline:""`,

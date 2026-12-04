@@ -30,6 +30,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 import cs "haati:editor/code_studio"
 import "haati:editor/icons"
 import nc "haati:editor/node_canvas"
@@ -37,6 +38,7 @@ import thm "haati:editor/theme"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
 import "haati:engine"
+import gfx "haati:engine/gfx"
 import "haati:engine/input"
 import hot "haati:engine/hot_api"
 import im "haati:external/odin-imgui"
@@ -110,13 +112,24 @@ _PALETTE_CATALOG := [?]_Palette_Node_Spec{
 	{"[Time] Set Time Scale (Object / Global)",             .Set_Time_Scale,          "",                .Gameplay_Ability, false},
 	{"[AI] Find Path & Move (NavMeshAgent)",                .AI_Find_Path_Move,       "",                .Gameplay_Ability, false},
 	{"[AI] Check Arrival (NavMeshAgent)",                   .AI_Check_Arrival,        "",                .Gameplay_Ability, false},
+	{"[AI] EQS Run Query (Async)",                          .EQS_Run_Query,           "",                .Gameplay_Ability, false},
 	{"[Physics] Raycast (Masked -> Hit Struct)",            .Physics_Raycast,         "",                .Gameplay_Ability, true},
 	{"[Physics] Overlap Sphere (Radius & Mask)",            .Physics_Overlap_Sphere,  "",                .Gameplay_Ability, true},
 	{"[Physics] Add Impulse / Velocity Change",             .Physics_Add_Impulse,     "",                .Gameplay_Ability, true},
+	{"[Character] Move (CharacterController3D)",            .Character_Move,          "",                .Gameplay_Ability, false},
+	{"[Character] Jump (CharacterController3D)",            .Character_Jump,          "",                .Gameplay_Ability, false},
+	{"[Character] Get State (Grounded / Velocity)",         .Character_Get_State,     "",                .Gameplay_Ability, false},
 	{"[Event] On Trigger Volume Overlap",                   .Event_On_Trigger,        "",                .Gameplay_Ability, true},
 	{"[Entity] Spawn Prefab Asset at Pos/Rot",              .Spawn_Prefab,            "",                .Gameplay_Ability, true},
 	{"[Entity] Destroy Entity",                             .Destroy_Entity,          "",                .Gameplay_Ability, true},
+	{"[Entity] Get Component (By Name -> rawptr)",          .Get_Component,           "Light",           .Gameplay_Ability, true},
+	{"[Debug] Print String (Screen + Log)",                 .Print_String,            "Hello",           .Gameplay_Ability, true},
+	{"[Debug] Print String 3D (World Billboard)",           .Print_String_3D,         "Hello",           .Gameplay_Ability, true},
 	{"[CSG] Stamp Additive / Subtractive Brush",            .CSG_Brush_Stamp,         "",                .Gameplay_Ability, true},
+	{"[Destruct] Bend Beam / Steel Pole",                   .CSG_Bend_Beam,           "",                .Gameplay_Ability, true},
+	{"[Destruct] Stamp Localized Dent",                     .CSG_Dent_Stamp,          "",                .Gameplay_Ability, true},
+	{"[Destruct] Slice Volume by Plane",                    .CSG_Slice_Plane,         "",                .Gameplay_Ability, true},
+	{"[Destruct] Paint Damage Material (Slot 1)",           .CSG_Paint_Damage_Mat,    "",                .Gameplay_Ability, true},
 
 	// Character Motion & Layered Anim Domain (Runs on same zero-overhead Odin VM!)
 	{"[Anim] Evaluate Clip Pose / Phase",                   .Anim_Clip_Eval,          "Locomotion_Run",  .Anim_Motion,      false},
@@ -135,17 +148,17 @@ _PALETTE_CATALOG := [?]_Palette_Node_Spec{
 	{"[Audio] Submix Bus Send (Volume / Lowpass Hz)",       .Audio_Bus_Send,          "Music",           .Audio_SoundScape, false},
 	{"[Audio] Play Spatial 3D Sound Cue",                   .Audio_Play_Spatial_3D,   "Cue_Impact",      .Audio_SoundScape, false},
 
-	// Shared Core Odin Lifecycle, Flow Control, Types, Delegates, Transform & Math
+	// Shared Core Odin Lifecycle, Flow Control, Types, Transform & Math
 	{"[Proc] + Custom Procedure / Event Entry",             .Custom_Proc_Entry,       "On_Custom_Event", .Gameplay_Ability, true},
-	{"[Delegate] Bind Custom Odin Delegate",                .Delegate_Bind,           "On_Signal",       .Gameplay_Ability, true},
-	{"[Delegate] Unbind Custom Odin Delegate",              .Delegate_Unbind,         "On_Signal",       .Gameplay_Ability, true},
-	{"[Delegate] Broadcast Custom Odin Delegate",           .Delegate_Broadcast,      "On_Signal",       .Gameplay_Ability, true},
 	{"[Event] On Init (BeginPlay / Spawn)",                 .Event_Init,              "",                .Gameplay_Ability, true},
 	{"[Event] On Tick (Opt-In Frame Update)",               .Event_Tick,              "",                .Gameplay_Ability, true},
 	{"[Event] On Destroy (EndPlay Cleanup)",                .Event_Destroy,           "",                .Gameplay_Ability, true},
 	{"[Odin] Scoped Odin BP_Node (`</>` + `using`)",     .Odin_Function_Node,      "",                .Gameplay_Ability, true},
+	{"[Math] Math Expression (`x * 2 + sin(t)` -> result)", .Math_Expr,               "a + b",           .Gameplay_Ability, true},
 	{"[Transform] Get Position (Copy & ^Ref)",              .Get_Transform_Pos,       "",                .Gameplay_Ability, true},
 	{"[Transform] Set Position",                            .Set_Transform_Pos,       "",                .Gameplay_Ability, true},
+	{"[Transform] Get Axes (Forward / Right / Up / Euler)", .Get_Transform_Axes,      "",                .Gameplay_Ability, true},
+	{"[Transform] Set Rotation (Euler Deg)",                .Set_Transform_Euler,     "",                .Gameplay_Ability, true},
 	{"[Math] Float Math (Add / Mul / Sin / Damp)",          .Math_Float,              "",                .Gameplay_Ability, true},
 	{"[Math] Vec3 + Axis * Scale",                          .Vec3_Scale_Add,          "",                .Gameplay_Ability, true},
 	{"[Math] Odin BitSet Op (+ / - / ~ / Has / Empty)",     .BitSet_Op,               "",                .Gameplay_Ability, true},
@@ -153,6 +166,15 @@ _PALETTE_CATALOG := [?]_Palette_Node_Spec{
 	{"[Variable] Array Op (Get / ^Ref / Append / Pop)",     .Array_Op,                "",                .Gameplay_Ability, true},
 	{"[Variable] Make POD Struct",                          .Make_Struct,             "",                .Gameplay_Ability, true},
 	{"[Variable] Break POD Struct",                         .Break_Struct,            "",                .Gameplay_Ability, true},
+	{"[Value] Make Color (RGBA Swatch)",                    .Make_Color,              "",                .Gameplay_Ability, true},
+	{"[Value] Make Vec2 (X, Y)",                            .Make_Vec2,               "",                .Gameplay_Ability, true},
+	{"[Value] Make Vec3 (X, Y, Z)",                         .Make_Vec3,               "",                .Gameplay_Ability, true},
+	{"[Value] Make Vec4 (X, Y, Z, W)",                      .Make_Vec4,               "",                .Gameplay_Ability, true},
+	{"[Value] Make Literal Float (f32)",                    .Make_Literal,            "f32",             .Gameplay_Ability, true},
+	{"[Value] Make Literal Int (i32)",                      .Make_Literal,            "i32",             .Gameplay_Ability, true},
+	{"[Value] Make Literal Bool",                           .Make_Literal,            "bool",            .Gameplay_Ability, true},
+	{"[Value] Make Literal String",                         .Make_Literal,            "string",          .Gameplay_Ability, true},
+	{"[Value] Make Literal Byte (u8)",                      .Make_Literal,            "u8",              .Gameplay_Ability, true},
 	{"[Flow] Branch (If / Else) [B+Click]",                 .Branch_If,               "",                .Gameplay_Ability, true},
 	{"[Flow] Sequence (Then 0..N) [S+Click]",               .Sequence,                "",                .Gameplay_Ability, true},
 	{"[Flow] For Loop (Range / For-In / ^Ref / While) [F]", .For_Loop,                "",                .Gameplay_Ability, true},
@@ -217,6 +239,7 @@ _VS_Editor_State :: struct {
 	dirty_unbaked:          bool,
 	auto_bake_on_save:      bool,
 	node_err_cache:         map[int]_VS_Node_Syntax_Err_Cache,
+	compile_block_err:      string,
 
 	// Hybrid View & Sub-Graph Navigation State
 	view_mode:              Studio_View_Mode,
@@ -231,6 +254,7 @@ _VS_Editor_State :: struct {
 	show_cross_domain:      bool,
 	window_hovered:         bool,
 	window_focused:         bool,
+	focus_frame:            u64,
 
 	// 3-Column Selection State (drives Right *Details Inspector*)
 	selected_node_uid:      int,
@@ -263,7 +287,6 @@ _VS_Editor_State :: struct {
 	using_search_buf:       [64]byte,
 	new_bp_name_buf:        [64]byte,
 	new_proc_buf:           [64]byte,
-	new_del_buf:            [64]byte,
 	new_enum_buf:           [64]byte,
 	new_enum_var_buf:       [64]byte,
 	new_struct_buf:         [64]byte,
@@ -281,8 +304,6 @@ _VS_Editor_State :: struct {
 	new_proc_param_type:    i32,
 	proc_rename_buf:        [64]byte,
 	proc_rename_uid:        int,
-	del_rename_buf:         [64]byte,
-	del_rename_idx:         int,
 	pending_var_drop_name:  [64]byte,
 	pending_var_drop_pos:   [2]f32,
 
@@ -314,6 +335,17 @@ _VS_Editor_State :: struct {
 	ram_zone1_override:     string, // Unsaved Zone-1 edits held in RAM until Bake / F7
 	scratchpad:             cs.Scratchpad_Surface,
 	scratchpad_seeded_for:  string,
+
+	// `.bodin` V2 Inception DockSpace & Code Drawer state
+	show_my_bp_panel:       bool,
+	show_details_panel:     bool,
+	show_code_panel:        bool,
+	code_drawer_tab:        int, // 0 = Clean `.odin`, 1 = Scoped Node, 2 = Inspect Generated ABI
+	code_dock_preset:       int, // 0 = Bottom (classic), 1 = Right (side-by-side), 2 = Left
+	last_synced_node_uid:   int,
+	reset_inner_layout:     bool,
+	last_compile_ok:        bool,
+	lift_diag_summary:      string,
 }
 
 @(private)
@@ -370,24 +402,29 @@ vg_node_namespace :: proc(kind: engine.VG_Node_Kind, hint: string = "") -> VG_Na
 		return .Flow
 	case .Bind_Input_Action, .Unbind_Input_Action, .Bind_Input_Vector, .Unbind_Input_Vector, .Bind_Debug_Key, .Unbind_Debug_Key, .Unbind_All_Inputs:
 		return .Input
-	case .Math_Float, .Vec3_Scale_Add, .BitSet_Op, .Auto_Cast:
+	case .Math_Float, .Math_Expr, .Vec3_Scale_Add, .BitSet_Op, .Auto_Cast, .Make_Vec2, .Make_Vec3, .Make_Vec4:
 		return .Math
-	case .Get_Transform_Pos, .Set_Transform_Pos, .Spawn_Prefab, .Destroy_Entity,
-	     .Physics_Raycast, .Physics_Overlap_Sphere, .Physics_Add_Impulse, .CSG_Brush_Stamp:
+	case .Get_Transform_Pos, .Set_Transform_Pos, .Get_Transform_Axes, .Set_Transform_Euler,
+	     .Spawn_Prefab, .Destroy_Entity, .Get_Component,
+	     .Physics_Raycast, .Physics_Overlap_Sphere, .Physics_Add_Impulse,
+	     .Character_Move, .Character_Jump, .Character_Get_State, .CSG_Brush_Stamp,
+	     .CSG_Bend_Beam, .CSG_Dent_Stamp, .CSG_Slice_Plane, .CSG_Paint_Damage_Mat:
 		return .Transform
+	case .Print_String, .Print_String_3D:
+		return .Flow
 	case .Anim_Clip_Eval, .Anim_Blend_Layered, .Anim_Spring_Damper, .Anim_IK_Target:
 		return .Anim
 	case .VFX_Emitter_Spawn, .VFX_GPU_Curl_Force, .VFX_Color_Size_Life:
 		return .VFX
 	case .Audio_Random_Container, .Audio_Modulate_Pitch_Vol, .Audio_Bus_Send, .Audio_Play_Spatial_3D:
 		return .Audio
-	case .AI_Find_Path_Move, .AI_Check_Arrival:
+	case .AI_Find_Path_Move, .AI_Check_Arrival, .EQS_Run_Query:
 		return .AI
 	case .Delegate_Bind, .Delegate_Unbind, .Delegate_Broadcast:
 		return .Delegate
 	case .Odin_Function_Node, .Call_Hot_Proc:
 		return .Odin
-	case .Get_Variable, .Set_Variable, .Make_Struct, .Break_Struct, .Array_Op:
+	case .Get_Variable, .Set_Variable, .Make_Struct, .Break_Struct, .Array_Op, .Make_Color, .Make_Literal:
 		return .Variable
 	}
 	return .Odin
@@ -502,7 +539,6 @@ _vs_apply_undo_stack :: proc(src: ^[dynamic]VS_Undo_Entry, dst: ^[dynamic]VS_Und
 	_vs.rename_target_uid      = 0
 	_vs.rename_target_var      = -1
 	_vs.proc_rename_uid        = 0
-	_vs.del_rename_idx         = -1
 	nc.canvas_clear_selection(&_vs.canvas)
 	for n, ni in _vs.graph.nodes {
 		if n.uid == _vs.selected_node_uid {
@@ -585,9 +621,124 @@ _sync_canvas_to_graph_comments :: proc(g: ^engine.Visual_Graph) -> bool {
 	return true
 }
 
+// Returns the missing variable name if `n` references a variable that does not exist in `g`.
+vg_node_missing_var_name :: proc(g: ^engine.Visual_Graph, n: ^engine.VG_Node) -> (missing_name: string, is_missing: bool) {
+	if g == nil || n == nil do return "", false
+	#partial switch n.kind {
+	case .Get_Variable, .Set_Variable:
+		if n.var_name == "" || engine.vg_find_var_index(g, n.var_name) < 0 {
+			return n.var_name, true
+		}
+	case .Array_Op:
+		if n.target_var_or_type != "" && engine.vg_find_var_index(g, n.target_var_or_type) < 0 {
+			return n.target_var_or_type, true
+		}
+	case .For_Loop:
+		if (n.for_mode == .For_In_Value || n.for_mode == .For_In_Ref) && n.target_var_or_type != "" && engine.vg_find_var_index(g, n.target_var_or_type) < 0 {
+			return n.target_var_or_type, true
+		}
+	}
+	return "", false
+}
+
+// Validates that `g` has no broken/missing variable references before compiling or hot-swapping.
+vg_validate_graph_for_compile :: proc(g: ^engine.Visual_Graph, allocator := context.temp_allocator) -> (err_msg: string, ok: bool) {
+	if g == nil do return "", true
+	missing_names := make([dynamic]string, 0, 8, context.temp_allocator)
+	broken_count := 0
+	for &n in g.nodes {
+		if mn, miss := vg_node_missing_var_name(g, &n); miss {
+			broken_count += 1
+			lbl := mn != "" ? mn : "<unnamed>"
+			seen := false
+			for ex in missing_names {
+				if ex == lbl {
+					seen = true
+					break
+				}
+			}
+			if !seen do append(&missing_names, lbl)
+		}
+	}
+	if broken_count == 0 do return "", true
+	joined := strings.join(missing_names[:], ", ", context.temp_allocator)
+	return fmt.aprintf(
+		"Compile blocked: %d node(s) reference missing variable(s): %s — recreate, rebind, or delete the red node(s).",
+		broken_count,
+		joined,
+		allocator = allocator,
+	), false
+}
+
+@(private)
+_recreate_missing_var_from_node :: proc(n: ^engine.VG_Node) -> bool {
+	if n == nil do return false
+	miss_nm, is_miss := vg_node_missing_var_name(&_vs.graph, n)
+	if !is_miss || miss_nm == "" do return false
+	if engine.vg_find_var_index(&_vs.graph, miss_nm) >= 0 do return false
+
+	pt := hot.Hot_Pin_Type.Float
+	ck := engine.VG_Container_Kind.Single
+	custom_type := ""
+	val_pin: engine.VG_Pin_Def
+	has_val_pin := false
+	if n.kind == .Get_Variable && len(n.outputs) > 0 {
+		val_pin = n.outputs[0]
+		has_val_pin = true
+	} else if n.kind == .Set_Variable && len(n.inputs) > 1 {
+		val_pin = n.inputs[1]
+		has_val_pin = true
+	} else if n.kind == .Array_Op && len(n.outputs) > 1 {
+		val_pin = n.outputs[1]
+		has_val_pin = true
+		ck = .Dynamic_Array
+	} else if n.kind == .For_Loop && len(n.outputs) > 3 {
+		val_pin = n.outputs[3]
+		has_val_pin = true
+		ck = .Dynamic_Array
+	}
+	if has_val_pin {
+		pt = val_pin.pin_type
+		if n.kind != .Array_Op && n.kind != .For_Loop {
+			ck = engine.vg_pin_container_kind(val_pin)
+		}
+		custom_type = val_pin.custom_type_name
+	}
+
+	vs_push_undo()
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	append(&_vs.graph.variables, engine.VG_Var_Decl{
+		name              = strings.clone(miss_nm),
+		pin_type          = pt,
+		is_array          = ck != .Single,
+		container_kind    = ck,
+		array_is_bounded  = ck == .Bounded_Array,
+		custom_type_name  = custom_type != "" ? strings.clone(custom_type) : "",
+		instance_editable = !strings.has_prefix(miss_nm, "_"),
+		category          = strings.clone("Default"),
+		slider_max        = 10.0,
+	})
+	if _, now_ok := vg_validate_graph_for_compile(&_vs.graph, context.temp_allocator); now_ok {
+		if _vs.compile_block_err != "" {
+			delete(_vs.compile_block_err)
+			_vs.compile_block_err = ""
+		}
+	}
+	_vs.dirty_unbaked          = true
+	_vs.preview_bb.initialized = false
+	_sync_ide_blueprint_context()
+	return true
+}
+
 @(private)
 _vs_node_has_error :: proc(n: ^engine.VG_Node, hot_st: engine.Hot_Reload_Status, hot_stderr: string) -> bool {
 	if n == nil do return false
+	if _, is_miss := vg_node_missing_var_name(&_vs.graph, n); is_miss {
+		return true
+	}
 	if hot_st == .Compile_Failed && hot_stderr != "" {
 		if n.hot_proc_target != "" && strings.contains(hot_stderr, n.hot_proc_target) {
 			return true
@@ -651,10 +802,20 @@ vs_add_node :: proc(kind: engine.VG_Node_Kind, pos: [2]f32, custom_name: string 
 	return engine.vg_add_node(&_vs.graph, kind, pos, custom_name)
 }
 
+@(private = "file")
+_vs_is_live_this_frame :: #force_inline proc() -> bool {
+	return _vs.focus_frame > 0 && _vs.focus_frame >= gfx.frame_index
+}
+
+visual_script_is_hovered_now :: proc() -> bool {
+	if !_vs.initialized do return false
+	return _vs_is_live_this_frame() && _vs.window_hovered
+}
+
 visual_script_has_focus :: proc() -> bool {
 	if !_vs.initialized do return false
 	if cs.code_studio_has_focus() do return false
-	return _vs.window_focused || _vs.window_hovered
+	return _vs_is_live_this_frame() && (_vs.window_focused || _vs.window_hovered)
 }
 
 set_studio_view_mode_graph :: proc() {
@@ -667,7 +828,8 @@ set_studio_view_mode_graph :: proc() {
 }
 
 owns_keyboard_shortcuts :: proc() -> bool {
-	return _vs.window_hovered || _vs.window_focused
+	if !_vs.initialized do return false
+	return _vs_is_live_this_frame() && (_vs.window_hovered || _vs.window_focused)
 }
 
 configure_graph_studio_defaults :: proc(electronic_wires: bool, auto_bake_on_save: bool) {
@@ -913,28 +1075,6 @@ _vs_resolve_graph_path :: proc(graph_rel_path: string, allocator := context.temp
 	return out
 }
 
-@(private)
-_sync_bodin_disk_to_hot_cartridge :: proc() {
-	if _vs.graph_rel_path == "" do return
-	repo_root := engine.resolve_repo_root(context.temp_allocator)
-	abs_bodin := _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)
-	if data, rerr := os.read_entire_file(abs_bodin, context.temp_allocator); rerr == nil {
-		raw := string(data)
-		code_part := raw
-		if b_idx := strings.index(raw, engine.BODIN_GRAPH_BEGIN); b_idx >= 0 {
-			code_part = raw[:b_idx]
-		} else if b_leg := strings.index(raw, "/* @BODIN_GRAPH_V1"); b_leg >= 0 {
-			code_part = raw[:b_leg]
-		}
-		flat := _strip_bodin_marker_lines(code_part, context.temp_allocator)
-		clean_name := sanitize_odin_ident(_vs.graph.name != "" ? _vs.graph.name : "custom_graph", context.temp_allocator)
-		rel_odin   := fmt.tprintf("haati/hot_scripts/%s_mhgraph_generated.odin", clean_name)
-		abs_odin, _ := filepath.join({repo_root, rel_odin}, context.temp_allocator)
-		_ = os.write_entire_file(abs_odin, transmute([]u8)strings.trim_space(flat))
-		engine.hot_cartridge_trigger_async_build(true)
-	}
-}
-
 @(private = "file")
 _strip_bodin_marker_lines :: proc(src: string, allocator := context.temp_allocator) -> string {
 	sb := strings.builder_make(0, len(src), allocator)
@@ -978,8 +1118,10 @@ _map_odin_type_str_to_pin :: proc(raw_t: string, g: ^engine.Visual_Graph) -> (pt
 	case "u32":                     return .U32, "", true
 	case "u64":                     return .U64, "", true
 	case "bool":                    return .Bool, "", true
-	case "string", "cstring":       return .String, "", true
+	case "string", "cstring":       return .String, (t == "string" ? "string" : ""), true
 	case "rawptr":                  return .Raw_Ptr, "", true
+	case "Gameplay_Tag", "Hot_Gameplay_Tag", "hot.Hot_Gameplay_Tag", "engine.Gameplay_Tag":
+		return .Gameplay_Tag, "", true
 	case "[2]f32":                  return .Vec2, "", true
 	case "[3]f32":                  return .Vec3, "", true
 	case "[4]f32":                  return .Vec4, "", true
@@ -1144,19 +1286,269 @@ sync_bodin_user_ast_into_graph :: proc(g: ^engine.Visual_Graph, user_zone: strin
 				}
 				continue
 			}
+			ft_trimmed := strings.trim_space(ft_txt)
+			is_odin_str := ft_trimmed == "string"
+			tag_txt := fld.tag.kind != .Invalid ? fld.tag.text : ""
+			has_hide_tag := tag_txt != "" && (strings.contains(tag_txt, "hide") || strings.contains(tag_txt, `inspect:"-"`))
 			pt, custom, mapped := _map_odin_type_str_to_pin(ft_txt, g)
 			if !mapped do continue
 			for fn in fld.names {
 				fid, fok := fn.derived_expr.(^ast.Ident)
 				if !fok || fid.name == "" || fid.name == "_" do continue
 				append(&target_sd.fields, engine.VG_Struct_Field{
-					name        = strings.clone(fid.name),
-					pin_type    = pt,
-					custom_type = custom != "" ? strings.clone(custom) : "",
+					name           = strings.clone(fid.name),
+					pin_type       = pt,
+					custom_type    = (custom != "" && custom != "string") ? strings.clone(custom) : "",
+					is_hidden      = strings.has_prefix(fid.name, "_") || has_hide_tag,
+					is_odin_string = is_odin_str,
 				})
 			}
 		}
 	}
+
+	// Keep Make_Struct / Break_Struct pins synchronized whenever Zone-1 structs change.
+	for &gn in g.nodes {
+		if gn.kind != .Make_Struct && gn.kind != .Break_Struct do continue
+		for &sd in g.structs {
+			if sd.name == gn.target_var_or_type {
+				engine.vg_sync_struct_node_pins(g, &gn, sd.name)
+				break
+			}
+		}
+	}
+}
+
+@(private = "file")
+_free_vg_var_decl :: proc(v: ^engine.VG_Var_Decl) {
+	if v == nil do return
+	if v.name != "" do delete(v.name)
+	if v.custom_type_name != "" do delete(v.custom_type_name)
+	if v.default_str != "" do delete(v.default_str)
+	if v.category != "" do delete(v.category)
+	if v.tooltip_text != "" do delete(v.tooltip_text)
+	delete(v.default_f32_list)
+}
+
+@(private)
+_sync_var_nodes_pins :: proc(g: ^engine.Visual_Graph, var_name: string, pt: hot.Hot_Pin_Type, ck: engine.VG_Container_Kind, custom_type: string) {
+	if g == nil || var_name == "" do return
+	is_arr := ck != .Single
+	for &nd in g.nodes {
+		if nd.var_name != var_name do continue
+		if nd.kind == .Get_Variable {
+			for &op in nd.outputs {
+				op.pin_type       = pt
+				op.is_array       = is_arr
+				op.container_kind = ck
+				if op.custom_type_name != custom_type {
+					if op.custom_type_name != "" do delete(op.custom_type_name)
+					op.custom_type_name = custom_type != "" ? strings.clone(custom_type) : ""
+				}
+			}
+		} else if nd.kind == .Set_Variable {
+			if len(nd.inputs) > 1 {
+				nd.inputs[1].pin_type       = pt
+				nd.inputs[1].is_array       = is_arr
+				nd.inputs[1].container_kind = ck
+				if nd.inputs[1].custom_type_name != custom_type {
+					if nd.inputs[1].custom_type_name != "" do delete(nd.inputs[1].custom_type_name)
+					nd.inputs[1].custom_type_name = custom_type != "" ? strings.clone(custom_type) : ""
+				}
+			}
+			if len(nd.outputs) > 1 {
+				nd.outputs[1].pin_type       = pt
+				nd.outputs[1].is_array       = is_arr
+				nd.outputs[1].container_kind = ck
+				if nd.outputs[1].custom_type_name != custom_type {
+					if nd.outputs[1].custom_type_name != "" do delete(nd.outputs[1].custom_type_name)
+					nd.outputs[1].custom_type_name = custom_type != "" ? strings.clone(custom_type) : ""
+				}
+			}
+		}
+	}
+}
+
+// Synchronizes Zone-1 enums/structs, `<CleanName>_Blueprint_State` variables, `Make_Struct`/`Break_Struct`
+// pins, and Zone-2 `_node_<Name>_<uid>_body` bodies from full `.bodin` source (RAM tab or disk) into `g`.
+sync_bodin_source_into_graph :: proc(g: ^engine.Visual_Graph, raw_bodin_src: string) -> (changed: bool) {
+	if g == nil || strings.trim_space(raw_bodin_src) == "" do return false
+	prev_alloc := context.allocator
+	if g == &_vs.graph {
+		context.allocator = runtime.default_allocator()
+	}
+	defer context.allocator = prev_alloc
+
+	// 1. Sync Zone-1 enums, bitsets, structs, and Make_Struct/Break_Struct pins
+	if z1, has_z1 := engine.vg_extract_bodin_user_zone(raw_bodin_src, context.temp_allocator); has_z1 {
+		sync_bodin_user_ast_into_graph(g, z1)
+	}
+
+	// Trim trailing `@BODIN_GRAPH_V1` JSON comment section before AST parse
+	parse_src := raw_bodin_src
+	if g_idx := strings.index(parse_src, engine.BODIN_GRAPH_BEGIN); g_idx >= 0 {
+		parse_src = parse_src[:g_idx]
+	} else if c_idx := strings.index(parse_src, "/* @BODIN_GRAPH_V1"); c_idx >= 0 {
+		parse_src = parse_src[:c_idx]
+	}
+
+	clean_name := sanitize_odin_ident(g.name != "" ? g.name : "custom_graph", context.temp_allocator)
+	state_struct_name := fmt.tprintf("%s_Blueprint_State", clean_name)
+
+	// 2. Sync `<CleanName>_Blueprint_State :: struct { ... }` fields <-> `g.variables`
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	pf, _, _ := cs.parse_odin_in_arena(parse_src, "bodin_full_sync.odin", false, &arena)
+
+	state_ast: ^ast.Struct_Type = nil
+	for decl in pf.decls {
+		vd, is_vd := decl.derived.(^ast.Value_Decl)
+		if !is_vd || vd.is_mutable || len(vd.names) == 0 || len(vd.values) == 0 do continue
+		if id, is_id := vd.names[0].derived_expr.(^ast.Ident); is_id && id.name == state_struct_name {
+			if st_v, is_st := vd.values[0].derived_expr.(^ast.Struct_Type); is_st {
+				state_ast = st_v
+				break
+			}
+		}
+	}
+
+	if state_ast != nil && state_ast.fields != nil {
+		_Parsed_Var :: struct {
+			name:        string,
+			pt:          hot.Hot_Pin_Type,
+			ck:          engine.VG_Container_Kind,
+			custom_type: string,
+			editable:    bool,
+		}
+		specs := make([dynamic]_Parsed_Var, 0, len(state_ast.fields.list), context.temp_allocator)
+		for fld in state_ast.fields.list {
+			if fld.type == nil do continue
+			if .Using in fld.flags do continue
+			ft_txt := strings.trim_space(_ast_node_slice(parse_src, fld.type))
+			if ft_txt == "" do continue
+
+			ck := engine.VG_Container_Kind.Single
+			pt, custom, mapped := _map_odin_type_str_to_pin(ft_txt, g)
+			if !mapped {
+				if strings.has_prefix(ft_txt, "[]") {
+					ck = .Slice
+					pt, custom, mapped = _map_odin_type_str_to_pin(strings.trim_space(ft_txt[2:]), g)
+				} else if strings.has_prefix(ft_txt, "[dynamic]") {
+					ck = .Dynamic_Array
+					pt, custom, mapped = _map_odin_type_str_to_pin(strings.trim_space(ft_txt[9:]), g)
+				} else if strings.has_prefix(ft_txt, "[") {
+					if rb := strings.index_byte(ft_txt, ']'); rb > 0 && rb + 1 < len(ft_txt) {
+						ck = .Fixed_Array
+						pt, custom, mapped = _map_odin_type_str_to_pin(strings.trim_space(ft_txt[rb + 1:]), g)
+					}
+				}
+			}
+			if !mapped do continue
+
+			tag_txt := fld.tag.kind != .Invalid ? fld.tag.text : ""
+			has_hide := tag_txt != "" && (strings.contains(tag_txt, "hide") || strings.contains(tag_txt, `inspect:"-"`))
+			for fn in fld.names {
+				fid, fok := fn.derived_expr.(^ast.Ident)
+				if !fok || fid.name == "" || fid.name == "_" || fid.name == "_reserved" do continue
+				append(&specs, _Parsed_Var{
+					name        = fid.name,
+					pt          = pt,
+					ck          = ck,
+					custom_type = custom,
+					editable    = !strings.has_prefix(fid.name, "_") && !has_hide,
+				})
+			}
+		}
+
+		spec_names := make(map[string]bool, len(specs) + 4, context.temp_allocator)
+		for sp in specs {
+			spec_names[sp.name] = true
+		}
+
+		// Remove deleted variables
+		removed_vars := false
+		for vi := len(g.variables) - 1; vi >= 0; vi -= 1 {
+			clean_vn := sanitize_odin_ident(g.variables[vi].name, context.temp_allocator)
+			if !(clean_vn in spec_names) && !(g.variables[vi].name in spec_names) {
+				_free_vg_var_decl(&g.variables[vi])
+				ordered_remove(&g.variables, vi)
+				changed = true
+				removed_vars = true
+			}
+		}
+		if removed_vars && g == &_vs.graph {
+			if _vs.selected_var_idx >= len(g.variables) do _vs.selected_var_idx = -1
+			_vs.rename_target_var      = -1
+			_vs.preview_bb.initialized = false
+		}
+
+		// Update existing & append newly added variables
+		for sp in specs {
+			found_idx := -1
+			for &ev, ei in g.variables {
+				if ev.name == sp.name || sanitize_odin_ident(ev.name, context.temp_allocator) == sp.name {
+					found_idx = ei
+					break
+				}
+			}
+			if found_idx >= 0 {
+				v := &g.variables[found_idx]
+				var_changed := false
+				if v.pin_type != sp.pt {
+					v.pin_type = sp.pt
+					var_changed = true
+				}
+				if engine.vg_resolve_container_kind(v^) != sp.ck {
+					v.container_kind   = sp.ck
+					v.is_array         = sp.ck != .Single
+					v.array_is_bounded = sp.ck == .Bounded_Array
+					var_changed = true
+				}
+				if v.custom_type_name != sp.custom_type {
+					if v.custom_type_name != "" do delete(v.custom_type_name)
+					v.custom_type_name = sp.custom_type != "" ? strings.clone(sp.custom_type) : ""
+					var_changed = true
+				}
+				if v.instance_editable != sp.editable {
+					v.instance_editable = sp.editable
+					changed = true
+				}
+				if var_changed {
+					changed = true
+					_sync_var_nodes_pins(g, v.name, v.pin_type, sp.ck, v.custom_type_name)
+				}
+			} else {
+				append(&g.variables, engine.VG_Var_Decl{
+					name              = strings.clone(sp.name),
+					pin_type          = sp.pt,
+					is_array          = sp.ck != .Single,
+					container_kind    = sp.ck,
+					array_is_bounded  = sp.ck == .Bounded_Array,
+					custom_type_name  = sp.custom_type != "" ? strings.clone(sp.custom_type) : "",
+					instance_editable = sp.editable,
+					category          = strings.clone("Default"),
+					slider_min        = 0.0,
+					slider_max        = 10.0,
+				})
+				changed = true
+			}
+		}
+	}
+
+	// 3. Sync Zone-2 `_node_<CleanName>_<uid>_body` edits into Odin_Function_Node bodies
+	for &nd in g.nodes {
+		if nd.kind != .Odin_Function_Node do continue
+		proc_nm := fmt.tprintf("_node_%s_%d_body", clean_name, nd.uid)
+		if sliced, sok := cs.slice_odin_procedure(parse_src, proc_nm, context.temp_allocator); sok {
+			stripped := _strip_node_body_boilerplate(sliced.body_text, &nd, g, context.temp_allocator)
+			if stripped != strings.trim_right_space(nd.odin_body) {
+				if nd.odin_body != "" do delete(nd.odin_body)
+				nd.odin_body = strings.clone(stripped)
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 @(private = "file")
@@ -1222,23 +1614,7 @@ _sync_bodin_file_edits_and_hot_swap :: proc(abs_bodin: string, trigger_hotswap: 
 	}
 	defer if use_tmp do engine.vg_destroy_graph(&tmp_g)
 
-	clean_name := sanitize_odin_ident(tg.name != "" ? tg.name : "custom_graph", context.temp_allocator)
-	{
-		prev_alloc := context.allocator
-		context.allocator = runtime.default_allocator()
-		defer context.allocator = prev_alloc
-		for &nd in tg.nodes {
-			if nd.kind != .Odin_Function_Node do continue
-			proc_nm := fmt.tprintf("_node_%s_%d_body", clean_name, nd.uid)
-			if sliced, sok := cs.slice_odin_procedure(raw_txt, proc_nm, context.temp_allocator); sok {
-				stripped := _strip_node_body_boilerplate(sliced.body_text, &nd, tg, context.temp_allocator)
-				if stripped != strings.trim_right_space(nd.odin_body) {
-					if nd.odin_body != "" do delete(nd.odin_body)
-					nd.odin_body = strings.clone(stripped)
-				}
-			}
-		}
-	}
+	_ = sync_bodin_source_into_graph(tg, raw_txt)
 
 	if _, _, baked_ok := bake_graph_to_odin_file(tg, is_active_graph ? _vs.graph_rel_path : abs_bodin); baked_ok {
 		if is_active_graph {
@@ -1248,7 +1624,7 @@ _sync_bodin_file_edits_and_hot_swap :: proc(abs_bodin: string, trigger_hotswap: 
 		}
 		cs.reload_file_tab_from_disk(abs_bodin)
 		if trigger_hotswap {
-			engine.hot_cartridge_trigger_async_build(true)
+			engine.hot_cartridge_trigger_async_build(false)
 		}
 	}
 }
@@ -1280,26 +1656,12 @@ _on_bodin_sandbox_hotswap :: proc(abs_path: string, ram_src: string) -> bool {
 	defer if use_tmp do engine.vg_destroy_graph(&tmp_g)
 
 	clean_name := sanitize_odin_ident(tg.name != "" ? tg.name : "custom_graph", context.temp_allocator)
-	{
-		prev_alloc := context.allocator
-		context.allocator = runtime.default_allocator()
-		for &nd in tg.nodes {
-			if nd.kind != .Odin_Function_Node do continue
-			proc_nm := fmt.tprintf("_node_%s_%d_body", clean_name, nd.uid)
-			if sliced, sok := cs.slice_odin_procedure(ram_src, proc_nm, context.temp_allocator); sok {
-				stripped := _strip_node_body_boilerplate(sliced.body_text, &nd, tg, context.temp_allocator)
-				if nd.odin_body != "" do delete(nd.odin_body)
-				nd.odin_body = strings.clone(stripped)
-			}
-		}
-		context.allocator = prev_alloc
-	}
+	_ = sync_bodin_source_into_graph(tg, ram_src)
 
 	z1, has_z1 := engine.vg_extract_bodin_user_zone(ram_src, context.temp_allocator)
 	if !has_z1 || strings.trim_space(z1) == "" {
 		z1 = default_bodin_zone1_header(clean_name, context.temp_allocator)
 	}
-	sync_bodin_user_ast_into_graph(tg, z1)
 	flat_odin, _ := assemble_bodin_odin_sections(tg, z1, false, context.temp_allocator)
 	rel_hot := fmt.tprintf("%s_mhgraph_generated.odin", clean_name)
 	return engine.hot_cartridge_trigger_sandbox_build({engine.Sandbox_File_Override{
@@ -1310,25 +1672,70 @@ _on_bodin_sandbox_hotswap :: proc(abs_path: string, ram_src: string) -> bool {
 
 @(private)
 _ensure_bodin_backed_without_clobbering :: proc() -> string {
+	if _vs.graph_rel_path == "" {
+		prev_alloc := context.allocator
+		context.allocator = runtime.default_allocator()
+		if _vs.graph.name == "" do _vs.graph.name = strings.clone("new_blueprint")
+		clean := sanitize_odin_ident(_vs.graph.name, context.temp_allocator)
+		_vs.graph_rel_path = strings.clone(fmt.tprintf("assets/scripts/%s.bodin", clean != "" ? clean : "new_blueprint"))
+		_vs.dirty_unbaked  = true
+		context.allocator  = prev_alloc
+	}
 	abs_p := _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)
-	need_bake := _vs.dirty_unbaked || !os.exists(abs_p)
-	if !need_bake {
+	sib_odin := engine.vg_bodin_sibling_odin_path(abs_p, context.temp_allocator)
+
+	is_v1 := false
+	is_v2 := false
+	if os.exists(abs_p) {
 		if raw, err := os.read_entire_file(abs_p, context.temp_allocator); err == nil {
-			if !strings.contains(string(raw), engine.BODIN_GENERATED_BEGIN) {
-				need_bake = true
+			if engine.vg_is_bodin_v2_bytes(raw) {
+				is_v2 = true
+			} else if _, has_z1 := engine.vg_extract_bodin_user_zone(string(raw), context.temp_allocator); has_z1 {
+				is_v1 = true
 			}
 		}
 	}
-	if need_bake {
-		if gen_abs, _, ok := bake_graph_to_odin_file(&_vs.graph, _vs.graph_rel_path); ok {
+	if !is_v1 && os.exists(sib_odin) {
+		is_v2 = true
+	}
+
+	if is_v1 {
+		if _vs.dirty_unbaked {
+			if gen_abs, _, ok := bake_graph_to_odin_file(&_vs.graph, _vs.graph_rel_path); ok {
+				prev_alloc := context.allocator
+				context.allocator = runtime.default_allocator()
+				if _vs.last_baked_odin != "" do delete(_vs.last_baked_odin)
+				_vs.last_baked_odin = strings.clone(gen_abs)
+				_vs.dirty_unbaked   = false
+				context.allocator   = prev_alloc
+				_rescan_blueprint_assets()
+				_sync_ide_blueprint_context()
+			}
+		}
+		return abs_p
+	}
+
+	// V2 (`.odin` + `.bodin` layout) path: NEVER overwrite V2 with legacy V1 Chimera!
+	if !is_v2 || !os.exists(sib_odin) {
+		if _, _, ok_v2 := save_bodin_v2_clean_pair(&_vs.graph, _vs.graph_rel_path, "", {_vs.canvas.pan.x, _vs.canvas.pan.y}, _vs.canvas.zoom, int(_vs.canvas.wire_style)); ok_v2 {
+			prev_alloc := context.allocator
 			context.allocator = runtime.default_allocator()
 			if _vs.last_baked_odin != "" do delete(_vs.last_baked_odin)
-			_vs.last_baked_odin = strings.clone(gen_abs)
+			_vs.last_baked_odin = strings.clone(sib_odin)
 			_vs.dirty_unbaked   = false
+			context.allocator   = prev_alloc
+			_rescan_blueprint_assets()
 			_sync_ide_blueprint_context()
 		}
 	}
-	return abs_p
+	return os.exists(sib_odin) ? sib_odin : abs_p
+}
+
+// Ensures the active Blueprint is backed cleanly on disk (never overwriting V2 `.bodin` with V1 Chimera)
+// and returns the canonical script path (`.odin` for V2, `.bodin` for legacy V1).
+ensure_active_blueprint_script_path :: proc() -> string {
+	if !_vs.initialized do return ""
+	return _ensure_bodin_backed_without_clobbering()
 }
 
 @(private)
@@ -1398,94 +1805,294 @@ _on_scoped_using_query :: proc(space_id: string, _user_ptr: rawptr) -> bool {
 	return engine.vg_has_using_space(&_vs.graph, space_id)
 }
 
-list_blueprint_assets :: proc(allocator := context.allocator) -> []string {
-	res := make([dynamic]string, allocator)
-	search_dirs := make([dynamic]string, context.temp_allocator)
-	if proj_root := engine.active_project_root(); proj_root != "" {
-		if d, err := filepath.join({proj_root, "assets", "scripts"}, context.temp_allocator); err == nil {
-			append(&search_dirs, d)
-		}
-	}
-	repo_root := engine.resolve_repo_root(context.temp_allocator)
-	for sd in ([?]string{"assets/scripts", "haati/assets/scripts"}) {
-		if d, err := filepath.join({repo_root, sd}, context.temp_allocator); err == nil {
-			append(&search_dirs, d)
-		}
-	}
-	for scripts_dir in search_dirs {
-		if h, err := os.open(scripts_dir); err == nil {
-			if entries, rerr := os.read_dir(h, -1, context.temp_allocator); rerr == nil {
-				for e in entries {
-					if strings.has_suffix(e.name, ".bodin") || strings.has_suffix(e.name, ".mhgraph") {
-						rel_cand := fmt.tprintf("assets/scripts/%s", e.name)
-						already := false
-						for ex in res do if ex == rel_cand { already = true; break }
-						if !already do append(&res, strings.clone(rel_cand, allocator))
-					}
-				}
+@(private = "file")
+_scan_blueprint_dir_recursive :: proc(
+	base_abs:  string,
+	rel_root:  string,
+	res:       ^[dynamic]string,
+	seen:      ^map[string]bool,
+	allocator: runtime.Allocator,
+) {
+	h, err := os.open(base_abs)
+	if err != nil do return
+	defer os.close(h)
+	entries, rerr := os.read_dir(h, -1, context.temp_allocator)
+	if rerr != nil do return
+	for e in entries {
+		if e.name == "" || e.name[0] == '.' do continue
+		child_abs, _ := filepath.join({base_abs, e.name}, context.temp_allocator)
+		child_rel := rel_root != "" ? fmt.tprintf("%s/%s", rel_root, e.name) : e.name
+		if e.type == .Directory {
+			_scan_blueprint_dir_recursive(child_abs, child_rel, res, seen, allocator)
+		} else if strings.has_suffix(e.name, ".bodin") || strings.has_suffix(e.name, ".mhgraph") || strings.has_suffix(e.name, ".odin") {
+			// Skip `.odin` sibling when a `.bodin` pair already exists in the same folder so dropdown stays clean
+			if strings.has_suffix(e.name, ".odin") {
+				sib_bodin := engine.vg_odin_sibling_bodin_path(child_abs, context.temp_allocator)
+				if os.exists(sib_bodin) do continue
 			}
-			os.close(h)
+			if !seen^[child_rel] {
+				seen^[strings.clone(child_rel, context.temp_allocator)] = true
+				append(res, strings.clone(child_rel, allocator))
+			}
 		}
 	}
-	if len(res) == 0 {
+}
+
+// Returns the live in-RAM graph currently open in Blueprint Studio when `graph_path` matches it.
+get_live_graph_if_open :: proc(graph_path: string) -> ^engine.Visual_Graph {
+	if _vs.graph_rel_path == "" || graph_path == "" do return nil
+	norm_in, _ := strings.replace_all(strings.trim_space(graph_path), "\\", "/", context.temp_allocator)
+	norm_cur, _ := strings.replace_all(strings.trim_space(_vs.graph_rel_path), "\\", "/", context.temp_allocator)
+	if strings.equal_fold(norm_in, norm_cur) do return &_vs.graph
+	abs_in := _vs_resolve_graph_path(norm_in, context.temp_allocator)
+	abs_cur := _vs_resolve_graph_path(norm_cur, context.temp_allocator)
+	abs_in, _ = strings.replace_all(abs_in, "\\", "/", context.temp_allocator)
+	abs_cur, _ = strings.replace_all(abs_cur, "\\", "/", context.temp_allocator)
+	if abs_in != "" && strings.equal_fold(abs_in, abs_cur) do return &_vs.graph
+	return nil
+}
+
+list_blueprint_assets_for_roots :: proc(proj_root: string, repo_root: string, allocator := context.allocator) -> []string {
+	res := make([dynamic]string, allocator)
+	seen := make(map[string]bool, 16, context.temp_allocator)
+	Scan_Root :: struct { abs, rel: string }
+	roots := make([dynamic]Scan_Root, context.temp_allocator)
+	if proj_root != "" {
+		if d, err := filepath.join({proj_root, "assets"}, context.temp_allocator); err == nil {
+			append(&roots, Scan_Root{d, "assets"})
+		}
+	} else {
+		for sd in ([?]string{"assets/scripts", "haati/assets/scripts"}) {
+			if d, err := filepath.join({repo_root, sd}, context.temp_allocator); err == nil {
+				append(&roots, Scan_Root{d, "assets/scripts"})
+			}
+		}
+	}
+	for rt in roots {
+		_scan_blueprint_dir_recursive(rt.abs, rt.rel, &res, &seen, allocator)
+	}
+	if proj_root == "" && len(res) == 0 {
 		append(&res, strings.clone("assets/scripts/hover_oscillator.bodin", allocator))
 	}
 	slice.sort(res[:])
 	return res[:]
 }
 
+@(private = "file")
+_bp_assets_cache:       [dynamic]string
+@(private = "file")
+_bp_assets_cache_root:  string
+@(private = "file")
+_bp_assets_cache_tick:  time.Tick
+@(private = "file")
+_bp_assets_cache_valid: bool
+@(private = "file")
+_bp_assets_cache_scans: u64
+
+list_blueprint_assets :: proc(allocator := context.allocator) -> []string {
+	return list_blueprint_assets_for_roots(engine.active_project_root(), engine.resolve_repo_root(context.temp_allocator), allocator)
+}
+
+invalidate_blueprint_assets_cache :: proc() {
+	_bp_assets_cache_valid = false
+}
+
+blueprint_assets_cache_scan_count :: proc() -> u64 {
+	return _bp_assets_cache_scans
+}
+
+clear_blueprint_assets_cache :: proc() {
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	for s in _bp_assets_cache do delete(s)
+	delete(_bp_assets_cache)
+	if _bp_assets_cache_root != "" do delete(_bp_assets_cache_root)
+	_bp_assets_cache       = nil
+	_bp_assets_cache_root  = ""
+	_bp_assets_cache_tick  = {}
+	_bp_assets_cache_valid = false
+}
+
+list_blueprint_assets_cached :: proc(allocator := context.temp_allocator, force_refresh := false, ttl_sec: f64 = 2.0) -> []string {
+	proj_root := engine.active_project_root()
+	cache_hit := !force_refresh &&
+		_bp_assets_cache_valid &&
+		_bp_assets_cache_root == proj_root &&
+		time.duration_seconds(time.tick_since(_bp_assets_cache_tick)) < ttl_sec
+
+	if !cache_hit {
+		listed := list_blueprint_assets_for_roots(proj_root, engine.resolve_repo_root(context.temp_allocator), context.temp_allocator)
+		{
+			prev_alloc := context.allocator
+			context.allocator = runtime.default_allocator()
+			defer context.allocator = prev_alloc
+			for s in _bp_assets_cache do delete(s)
+			clear(&_bp_assets_cache)
+			for s in listed {
+				append(&_bp_assets_cache, strings.clone(s))
+			}
+			if _bp_assets_cache_root != "" {
+				delete(_bp_assets_cache_root)
+				_bp_assets_cache_root = ""
+			}
+			if proj_root != "" {
+				_bp_assets_cache_root = strings.clone(proj_root)
+			}
+		}
+		_bp_assets_cache_tick  = time.tick_now()
+		_bp_assets_cache_valid = true
+		_bp_assets_cache_scans += 1
+	}
+
+	if len(_bp_assets_cache) == 0 do return nil
+	out := make([]string, len(_bp_assets_cache), allocator)
+	for s, i in _bp_assets_cache {
+		out[i] = strings.clone(s, allocator)
+	}
+	return out
+}
+
+@(private)
+_delete_blueprint_variable :: proc(vi: int) {
+	if vi < 0 || vi >= len(_vs.graph.variables) do return
+	vs_push_undo()
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	_free_vg_var_decl(&_vs.graph.variables[vi])
+	ordered_remove(&_vs.graph.variables, vi)
+	if _vs.selected_var_idx == vi {
+		_vs.selected_var_idx = -1
+	} else if _vs.selected_var_idx > vi {
+		_vs.selected_var_idx -= 1
+	}
+	_vs.rename_target_var      = -1
+	_vs.preview_bb.initialized = false
+	_vs.dirty_unbaked          = true
+	_sync_ide_blueprint_context()
+}
+
+@(private = "file")
+_init_empty_scratch_graph :: proc(g: ^engine.Visual_Graph) {
+	if g == nil do return
+	engine.vg_destroy_graph(g)
+	g^ = {
+		name     = strings.clone("new_blueprint"),
+		domain   = .Gameplay_Ability,
+		next_uid = 1,
+	}
+	for sp in ([3]string{"self", "hot", "math"}) {
+		append(&g.using_spaces, strings.clone(sp))
+	}
+	_ = engine.vg_add_node(g, .Event_Init, {60, 80})
+	_ = engine.vg_add_node(g, .Event_Tick, {60, 240})
+	engine.vg_infer_missing_owner_procs(g)
+}
+
+@(private = "file")
+_pick_most_recent_blueprint :: proc(paths: []string) -> string {
+	if len(paths) == 0 do return ""
+	best := paths[0]
+	best_ns: i64 = -1
+	for rel in paths {
+		abs_p := _vs_resolve_graph_path(rel, context.temp_allocator)
+		if abs_p == "" || !os.exists(abs_p) do continue
+		if info, sterr := os.stat(abs_p, context.temp_allocator); sterr == nil {
+			if info.modification_time._nsec > best_ns {
+				best_ns = info.modification_time._nsec
+				best = rel
+			}
+		}
+	}
+	return best
+}
+
 @(private)
 _rescan_blueprint_assets :: proc() {
+	invalidate_blueprint_assets_cache()
+	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
 	for s in _vs.discovered_graphs do delete(s)
 	clear(&_vs.discovered_graphs)
-	listed := list_blueprint_assets(context.temp_allocator)
+	listed := list_blueprint_assets_cached(context.temp_allocator, force_refresh = true)
 	for s in listed {
 		append(&_vs.discovered_graphs, strings.clone(s))
 	}
 }
 
-ensure_visual_script_init :: proc() {
+ensure_visual_script_init :: proc(auto_open_project_bp := true) {
 	if _vs.initialized do return
+	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
-	_vs.initialized            = true
-	_vs.auto_bake_on_save      = true
+	defer context.allocator = prev_alloc
+	_vs.initialized             = true
+	_vs.auto_bake_on_save       = true
 	_vs.show_all_subgraph_nodes = true
-	_vs.selected_var_idx       = -1
-	_vs.rename_target_var = -1
-	_vs.del_rename_idx    = -1
+	_vs.selected_var_idx        = -1
+	_vs.rename_target_var       = -1
 	nc.canvas_init(&_vs.canvas)
 	_vs.canvas.wire_style = nc.global_wire_style
-	engine.vg_init_default_demo_graph(&_vs.graph, "hover_oscillator")
-	_sync_graph_to_canvas_comments()
-	_vs.graph_rel_path = strings.clone("assets/scripts/hover_oscillator.bodin")
-	_vs.new_var_type   = i32(hot.Hot_Pin_Type.Float)
-	_vs.new_pin_type   = i32(hot.Hot_Pin_Type.Float)
+	_vs.new_var_type        = i32(hot.Hot_Pin_Type.Float)
+	_vs.new_pin_type        = i32(hot.Hot_Pin_Type.Float)
 	_vs.new_proc_param_type = i32(hot.Hot_Pin_Type.Float)
-	if len(_vs.graph.nodes) > 0 {
-		_vs.selected_node_uid = _vs.graph.nodes[0].uid
-		nc.canvas_set_selected(&_vs.canvas, 0, true)
-	}
+	_vs.show_my_bp_panel    = true
+	_vs.show_details_panel  = true
+	_vs.show_code_panel     = true
+	_vs.last_compile_ok     = true
+
 	engine.visual_script_live_editor_hook   = _live_editor_hook
 	engine.visual_script_live_callback_hook = _live_callback_hook
 	cs.set_scoped_using_hooks(_on_scoped_using_toggle, _on_scoped_using_query)
 	cs.register_bodin_save_hook(_on_bodin_saved_or_hotswapped)
 	cs.register_bodin_sandbox_hook(_on_bodin_sandbox_hotswap)
 	_rescan_blueprint_assets()
+
+	opened_existing := false
+	if auto_open_project_bp && len(_vs.discovered_graphs) > 0 {
+		best_rel := _pick_most_recent_blueprint(_vs.discovered_graphs[:])
+		if best_rel != "" {
+			abs_p := _vs_resolve_graph_path(best_rel, context.temp_allocator)
+			if abs_p != "" && os.exists(abs_p) {
+				if raw_b, rerr := os.read_entire_file(abs_p, context.temp_allocator); rerr == nil && len(raw_b) > 0 {
+					if engine.vg_load_from_bytes(&_vs.graph, raw_b) {
+						_ = sync_bodin_source_into_graph(&_vs.graph, string(raw_b))
+						_vs.graph_rel_path = strings.clone(best_rel)
+						opened_existing = true
+					}
+				}
+			}
+		}
+	}
+	if !opened_existing {
+		_init_empty_scratch_graph(&_vs.graph)
+		_vs.graph_rel_path = ""
+	}
+	_sync_graph_to_canvas_comments()
+	if len(_vs.graph.nodes) > 0 {
+		_vs.selected_node_uid = _vs.graph.nodes[0].uid
+		nc.canvas_set_selected(&_vs.canvas, 0, true)
+	}
 	_sync_ide_blueprint_context()
 }
 
 shutdown_visual_script_studio :: proc() {
+	clear_blueprint_assets_cache()
 	if !_vs.initialized do return
 	engine.visual_script_live_editor_hook   = nil
 	engine.visual_script_live_callback_hook = nil
+	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
 	vs_clear_undo()
 	delete(_vs.undo_stack)
 	delete(_vs.redo_stack)
 	engine.vg_destroy_graph(&_vs.graph)
 	nc.canvas_destroy(&_vs.canvas)
 	delete(_vs.node_err_cache)
+	if _vs.compile_block_err     != "" do delete(_vs.compile_block_err)
+	if _vs.lift_diag_summary     != "" do delete(_vs.lift_diag_summary)
 	delete(_vs.preview_bb.last_exec_path)
 	if _vs.graph_rel_path        != "" do delete(_vs.graph_rel_path)
 	if _vs.last_baked_odin       != "" do delete(_vs.last_baked_odin)
@@ -1500,20 +2107,117 @@ shutdown_visual_script_studio :: proc() {
 
 // Opens an existing `.bodin` / `.mhgraph` asset inside the Unified Graph Studio (called from Scene Inspector!).
 open_blueprint_in_studio :: proc(graph_rel_path: string) -> bool {
-	ensure_visual_script_init()
+	ensure_visual_script_init(auto_open_project_bp = false)
 	if graph_rel_path == "" {
 		wnd.open("mh_visual_script")
 		return true
 	}
 	abs_p := _vs_resolve_graph_path(graph_rel_path, context.temp_allocator)
-	if os.exists(abs_p) {
+	open_ram, has_open_tab := cs.get_open_tab_text(abs_p, context.temp_allocator)
+	if os.exists(abs_p) || (has_open_tab && strings.trim_space(open_ram) != "") {
+		prev_alloc := context.allocator
 		context.allocator = runtime.default_allocator()
-		if engine.vg_load_from_file(&_vs.graph, abs_p) {
+		defer context.allocator = prev_alloc
+		loaded := false
+		lifted_diags: []engine.VG_Lift_Diagnostic
+		low_abs := strings.to_lower(abs_p, context.temp_allocator)
+		canon_rel := graph_rel_path
+		if strings.has_suffix(low_abs, ".odin") {
+			canon_rel = engine.vg_odin_sibling_bodin_path(graph_rel_path, context.temp_allocator)
+			// Fault-tolerant recursive read of ANY plain `.odin` script (never writes to disk on open!)
+			src_odin := (has_open_tab && strings.trim_space(open_ram) != "") ? open_ram : ""
+			if src_odin == "" && os.exists(abs_p) {
+				if raw_o, oerr := os.read_entire_file(abs_p, context.temp_allocator); oerr == nil {
+					src_odin = string(raw_o)
+				}
+			}
+			if src_odin != "" {
+				base_nm := strings.trim_suffix(filepath.base(abs_p), ".odin")
+				lifted_diags, loaded = engine.vg_lift_odin_source_to_graph(&_vs.graph, src_odin, base_nm, context.temp_allocator)
+				sib_b2 := engine.vg_odin_sibling_bodin_path(abs_p, context.temp_allocator)
+				if os.exists(sib_b2) {
+					if bdata, berr := os.read_entire_file(sib_b2, context.temp_allocator); berr == nil && engine.vg_is_bodin_v2_bytes(bdata) {
+						if loaded {
+							pan_v2, zoom_v2, ws_v2, applied := engine.vg_apply_bodin_v2_layout_overlay(&_vs.graph, string(bdata))
+							if applied {
+								_vs.canvas.pan = {pan_v2.x, pan_v2.y}
+								if zoom_v2 > 0.1 do _vs.canvas.zoom = zoom_v2
+								if ws_v2 >= 0 && ws_v2 <= 3 do _vs.canvas.wire_style = nc.Canvas_Wire_Style(ws_v2)
+							}
+						} else {
+							pan_v2, zoom_v2, ws_v2, ok_v2 := engine.vg_parse_bodin_v2(&_vs.graph, string(bdata))
+							loaded = ok_v2
+							if ok_v2 {
+								_vs.canvas.pan = {pan_v2.x, pan_v2.y}
+								if zoom_v2 > 0.1 do _vs.canvas.zoom = zoom_v2
+								if ws_v2 >= 0 && ws_v2 <= 3 do _vs.canvas.wire_style = nc.Canvas_Wire_Style(ws_v2)
+							}
+						}
+					}
+				}
+			}
+		} else {
+			sib_o := engine.vg_bodin_sibling_odin_path(abs_p, context.temp_allocator)
+			sib_ram, has_sib_tab := cs.get_open_tab_text(sib_o, context.temp_allocator)
+			sib_disk := ""
+			if os.exists(sib_o) {
+				if raw_so, so_err := os.read_entire_file(sib_o, context.temp_allocator); so_err == nil {
+					sib_disk = string(raw_so)
+				}
+			}
+			sib_newer := false
+			if has_sib_tab && strings.trim_space(sib_ram) != "" && sib_ram != sib_disk {
+				sib_newer = true
+			} else if os.exists(sib_o) && os.exists(abs_p) {
+				t_o, err_o := os.last_write_time_by_name(sib_o)
+				t_b, err_b := os.last_write_time_by_name(abs_p)
+				if err_o == nil && err_b == nil && time.diff(t_b, t_o) > 0 {
+					sib_newer = true
+				}
+			}
+			sib_src := (has_sib_tab && strings.trim_space(sib_ram) != "") ? sib_ram : sib_disk
+			if sib_newer && strings.trim_space(sib_src) != "" && !strings.contains(sib_src, engine.BODIN_GENERATED_BEGIN) {
+				base_nm := strings.trim_suffix(filepath.base(sib_o), ".odin")
+				lifted_diags, loaded = engine.vg_lift_odin_source_to_graph(&_vs.graph, sib_src, base_nm, context.temp_allocator)
+				if loaded && os.exists(abs_p) {
+					if bdata, berr := os.read_entire_file(abs_p, context.temp_allocator); berr == nil && engine.vg_is_bodin_v2_bytes(bdata) {
+						pan_v2, zoom_v2, ws_v2, applied := engine.vg_apply_bodin_v2_layout_overlay(&_vs.graph, string(bdata))
+						if applied {
+							_vs.canvas.pan = {pan_v2.x, pan_v2.y}
+							if zoom_v2 > 0.1 do _vs.canvas.zoom = zoom_v2
+							if ws_v2 >= 0 && ws_v2 <= 3 do _vs.canvas.wire_style = nc.Canvas_Wire_Style(ws_v2)
+						}
+					}
+				}
+			}
+			if !loaded && has_open_tab && (engine.vg_is_bodin_v2_bytes(transmute([]u8)open_ram) || strings.contains(open_ram, engine.BODIN_GRAPH_BEGIN) || strings.contains(open_ram, "/* @BODIN_GRAPH_V1")) {
+				loaded = engine.vg_load_from_bytes(&_vs.graph, transmute([]u8)open_ram)
+			}
+			if !loaded && os.exists(abs_p) {
+				if raw_b2, b2_err := os.read_entire_file(abs_p, context.temp_allocator); b2_err == nil && engine.vg_is_bodin_v2_bytes(raw_b2) {
+					pan_v2, zoom_v2, ws_v2, ok_v2 := engine.vg_parse_bodin_v2(&_vs.graph, string(raw_b2))
+					loaded = ok_v2
+					if ok_v2 {
+						_vs.canvas.pan = {pan_v2.x, pan_v2.y}
+						if zoom_v2 > 0.1 do _vs.canvas.zoom = zoom_v2
+						if ws_v2 >= 0 && ws_v2 <= 3 do _vs.canvas.wire_style = nc.Canvas_Wire_Style(ws_v2)
+					}
+				} else {
+					loaded = engine.vg_load_from_file(&_vs.graph, abs_p)
+				}
+			}
+		}
+		if loaded {
+			if _vs.compile_block_err     != "" { delete(_vs.compile_block_err); _vs.compile_block_err = "" }
+			if _vs.lift_diag_summary     != "" { delete(_vs.lift_diag_summary); _vs.lift_diag_summary = "" }
+			if len(lifted_diags) > 0 {
+				_vs.lift_diag_summary = strings.clone(fmt.tprintf("Opened with %d Odin syntax hint(s) — first at Ln %d: %s (disk untouched)", len(lifted_diags), lifted_diags[0].line, lifted_diags[0].message))
+			}
 			if _vs.graph_rel_path        != "" do delete(_vs.graph_rel_path)
 			if _vs.ram_zone1_override    != "" { delete(_vs.ram_zone1_override); _vs.ram_zone1_override = "" }
 			if _vs.active_struct_target  != "" { delete(_vs.active_struct_target); _vs.active_struct_target = "" }
 			if _vs.scratchpad_seeded_for != "" { delete(_vs.scratchpad_seeded_for); _vs.scratchpad_seeded_for = "" }
-			_vs.graph_rel_path         = strings.clone(graph_rel_path)
+			_vs.graph_rel_path         = strings.clone(canon_rel)
 			_vs.preview_bb.initialized = false
 			_vs.dirty_unbaked          = false
 			_vs.selected_var_idx       = -1
@@ -1524,15 +2228,28 @@ open_blueprint_in_studio :: proc(graph_rel_path: string) -> bool {
 			_vs.nav_hist_len           = 0
 			_vs.nav_hist_cursor        = 0
 			_vs.proc_rename_uid        = 0
-			_vs.del_rename_idx         = -1
 			nc.canvas_clear_selection(&_vs.canvas)
 			if len(_vs.graph.nodes) > 0 do nc.canvas_set_selected(&_vs.canvas, 0, true)
 			clear(&_vs.node_err_cache)
 			_sync_graph_to_canvas_comments()
 			vs_clear_undo()
-			if raw_b, rerr := os.read_entire_file(abs_p, context.temp_allocator); rerr == nil {
-				if z1, has_z1 := engine.vg_extract_bodin_user_zone(string(raw_b), context.temp_allocator); has_z1 {
-					sync_bodin_user_ast_into_graph(&_vs.graph, z1)
+
+			disk_str := ""
+			if os.exists(abs_p) {
+				if raw_b, rerr := os.read_entire_file(abs_p, context.temp_allocator); rerr == nil {
+					disk_str = string(raw_b)
+				}
+			}
+			sync_src := (has_open_tab && strings.trim_space(open_ram) != "") ? open_ram : disk_str
+			if sync_src != "" {
+				ram_synced := sync_bodin_source_into_graph(&_vs.graph, sync_src)
+				if has_open_tab && open_ram != disk_str {
+					if z1_ram, has_z1 := engine.vg_extract_bodin_user_zone(open_ram, context.temp_allocator); has_z1 && strings.trim_space(z1_ram) != "" {
+						_vs.ram_zone1_override = strings.clone(z1_ram)
+					}
+					if ram_synced || open_ram != disk_str {
+						_vs.dirty_unbaked = true
+					}
 				}
 			}
 			_sync_ide_blueprint_context()
@@ -1542,11 +2259,11 @@ open_blueprint_in_studio :: proc(graph_rel_path: string) -> bool {
 	return true
 }
 
-// Creates a fresh Event-Driven Blueprint `.bodin` (single-file Odin + `@BODIN_GRAPH_V1` layout,
-// with `Event_Init` -> `Bind_Input_Action` -> `On_Action` ready to wire!), syncs its hot cartridge
-// module, triggers hot-swap, and returns `(rel_path, compiled_proc_name, ok)`!
+// Creates a fresh Event-Driven Blueprint V2 pair (`<name>.odin` + `<name>.bodin`),
+// initializes starter `Event_Init` + `Event_Tick` nodes, compiles VM in RAM,
+// and returns `(rel_path, compiled_proc_name, ok)`.
 create_new_blueprint_asset :: proc(blueprint_name: string, target_dir: string = "") -> (rel_path: string, proc_name: string, ok: bool) {
-	ensure_visual_script_init()
+	ensure_visual_script_init(auto_open_project_bp = false)
 	raw_name := strings.trim_space(blueprint_name)
 	if strings.has_suffix(strings.to_lower(raw_name, context.temp_allocator), ".bodin") {
 		raw_name = raw_name[:len(raw_name) - 6]
@@ -1574,7 +2291,9 @@ create_new_blueprint_asset :: proc(blueprint_name: string, target_dir: string = 
 		}
 	}
 	{
+		prev_alloc := context.allocator
 		context.allocator = runtime.default_allocator()
+		defer context.allocator = prev_alloc
 		engine.vg_destroy_graph(&_vs.graph)
 		_vs.graph = {
 			name     = strings.clone(clean),
@@ -1584,40 +2303,19 @@ create_new_blueprint_asset :: proc(blueprint_name: string, target_dir: string = 
 		for sp in ([3]string{"self", "hot", "math"}) {
 			append(&_vs.graph.using_spaces, strings.clone(sp))
 		}
-		append(&_vs.graph.variables, engine.VG_Var_Decl{
-			name              = strings.clone("impulse_strength"),
-			pin_type          = .Float,
-			default_f32       = 4.5,
-			instance_editable = true,
-			category          = strings.clone("Gameplay"),
-			tooltip_text      = strings.clone("Impulse height applied when the bound input action fires"),
-			slider_min        = 0.0,
-			slider_max        = 20.0,
-		})
 
-		u_init := engine.vg_add_node(&_vs.graph, .Event_Init,         {40, 80})
-		u_bind := engine.vg_add_node(&_vs.graph, .Bind_Input_Action,  {380, 80},  "Jump")
-		u_proc := engine.vg_add_node(&_vs.graph, .Custom_Proc_Entry,  {40, 320},  "On_Jump")
-		u_code := engine.vg_add_node(&_vs.graph, .Odin_Function_Node, {420, 320})
-
-		if bnode := engine.vg_find_node(&_vs.graph, u_bind); bnode != nil {
-			bnode.hot_proc_target = strings.clone("On_Jump")
-		}
-		if cnode := engine.vg_find_node(&_vs.graph, u_code); cnode != nil {
-			delete(cnode.title)
-			cnode.title = strings.clone("Apply Jump Impulse (using self)")
-			delete(cnode.odin_body)
-			cnode.odin_body = strings.clone("// Applies upward impulse using Blueprint variable `impulse_strength`\nif p := hot.pos_ref(api, self); p != nil {\n    p.y += impulse_strength * 0.25\n}")
-		}
-
-		append(&_vs.graph.wires, engine.VG_Wire{from_uid = u_init, from_pin = 0, to_uid = u_bind, to_pin = 0})
-		append(&_vs.graph.wires, engine.VG_Wire{from_uid = u_proc, from_pin = 0, to_uid = u_bind, to_pin = 1})
-		append(&_vs.graph.wires, engine.VG_Wire{from_uid = u_proc, from_pin = 1, to_uid = u_code, to_pin = 0})
+		// Clean minimal Blueprint starter graph (Event: On Init + Event: On Tick).
+		u_init := engine.vg_add_node(&_vs.graph, .Event_Init, {60, 80})
+		_ = engine.vg_add_node(&_vs.graph, .Event_Tick, {60, 240})
 		engine.vg_infer_missing_owner_procs(&_vs.graph)
 
+		if _vs.compile_block_err != "" {
+			delete(_vs.compile_block_err)
+			_vs.compile_block_err = ""
+		}
 		if _vs.graph_rel_path != "" do delete(_vs.graph_rel_path)
 		_vs.graph_rel_path         = strings.clone(rel)
-		_vs.selected_node_uid      = u_bind
+		_vs.selected_node_uid      = u_init
 		_vs.selected_var_idx       = -1
 		_vs.preview_bb.initialized = false
 		_vs.active_subgraph[0]      = 0
@@ -1625,25 +2323,27 @@ create_new_blueprint_asset :: proc(blueprint_name: string, target_dir: string = 
 		_vs.nav_hist_len           = 0
 		_vs.nav_hist_cursor        = 0
 		_vs.proc_rename_uid        = 0
-		_vs.del_rename_idx         = -1
 		nc.canvas_clear_selection(&_vs.canvas)
-		nc.canvas_set_selected(&_vs.canvas, 1, true)
+		nc.canvas_set_selected(&_vs.canvas, 0, true)
 		clear(&_vs.node_err_cache)
 		_sync_graph_to_canvas_comments()
 		vs_clear_undo()
 	}
 
-	gen_abs, main_proc, baked_ok := bake_graph_to_odin_file(&_vs.graph, _vs.graph_rel_path)
-	if !baked_ok do return "", "", false
+	_, _, saved_v2 := save_bodin_v2_clean_pair(&_vs.graph, _vs.graph_rel_path, "", {_vs.canvas.pan.x, _vs.canvas.pan.y}, _vs.canvas.zoom, int(_vs.canvas.wire_style))
+	if !saved_v2 do return "", "", false
+	main_proc := fmt.tprintf("mhgraph_%s", clean)
 	{
+		prev_alloc := context.allocator
 		context.allocator = runtime.default_allocator()
-		if _vs.last_baked_odin != "" do delete(_vs.last_baked_odin)
-		_vs.last_baked_odin = strings.clone(gen_abs)
 		_vs.dirty_unbaked   = false
+		_vs.last_compile_ok = true
+		context.allocator = prev_alloc
 	}
+	invalidate_blueprint_assets_cache()
 	_rescan_blueprint_assets()
 	_sync_ide_blueprint_context()
-	engine.hot_cartridge_trigger_async_build(true)
+	_, _ = engine.vg_vm_ensure_compiled(&_vs.graph)
 	return rel, main_proc, true
 }
 
@@ -1719,12 +2419,16 @@ vg_node_kind_icon :: proc(k: engine.VG_Node_Kind) -> cstring {
 		return icons.ICON_MD_BOLT
 	case .Custom_Proc_Entry, .Delegate_Bind, .Delegate_Unbind, .Delegate_Broadcast:
 		return icons.ICON_MD_MEDIATION
-	case .Call_Hot_Proc, .Call_Blueprint_Proc, .Math_Float, .Vec3_Scale_Add, .BitSet_Op:
+	case .Call_Hot_Proc, .Call_Blueprint_Proc, .Math_Float, .Math_Expr, .Vec3_Scale_Add, .BitSet_Op:
 		return icons.ICON_MD_FUNCTIONS
 	case .Odin_Function_Node:
 		return icons.ICON_MD_CODE
-	case .Get_Variable, .Set_Variable, .Make_Struct, .Break_Struct, .Get_Transform_Pos, .Set_Transform_Pos:
+	case .Get_Variable, .Set_Variable, .Make_Struct, .Break_Struct, .Get_Transform_Pos, .Set_Transform_Pos,
+	     .Get_Transform_Axes, .Set_Transform_Euler,
+	     .Make_Vec2, .Make_Vec3, .Make_Vec4, .Make_Literal:
 		return icons.ICON_MD_DATA_OBJECT
+	case .Make_Color:
+		return icons.ICON_MD_PALETTE
 	case .Array_Op:
 		return icons.ICON_MD_STACKS
 	case .Branch_If, .Switch_Value, .Or_Branch:
@@ -1741,13 +2445,16 @@ vg_node_kind_icon :: proc(k: engine.VG_Node_Kind) -> cstring {
 		return icons.ICON_MD_AUTO_AWESOME
 	case .Audio_Random_Container, .Audio_Modulate_Pitch_Vol, .Audio_Bus_Send, .Audio_Play_Spatial_3D:
 		return icons.ICON_MD_SPEAKER
-	case .AI_Find_Path_Move, .AI_Check_Arrival:
+	case .AI_Find_Path_Move, .AI_Check_Arrival, .EQS_Run_Query:
 		return icons.ICON_MD_ROUTE
-	case .Physics_Raycast, .Physics_Overlap_Sphere, .Physics_Add_Impulse:
+	case .Physics_Raycast, .Physics_Overlap_Sphere, .Physics_Add_Impulse,
+	     .Character_Move, .Character_Jump, .Character_Get_State:
 		return icons.ICON_MD_RADAR
-	case .Spawn_Prefab, .Destroy_Entity, .Set_Time_Scale:
+	case .Spawn_Prefab, .Destroy_Entity, .Set_Time_Scale, .Get_Component:
 		return icons.ICON_MD_ROCKET_LAUNCH
-	case .CSG_Brush_Stamp:
+	case .Print_String, .Print_String_3D:
+		return icons.ICON_MD_TERMINAL
+	case .CSG_Brush_Stamp, .CSG_Bend_Beam, .CSG_Dent_Stamp, .CSG_Slice_Plane, .CSG_Paint_Damage_Mat:
 		return icons.ICON_MD_JOIN_FULL
 	}
 	return icons.ICON_MD_SCHEMA
@@ -1806,8 +2513,14 @@ _kind_builtin_doc :: proc(k: engine.VG_Node_Kind) -> string {
 		return "Reads the entity's world/local Transform position (`Copy` + addressable `^Vec3` reference)."
 	case .Set_Transform_Pos:
 		return "Sets the entity's Transform position in `[3]f32` world/local coordinates."
+	case .Get_Transform_Axes:
+		return "Reads the entity's world-space Forward (`-Z`), Right (`+X`), Up (`+Y`), and Local Euler Rotation (`Pitch, Yaw, Roll` in degrees)."
+	case .Set_Transform_Euler:
+		return "Sets the entity's Local Rotation from Pitch (X), Yaw (Y), and Roll (Z) in degrees — ideal for mouse-look turning."
 	case .Math_Float:
 		return "Inline native Odin scalar math (`Add`, `Sub`, `Mul`, `Div`, `Sin Wave`, `Exp Damp`)."
+	case .Math_Expr:
+		return "Inline Odin Math Expression (`x * 2 + sin(t)`, `clamp(a, 0, 1)`, `lerp(a, b, t)`).\nFree identifiers become input pins automatically — exec-less and compiled in < 1 ms on the Register Bytecode VM!"
 	case .Vec3_Scale_Add:
 		return "Computes `Base + Axis * Scale` in native `[3]f32` SIMD-friendly Odin math."
 	case .Branch_If:
@@ -1848,6 +2561,8 @@ _kind_builtin_doc :: proc(k: engine.VG_Node_Kind) -> string {
 		return "[AI Navigation] Computes a multi-core baked NavMesh A* path to Target Pos and steers NavMeshAgent."
 	case .AI_Check_Arrival:
 		return "[AI Navigation] Returns true once the entity's NavMeshAgent has reached its destination within Tolerance."
+	case .EQS_Run_Query:
+		return "[AI EQS] Dispatches an async multi-core Environment Query (Nav2D/Air3D + Wall Clearance + Physics LoS) and invokes On Complete on the main thread."
 	case .Break_Loop:
 		return "[Flow Loop] Immediately breaks out of the enclosing For Loop (`break`)."
 	case .Continue_Loop:
@@ -1884,10 +2599,40 @@ _kind_builtin_doc :: proc(k: engine.VG_Node_Kind) -> string {
 		return "[Physics3D Bridge] Queries physics colliders inside a sphere returning `Count` and `Closest Entity`."
 	case .Physics_Add_Impulse:
 		return "[Physics3D Bridge] Applies an instant impulse or velocity change to `Target`'s Rigidbody."
+	case .Character_Move:
+		return "[Character Controller] Sends a horizontal `[3]f32` movement velocity to `Target`'s CharacterController3D (defaults to self if unwired)."
+	case .Character_Jump:
+		return "[Character Controller] Applies an upward jump speed to `Target`'s CharacterController3D only if currently grounded; outputs `Jumped`."
+	case .Character_Get_State:
+		return "[Character Controller] Reads `Is Grounded`, `Velocity`, and `Ground Normal` from `Target`'s CharacterController3D."
 	case .Event_On_Trigger:
 		return "[Physics3D Event] Fires whenever another physics entity enters this trigger collider (`Other Entity`)."
 	case .CSG_Brush_Stamp:
 		return "[CAD CSG Bridge] Stamps a runtime blast/cut modifier at `World Pos` within `Radius`."
+	case .CSG_Bend_Beam:
+		return "[Destruct Bridge] Bends CSG / .fmesh beams nonlinearly around the hinge and auto-fractures past `Auto Fracture` rad."
+	case .CSG_Dent_Stamp:
+		return "[Destruct Bridge] Stamps a localized inward plastic/elastic surface dent at `World Pos`."
+	case .CSG_Slice_Plane:
+		return "[Destruct Bridge] Slices overlapping CSG / .fmesh volumes in two along `(World Pos, Plane Normal)`."
+	case .CSG_Paint_Damage_Mat:
+		return "[Destruct Bridge] Assigns a bent/scarred damage submesh material (slot 1) and `Strain Threshold` to `Target`."
+	case .Get_Component:
+		return "[Entity Bridge] Looks up a sibling/target component pointer by type name (`rawptr`) and `Found` bool."
+	case .Print_String:
+		return "[Debug] Prints timed text to Game/Scene viewport HUD overlay and Console log."
+	case .Print_String_3D:
+		return "[Debug] Prints timed billboard text anchored at a 3D world position in Game & Scene viewports and Console log."
+	case .Make_Vec2:
+		return "[Value] Pure inline `[2]f32{x, y}` constructor (zero heap, zero wrapper overhead)."
+	case .Make_Vec3:
+		return "[Value] Pure inline `[3]f32{x, y, z}` constructor (zero heap, zero wrapper overhead)."
+	case .Make_Vec4:
+		return "[Value] Pure inline `[4]f32{x, y, z, w}` constructor (zero heap, zero wrapper overhead)."
+	case .Make_Color:
+		return "[Value] Pure RGBA `[4]f32` color swatch picker (right-click Color pin -> Split Pin Inline for R/G/B/A float wires)."
+	case .Make_Literal:
+		return "[Value] Pure reusable Odin value literal (`f32`, `i32`, `bool`, `string`, `u8`) with zero object storage."
 	}
 	return ""
 }
@@ -1991,50 +2736,36 @@ _resolve_node_doc_tooltip :: proc(n: ^engine.VG_Node, allocator := context.temp_
 	return n.title
 }
 
-// Draws all 4 distinct vector pin shapes on the DrawList:
-//   - Exec Triangle
-//   - Odin Delegate Hollow Double-Ring Diamond (`Hot_Delegate`)
-//   - Mutable Reference (`^T`) Filled Diamond
-//   - Value Copy (`T`) Circle
+// Draws rich, distinct vector pin sockets on the DrawList:
+//   - Exec 5-Point Blueprint Pentagon Wedge
+//   - Odin Delegate Double-Ring Diamond (`Hot_Delegate`)
+//   - Fixed/Bounded Array 3x3 Micro-Grid (`[N]T` / `[<=N]T`)
+//   - Dynamic Array 3x3 Grid + `+` Pip (`[dynamic]T`)
+//   - Slice Bracketed `[ || ]` View (`[]T`)
+//   - Mutable Reference (`^T`) Pointer Diamond
+//   - Struct 6-Sided Hexagon (`Struct_Val`)
+//   - Value Copy (`T`) Directional Ringed Circle
 @(private)
 _draw_typed_pin :: proc(dl: ^im.DrawList, pt: im.Vec2, pdef: engine.VG_Pin_Def, hovered: bool, connected: bool, zoom: f32) {
 	col := _pin_color(pdef)
-	r   := (hovered ? 6.6 : 5.2) * clamp(zoom, 0.5, 2.0)
-	bg  := im.GetColorU32ImVec4(thm.studio_tokens().pin_socket_bg)
-	fg  := im.GetColorU32ImVec4(col)
-
-	if hovered {
-		im.DrawList_AddCircleFilled(dl, pt, r + 4.2 * zoom, im.GetColorU32ImVec4(thm.with_alpha(col, 0.32)))
-	}
-
+	ck  := engine.vg_pin_container_kind(pdef)
+	shape: widgets.BP_Pin_Socket_Shape = .Scalar_Copy
 	if pdef.pin_type == .Exec {
-		p0 := im.Vec2{pt.x - r * 0.75, pt.y - r * 0.85}
-		p1 := im.Vec2{pt.x + r * 0.95, pt.y}
-		p2 := im.Vec2{pt.x - r * 0.75, pt.y + r * 0.85}
-		im.DrawList_AddTriangleFilled(dl, p0, p1, p2, connected ? fg : bg)
-		im.DrawList_AddTriangle(dl, p0, p1, p2, fg, 1.6 * zoom)
+		shape = .Exec_Wedge
 	} else if pdef.pin_type == .Delegate {
-		d  := r * 1.18
-		q0 := im.Vec2{pt.x, pt.y - d}
-		q1 := im.Vec2{pt.x + d, pt.y}
-		q2 := im.Vec2{pt.x, pt.y + d}
-		q3 := im.Vec2{pt.x - d, pt.y}
-		im.DrawList_AddQuadFilled(dl, q0, q1, q2, q3, bg)
-		im.DrawList_AddQuad(dl, q0, q1, q2, q3, fg, 2.0 * zoom)
-		if connected {
-			im.DrawList_AddCircleFilled(dl, pt, r * 0.44, fg)
-		}
+		shape = .Delegate_Hook
+	} else if ck == .Slice {
+		shape = .Slice_View
+	} else if ck == .Dynamic_Array {
+		shape = .Dynamic_Array
+	} else if ck != .Single {
+		shape = .Fixed_Array
 	} else if pdef.pass_mode == .By_Reference || pdef.is_addressable {
-		d  := r * 1.08
-		q0 := im.Vec2{pt.x, pt.y - d}
-		q1 := im.Vec2{pt.x + d, pt.y}
-		q2 := im.Vec2{pt.x, pt.y + d}
-		q3 := im.Vec2{pt.x - d, pt.y}
-		im.DrawList_AddQuadFilled(dl, q0, q1, q2, q3, connected ? fg : bg)
-		im.DrawList_AddQuad(dl, q0, q1, q2, q3, fg, 1.8 * zoom)
-	} else {
-		nc.canvas_draw_port(dl, pt, col, hovered, false, connected, zoom)
+		shape = .By_Ref_Ptr
+	} else if pdef.pin_type == .Struct_Val {
+		shape = .Struct_Hex
 	}
+	widgets.draw_bp_pin_socket(dl, pt, col, shape, connected, hovered, zoom)
 }
 
 @(private)
@@ -2067,12 +2798,13 @@ _vs_clone_pin_def :: proc(p: engine.VG_Pin_Def, allocator := context.allocator) 
 @(private = "file")
 _vs_destroy_pin_list :: proc(list: ^[dynamic]engine.VG_Pin_Def) {
 	if list == nil do return
+	alloc := list.allocator.procedure != nil ? list.allocator : context.allocator
 	for &p in list^ {
-		if p.name              != "" do delete(p.name)
-		if p.custom_type_name  != "" do delete(p.custom_type_name)
-		if p.default_str       != "" do delete(p.default_str)
-		if p.split_parent_name != "" do delete(p.split_parent_name)
-		if p.split_field_name  != "" do delete(p.split_field_name)
+		if p.name              != "" do delete(p.name, alloc)
+		if p.custom_type_name  != "" do delete(p.custom_type_name, alloc)
+		if p.default_str       != "" do delete(p.default_str, alloc)
+		if p.split_parent_name != "" do delete(p.split_parent_name, alloc)
+		if p.split_field_name  != "" do delete(p.split_field_name, alloc)
 	}
 	delete(list^)
 }
@@ -2123,9 +2855,16 @@ _map_parsed_param_to_pin :: proc(
 		}
 	}
 
-	p_nm := sanitize_odin_ident(p.name, context.temp_allocator)
-	if p_nm == "" {
-		p_nm = fmt.tprintf(is_result ? "out_%d" : "arg_%d", idx)
+	raw_nm := strings.trim_space(p.name)
+	p_nm: string
+	if raw_nm == "" {
+		if is_result {
+			p_nm = idx == 0 ? "result" : fmt.tprintf("result_%d", idx)
+		} else {
+			p_nm = fmt.tprintf("arg_%d", idx)
+		}
+	} else {
+		p_nm = sanitize_odin_ident(raw_nm, context.temp_allocator)
 	}
 
 	return engine.VG_Pin_Def{
@@ -2175,6 +2914,20 @@ apply_full_odin_proc_to_node :: proc(
 	full_decl: string,
 ) -> (ok: bool, err_msg: string) {
 	if g == nil || n == nil do return false, "Invalid graph or node."
+	// Preserve the owning allocator of the graph/node (default_allocator in the live
+	// editor even under ODIN_DEBUG Tracking_Allocator) to prevent bad_free crashes.
+	graph_alloc := context.allocator
+	if g.nodes.allocator.procedure != nil {
+		graph_alloc = g.nodes.allocator
+	} else if n.inputs.allocator.procedure != nil {
+		graph_alloc = n.inputs.allocator
+	} else if n.outputs.allocator.procedure != nil {
+		graph_alloc = n.outputs.allocator
+	}
+	prev_alloc := context.allocator
+	context.allocator = graph_alloc
+	defer context.allocator = prev_alloc
+
 	proc_name, params, results, body_inner, parsed_ok := cs.parse_odin_proc_decl_header(full_decl, context.temp_allocator)
 	if !parsed_ok {
 		return false, "Invalid Odin procedure declaration syntax."
@@ -2313,6 +3066,10 @@ apply_full_odin_proc_to_node :: proc(
 
 @(private)
 _on_scoped_full_node_commit :: proc(node_uid: int, full_decl: string, trigger_hot_swap: bool, _user_ptr: rawptr) -> (ok: bool, err_msg: string) {
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
 	if n := engine.vg_find_node(&_vs.graph, node_uid); n != nil {
 		vs_push_undo()
 		ok, err_msg = apply_full_odin_proc_to_node(&_vs.graph, n, full_decl)
@@ -2547,21 +3304,25 @@ format_builtin_node_readonly_odin :: proc(
 	if n == nil do return ""
 	sb := strings.builder_make(0, 256, allocator)
 	clean_nm := sanitize_odin_ident(n.title != "" ? n.title : "builtin_node", context.temp_allocator)
+	in_names := make([dynamic]string, 0, len(n.inputs), context.temp_allocator)
+	out_names := make([dynamic]string, 0, len(n.outputs), context.temp_allocator)
+
 	fmt.sbprintf(&sb, "// Built-in Visual Node (Read-Only Preview): %s\n", n.title)
 	strings.write_string(&sb, "// Copy as text or click [Clone as Editable Proc in .bodin] to convert into an editable Odin BP_Node.\n")
 	fmt.sbprintf(&sb, "custom_%s :: proc(api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32", clean_nm)
 	for inp in n.inputs {
 		if inp.pin_type == .Exec || inp.pin_type == .Delegate || inp.split_parent_name != "" do continue
-		fmt.sbprintf(&sb, ", %s: %s", sanitize_odin_ident(inp.name, context.temp_allocator), _pin_odin_type_in_graph(g, inp, context.temp_allocator))
+		pnm := sanitize_odin_ident(inp.name, context.temp_allocator)
+		append(&in_names, pnm)
+		fmt.sbprintf(&sb, ", %s: %s", pnm, _pin_odin_type_in_graph(g, inp, context.temp_allocator))
 	}
 	strings.write_byte(&sb, ')')
-	has_out := false
 	for outp in n.outputs {
-		if outp.pin_type != .Exec && outp.pin_type != .Delegate && outp.split_parent_name == "" {
-			has_out = true
-			break
-		}
+		if outp.pin_type == .Exec || outp.pin_type == .Delegate || outp.split_parent_name != "" do continue
+		onm := sanitize_odin_ident(outp.name, context.temp_allocator)
+		append(&out_names, onm)
 	}
+	has_out := len(out_names) > 0
 	if has_out {
 		strings.write_string(&sb, " -> (")
 		first := true
@@ -2574,18 +3335,76 @@ format_builtin_node_readonly_odin :: proc(
 		strings.write_byte(&sb, ')')
 	}
 	strings.write_string(&sb, " {\n")
+	strings.write_string(&sb, "\t_ = api; _ = self; _ = dt\n")
+	for inm in in_names {
+		fmt.sbprintf(&sb, "\t_ = %s\n", inm)
+	}
 	#partial switch n.kind {
 	case .Branch_If:
-		strings.write_string(&sb, "\tif condition {\n\t\t// Execute True branch\n\t} else {\n\t\t// Execute False branch\n\t}\n")
+		cond_nm := len(in_names) > 0 ? in_names[0] : "true"
+		fmt.sbprintf(&sb, "\tif %s {{\n\t\t// Execute True branch\n\t}} else {{\n\t\t// Execute False branch\n\t}}\n", cond_nm)
 	case .Math_Float:
-		fmt.sbprintf(&sb, "\t// Math_Float Op: %v\n", n.math_op)
-		strings.write_string(&sb, "\tresult = a + b\n")
+		ia := len(in_names) > 0 ? in_names[0] : "f32(0)"
+		ib := len(in_names) > 1 ? in_names[1] : "f32(0)"
+		ires := len(out_names) > 0 ? out_names[0] : ""
+		if ires != "" {
+			switch n.math_op {
+			case .Add:      fmt.sbprintf(&sb, "\t%s = %s + %s\n", ires, ia, ib)
+			case .Sub:      fmt.sbprintf(&sb, "\t%s = %s - %s\n", ires, ia, ib)
+			case .Mul:      fmt.sbprintf(&sb, "\t%s = %s * %s\n", ires, ia, ib)
+			case .Div:      fmt.sbprintf(&sb, "\t%s = %s != 0 ? %s / %s : 0\n", ires, ib, ia, ib)
+			case .Sin_Wave: fmt.sbprintf(&sb, "\t%s = math.sin(%s * math.TAU) * %s\n", ires, ia, ib)
+			case .Damp:     fmt.sbprintf(&sb, "\t%s = hot.damp_f32(%s, %s, 10.0, dt)\n", ires, ia, ib)
+			}
+		} else {
+			fmt.sbprintf(&sb, "\t// Math_Float Op: %v\n", n.math_op)
+		}
 	case .Get_Transform_Pos:
-		strings.write_string(&sb, "\tif pos := hot.pos_ref(api, self); pos != nil {\n\t\tpos_val = pos^\n\t}\n")
+		out0 := len(out_names) > 0 ? out_names[0] : ""
+		if out0 != "" {
+			fmt.sbprintf(&sb, "\tif pos := hot.pos_ref(api, self); pos != nil {{\n\t\t%s = pos^\n\t}}\n", out0)
+		} else {
+			strings.write_string(&sb, "\tpos := hot.get_pos(api, self)\n\t_ = pos\n")
+		}
 	case .Set_Transform_Pos:
-		strings.write_string(&sb, "\tif pos := hot.pos_ref(api, self); pos != nil {\n\t\tpos^ = target_pos\n\t}\n")
+		in0 := len(in_names) > 0 ? in_names[0] : "[3]f32{}"
+		fmt.sbprintf(&sb, "\thot.set_pos(api, self, %s)\n", in0)
+	case .Print_String:
+		in0 := len(in_names) > 0 ? in_names[0] : "\"Hello\""
+		fmt.sbprintf(&sb, "\thot.printf(api, \"%%v\", %s)\n", in0)
+	case .Print_String_3D:
+		in0 := len(in_names) > 0 ? in_names[0] : "\"Hello\""
+		in1 := len(in_names) > 1 ? in_names[1] : "[3]f32{0, 2, 0}"
+		fmt.sbprintf(&sb, "\thot.print_3d(api, cstring(%s), %s)\n", in0, in1)
+	case .EQS_Run_Query:
+		org_nm := len(in_names) > 0 ? in_names[0] : "[3]f32{}"
+		tgt_nm := len(in_names) > 1 ? in_names[1] : "[3]f32{}"
+		rad_nm := len(in_names) > 2 ? in_names[2] : "f32(16.0)"
+		stp_nm := len(in_names) > 3 ? in_names[3] : "f32(2.0)"
+		fmt.sbprintf(&sb, "\tdesc := hot.Hot_EQS_Query_Desc{{owner = self, origin = %s, target_pos = %s, radius = %s, step_size = %s}}\n", org_nm, tgt_nm, rad_nm, stp_nm)
+		strings.write_string(&sb, "\tq_id := hot.eqs_run_query(api, &desc)\n\t_ = q_id\n")
+	case .Make_Vec2:
+		ix := len(in_names) > 0 ? in_names[0] : "0"
+		iy := len(in_names) > 1 ? in_names[1] : "0"
+		fmt.sbprintf(&sb, "\treturn [2]f32{{%s, %s}}\n", ix, iy)
+	case .Make_Vec3:
+		ix := len(in_names) > 0 ? in_names[0] : "0"
+		iy := len(in_names) > 1 ? in_names[1] : "0"
+		iz := len(in_names) > 2 ? in_names[2] : "0"
+		fmt.sbprintf(&sb, "\treturn [3]f32{{%s, %s, %s}}\n", ix, iy, iz)
+	case .Make_Vec4:
+		ix := len(in_names) > 0 ? in_names[0] : "0"
+		iy := len(in_names) > 1 ? in_names[1] : "0"
+		iz := len(in_names) > 2 ? in_names[2] : "0"
+		iw := len(in_names) > 3 ? in_names[3] : "1"
+		fmt.sbprintf(&sb, "\treturn [4]f32{{%s, %s, %s, %s}}\n", ix, iy, iz, iw)
+	case .Make_Color, .Make_Literal:
+		iv := len(in_names) > 0 ? in_names[0] : "0"
+		fmt.sbprintf(&sb, "\treturn %s\n", iv)
 	case .For_Loop:
-		strings.write_string(&sb, "\tfor i in first_idx ..= last_idx {\n\t\t// Loop body\n\t}\n")
+		i0 := len(in_names) > 0 ? in_names[0] : "0"
+		i1 := len(in_names) > 1 ? in_names[1] : "10"
+		fmt.sbprintf(&sb, "\tfor i in %s ..= %s {{\n\t\t_ = i\n\t}}\n", i0, i1)
 	case:
 		doc := _kind_builtin_doc(n.kind)
 		if doc != "" {
@@ -2606,6 +3425,20 @@ collect_node_scoped_pin_badges :: proc(
 	allocator := context.temp_allocator,
 ) -> []cs.Scoped_Pin_Badge {
 	badges := make([dynamic]cs.Scoped_Pin_Badge, allocator)
+	if n != nil && (n.kind == .Odin_Function_Node || n.kind == .Custom_Proc_Entry) {
+		append(&badges,
+			cs.Scoped_Pin_Badge{name = "self", odin_type = "hot.Hot_Entity (scope)", pass_mode = .Copy_Value},
+			cs.Scoped_Pin_Badge{name = "dt",   odin_type = "f32 (scope)",            pass_mode = .Copy_Value},
+		)
+		if g != nil && len(g.variables) > 0 {
+			state_t := fmt.tprintf("%s_Blueprint_State (scope)", sanitize_odin_ident(g.name != "" ? g.name : "Blueprint", context.temp_allocator))
+			append(&badges, cs.Scoped_Pin_Badge{
+				name      = "bp",
+				odin_type = strings.clone(state_t, allocator),
+				pass_mode = .By_Reference,
+			})
+		}
+	}
 	for p in n.inputs {
 		if p.pin_type == .Exec || p.pin_type == .Delegate do continue
 		append(&badges, cs.Scoped_Pin_Badge{
@@ -2648,16 +3481,227 @@ _open_odin_node_in_popup_ide :: proc(n: ^engine.VG_Node) {
 	)
 }
 
+has_unbaked_changes :: proc() -> bool {
+	return _vs.initialized && (_vs.dirty_unbaked || _vs.ram_zone1_override != "")
+}
+
+// Bakes and hot-swaps the active Blueprint graph if initialized and either dirty or focused.
+// Returns true if this call took ownership of triggering the hot-swap build.
+trigger_bake_and_hot_swap :: proc() -> bool {
+	if !_vs.initialized do return false
+	if _vs.view_mode == .Full_Odin_Script {
+		_sync_open_bodin_ast_to_graph_on_return()
+	}
+	if _vs.dirty_unbaked || _vs.ram_zone1_override != "" || _vs.window_focused {
+		_bake_and_hot_swap_current_graph()
+		return true
+	}
+	return false
+}
+
+// Lifts fresh RAM edits from the open sibling `<name>.odin` tab back into `_vs.graph`
+// (preserving existing node `(x, y)` positions & comments!) so `Clean .odin` <-> Graph stays 2-way live-synced.
+@(private)
+_sync_clean_odin_tab_into_graph_if_dirty :: proc(allocator := context.temp_allocator) -> (
+	custom_odin_src:  string,
+	lifted_from_tab:  bool,
+	tab_syntax_err:   string,
+	has_open_tab_src: bool,
+) {
+	if _vs.graph_rel_path == "" do return "", false, "", false
+	abs_base := _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)
+	sib_odin := engine.vg_bodin_sibling_odin_path(abs_base, context.temp_allocator)
+	open_txt, is_open := cs.get_open_tab_text(sib_odin, context.temp_allocator)
+	if !is_open || strings.trim_space(open_txt) == "" do return "", false, "", false
+	if strings.contains(open_txt, engine.BODIN_GENERATED_BEGIN) do return "", false, "", false
+
+	disk_txt := ""
+	if os.exists(sib_odin) {
+		if raw, err := os.read_entire_file(sib_odin, context.temp_allocator); err == nil {
+			disk_txt = string(raw)
+		}
+	}
+	if open_txt == disk_txt && _vs.dirty_unbaked {
+		// Graph itself was edited while `.odin` tab stayed clean -> let graph regenerate/patch `.odin`
+		return "", false, "", false
+	}
+
+	// Snapshot current layout (positions + comments + camera) before lifting fresh Odin edits
+	saved_b2 := engine.vg_serialize_bodin_v2(&_vs.graph, {_vs.canvas.pan.x, _vs.canvas.pan.y}, _vs.canvas.zoom, int(_vs.canvas.wire_style), context.temp_allocator)
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	g_name := _vs.graph.name != "" ? strings.clone(_vs.graph.name, context.temp_allocator) : "blueprint"
+	diags, ok := engine.vg_lift_odin_source_to_graph(&_vs.graph, open_txt, g_name, context.temp_allocator)
+	if _vs.lift_diag_summary != "" {
+		delete(_vs.lift_diag_summary)
+		_vs.lift_diag_summary = ""
+	}
+	err_msg := ""
+	if len(diags) > 0 {
+		_vs.lift_diag_summary = strings.clone(fmt.tprintf("%d Odin syntax hint(s) — first at Ln %d: %s", len(diags), diags[0].line, diags[0].message))
+		err_msg = fmt.aprintf("Odin syntax Ln %d: %s", diags[0].line, diags[0].message, allocator = allocator)
+	} else {
+		// Also run fast Stage-A linter (`check_odin_syntax_in_ram`) so valid-grammar typos like `retrun`,
+		// `float`, `if a {} esle {}`, `while`, etc. block F7/Ctrl+S cleanly just like Code Studio!
+		syn_diags, _ := cs.check_odin_syntax_in_ram(open_txt, false, context.temp_allocator)
+		for sd in syn_diags {
+			if sd.is_warning do continue
+			_vs.lift_diag_summary = strings.clone(fmt.tprintf("Odin Ln %d: %s", sd.line, sd.message))
+			err_msg = fmt.aprintf("Odin Ln %d: %s", sd.line, sd.message, allocator = allocator)
+			break
+		}
+	}
+	if !ok && err_msg == "" {
+		_vs.lift_diag_summary = strings.clone("Odin syntax error prevented lifting into graph")
+		err_msg = strings.clone("Odin syntax error prevented lifting into graph", allocator)
+	}
+
+	raw_copy := strings.clone(open_txt, allocator)
+	if ok {
+		_, _, _, _ = engine.vg_apply_bodin_v2_layout_overlay(&_vs.graph, saved_b2)
+		return raw_copy, true, err_msg, true
+	}
+	return raw_copy, false, err_msg, true
+}
+
+// Compiles & hot-swaps the current graph in RAM ONLY (never overwrites user `.odin`/`.bodin` on disk).
+// Safe for rapid testing (`F7`): if compile fails, disk remains 100% untouched.
+compile_in_ram_only :: proc() -> bool {
+	if !_vs.initialized do return false
+	_, _, tab_syn_err, _ := _sync_clean_odin_tab_into_graph_if_dirty(context.temp_allocator)
+	err_msg, valid := vg_validate_graph_for_compile(&_vs.graph, context.temp_allocator)
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	if _vs.compile_block_err != "" {
+		delete(_vs.compile_block_err)
+		_vs.compile_block_err = ""
+	}
+	if tab_syn_err != "" {
+		_vs.compile_block_err = strings.clone(fmt.tprintf("Compile blocked (%s) — fix syntax before running.", tab_syn_err))
+		_vs.last_compile_ok   = false
+		return false
+	}
+	if !valid {
+		_vs.compile_block_err = strings.clone(err_msg)
+		_vs.last_compile_ok   = false
+		return false
+	}
+
+	// Fast Option B Register Bytecode VM compile in RAM (< 0.1 ms, zero DLL, zero disk writes!)
+	vm_prog, _ := engine.vg_vm_ensure_compiled(&_vs.graph)
+	if vm_prog != nil && !engine.vg_vm_program_needs_native_build(vm_prog) && _vs.ram_zone1_override == "" {
+		_vs.last_compile_ok = true
+		_sync_ide_blueprint_context()
+		fmt.printfln("[Blueprint VM RAM] Compiled '%s' (%d ops) in %.3f ms (RAM-only swap, disk untouched)", _vs.graph.name, len(vm_prog.code), vm_prog.compile_ms)
+		return true
+	}
+
+	// Native Odin path: emit ONLY the hidden ephemeral cartridge ABI file; never touch user `.odin`/`.bodin`!
+	clean_name := sanitize_odin_ident(_vs.graph.name != "" ? _vs.graph.name : "custom_graph", context.temp_allocator)
+	abi_src, _ := transpile_graph_to_hidden_abi(&_vs.graph, context.temp_allocator)
+	repo_root := engine.resolve_repo_root(context.temp_allocator)
+	rel_odin := fmt.tprintf("haati/hot_scripts/%s_mhgraph_generated.odin", clean_name)
+	abs_odin, _ := filepath.join({repo_root, rel_odin}, context.temp_allocator)
+	{
+		context.allocator = context.temp_allocator
+		_ = os.make_directory_all(filepath.dir(abs_odin))
+	}
+	if os.write_entire_file(abs_odin, transmute([]u8)abi_src) != nil {
+		_vs.compile_block_err = strings.clone("Failed to write hidden ABI shim for native compile")
+		_vs.last_compile_ok   = false
+		return false
+	}
+	_vs.last_compile_ok = true
+	_sync_ide_blueprint_context()
+	engine.hot_cartridge_trigger_async_build(false)
+	return true
+}
+
+// Explicitly compiles, verifies syntax/sanity, and saves the clean 2-file `.bodin` V2 pair
+// (`<name>.odin` + `<name>.bodin`). Refuses to write broken code to disk unless `force_save == true`.
+compile_and_save_v2 :: proc(force_save := false) -> bool {
+	if !_vs.initialized do return false
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	if _vs.compile_block_err != "" {
+		delete(_vs.compile_block_err)
+		_vs.compile_block_err = ""
+	}
+
+	custom_odin_tab, lifted_tab, tab_syn_err, has_open_tab_src := _sync_clean_odin_tab_into_graph_if_dirty(context.temp_allocator)
+
+	if !force_save {
+		if tab_syn_err != "" {
+			_vs.compile_block_err = strings.clone(fmt.tprintf("Save blocked (%s) — fix or use 'Save Anyway'", tab_syn_err))
+			_vs.last_compile_ok   = false
+			return false
+		}
+		err_msg, valid := vg_validate_graph_for_compile(&_vs.graph, context.temp_allocator)
+		if !valid {
+			_vs.compile_block_err = strings.clone(fmt.tprintf("Save blocked (compile failed): %s — use 'Save Anyway' to override", err_msg))
+			_vs.last_compile_ok   = false
+			return false
+		}
+		// Verify clean V2 `.odin` (either edited tab or generated) parses with 0 syntax errors before touching disk!
+		check_abs := _vs.graph_rel_path != "" ? _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator) : _vs_resolve_graph_path("assets/scripts/new_blueprint.bodin", context.temp_allocator)
+		check_pkg, _ := engine.expected_odin_package_for_dir(filepath.dir(check_abs), engine.vg_bodin_sibling_odin_path(check_abs, context.temp_allocator), context.temp_allocator)
+		check_odin := lifted_tab ? custom_odin_tab : transpile_graph_to_clean_v2_odin(&_vs.graph, "", context.temp_allocator, check_pkg)
+		tmp_g: engine.Visual_Graph
+		defer engine.vg_destroy_graph(&tmp_g)
+		diags, _ := engine.vg_lift_odin_source_to_graph(&tmp_g, check_odin, _vs.graph.name, context.temp_allocator)
+		if len(diags) > 0 {
+			_vs.compile_block_err = strings.clone(fmt.tprintf("Save blocked (Odin syntax Ln %d: %s) — fix or use 'Save Anyway'", diags[0].line, diags[0].message))
+			_vs.last_compile_ok   = false
+			return false
+		}
+	}
+
+	if _vs.graph_rel_path == "" {
+		if _vs.graph.name == "" do _vs.graph.name = strings.clone("new_blueprint")
+		clean := sanitize_odin_ident(_vs.graph.name, context.temp_allocator)
+		_vs.graph_rel_path = strings.clone(fmt.tprintf("assets/scripts/%s.bodin", clean != "" ? clean : "new_blueprint"))
+	}
+
+	// Preserve open tab WIP Odin verbatim when saving (`force_save` keeps even unliftable broken WIP code!)
+	preserve_odin := (has_open_tab_src && custom_odin_tab != "" && (lifted_tab || force_save)) ? custom_odin_tab : ""
+	_sync_canvas_to_graph_comments(&_vs.graph)
+	_, _, ok_save := save_bodin_v2_clean_pair(
+		&_vs.graph,
+		_vs.graph_rel_path,
+		preserve_odin,
+		{_vs.canvas.pan.x, _vs.canvas.pan.y},
+		_vs.canvas.zoom,
+		int(_vs.canvas.wire_style),
+	)
+	if !ok_save {
+		_vs.compile_block_err = strings.clone("Failed to write `.odin` + `.bodin` V2 files to disk")
+		return false
+	}
+
+	_vs.dirty_unbaked   = false
+	_vs.last_compile_ok = (tab_syn_err == "" && (!has_open_tab_src || lifted_tab))
+	if _vs.ram_zone1_override != "" {
+		delete(_vs.ram_zone1_override)
+		_vs.ram_zone1_override = ""
+	}
+	_rescan_blueprint_assets()
+	_sync_ide_blueprint_context()
+
+	// Refresh VM or hidden native ABI after clean save
+	if !force_save {
+		_ = compile_in_ram_only()
+	}
+	return true
+}
+
 @(private)
 _bake_and_hot_swap_current_graph :: proc() {
-	if gen_abs, _, ok := bake_graph_to_odin_file(&_vs.graph, _vs.graph_rel_path); ok {
-		context.allocator = runtime.default_allocator()
-		if _vs.last_baked_odin != "" do delete(_vs.last_baked_odin)
-		_vs.last_baked_odin = strings.clone(gen_abs)
-		_vs.dirty_unbaked   = false
-		_sync_ide_blueprint_context()
-		engine.hot_cartridge_trigger_async_build(true)
-	}
+	_ = compile_in_ram_only()
 }
 
 @(private)
@@ -2734,6 +3778,160 @@ _delete_selected_graph_nodes :: proc() -> int {
 	return len(uids)
 }
 
+@(private = "file")
+_vs_clone_pin :: proc(src: engine.VG_Pin_Def) -> engine.VG_Pin_Def {
+	dst := src
+	dst.name              = src.name != "" ? strings.clone(src.name) : ""
+	dst.custom_type_name  = src.custom_type_name != "" ? strings.clone(src.custom_type_name) : ""
+	dst.default_str       = src.default_str != "" ? strings.clone(src.default_str) : ""
+	dst.split_parent_name = src.split_parent_name != "" ? strings.clone(src.split_parent_name) : ""
+	dst.split_field_name  = src.split_field_name != "" ? strings.clone(src.split_field_name) : ""
+	return dst
+}
+
+@(private = "file")
+_vs_clone_node :: proc(src: ^engine.VG_Node, new_uid: int, offset: [2]f32) -> engine.VG_Node {
+	dst := src^
+	dst.uid                = new_uid
+	dst.pos                = {src.pos.x + offset.x, src.pos.y + offset.y}
+	dst.title              = src.title != "" ? strings.clone(src.title) : ""
+	dst.owner_proc         = src.owner_proc != "" ? strings.clone(src.owner_proc) : ""
+	dst.var_name           = src.var_name != "" ? strings.clone(src.var_name) : ""
+	dst.hot_proc_target    = src.hot_proc_target != "" ? strings.clone(src.hot_proc_target) : ""
+	dst.odin_body          = src.odin_body != "" ? strings.clone(src.odin_body) : ""
+	dst.action_name        = src.action_name != "" ? strings.clone(src.action_name) : ""
+	dst.delegate_name      = src.delegate_name != "" ? strings.clone(src.delegate_name) : ""
+	dst.target_var_or_type = src.target_var_or_type != "" ? strings.clone(src.target_var_or_type) : ""
+	dst.inputs             = make([dynamic]engine.VG_Pin_Def, 0, len(src.inputs))
+	for p in src.inputs {
+		append(&dst.inputs, _vs_clone_pin(p))
+	}
+	dst.outputs = make([dynamic]engine.VG_Pin_Def, 0, len(src.outputs))
+	for p in src.outputs {
+		append(&dst.outputs, _vs_clone_pin(p))
+	}
+	return dst
+}
+
+vs_has_duplicable_selection :: proc() -> bool {
+	if !_vs.initialized do return false
+	for &n, ni in _vs.graph.nodes {
+		if !_is_node_visible_in_subgraph(&n) do continue
+		if n.kind == .Custom_Proc_Entry do continue
+		if nc.canvas_is_selected(&_vs.canvas, ni) || n.uid == _vs.selected_node_uid {
+			return true
+		}
+	}
+	return false
+}
+
+vs_can_duplicate_selected :: proc() -> bool {
+	if !_vs.initialized do return false
+	if _vs.view_mode == .Full_Odin_Script do return false
+	if cs.code_studio_has_focus() do return false
+	if !_vs_is_live_this_frame() || !(_vs.window_hovered || _vs.window_focused) do return false
+	if im.GetCurrentContext() != nil && im.GetIO().WantTextInput do return false
+	return vs_has_duplicable_selection()
+}
+
+// Duplicates all selected visible graph nodes and preserves any internal wires connecting them.
+vs_duplicate_selected_nodes :: proc(offset := [2]f32{40, 40}) -> int {
+	ensure_visual_script_init()
+	src_uids := make([dynamic]int, 0, 8, context.temp_allocator)
+	for &n, ni in _vs.graph.nodes {
+		if !_is_node_visible_in_subgraph(&n) do continue
+		if n.kind == .Custom_Proc_Entry do continue
+		if nc.canvas_is_selected(&_vs.canvas, ni) || n.uid == _vs.selected_node_uid {
+			already := false
+			for u in src_uids do if u == n.uid { already = true; break }
+			if !already do append(&src_uids, n.uid)
+		}
+	}
+	if len(src_uids) == 0 do return 0
+
+	vs_push_undo()
+
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_a
+
+	uid_map := make(map[int]int, len(src_uids) * 2, context.temp_allocator)
+	new_uids := make([dynamic]int, 0, len(src_uids), context.temp_allocator)
+	for old_uid in src_uids {
+		src_n := engine.vg_find_node(&_vs.graph, old_uid)
+		if src_n == nil do continue
+		_vs.graph.next_uid += 1
+		for engine.vg_find_node(&_vs.graph, _vs.graph.next_uid) != nil {
+			_vs.graph.next_uid += 1
+		}
+		new_uid := _vs.graph.next_uid
+		cloned := _vs_clone_node(src_n, new_uid, offset)
+		append(&_vs.graph.nodes, cloned)
+		uid_map[old_uid] = new_uid
+		append(&new_uids, new_uid)
+	}
+
+	orig_wire_count := len(_vs.graph.wires)
+	for wi in 0 ..< orig_wire_count {
+		w := _vs.graph.wires[wi]
+		new_from, ok_from := uid_map[w.from_uid]
+		new_to, ok_to := uid_map[w.to_uid]
+		if ok_from && ok_to {
+			append(&_vs.graph.wires, engine.VG_Wire{
+				from_uid = new_from,
+				from_pin = w.from_pin,
+				to_uid   = new_to,
+				to_pin   = w.to_pin,
+			})
+		}
+	}
+
+	nc.canvas_clear_selection(&_vs.canvas)
+	last_new_uid := 0
+	for n, ni in _vs.graph.nodes {
+		for nuid in new_uids {
+			if n.uid == nuid {
+				nc.canvas_set_selected(&_vs.canvas, ni, true)
+				last_new_uid = nuid
+				break
+			}
+		}
+	}
+	_vs.selected_node_uid = last_new_uid
+	_vs.selected_var_idx  = -1
+	_vs.dirty_unbaked     = true
+	_sync_ide_blueprint_context()
+	return len(new_uids)
+}
+
+vs_select_nodes :: proc(uids: []int) {
+	ensure_visual_script_init()
+	nc.canvas_clear_selection(&_vs.canvas)
+	_vs.selected_node_uid = 0
+	for uid in uids {
+		for n, ni in _vs.graph.nodes {
+			if n.uid == uid {
+				nc.canvas_set_selected(&_vs.canvas, ni, true)
+				_vs.selected_node_uid = uid
+				break
+			}
+		}
+	}
+}
+
+vs_selected_node_uids :: proc(alloc := context.temp_allocator) -> []int {
+	ensure_visual_script_init()
+	out := make([dynamic]int, 0, 8, alloc)
+	for n, ni in _vs.graph.nodes {
+		if nc.canvas_is_selected(&_vs.canvas, ni) || n.uid == _vs.selected_node_uid {
+			already := false
+			for ex in out do if ex == n.uid { already = true; break }
+			if !already do append(&out, n.uid)
+		}
+	}
+	return out[:]
+}
+
 // =============================================================================
 // Unified Single Top Toolbar + RAM Sandbox Status Pill + Navigate / Usages
 // =============================================================================
@@ -2743,7 +3941,7 @@ _count_proc_usages_in_graph_and_code :: proc(proc_name: string) -> int {
 	if proc_name == "" do return 0
 	total := 0
 	for gn in _vs.graph.nodes {
-		if (gn.kind == .Call_Hot_Proc || gn.kind == .Call_Blueprint_Proc || gn.kind == .Bind_Input_Action || gn.kind == .Bind_Debug_Key || gn.kind == .Delegate_Bind) && gn.hot_proc_target == proc_name {
+		if (gn.kind == .Call_Hot_Proc || gn.kind == .Call_Blueprint_Proc || gn.kind == .Bind_Input_Action || gn.kind == .Bind_Debug_Key || gn.kind == .Delegate_Bind || gn.kind == .EQS_Run_Query) && gn.hot_proc_target == proc_name {
 			total += 1
 		}
 	}
@@ -3007,14 +4205,43 @@ _enter_full_odin_script_mode :: proc() {
 @(private)
 _sync_open_bodin_ast_to_graph_on_return :: proc() {
 	abs_p := _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)
+	sib_odin := engine.vg_bodin_sibling_odin_path(abs_p, context.temp_allocator)
+	_, sib_is_open := cs.get_open_tab_text(sib_odin, context.temp_allocator)
+	if sib_odin != "" && (sib_is_open || os.exists(sib_odin)) {
+		if sib_is_open {
+			_, _, _, _ = _sync_clean_odin_tab_into_graph_if_dirty()
+		} else if raw_o, rerr := os.read_entire_file(sib_odin, context.temp_allocator); rerr == nil && !strings.contains(string(raw_o), engine.BODIN_GENERATED_BEGIN) {
+			prev_alloc := context.allocator
+			context.allocator = runtime.default_allocator()
+			saved_b2 := engine.vg_serialize_bodin_v2(&_vs.graph, {_vs.canvas.pan.x, _vs.canvas.pan.y}, _vs.canvas.zoom, int(_vs.canvas.wire_style), context.temp_allocator)
+			g_name := _vs.graph.name != "" ? strings.clone(_vs.graph.name, context.temp_allocator) : "blueprint"
+			if _, ok := engine.vg_lift_odin_source_to_graph(&_vs.graph, string(raw_o), g_name, context.temp_allocator); ok {
+				_, _, _, _ = engine.vg_apply_bodin_v2_layout_overlay(&_vs.graph, saved_b2)
+			}
+			context.allocator = prev_alloc
+		}
+		_sync_ide_blueprint_context()
+		return
+	}
+
 	src := ""
 	if open_s, is_open := cs.get_open_tab_text(abs_p, context.temp_allocator); is_open {
 		src = open_s
 	} else if raw, err := os.read_entire_file(abs_p, context.temp_allocator); err == nil {
+		if engine.vg_is_bodin_v2_bytes(raw) do return
 		src = string(raw)
 	}
-	if z1, has_z1 := engine.vg_extract_bodin_user_zone(src, context.temp_allocator); has_z1 {
-		sync_bodin_user_ast_into_graph(&_vs.graph, z1)
+	if src != "" {
+		if sync_bodin_source_into_graph(&_vs.graph, src) {
+			_vs.dirty_unbaked = true
+		}
+		if z1, has_z1 := engine.vg_extract_bodin_user_zone(src, context.temp_allocator); has_z1 {
+			prev_alloc := context.allocator
+			context.allocator = runtime.default_allocator()
+			if _vs.ram_zone1_override != "" do delete(_vs.ram_zone1_override)
+			_vs.ram_zone1_override = strings.clone(z1)
+			context.allocator = prev_alloc
+		}
 		_sync_ide_blueprint_context()
 	}
 }
@@ -3030,10 +4257,12 @@ _toolbar_wrap :: #force_inline proc(est_w: f32) {
 @(private)
 _draw_blueprint_top_toolbar :: proc() {
 	p := thm.palette()
+	hot_st, hot_gen, hot_ms, hot_msg, hot_stderr := engine.hot_cartridge_status()
+	ram_dirty := _vs.dirty_unbaked || _vs.ram_zone1_override != ""
 
-	// 1. Blueprint Asset Switcher + `[ + New BP ]`
+	// 1. Graph Switcher + Compact `[ + ]` New Blueprint button
 	cur_base := _vs.graph.name != "" ? _vs.graph.name : "Blueprint"
-	im.SetNextItemWidth(168)
+	im.SetNextItemWidth(156)
 	if im.BeginCombo("##bp_asset_combo", fmt.ctprintf("Graph: %s", cur_base)) {
 		for rel in _vs.discovered_graphs {
 			is_sel := rel == _vs.graph_rel_path
@@ -3045,20 +4274,26 @@ _draw_blueprint_top_toolbar :: proc() {
 	}
 	widgets.tooltip("Switch active `.bodin` / `.mhgraph` graph asset")
 
-	_toolbar_wrap(95.0)
-	if im.Button(fmt.ctprintf("%s + New", icons.ICON_MD_ADD)) {
+	im.SameLine(0, 2)
+	if im.Button(fmt.ctprintf("%s##bp_new_btn", icons.ICON_MD_ADD)) {
+		bp_dir := _vs.graph_rel_path != "" ? filepath.dir(_vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)) : _vs_resolve_graph_path("assets/scripts", context.temp_allocator)
+		sug_bp := strings.trim_suffix(engine.suggest_new_script_filename(bp_dir, ".bodin", context.temp_allocator), ".bodin")
+		_set_c_buf(_vs.new_bp_name_buf[:], sug_bp)
 		im.OpenPopup("##new_bp_popup")
 	}
-	widgets.tooltip("Create a new Event-Driven `.bodin` script (`assets/scripts/<name>.bodin`) — valid Odin code + visual graph layout in one file!")
+	widgets.tooltip("Create a new Event-Driven `.bodin` + `.odin` V2 Blueprint pair")
 
 	if im.BeginPopup("##new_bp_popup") {
-		im.TextColored(p.accent, "Create New Unified .bodin Graph")
-		im.SetNextItemWidth(220)
-		im.InputTextWithHint("##new_bp_in", "e.g. player_dash_bp", cstring(raw_data(_vs.new_bp_name_buf[:])), len(_vs.new_bp_name_buf))
-		if im.Button("Create & Bake .bodin", {-1, 0}) {
+		bp_dir := _vs.graph_rel_path != "" ? filepath.dir(_vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)) : _vs_resolve_graph_path("assets/scripts", context.temp_allocator)
+		bp_pkg, bp_from_sib := engine.expected_odin_package_for_dir(bp_dir, "", context.temp_allocator)
+		im.TextColored(p.accent, "Create New Unified .bodin + .odin V2 Graph")
+		im.TextDisabled("%s", fmt.ctprintf("Folder: %s  |  package %s%s", filepath.base(bp_dir), bp_pkg, bp_from_sib ? " (sibling)" : ""))
+		im.SetNextItemWidth(240)
+		enter_bp := im.InputTextWithHint("##new_bp_in", "e.g. player_dash_bp", cstring(raw_data(_vs.new_bp_name_buf[:])), len(_vs.new_bp_name_buf), {.EnterReturnsTrue})
+		if im.Button("Create & Save V2 Pair", {-1, 0}) || enter_bp {
 			nm := strings.trim_space(_c_str(_vs.new_bp_name_buf[:]))
 			if nm != "" {
-				if _, _, ok := create_new_blueprint_asset(nm); ok {
+				if _, _, ok := create_new_blueprint_asset(nm, bp_dir); ok {
 					_vs.new_bp_name_buf[0] = 0
 					im.CloseCurrentPopup()
 				}
@@ -3067,49 +4302,145 @@ _draw_blueprint_top_toolbar :: proc() {
 		im.EndPopup()
 	}
 
-	// 2. Bake & Hot-Swap (`F7`) + Prominent 3-Way Hybrid View Switcher (`F12`)
-	_toolbar_wrap(175.0)
-	im.PushStyleColorImVec4(.Button, thm.with_alpha(p.accent, 0.28))
-	if im.Button(fmt.ctprintf("%s Bake & Hot-Swap (F7)", icons.ICON_MD_BOLT)) ||
-	   (_vs.window_focused && im.IsKeyPressed(.F7, false)) {
-		_bake_and_hot_swap_current_graph()
+	// 2. Explicit Compile (RAM-only) + Compile & Save (V2 2-file pair) + Force Save Anyway
+	_toolbar_wrap(260.0)
+	compiling_now := hot_st == .Compiling
+	hs_bg := compiling_now ? thm.with_alpha(p.accent, 0.34) : (ram_dirty ? thm.with_alpha(p.status_warning, 0.28) : thm.with_alpha(p.accent, 0.26))
+	hs_lbl := compiling_now \
+		? fmt.ctprintf("%s Compiling...", icons.ICON_MD_SYNC) \
+		: fmt.ctprintf("%s Compile (F7)", icons.ICON_MD_BOLT)
+	im.PushStyleColorImVec4(.Button, hs_bg)
+	if im.Button(hs_lbl) {
+		_ = compile_in_ram_only()
 	}
 	im.PopStyleColor()
-	widgets.tooltip("Compiles this graph into flat Data-Oriented `.odin` (`using bp: ^State` + `@(hot_proc)` delegates) and hot-swaps `hot_cartridge_<N>.dll` (~240 ms)!")
+	widgets.tooltip("Compile & hot-swap in RAM only (< 1 ms VM or native cartridge). Disk files are NEVER modified if compile fails (F7)")
 
-	_toolbar_wrap(290.0)
-	{
-		mode_specs := [3]struct {
-			m:   Studio_View_Mode,
-			lbl: cstring,
-			tip: cstring,
-		}{
-			{.Blueprint_Graph,    "Blueprint Graph",     "Full visual Blueprint node graph (F12 toggles Script)"},
-			{.Split_Graph_And_Fn, "Split: Graph + Fn",   "Side-by-side / split node graph + live scoped Odin code editor for selected node/procedure"},
-			{.Full_Odin_Script,   "Full .bodin Script",  "Open the full native .bodin Odin IDE source view (F12 returns to Graph)"},
+	im.SameLine(0, 2)
+	save_bg := ram_dirty ? thm.with_alpha(p.status_success, 0.30) : thm.with_alpha(p.text_muted, 0.16)
+	im.PushStyleColorImVec4(.Button, save_bg)
+	if im.Button(fmt.ctprintf("%s Compile & Save%s", icons.ICON_MD_SAVE, ram_dirty ? "*" : "")) {
+		_ = compile_and_save_v2(false)
+	}
+	im.PopStyleColor()
+	widgets.tooltip("Verifies compile & syntax first, then saves clean `<name>.odin` + compact `<name>.bodin` V2 layout (Ctrl+S). Blocks saving broken code.")
+
+	im.SameLine(0, 1)
+	if im.Button("v##bp_save_menu_btn") {
+		im.OpenPopup("##bp_save_options_pop")
+	}
+	widgets.tooltip("Save options (including Force Save Anyway)")
+	if im.BeginPopup("##bp_save_options_pop") {
+		if im.MenuItem(fmt.ctprintf("%s Compile & Save Clean (.odin + .bodin V2)", icons.ICON_MD_SAVE)) {
+			_ = compile_and_save_v2(false)
 		}
-		for ms, mi in mode_specs {
-			if mi > 0 do im.SameLine(0, 2)
-			act := _vs.view_mode == ms.m
-			im.PushStyleColorImVec4(.Button,        act ? thm.with_alpha(p.accent, 0.42) : thm.with_alpha(p.text_muted, 0.14))
-			im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(p.accent, 0.54))
-			if im.Button(ms.lbl) {
-				if ms.m == .Full_Odin_Script {
-					_enter_full_odin_script_mode()
-				} else {
-					if _vs.view_mode == .Full_Odin_Script {
-						_sync_open_bodin_ast_to_graph_on_return()
-					}
-					_vs.view_mode = ms.m
-				}
+		if im.MenuItem(fmt.ctprintf("%s Compile in RAM Only (Do Not Save)", icons.ICON_MD_BOLT)) {
+			_ = compile_in_ram_only()
+		}
+		im.Separator()
+		im.PushStyleColorImVec4(.Text, p.status_warning)
+		if im.MenuItem(fmt.ctprintf("%s Save Anyway (Force Save Broken/WIP Code)", icons.ICON_MD_WARNING)) {
+			_ = compile_and_save_v2(true)
+		}
+		im.PopStyleColor()
+		widgets.tooltip("Writes `.odin` + `.bodin` to disk even if compile fails (Wolf Guard / Kernel Vault still guards against crashes)")
+		im.EndPopup()
+	}
+
+	// 3. Direct Dockable Panel Toggles (`My BP` | `Code` | `Details`) + `Full Code (F12)` + `Layout v`
+	_toolbar_wrap(336.0)
+	{
+		// Direct 1-click panel visibility pills so users never have to hunt in a submenu
+		im.PushStyleColorImVec4(.Button, _vs.show_my_bp_panel ? thm.with_alpha(p.accent, 0.34) : thm.with_alpha(p.text_muted, 0.14))
+		if im.Button(fmt.ctprintf("%s My BP##bp_tog_mybp", icons.ICON_MD_LIST_ALT)) {
+			_vs.show_my_bp_panel = !_vs.show_my_bp_panel
+		}
+		im.PopStyleColor()
+		widgets.tooltip("Toggle My Blueprint panel (Variables, Structs, Enums, Events)")
+
+		im.SameLine(0, 2)
+		im.PushStyleColorImVec4(.Button, _vs.show_code_panel ? thm.with_alpha(p.accent, 0.38) : thm.with_alpha(p.text_muted, 0.14))
+		if im.Button(fmt.ctprintf("%s Code##bp_tog_code", icons.ICON_MD_CODE)) {
+			_vs.show_code_panel = !_vs.show_code_panel
+			if _vs.show_code_panel && _vs.view_mode == .Full_Odin_Script {
+				_vs.view_mode = .Blueprint_Graph
 			}
-			im.PopStyleColor(2)
-			widgets.tooltip(ms.tip)
+		}
+		im.PopStyleColor()
+		widgets.tooltip("Toggle dockable Odin Code panel (Clean .odin / Scoped Node / Inspect ABI). Drag its tab to any edge or pick Layout -> Dock Code Side!")
+
+		im.SameLine(0, 2)
+		im.PushStyleColorImVec4(.Button, _vs.show_details_panel ? thm.with_alpha(p.accent, 0.34) : thm.with_alpha(p.text_muted, 0.14))
+		if im.Button(fmt.ctprintf("%s Details##bp_tog_det", icons.ICON_MD_TUNE)) {
+			_vs.show_details_panel = !_vs.show_details_panel
+		}
+		im.PopStyleColor()
+		widgets.tooltip("Toggle Details Inspector panel")
+
+		im.SameLine(0, 4)
+		is_max_code := _vs.view_mode == .Full_Odin_Script
+		im.PushStyleColorImVec4(.Button, is_max_code ? thm.with_alpha(p.accent, 0.42) : thm.with_alpha(p.text_muted, 0.16))
+		if im.Button(is_max_code ? fmt.ctprintf("%s Restore Studio (F12)", icons.ICON_MD_ACCOUNT_TREE) : fmt.ctprintf("%s Full Code (F12)", icons.ICON_MD_OPEN_IN_FULL)) {
+			if is_max_code {
+				_sync_open_bodin_ast_to_graph_on_return()
+				_vs.view_mode = .Blueprint_Graph
+			} else {
+				_enter_full_odin_script_mode()
+			}
+		}
+		im.PopStyleColor()
+		widgets.tooltip("Maximize full-screen Clean Odin Code View (F12)")
+
+		im.SameLine(0, 2)
+		if im.Button(fmt.ctprintf("%s Layout v", icons.ICON_MD_DOCK)) {
+			im.OpenPopup("##bp_panels_pop")
+		}
+		widgets.tooltip("Dock Code Side/Bottom/Left presets, Auto-Arrange graph, or Reset Studio Layout")
+		if im.BeginPopup("##bp_panels_pop") {
+			im.TextDisabled("Dock Odin Code Panel:")
+			if im.MenuItem(fmt.ctprintf("%s Dock Code Right (Side-by-Side)", icons.ICON_MD_DOCK), "", _vs.code_dock_preset == 1) {
+				_vs.code_dock_preset   = 1
+				_vs.show_code_panel    = true
+				_vs.view_mode          = .Blueprint_Graph
+				_vs.reset_inner_layout = true
+			}
+			if im.MenuItem(fmt.ctprintf("%s Dock Code Bottom (Classic)", icons.ICON_MD_DOCK), "", _vs.code_dock_preset == 0) {
+				_vs.code_dock_preset   = 0
+				_vs.show_code_panel    = true
+				_vs.view_mode          = .Blueprint_Graph
+				_vs.reset_inner_layout = true
+			}
+			if im.MenuItem(fmt.ctprintf("%s Dock Code Left", icons.ICON_MD_DOCK), "", _vs.code_dock_preset == 2) {
+				_vs.code_dock_preset   = 2
+				_vs.show_code_panel    = true
+				_vs.view_mode          = .Blueprint_Graph
+				_vs.reset_inner_layout = true
+			}
+			im.Separator()
+			im.MenuItemBoolPtr(fmt.ctprintf("%s My Blueprint", icons.ICON_MD_LIST_ALT), nil, &_vs.show_my_bp_panel)
+			im.MenuItemBoolPtr(fmt.ctprintf("%s Details Inspector", icons.ICON_MD_TUNE), nil, &_vs.show_details_panel)
+			im.MenuItemBoolPtr(fmt.ctprintf("%s Odin Code Panel", icons.ICON_MD_CODE), nil, &_vs.show_code_panel)
+			im.Separator()
+			if im.MenuItem(fmt.ctprintf("%s Auto-Arrange Graph (Ctrl+Shift+L)", icons.ICON_MD_ACCOUNT_TREE)) {
+				vs_push_undo()
+				engine.vg_auto_layout_graph(&_vs.graph)
+				_vs.dirty_unbaked = true
+			}
+			if im.MenuItem(fmt.ctprintf("%s Reset Studio Dock Layout", icons.ICON_MD_REFRESH)) {
+				_vs.code_dock_preset   = 0
+				_vs.show_my_bp_panel   = true
+				_vs.show_details_panel = true
+				_vs.show_code_panel    = true
+				_vs.view_mode          = .Blueprint_Graph
+				_vs.reset_inner_layout = true
+			}
+			im.EndPopup()
 		}
 	}
 
 	io := im.GetIO()
-	if _vs.window_focused && !io.WantTextInput && !im.IsAnyItemActive() && im.IsKeyPressed(.F12, false) {
+	can_f12 := _vs.window_focused && im.IsKeyPressed(.F12, false) && (_vs.view_mode == .Full_Odin_Script || (!io.WantTextInput && !im.IsAnyItemActive()))
+	if can_f12 {
 		if _vs.view_mode == .Full_Odin_Script {
 			_sync_open_bodin_ast_to_graph_on_return()
 			_vs.view_mode = .Blueprint_Graph
@@ -3117,24 +4448,49 @@ _draw_blueprint_top_toolbar :: proc() {
 			_enter_full_odin_script_mode()
 		}
 	}
-
-	// 3. `+ Odin BP_Node` & `+ Add BP_Node`
-	_toolbar_wrap(128.0)
-	if im.Button(fmt.ctprintf("%s + Odin BP_Node", icons.ICON_MD_CODE)) {
-		new_uid := _spawn_graph_node(.Odin_Function_Node, _canvas_view_spawn_pos(0.42))
-		if n := engine.vg_find_node(&_vs.graph, new_uid); n != nil {
-			_open_odin_node_in_popup_ide(n)
-		}
+	if _vs.window_focused && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && im.IsKeyPressed(.S, false) && !io.WantTextInput {
+		_ = compile_and_save_v2(false)
 	}
-	widgets.tooltip("Spawn a Scoped Odin BP_Node (`using self`, Copy `T`, Mutable `^Ref`) and open its Popup Micro-IDE [O+Click]")
+	if _vs.window_focused && io.KeyCtrl && io.KeyShift && !io.KeyAlt && im.IsKeyPressed(.L, false) && !io.WantTextInput {
+		vs_push_undo()
+		engine.vg_auto_layout_graph(&_vs.graph)
+		_vs.dirty_unbaked = true
+	}
 
-	_toolbar_wrap(118.0)
-	if im.Button(fmt.ctprintf("%s Add BP_Node", icons.ICON_MD_ADD_CIRCLE_OUTLINE)) {
+	// 4. Compact Undo / Redo Pair
+	_toolbar_wrap(64.0)
+	im.BeginDisabled(!vs_can_undo())
+	if im.Button(fmt.ctprintf("%s##bp_tb_undo", icons.ICON_MD_UNDO)) {
+		vs_undo()
+	}
+	im.EndDisabled()
+	widgets.tooltip("Undo (Ctrl+Z)")
+
+	im.SameLine(0, 2)
+	im.BeginDisabled(!vs_can_redo())
+	if im.Button(fmt.ctprintf("%s##bp_tb_redo", icons.ICON_MD_REDO)) {
+		vs_redo()
+	}
+	im.EndDisabled()
+	widgets.tooltip("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+
+	// 5. Single `+ Node` Button (merges `+ Odin Node` & `Add Node` into one palette popup)
+	_toolbar_wrap(88.0)
+	if im.Button(fmt.ctprintf("%s + Node", icons.ICON_MD_ADD_CIRCLE_OUTLINE)) {
 		im.OpenPopup("##vs_toolbar_add_node_popup")
 	}
-	widgets.tooltip("Browse all Blueprint BP_Nodes, Anim, VFX, Audio, Math, Delegates & @hot_proc functions organized by Unreal-style Namespaces")
+	widgets.tooltip("Add Blueprint or Scoped Odin node (or Right-Click canvas)")
 	if im.BeginPopup("##vs_toolbar_add_node_popup") {
-		im.TextColored(p.accent, icons.ICON_MD_SEARCH + " Add BP_Node by Namespace")
+		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.accent, 0.26))
+		if im.Button(fmt.ctprintf("%s + New Scoped Odin Node (O)", icons.ICON_MD_CODE), {-1, 0}) {
+			im.CloseCurrentPopup()
+			new_uid := _spawn_graph_node(.Odin_Function_Node, _canvas_view_spawn_pos(0.42))
+			if n := engine.vg_find_node(&_vs.graph, new_uid); n != nil {
+				_open_odin_node_in_popup_ide(n)
+			}
+		}
+		im.PopStyleColor()
+		im.Separator()
 		sr := widgets.search_bar(_vs.toolbar_add_search_buf[:], widgets.Search_Bar_Opts{
 			id         = "##vs_tb_add_q",
 			hint       = "Search nodes, namespaces, @hot_proc, variables...",
@@ -3155,25 +4511,21 @@ _draw_blueprint_top_toolbar :: proc() {
 		im.EndPopup()
 	}
 
-	// 4. Interactive `[ Using ▾ ]` Selector!
-	_toolbar_wrap(105.0)
-	if im.Button(fmt.ctprintf("%s Using (%d)", icons.ICON_MD_TUNE, len(_vs.graph.using_spaces))) {
-		im.OpenPopup("##bp_using_popup")
+	// 6. Consolidated `Tools v` Menu (Using, Sim Input, Navigate, Wire Style, .bodin, Revert, Settings)
+	_toolbar_wrap(82.0)
+	if im.Button(fmt.ctprintf("%s Tools v", icons.ICON_MD_TUNE)) {
+		im.OpenPopup("##bp_tools_popup")
 	}
-	widgets.tooltip("Select Odin `using` & package namespaces (`using self` Blueprint vars, `using math`, `using linalg`, `ease`, `rand`) — zero import guesswork!")
+	widgets.tooltip("Using namespaces, Sim Input tester, Navigate/Usages, Wire routing, Open `.bodin`, Revert RAM, and IDE Settings")
 
-	if im.BeginPopup("##bp_using_popup") {
-		im.TextColored(p.accent, icons.ICON_MD_CODE + " Blueprint Using & Spaces")
-		sr := widgets.search_bar(_vs.using_search_buf[:], widgets.Search_Bar_Opts{
-			id         = "##bp_us_q",
-			hint       = "Search self, math, linalg, ease...",
-			mode       = .Popup,
-			width      = 260,
-			auto_focus = im.IsWindowAppearing(),
-		})
-		if sr.escape_close {
-			im.CloseCurrentPopup()
-		} else {
+	if im.BeginPopup("##bp_tools_popup") {
+		if im.BeginMenu(fmt.ctprintf("%s Using Namespaces (%d)", icons.ICON_MD_CODE, len(_vs.graph.using_spaces))) {
+			sr := widgets.search_bar(_vs.using_search_buf[:], widgets.Search_Bar_Opts{
+				id    = "##bp_us_q",
+				hint  = "Search self, math, linalg, ease...",
+				mode  = .Popup,
+				width = 240,
+			})
 			uterms := widgets.search_terms(sr.query)
 			im.Separator()
 			for spec in cs.USING_SPACE_CATALOG {
@@ -3190,145 +4542,145 @@ _draw_blueprint_top_toolbar :: proc() {
 				}
 				widgets.tooltip(fmt.ctprintf("%s", spec.description))
 			}
+			im.EndMenu()
 		}
-		im.EndPopup()
-	}
 
-	// 5. `[ Sim Input ▾ ]` Live Action / Debug-Key Tester + `[ .bodin ]`
-	_toolbar_wrap(90.0)
-	if im.Button("Sim Input") {
-		im.OpenPopup("##bp_sim_input_popup")
-	}
-	widgets.tooltip("Fire a bound `input_manager` Action or `[DEV]` Debug Key right now to test your Delegate wires!")
-
-	if im.BeginPopup("##bp_sim_input_popup") {
-		im.TextColored(p.accent, "Fire Bound Input / Debug Event")
-		im.Separator()
-		for act in _merged_input_actions(context.temp_allocator) {
-			if im.MenuItem(fmt.ctprintf("Fire Action: %s (Pressed)", act)) {
-				engine.visual_script_fire_action_for_test(act, true)
-			}
-		}
-		im.Separator()
-		for kp in _DEBUG_KEY_PRESETS[:6] {
-			if im.MenuItem(fmt.ctprintf("Fire [DEV] Key: %s", kp.label)) {
-				engine.visual_script_fire_debug_key_for_test(int(kp.code), true)
-			}
-		}
-		im.EndPopup()
-	}
-
-	_toolbar_wrap(82.0)
-	if im.Button(fmt.ctprintf("%s .bodin", icons.ICON_MD_DESCRIPTION)) {
-		target_open := _ensure_bodin_backed_without_clobbering()
-		if target_open == "" || !os.exists(target_open) {
-			target_open = _vs.last_baked_odin
-		}
-		if target_open != "" {
-			cs.open_file_in_studio(target_open)
-			wnd.open("odin_micro_studio")
-		}
-	}
-	widgets.tooltip("Open this unified `.bodin` file (native Odin source on top + `@BODIN_GRAPH_V1` layout block below) in Odin Micro-Studio!")
-
-	// 5B. Unified Undo / Redo + Wire Style + Settings (merged single toolbar!)
-	_toolbar_wrap(68.0)
-	im.BeginDisabled(!vs_can_undo())
-	if im.Button(fmt.ctprintf("%s##bp_tb_undo", icons.ICON_MD_UNDO)) {
-		vs_undo()
-	}
-	im.EndDisabled()
-	widgets.tooltip("Undo (Ctrl+Z)")
-
-	_toolbar_wrap(40.0)
-	im.BeginDisabled(!vs_can_redo())
-	if im.Button(fmt.ctprintf("%s##bp_tb_redo", icons.ICON_MD_REDO)) {
-		vs_redo()
-	}
-	im.EndDisabled()
-	widgets.tooltip("Redo (Ctrl+Shift+Z / Ctrl+Y)")
-
-	_toolbar_wrap(124.0)
-	nc.draw_wire_style_combo("##ug_global_wire_style", 116.0)
-	_vs.canvas.wire_style = nc.global_wire_style
-
-	_toolbar_wrap(38.0)
-	if im.Button(fmt.ctprintf("%s##ug_defs", icons.ICON_MD_SETTINGS)) {
-		wnd.open_settings_tab("Code & Script IDE")
-	}
-	widgets.tooltip("Open Settings -> Code & Script IDE (Wire routing, diagnostics delay, external IDE & zooms)")
-
-	// 5C. `[Navigate / Usages ▾]` Quick Jump across Graph Nodes <-> .bodin Odin Source
-	_toolbar_wrap(142.0)
-	if im.Button(fmt.ctprintf("%s Navigate / Usages v", icons.ICON_MD_ROUTE)) {
-		im.OpenPopup("##bp_nav_usages_popup")
-	}
-	widgets.tooltip("Jump cleanly between Blueprint graph nodes, Custom Procedures, and Zone 1 Odin definitions with live caller counts")
-	if im.BeginPopup("##bp_nav_usages_popup") {
-		im.TextColored(p.accent, "%s", fmt.ctprintf("%s Blueprint <-> Odin Navigator", icons.ICON_MD_ROUTE))
-		im.Separator()
-		widgets.popup_header(icons.ICON_MD_ACCOUNT_TREE, "Graph Odin Nodes & Procedures", p.accent)
-		any_g := false
-		for &gn in _vs.graph.nodes {
-			if gn.kind == .Odin_Function_Node {
-				any_g = true
-				u_cnt := _count_proc_usages_in_graph_and_code(gn.title)
-				if im.MenuItem(fmt.ctprintf("%s %s [Node #%d] (%d usages)##nav_nd_%d", icons.ICON_MD_CODE, gn.title, gn.uid, u_cnt, gn.uid)) {
-					_vs.view_mode = .Blueprint_Graph
-					_focus_canvas_on_node(&gn)
-				}
-			} else if gn.kind == .Custom_Proc_Entry && gn.hot_proc_target != "" {
-				any_g = true
-				u_cnt := _count_proc_usages_in_graph_and_code(gn.hot_proc_target)
-				if im.MenuItem(fmt.ctprintf("%s %s [SubGraph] (%d callers)##nav_sg_%d", icons.ICON_MD_DIAMOND, gn.hot_proc_target, u_cnt, gn.uid)) {
-					_vs.view_mode = .Blueprint_Graph
-					_navigate_to_subgraph(gn.hot_proc_target)
+		if im.BeginMenu(fmt.ctprintf("%s Simulate Input", icons.ICON_MD_GAMEPAD)) {
+			im.TextDisabled("Fire Bound Input / Debug Event")
+			im.Separator()
+			for act in _merged_input_actions(context.temp_allocator) {
+				if im.MenuItem(fmt.ctprintf("Fire Action: %s (Pressed)", act)) {
+					engine.visual_script_fire_action_for_test(act, true)
 				}
 			}
-		}
-		if !any_g {
-			im.TextDisabled("  (No custom Odin nodes or procedures yet)")
-		}
-		im.Separator()
-		widgets.popup_header(icons.ICON_MD_DESCRIPTION, "Zone 1 Odin Declarations (.bodin)", p.status_info)
-		z1 := _current_bodin_zone1_in_ram(context.temp_allocator)
-		syms := cs.extract_odin_outline_symbols(z1, context.temp_allocator)
-		if len(syms) == 0 {
-			im.TextDisabled("  (No declarations in Zone 1)")
-		} else {
-			for sy, si in syms {
-				u_cnt := _count_proc_usages_in_graph_and_code(sy.name)
-				if im.MenuItem(fmt.ctprintf("%s %s (Ln %d — %d refs)##nav_z1_%d", icons.ICON_MD_CODE, sy.name, sy.line, u_cnt, si)) {
-					_jump_to_bodin_line(sy.line)
+			im.Separator()
+			for kp in _DEBUG_KEY_PRESETS[:6] {
+				if im.MenuItem(fmt.ctprintf("Fire [DEV] Key: %s", kp.label)) {
+					engine.visual_script_fire_debug_key_for_test(int(kp.code), true)
 				}
 			}
+			im.EndMenu()
 		}
-		im.EndPopup()
-	}
 
-	// 5D. RAM Sandbox Status Pill (`Unsaved` + `Revert` vs `Disk Synced`)
-	_toolbar_wrap(210.0)
-	ram_dirty := _vs.dirty_unbaked || _vs.ram_zone1_override != ""
-	if ram_dirty {
-		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.status_warning, 0.24))
-		im.PushStyleColorImVec4(.Text, p.status_warning)
-		_ = im.SmallButton(fmt.ctprintf("%s RAM Sandbox: Unsaved##bp_ram_st", icons.ICON_MD_MEMORY))
-		im.PopStyleColor(2)
-		widgets.tooltip("All edits (graphs, :: scratchpad, Zone 1 structs/procs) live in RAM only until Bake & Hot-Swap (F7)")
-		im.SameLine(0, 4)
-		if im.SmallButton("Revert##bp_ram_rev") {
+		if im.BeginMenu(fmt.ctprintf("%s Navigate / Usages", icons.ICON_MD_ROUTE)) {
+			widgets.popup_header(icons.ICON_MD_ACCOUNT_TREE, "Graph Odin Nodes & Procedures", p.accent)
+			any_g := false
+			for &gn in _vs.graph.nodes {
+				if gn.kind == .Odin_Function_Node {
+					any_g = true
+					u_cnt := _count_proc_usages_in_graph_and_code(gn.title)
+					if im.MenuItem(fmt.ctprintf("%s %s [Node #%d] (%d usages)##nav_nd_%d", icons.ICON_MD_CODE, gn.title, gn.uid, u_cnt, gn.uid)) {
+						_vs.view_mode = .Blueprint_Graph
+						_focus_canvas_on_node(&gn)
+					}
+				} else if gn.kind == .Custom_Proc_Entry && gn.hot_proc_target != "" {
+					any_g = true
+					u_cnt := _count_proc_usages_in_graph_and_code(gn.hot_proc_target)
+					if im.MenuItem(fmt.ctprintf("%s %s [SubGraph] (%d callers)##nav_sg_%d", icons.ICON_MD_DIAMOND, gn.hot_proc_target, u_cnt, gn.uid)) {
+						_vs.view_mode = .Blueprint_Graph
+						_navigate_to_subgraph(gn.hot_proc_target)
+					}
+				}
+			}
+			if !any_g {
+				im.TextDisabled("  (No custom Odin nodes or procedures yet)")
+			}
+			im.Separator()
+			widgets.popup_header(icons.ICON_MD_DESCRIPTION, "Zone 1 Odin Declarations (.bodin)", p.status_info)
+			z1 := _current_bodin_zone1_in_ram(context.temp_allocator)
+			syms := cs.extract_odin_outline_symbols(z1, context.temp_allocator)
+			if len(syms) == 0 {
+				im.TextDisabled("  (No declarations in Zone 1)")
+			} else {
+				for sy, si in syms {
+					u_cnt := _count_proc_usages_in_graph_and_code(sy.name)
+					if im.MenuItem(fmt.ctprintf("%s %s (Ln %d — %d refs)##nav_z1_%d", icons.ICON_MD_CODE, sy.name, sy.line, u_cnt, si)) {
+						_jump_to_bodin_line(sy.line)
+					}
+				}
+			}
+			im.EndMenu()
+		}
+
+		if im.BeginMenu(fmt.ctprintf("%s Wire Style", icons.ICON_MD_MEDIATION)) {
+			style_names := [4]cstring{"Smooth Bezier", "45° Subway", "Electric", "90° Orthogonal"}
+			cur_ws := clamp(i32(nc.global_wire_style), 0, 3)
+			for sn, sidx in style_names {
+				if im.MenuItem(sn, "", i32(sidx) == cur_ws) {
+					nc.set_global_wire_style(nc.Canvas_Wire_Style(sidx), true)
+					_vs.canvas.wire_style = nc.global_wire_style
+				}
+			}
+			im.EndMenu()
+		}
+
+		im.Separator()
+		if im.MenuItem(fmt.ctprintf("%s Open .bodin in Odin Micro-Studio", icons.ICON_MD_DESCRIPTION)) {
+			target_open := _ensure_bodin_backed_without_clobbering()
+			if target_open == "" || !os.exists(target_open) {
+				target_open = _vs.last_baked_odin
+			}
+			if target_open != "" {
+				cs.open_file_in_studio(target_open)
+				wnd.open("odin_micro_studio")
+			}
+		}
+		if !ram_dirty do im.BeginDisabled()
+		if im.MenuItem(fmt.ctprintf("%s Revert Unsaved RAM Changes", icons.ICON_MD_REFRESH)) {
 			_revert_ram_sandbox_from_disk()
 		}
-		widgets.tooltip("Discard unsaved RAM sandbox edits and reload from .bodin on disk")
-	} else {
-		im.TextColored(p.status_success, "%s", fmt.ctprintf("%s Disk Synced", icons.ICON_MD_CHECK))
-		widgets.tooltip("RAM Blueprint state matches `.bodin` on disk")
+		if !ram_dirty do im.EndDisabled()
+		if im.MenuItem(fmt.ctprintf("%s Code & Script IDE Settings...", icons.ICON_MD_SETTINGS)) {
+			wnd.open_settings_tab("Code & Script IDE")
+		}
+		im.EndPopup()
 	}
 
-	// 6. Runtime Cost & Hot-Swap Telemetry Badge
-	_toolbar_wrap(210.0)
+	// 7. Compact Live Status Badge + Loop Fuse Reset (details live in hover tooltip)
+	_toolbar_wrap(120.0)
+	has_tick := engine.vg_has_tick_event(&_vs.graph)
+	st_col := p.status_success
+	st_lbl: cstring
+	if hot_st == .Compile_Failed {
+		st_col = p.status_error
+		st_lbl = fmt.ctprintf("%s Failed", icons.ICON_MD_ERROR)
+	} else if hot_st == .Rolled_Back {
+		st_col = p.status_warning
+		st_lbl = fmt.ctprintf("%s Rolled Back", icons.ICON_MD_WARNING)
+	} else if hot_st == .Schema_Changed {
+		st_col = p.status_warning
+		st_lbl = fmt.ctprintf("%s Schema", icons.ICON_MD_WARNING)
+	} else if hot_st == .Compiling {
+		st_col = p.accent
+		st_lbl = fmt.ctprintf("%s Compiling...", icons.ICON_MD_SYNC)
+	} else if ram_dirty {
+		st_col = p.status_warning
+		st_lbl = fmt.ctprintf("%s Unsaved", icons.ICON_MD_CIRCLE)
+	} else if hot_gen > 0 {
+		st_col = p.status_success
+		st_lbl = fmt.ctprintf("%s Gen #%d", icons.ICON_MD_CHECK, hot_gen)
+	} else {
+		st_col = p.status_success
+		st_lbl = fmt.ctprintf("%s Synced", icons.ICON_MD_CHECK)
+	}
+	im.PushStyleColorImVec4(.Text, st_col)
+	im.TextUnformatted(st_lbl)
+	im.PopStyleColor()
+	{
+		cost_s := has_tick ? "Opt-In Tick Active" : "Event-Driven (0.00 ms Idle)"
+		extra_s := hot_stderr != "" ? hot_stderr : (hot_msg != "" ? hot_msg : (hot_gen > 0 ? fmt.tprintf("Swapped in %.0f ms", hot_ms) : "RAM matches `.bodin` on disk"))
+		widgets.tooltip(fmt.ctprintf("%s\n%s", cost_s, extra_s))
+	}
+
 	bb, ent := _active_debug_bb()
-	draw_runner_perf_and_fuse_status(&_vs.graph, bb, ent, inline = true, reset_btn_id = "Reset Loop Fuse")
+	if bb != nil && bb.loop_fuse_tripped_uid != 0 {
+		im.SameLine()
+		widgets.text_coloredf(p.status_error, "%s FUSE #%d", icons.ICON_MD_WARNING, bb.loop_fuse_tripped_uid)
+		im.SameLine()
+		if im.SmallButton("Reset Loop Fuse") {
+			engine.visual_script_reset_loop_fuse(ent)
+		}
+	}
 }
 
 draw_runner_perf_and_fuse_status :: proc(
@@ -3354,6 +4706,11 @@ draw_runner_perf_and_fuse_status :: proc(
 			im.TextColored(p.status_error, "%s", fmt.ctprintf("| %s Compile Failed", icons.ICON_MD_ERROR))
 			err_tip := hot_stderr != "" ? hot_stderr : (hot_msg != "" ? hot_msg : "Hot-swap compilation failed")
 			widgets.tooltip(fmt.ctprintf("%s", err_tip))
+		} else if hot_st == .Rolled_Back {
+			im.SameLine()
+			im.TextColored(p.status_warning, "%s", fmt.ctprintf("| %s WolfGuard Rolled Back", icons.ICON_MD_WARNING))
+			rb_tip := hot_stderr != "" ? fmt.tprintf("%s\n%s", hot_msg, hot_stderr) : hot_msg
+			if rb_tip != "" do widgets.tooltip(fmt.ctprintf("%s", rb_tip))
 		} else if hot_st == .Schema_Changed {
 			im.SameLine()
 			im.TextColored(p.status_warning, "%s", fmt.ctprintf("| %s Schema Changed (Relaunch)", icons.ICON_MD_WARNING))
@@ -3372,7 +4729,7 @@ draw_runner_perf_and_fuse_status :: proc(
 	}
 	if bb != nil && bb.loop_fuse_tripped_uid != 0 {
 		if inline do im.SameLine()
-		widgets.text_coloredf(p.status_error, "%s%s LOOP FUSE TRIPPED (#%d >= 10000)", inline ? "| " : "", icons.ICON_MD_WARNING, bb.loop_fuse_tripped_uid)
+		widgets.text_coloredf(p.status_error, "%s%s Good job, you played yourself! LOOP FUSE TRIPPED (#%d)", inline ? "| " : "", icons.ICON_MD_WARNING, bb.loop_fuse_tripped_uid)
 		im.SameLine()
 		if im.SmallButton(reset_btn_id) {
 			engine.visual_script_reset_loop_fuse(ent)

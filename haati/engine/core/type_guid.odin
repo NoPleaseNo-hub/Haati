@@ -3,7 +3,7 @@ package core
 import "core:fmt"
 import "core:mem"
 import "base:runtime"
-import "core:reflect"
+@(require) import "core:reflect"
 import "core:encoding/uuid"
 
 Guid_Type_Map :: map[uuid.Identifier]typeid

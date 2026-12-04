@@ -17,16 +17,27 @@ _Ucontext :: struct {
 	ss_flags: c.int,
 	link:     rawptr,
 	mcsize:   c.size_t,
-	mcontext: rawptr, // ^_Mcontext_Arm64
+	mcontext: rawptr,
 }
 
-// _STRUCT_MCONTEXT64: exception state first, then the thread state.
+// _STRUCT_MCONTEXT64 on Apple Silicon (arm64): exception state first, then thread state.
 @(private = "file")
 _Mcontext_Arm64 :: struct #packed {
 	es_far: u64,
 	es_esr: u32,
 	es_exc: u32,
 	thread: darwin.arm_thread_state64_t,
+}
+
+// _STRUCT_MCONTEXT64 on Intel macOS (x86_64): 16-byte exception state + 16 GPRs before `rip`.
+@(private = "file")
+_Mcontext_Amd64 :: struct #packed {
+	es_trapno:     u16,
+	es_cpu:        u16,
+	es_err:        u32,
+	es_faultvaddr: u64,
+	gprs:          [16]u64, // rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8..r15
+	rip:           u64,
 }
 
 @(private)
@@ -37,6 +48,9 @@ _crash_fault_pc :: proc "contextless" (ctx: rawptr) -> (pc: rawptr, lr: rawptr) 
 	when ODIN_ARCH == .arm64 {
 		mc := (^_Mcontext_Arm64)(uc.mcontext)
 		return rawptr(uintptr(mc.thread.pc)), rawptr(uintptr(mc.thread.lr))
+	} else when ODIN_ARCH == .amd64 {
+		mc := (^_Mcontext_Amd64)(uc.mcontext)
+		return rawptr(uintptr(mc.rip)), nil
 	} else {
 		return nil, nil
 	}

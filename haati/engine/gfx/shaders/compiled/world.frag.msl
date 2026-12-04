@@ -6,6 +6,7 @@ using namespace metal;
 struct main0_out
 {
     float4 out_color [[color(0)]];
+    float4 out_albedo [[color(1)]];
 };
 
 struct main0_in
@@ -19,6 +20,7 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> tex [[textur
     main0_out out = {};
     float4 c = tex.sample(texSmplr, in.frag_uv) * in.frag_color;
     out.out_color = float4(pow(fast::max(c.xyz, float3(0.0)), float3(2.2000000476837158203125)), c.w);
+    out.out_albedo = float4(fast::clamp(c.xyz, float3(0.0), float3(1.0)), c.w);
     return out;
 }
 

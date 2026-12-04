@@ -7,7 +7,14 @@ using namespace metal;
 
 struct CompositeUBO
 {
+    float4x4 u_inv_proj;
+    float4x4 u_proj;
     float4 params;
+    float4 ao_params;
+    float4 depth_params;
+    float4 ssgi_params;
+    float4 gi_depth_params;
+    float4 sharp_params;
 };
 
 struct main0_out
@@ -21,26 +28,708 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
+float3 view_pos_fast_comp(thread const float2& tex_uv, thread const float& raw_d, constant CompositeUBO& v_53)
+{
+    float2 ndc_xy = float2((tex_uv.x * 2.0) - 1.0, 1.0 - (tex_uv.y * 2.0));
+    float w_den = (v_53.u_inv_proj[2].w * raw_d) + v_53.u_inv_proj[3].w;
+    float inv_w = 1.0 / ((abs(w_den) > 9.9999999747524270787835121154785e-07) ? w_den : 9.9999999747524270787835121154785e-07);
+    float vx = (((v_53.u_inv_proj[0].x * ndc_xy.x) + (v_53.u_inv_proj[2].x * raw_d)) + v_53.u_inv_proj[3].x) * inv_w;
+    float vy = (((v_53.u_inv_proj[1].y * ndc_xy.y) + (v_53.u_inv_proj[2].y * raw_d)) + v_53.u_inv_proj[3].y) * inv_w;
+    float vz = ((v_53.u_inv_proj[2].z * raw_d) + v_53.u_inv_proj[3].z) * inv_w;
+    return float3(vx, vy, vz);
+}
+
+static inline __attribute__((always_inline))
+float3 view_pos_at_px_comp(thread const float2& px_i, thread float& raw_d, constant CompositeUBO& v_53, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    float2 full_dim = float2(1.0) / fast::max(v_53.sharp_params.xy, float2(9.9999997473787516355514526367188e-06));
+    float2 clamped = fast::clamp(px_i, float2(0.0), fast::max(full_dim - float2(1.0), float2(0.0)));
+    float2 tex_uv = (clamped + float2(0.5)) * v_53.sharp_params.xy;
+    raw_d = u_depth.sample(u_depthSmplr, tex_uv).x;
+    float2 param = tex_uv;
+    float param_1 = raw_d;
+    return view_pos_fast_comp(param, param_1, v_53);
+}
+
+static inline __attribute__((always_inline))
+float3 reconstruct_view_normal_comp(thread const float2& center_px, thread const float3& P, thread bool& silhouette_edge, constant CompositeUBO& v_53, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    float2 full_dim = float2(1.0) / fast::max(v_53.sharp_params.xy, float2(9.9999997473787516355514526367188e-06));
+    float2 param = center_px + float2(1.0, 0.0);
+    float param_1;
+    float3 _222 = view_pos_at_px_comp(param, param_1, v_53, u_depth, u_depthSmplr);
+    float dr = param_1;
+    float3 Pr = _222;
+    float2 param_2 = center_px + float2(-1.0, 0.0);
+    float param_3;
+    float3 _232 = view_pos_at_px_comp(param_2, param_3, v_53, u_depth, u_depthSmplr);
+    float dl = param_3;
+    float3 Pl = _232;
+    float2 param_4 = center_px + float2(0.0, -1.0);
+    float param_5;
+    float3 _241 = view_pos_at_px_comp(param_4, param_5, v_53, u_depth, u_depthSmplr);
+    float dt = param_5;
+    float3 Pt = _241;
+    float2 param_6 = center_px + float2(0.0, 1.0);
+    float param_7;
+    float3 _250 = view_pos_at_px_comp(param_6, param_7, v_53, u_depth, u_depthSmplr);
+    float db = param_7;
+    float3 Pb = _250;
+    float _256;
+    if (center_px.x <= 0.5)
+    {
+        _256 = abs(Pr.z - P.z);
+    }
+    else
+    {
+        float _273;
+        if (center_px.x >= (full_dim.x - 1.5))
+        {
+            _273 = abs(P.z - Pl.z);
+        }
+        else
+        {
+            _273 = fast::min(abs(Pr.z - P.z), abs(P.z - Pl.z));
+        }
+        _256 = _273;
+    }
+    float dz_x = _256;
+    float _302;
+    if (center_px.y <= 0.5)
+    {
+        _302 = abs(Pb.z - P.z);
+    }
+    else
+    {
+        float _318;
+        if (center_px.y >= (full_dim.y - 1.5))
+        {
+            _318 = abs(P.z - Pt.z);
+        }
+        else
+        {
+            _318 = fast::min(abs(Pb.z - P.z), abs(P.z - Pt.z));
+        }
+        _302 = _318;
+    }
+    float dz_y = _302;
+    float sil_thresh = fast::max(0.07999999821186065673828125, abs(P.z) * 0.02500000037252902984619140625);
+    silhouette_edge = (dz_x > sil_thresh) || (dz_y > sil_thresh);
+    float3 _362;
+    if (center_px.x <= 0.5)
+    {
+        _362 = Pr - P;
+    }
+    else
+    {
+        float3 _375;
+        if (center_px.x >= (full_dim.x - 1.5))
+        {
+            _375 = P - Pl;
+        }
+        else
+        {
+            float3 _395;
+            if (abs(Pr.z - P.z) < abs(P.z - Pl.z))
+            {
+                _395 = Pr - P;
+            }
+            else
+            {
+                _395 = P - Pl;
+            }
+            _375 = _395;
+        }
+        _362 = _375;
+    }
+    float3 dx = _362;
+    float3 _412;
+    if (center_px.y <= 0.5)
+    {
+        _412 = Pb - P;
+    }
+    else
+    {
+        float3 _425;
+        if (center_px.y >= (full_dim.y - 1.5))
+        {
+            _425 = P - Pt;
+        }
+        else
+        {
+            float3 _445;
+            if (abs(Pb.z - P.z) < abs(P.z - Pt.z))
+            {
+                _445 = Pb - P;
+            }
+            else
+            {
+                _445 = P - Pt;
+            }
+            _425 = _445;
+        }
+        _412 = _425;
+    }
+    float3 dy = _412;
+    float lx2 = dot(dx, dx);
+    float ly2 = dot(dy, dy);
+    float p2 = dot(P, P);
+    float3 _474;
+    if (p2 > 9.9999999600419720025001879548654e-13)
+    {
+        _474 = (-P) * rsqrt(p2);
+    }
+    else
+    {
+        _474 = float3(0.0, 0.0, 1.0);
+    }
+    float3 fallback_n = _474;
+    if ((lx2 <= 1.0000000031710768509710513471353e-28) || (ly2 <= 1.0000000031710768509710513471353e-28))
+    {
+        return fallback_n;
+    }
+    float3 n = cross(dx * rsqrt(lx2), dy * rsqrt(ly2));
+    float len2 = dot(n, n);
+    if (len2 <= 9.9999999392252902907785028219223e-09)
+    {
+        return fallback_n;
+    }
+    n *= rsqrt(len2);
+    if (dot(n, P) > 0.0)
+    {
+        n = -n;
+    }
+    return n;
+}
+
+static inline __attribute__((always_inline))
+float view_z_fast_comp(thread const float& raw_d, constant CompositeUBO& v_53)
+{
+    float w_den = (v_53.u_inv_proj[2].w * raw_d) + v_53.u_inv_proj[3].w;
+    float inv_w = 1.0 / ((abs(w_den) > 9.9999999747524270787835121154785e-07) ? w_den : 9.9999999747524270787835121154785e-07);
+    return ((v_53.u_inv_proj[2].z * raw_d) + v_53.u_inv_proj[3].z) * inv_w;
+}
+
+static inline __attribute__((always_inline))
+float trace_ssr_comp(thread const float3& P_full, thread const float3& N_full, thread const float3& V_inc, thread const float& rough, thread float3& out_rad, constant CompositeUBO& v_53, thread texture2d<float> u_depth, thread const sampler u_depthSmplr, thread float4& gl_FragCoord, thread texture2d<float> u_hdr, thread const sampler u_hdrSmplr)
+{
+    out_rad = float3(0.0);
+    float3 R_vs = reflect(V_inc, N_full);
+    float cam_back_fade = 1.0 - smoothstep(0.20000000298023223876953125, 0.64999997615814208984375, R_vs.z);
+    if (cam_back_fade <= 0.00999999977648258209228515625)
+    {
+        return 0.0;
+    }
+    float ign = fract(52.98291778564453125 * fract(dot(gl_FragCoord.xy, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+    float3 ro = P_full + (N_full * fast::max(0.01600000075995922088623046875, abs(P_full.z) * 0.002199999988079071044921875));
+    float step_len = 0.05200000107288360595703125;
+    float jitter_mul = mix(0.920000016689300537109375 + (0.1599999964237213134765625 * ign), 0.7799999713897705078125 + (0.439999997615814208984375 * ign), smoothstep(0.07999999821186065673828125, 0.4199999868869781494140625, rough));
+    float t = step_len * jitter_mul;
+    float t_prev = 0.0;
+    float prev_dz = -1.0;
+    int behind_steps = 0;
+    float2 full_dim = float2(1.0) / fast::max(v_53.sharp_params.xy, float2(9.9999997473787516355514526367188e-06));
+    float _798;
+    bool param_6;
+    for (int i = 0; i < 18; i++)
+    {
+        float3 ray_p = ro + (R_vs * t);
+        if (ray_p.z >= (-0.0599999986588954925537109375))
+        {
+            break;
+        }
+        float4 clip = v_53.u_proj * float4(ray_p, 1.0);
+        if (clip.w <= 9.9999997473787516355514526367188e-06)
+        {
+            break;
+        }
+        float2 suv = float2(((clip.x / clip.w) * 0.5) + 0.5, 0.5 - ((clip.y / clip.w) * 0.5));
+        bool _663 = suv.x <= 0.0030000000260770320892333984375;
+        bool _671;
+        if (!_663)
+        {
+            _671 = suv.x >= 0.9969999790191650390625;
+        }
+        else
+        {
+            _671 = _663;
+        }
+        bool _678;
+        if (!_671)
+        {
+            _678 = suv.y <= 0.0030000000260770320892333984375;
+        }
+        else
+        {
+            _678 = _671;
+        }
+        bool _685;
+        if (!_678)
+        {
+            _685 = suv.y >= 0.9969999790191650390625;
+        }
+        else
+        {
+            _685 = _678;
+        }
+        if (_685)
+        {
+            break;
+        }
+        float sd = u_depth.sample(u_depthSmplr, suv).x;
+        if (sd < 0.99989998340606689453125)
+        {
+            float param = sd;
+            float surf_z = view_z_fast_comp(param, v_53);
+            float dz = surf_z - ray_p.z;
+            float max_thick = fast::max(0.20000000298023223876953125, (step_len * 1.64999997615814208984375) + (abs(ray_p.z) * 0.01400000043213367462158203125));
+            bool in_thick = (dz > 0.0030000000260770320892333984375) && (dz < max_thick);
+            bool crossed_wall = (dz > 0.0030000000260770320892333984375) && (prev_dz <= 0.0199999995529651641845703125);
+            if (in_thick || crossed_wall)
+            {
+                float lo_t = t_prev;
+                float hi_t = t;
+                for (int b = 0; b < 4; b++)
+                {
+                    float mid_t = 0.5 * (lo_t + hi_t);
+                    float3 mp = ro + (R_vs * mid_t);
+                    float4 mc = v_53.u_proj * float4(mp, 1.0);
+                    float inv_mw = 1.0 / fast::max(mc.w, 9.9999997473787516355514526367188e-06);
+                    float2 muv = float2(((mc.x * inv_mw) * 0.5) + 0.5, 0.5 - ((mc.y * inv_mw) * 0.5));
+                    float msd = u_depth.sample(u_depthSmplr, muv).x;
+                    if (msd < 0.99989998340606689453125)
+                    {
+                        float param_1 = msd;
+                        _798 = view_z_fast_comp(param_1, v_53) - mp.z;
+                    }
+                    else
+                    {
+                        _798 = -1.0;
+                    }
+                    float mdz = _798;
+                    if (mdz > 0.0)
+                    {
+                        hi_t = mid_t;
+                        suv = muv;
+                        sd = msd;
+                        dz = mdz;
+                    }
+                    else
+                    {
+                        lo_t = mid_t;
+                    }
+                }
+                bool _826 = (sd < 0.99989998340606689453125) && (dz >= (-0.02500000037252902984619140625));
+                bool _834;
+                if (_826)
+                {
+                    _834 = dz < (max_thick * 0.85000002384185791015625);
+                }
+                else
+                {
+                    _834 = _826;
+                }
+                if (_834)
+                {
+                    float2 hit_px = floor(suv * full_dim);
+                    float2 param_2 = suv;
+                    float param_3 = sd;
+                    float3 P_hit = view_pos_fast_comp(param_2, param_3, v_53);
+                    bool hit_sil = false;
+                    float2 param_4 = hit_px;
+                    float3 param_5 = P_hit;
+                    float3 _856 = reconstruct_view_normal_comp(param_4, param_5, param_6, v_53, u_depth, u_depthSmplr);
+                    hit_sil = param_6;
+                    float3 N_hit = _856;
+                    if (dot(N_hit, R_vs) > 0.2800000011920928955078125)
+                    {
+                        break;
+                    }
+                    float edge_x = smoothstep(0.00999999977648258209228515625, 0.14000000059604644775390625, fast::min(suv.x, 1.0 - suv.x));
+                    float edge_y = smoothstep(0.0199999995529651641845703125, 0.3400000035762786865234375, fast::min(suv.y, 1.0 - suv.y));
+                    float edge_fade = edge_x * edge_y;
+                    float dist_fade = 1.0 - smoothstep(12.5, 19.5, hi_t);
+                    float gloss_fade = 1.0 - smoothstep(0.0500000007450580596923828125, 0.3499999940395355224609375, rough);
+                    gloss_fade *= gloss_fade;
+                    float3 hit_col = fast::max(u_hdr.sample(u_hdrSmplr, suv).xyz, float3(0.0));
+                    if (rough > 0.12999999523162841796875)
+                    {
+                        float2 blur_r = v_53.sharp_params.xy * ((rough - 0.10999999940395355224609375) * 7.5);
+                        float3 c_n = fast::max(u_hdr.sample(u_hdrSmplr, fast::clamp(suv + float2(0.0, -blur_r.y), float2(0.00200000009499490261077880859375), float2(0.99800002574920654296875))).xyz, float3(0.0));
+                        float3 c_s = fast::max(u_hdr.sample(u_hdrSmplr, fast::clamp(suv + float2(0.0, blur_r.y), float2(0.00200000009499490261077880859375), float2(0.99800002574920654296875))).xyz, float3(0.0));
+                        float3 c_w = fast::max(u_hdr.sample(u_hdrSmplr, fast::clamp(suv + float2(-blur_r.x, 0.0), float2(0.00200000009499490261077880859375), float2(0.99800002574920654296875))).xyz, float3(0.0));
+                        float3 c_e = fast::max(u_hdr.sample(u_hdrSmplr, fast::clamp(suv + float2(blur_r.x, 0.0), float2(0.00200000009499490261077880859375), float2(0.99800002574920654296875))).xyz, float3(0.0));
+                        hit_col = (hit_col * 0.36000001430511474609375) + ((((c_n + c_s) + c_w) + c_e) * 0.1599999964237213134765625);
+                    }
+                    out_rad = fast::min(hit_col, float3(6.5));
+                    return fast::clamp(((edge_fade * dist_fade) * gloss_fade) * cam_back_fade, 0.0, 1.0);
+                }
+                break;
+            }
+            if (dz >= max_thick)
+            {
+                behind_steps++;
+                if (behind_steps >= 2)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                behind_steps = 0;
+            }
+            prev_dz = dz;
+        }
+        else
+        {
+            prev_dz = -1.0;
+            behind_steps = 0;
+        }
+        t_prev = t;
+        step_len *= 1.190000057220458984375;
+        t += step_len;
+    }
+    return 0.0;
+}
+
+static inline __attribute__((always_inline))
+float3 tonemap_crisp_vulkan(thread const float3& x)
+{
+    float3 c = fast::max(x, float3(0.0));
+    float luma = fast::max(dot(c, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)), 9.9999997473787516355514526367188e-06);
+    float toe = luma / (luma + 0.014999999664723873138427734375);
+    c *= mix(toe, 1.0, smoothstep(0.0, 0.180000007152557373046875, luma));
+    float shoulder_l = luma / (1.0 + (luma * 0.64999997615814208984375));
+    float3 lum_mapped = c * (shoulder_l / luma);
+    float3 soft_chan = c / (float3(1.0) + (c * 0.550000011920928955078125));
+    return fast::clamp(mix(lum_mapped, soft_chan, float3(0.3499999940395355224609375)), float3(0.0), float3(1.0));
+}
+
+static inline __attribute__((always_inline))
 float3 aces_fitted(thread const float3& x)
 {
     return fast::clamp((x * ((x * 2.5099999904632568359375) + float3(0.02999999932944774627685546875))) / ((x * ((x * 2.4300000667572021484375) + float3(0.589999973773956298828125))) + float3(0.14000000059604644775390625)), float3(0.0), float3(1.0));
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& _60 [[buffer(0)]], texture2d<float> u_hdr [[texture(0)]], texture2d<float> u_bloom [[texture(1)]], sampler u_hdrSmplr [[sampler(0)]], sampler u_bloomSmplr [[sampler(1)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [[buffer(0)]], texture2d<float> u_hdr [[texture(0)]], texture2d<float> u_bloom [[texture(1)]], texture2d<float> u_ao [[texture(2)]], texture2d<float> u_depth [[texture(3)]], texture2d<float> u_ssgi [[texture(4)]], texture2d<float> u_albedo [[texture(5)]], sampler u_hdrSmplr [[sampler(0)]], sampler u_bloomSmplr [[sampler(1)]], sampler u_aoSmplr [[sampler(2)]], sampler u_depthSmplr [[sampler(3)]], sampler u_ssgiSmplr [[sampler(4)]], sampler u_albedoSmplr [[sampler(5)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     float4 hdr = u_hdr.sample(u_hdrSmplr, in.frag_uv);
     float3 col = fast::max(hdr.xyz, float3(0.0));
-    if (_60.params.w > 0.5)
+    if (v_53.sharp_params.z > 0.004999999888241291046142578125)
+    {
+        float2 ts = v_53.sharp_params.xy;
+        float3 nb_n = fast::max(u_hdr.sample(u_hdrSmplr, (in.frag_uv + float2(0.0, -ts.y))).xyz, float3(0.0));
+        float3 nb_s = fast::max(u_hdr.sample(u_hdrSmplr, (in.frag_uv + float2(0.0, ts.y))).xyz, float3(0.0));
+        float3 nb_w = fast::max(u_hdr.sample(u_hdrSmplr, (in.frag_uv + float2(-ts.x, 0.0))).xyz, float3(0.0));
+        float3 nb_e = fast::max(u_hdr.sample(u_hdrSmplr, (in.frag_uv + float2(ts.x, 0.0))).xyz, float3(0.0));
+        float3 mn = fast::min(col, fast::min(fast::min(nb_n, nb_s), fast::min(nb_w, nb_e)));
+        float3 mx = fast::max(col, fast::max(fast::max(nb_n, nb_s), fast::max(nb_w, nb_e)));
+        float l_c = dot(col, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        float l_n = dot(nb_n, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        float l_s = dot(nb_s, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        float l_w = dot(nb_w, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        float l_e = dot(nb_e, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        float l_min = fast::min(l_c, fast::min(fast::min(l_n, l_s), fast::min(l_w, l_e)));
+        float l_max = fast::max(l_c, fast::max(fast::max(l_n, l_s), fast::max(l_w, l_e)));
+        float nz = (0.25 * (((l_n + l_s) + l_w) + l_e)) - l_c;
+        float adaptive = fast::clamp(1.0 - (abs(nz) / fast::max(l_max - l_min, 0.07999999821186065673828125)), 0.25, 1.0);
+        float peak_l = fast::max(col.x, fast::max(col.y, col.z));
+        float hdr_damp = 1.0 / (1.0 + (fast::max(peak_l - 1.0, 0.0) * 1.5));
+        float dark_sharp_gate = smoothstep(0.008000000379979610443115234375, 0.054999999701976776123046875, l_c);
+        float k = fast::clamp(((((-0.1599999964237213134765625) * fast::clamp(v_53.sharp_params.z, 0.0, 1.0)) * adaptive) * hdr_damp) * dark_sharp_gate, -0.1875, 0.0);
+        float3 sharpened = (col + ((((nb_n + nb_s) + nb_w) + nb_e) * k)) / float3(fast::max(1.0 + (4.0 * k), 9.9999997473787516355514526367188e-05));
+        col = fast::clamp(sharpened, mn, mx);
+    }
+    bool _1305 = v_53.ao_params.x > 0.5;
+    bool _1311;
+    if (_1305)
+    {
+        _1311 = v_53.ao_params.y > 9.9999997473787516355514526367188e-05;
+    }
+    else
+    {
+        _1311 = _1305;
+    }
+    bool need_ao = _1311;
+    bool _1316 = v_53.ssgi_params.x > 0.5;
+    bool _1322;
+    if (_1316)
+    {
+        _1322 = v_53.ssgi_params.y > 9.9999997473787516355514526367188e-05;
+    }
+    else
+    {
+        _1322 = _1316;
+    }
+    bool need_ssgi = _1322;
+    bool need_ssr = v_53.ssgi_params.z > 0.5;
+    if ((need_ao || need_ssgi) || need_ssr)
+    {
+        float full_d = u_depth.sample(u_depthSmplr, in.frag_uv).x;
+        if (full_d < 0.99989998340606689453125)
+        {
+            float4 alb_rough = u_albedo.sample(u_albedoSmplr, in.frag_uv);
+            float packed_mr = alb_rough.w;
+            float metal_flag = float((packed_mr >= 0.014999999664723873138427734375) && (packed_mr < 0.49500000476837158203125));
+            float _1362;
+            if (metal_flag > 0.5)
+            {
+                _1362 = fast::clamp((packed_mr - 0.0199999995529651641845703125) / 0.4600000083446502685546875, 0.039999999105930328369140625, 1.0);
+            }
+            else
+            {
+                float _1374;
+                if (packed_mr >= 0.49500000476837158203125)
+                {
+                    _1374 = fast::clamp((packed_mr - 0.5) / 0.4799999892711639404296875, 0.039999999105930328369140625, 1.0);
+                }
+                else
+                {
+                    _1374 = 1.0;
+                }
+                _1362 = _1374;
+            }
+            float rough = _1362;
+            bool pixel_ssr = need_ssr && (rough < 0.3499999940395355224609375);
+            if ((need_ao || need_ssgi) || pixel_ssr)
+            {
+                float2 param = in.frag_uv;
+                float param_1 = full_d;
+                float3 P_full = view_pos_fast_comp(param, param_1, v_53);
+                float2 full_px = floor(in.frag_uv / fast::max(v_53.sharp_params.xy, float2(9.9999997473787516355514526367188e-06)));
+                bool sil_edge = false;
+                float2 param_2 = full_px;
+                float3 param_3 = P_full;
+                bool param_4;
+                float3 _1418 = reconstruct_view_normal_comp(param_2, param_3, param_4, v_53, u_depth, u_depthSmplr);
+                sil_edge = param_4;
+                float3 N_full = _1418;
+                float full_key = fast::clamp(fast::max(-P_full.z, 0.1500000059604644775390625) / 100.0, 0.0, 1.0);
+                float plane_sig = fast::max(abs(P_full.z) * 0.0320000015199184417724609375, 0.039999999105930328369140625);
+                float inv_plane_sig2 = 1.0 / (plane_sig * plane_sig);
+                float3 surf_albedo = pow(fast::max(alb_rough.xyz, float3(0.0)), float3(2.2000000476837158203125));
+                if (pixel_ssr && (!sil_edge))
+                {
+                    float3 _1459;
+                    if (abs(v_53.u_proj[3].w) > 0.5)
+                    {
+                        _1459 = float3(0.0, 0.0, -1.0);
+                    }
+                    else
+                    {
+                        _1459 = normalize(P_full);
+                    }
+                    float3 V_inc = _1459;
+                    float3 param_5 = P_full;
+                    float3 param_6 = N_full;
+                    float3 param_7 = V_inc;
+                    float param_8 = rough;
+                    float3 param_9;
+                    float _1478 = trace_ssr_comp(param_5, param_6, param_7, param_8, param_9, v_53, u_depth, u_depthSmplr, gl_FragCoord, u_hdr, u_hdrSmplr);
+                    float3 ssr_rad = param_9;
+                    float ssr_alpha = _1478;
+                    if (ssr_alpha > 0.00200000009499490261077880859375)
+                    {
+                        float nov_vs = fast::clamp(dot(N_full, -V_inc), 0.0, 1.0);
+                        float om_nv = 1.0 - nov_vs;
+                        float om_nv2 = om_nv * om_nv;
+                        float3 f0 = mix(float3(0.039999999105930328369140625), surf_albedo, float3(metal_flag));
+                        float3 f_max = fast::max(float3(1.0 - rough), f0);
+                        float3 F_spec = f0 + ((f_max - f0) * ((om_nv2 * om_nv2) * om_nv));
+                        float3 sun_glint = fast::max(col - float3(1.60000002384185791015625), float3(0.0));
+                        float3 spec_replace = mix(fast::clamp(F_spec * 0.85000002384185791015625, float3(0.0), float3(0.75)), float3(0.87999999523162841796875), float3(metal_flag));
+                        float3 retained = (fast::max(col - sun_glint, float3(0.0)) * (float3(1.0) - (spec_replace * ssr_alpha))) + sun_glint;
+                        col = retained + ((ssr_rad * F_spec) * ssr_alpha);
+                    }
+                }
+                float2 ao_coord = (in.frag_uv * v_53.depth_params.zw) - float2(0.5);
+                float2 i0 = floor(ao_coord);
+                float2 f = fast::clamp(ao_coord - i0, float2(0.0), float2(1.0));
+                float2 max_c = fast::max(v_53.depth_params.zw - float2(1.0), float2(0.0));
+                float4 tap_acc = float4(0.0);
+                if (need_ao)
+                {
+                    float _1594;
+                    float _1615;
+                    for (int oy = 0; oy <= 1; oy++)
+                    {
+                        if (oy == 0)
+                        {
+                            _1594 = 1.0 - f.y;
+                        }
+                        else
+                        {
+                            _1594 = f.y;
+                        }
+                        float wy = _1594;
+                        for (int ox = 0; ox <= 1; ox++)
+                        {
+                            if (ox == 0)
+                            {
+                                _1615 = 1.0 - f.x;
+                            }
+                            else
+                            {
+                                _1615 = f.x;
+                            }
+                            float wx = _1615;
+                            float2 tc = fast::clamp(i0 + float2(float(ox), float(oy)), float2(0.0), max_c);
+                            float2 suv = (tc + float2(0.5)) * v_53.depth_params.xy;
+                            float4 s = u_ao.sample(u_aoSmplr, suv);
+                            float d_tap = u_depth.sample(u_depthSmplr, suv).x;
+                            float2 param_10 = suv;
+                            float param_11 = d_tap;
+                            float3 P_tap = view_pos_fast_comp(param_10, param_11, v_53);
+                            float plane_dist = abs(dot(P_tap - P_full, N_full));
+                            float w_plane = exp((-(plane_dist * plane_dist)) * inv_plane_sig2);
+                            float rel_dz = abs(s.y - full_key) / fast::max(full_key, 0.014999999664723873138427734375);
+                            float w = (fast::max(wx * wy, 9.9999997473787516355514526367188e-05) * exp(((-rel_dz) * rel_dz) * 40.0)) * w_plane;
+                            tap_acc.x += (s.x * w);
+                            tap_acc.y += (s.z * w);
+                            tap_acc.z += w;
+                        }
+                    }
+                }
+                float4 ssgi_acc = float4(0.0);
+                if (need_ssgi)
+                {
+                    float2 gi_coord = (in.frag_uv * v_53.gi_depth_params.zw) - float2(0.5);
+                    float2 gi_i0 = floor(gi_coord);
+                    float2 gi_f = fast::clamp(gi_coord - gi_i0, float2(0.0), float2(1.0));
+                    float2 gi_max_c = fast::max(v_53.gi_depth_params.zw - float2(1.0), float2(0.0));
+                    float _1759;
+                    float _1780;
+                    for (int oy_1 = 0; oy_1 <= 1; oy_1++)
+                    {
+                        if (oy_1 == 0)
+                        {
+                            _1759 = 1.0 - gi_f.y;
+                        }
+                        else
+                        {
+                            _1759 = gi_f.y;
+                        }
+                        float wy_1 = _1759;
+                        for (int ox_1 = 0; ox_1 <= 1; ox_1++)
+                        {
+                            if (ox_1 == 0)
+                            {
+                                _1780 = 1.0 - gi_f.x;
+                            }
+                            else
+                            {
+                                _1780 = gi_f.x;
+                            }
+                            float wx_1 = _1780;
+                            float2 tc_1 = fast::clamp(gi_i0 + float2(float(ox_1), float(oy_1)), float2(0.0), gi_max_c);
+                            float2 suv_1 = (tc_1 + float2(0.5)) * v_53.gi_depth_params.xy;
+                            float4 sg = u_ssgi.sample(u_ssgiSmplr, suv_1);
+                            float d_tap_1 = u_depth.sample(u_depthSmplr, suv_1).x;
+                            float2 param_12 = suv_1;
+                            float param_13 = d_tap_1;
+                            float3 P_tap_1 = view_pos_fast_comp(param_12, param_13, v_53);
+                            float plane_dist_1 = abs(dot(P_tap_1 - P_full, N_full));
+                            float w_plane_1 = exp((-(plane_dist_1 * plane_dist_1)) * inv_plane_sig2);
+                            float rel_dz_1 = abs(sg.w - full_key) / fast::max(full_key, 0.014999999664723873138427734375);
+                            float w_1 = (fast::max(wx_1 * wy_1, 9.9999997473787516355514526367188e-05) * exp(((-rel_dz_1) * rel_dz_1) * 40.0)) * w_plane_1;
+                            float4 _1866 = ssgi_acc;
+                            float3 _1868 = _1866.xyz + (fast::max(sg.xyz, float3(0.0)) * w_1);
+                            ssgi_acc.x = _1868.x;
+                            ssgi_acc.y = _1868.y;
+                            ssgi_acc.z = _1868.z;
+                            ssgi_acc.w += w_1;
+                        }
+                    }
+                }
+                float luma = dot(col, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+                float peak_hdr = fast::max(luma, fast::max(col.x, fast::max(col.y, col.z)) * 0.75);
+                float emissive_protect = smoothstep(0.85000002384185791015625, 1.7999999523162841796875, peak_hdr);
+                float3 ssgi_rgb = float3(0.0);
+                float gi_luma = 0.0;
+                if (need_ssgi)
+                {
+                    float3 _1911;
+                    if (ssgi_acc.w > 9.9999997473787516355514526367188e-06)
+                    {
+                        _1911 = ssgi_acc.xyz / float3(ssgi_acc.w);
+                    }
+                    else
+                    {
+                        _1911 = fast::max(u_ssgi.sample(u_ssgiSmplr, in.frag_uv).xyz, float3(0.0));
+                    }
+                    ssgi_rgb = _1911;
+                    gi_luma = dot(ssgi_rgb, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) * v_53.ssgi_params.y;
+                }
+                float total_luma = luma + gi_luma;
+                float dark_calm = smoothstep(0.008000000379979610443115234375, 0.064999997615814208984375, total_luma);
+                float gi_ao_mod = 1.0;
+                if (need_ao)
+                {
+                    float2 _1948;
+                    if (tap_acc.z > 9.9999997473787516355514526367188e-06)
+                    {
+                        _1948 = tap_acc.xy / float2(tap_acc.z);
+                    }
+                    else
+                    {
+                        _1948 = u_ao.sample(u_aoSmplr, in.frag_uv).xz;
+                    }
+                    float2 up_vals = _1948;
+                    float eff_ao_pow = mix(1.0, fast::max(v_53.ao_params.z, 0.25), dark_calm);
+                    float ao = pow(fast::clamp(up_vals.x, 0.0, 1.0), eff_ao_pow);
+                    float _1979;
+                    if (v_53.ao_params.w > 0.5)
+                    {
+                        _1979 = fast::clamp(up_vals.y, 0.25, 1.0);
+                    }
+                    else
+                    {
+                        _1979 = 1.0;
+                    }
+                    float sscs = _1979;
+                    float indir_weight = mix(1.0, 0.3499999940395355224609375, fast::clamp(luma / (luma + 0.5), 0.0, 1.0)) * mix(0.449999988079071044921875, 1.0, dark_calm);
+                    float ao_factor = mix(1.0, ao, fast::clamp(v_53.ao_params.y * indir_weight, 0.0, 1.0));
+                    float direct_lit_gate = smoothstep(0.017999999225139617919921875, 0.10999999940395355224609375, luma);
+                    float sscs_factor = mix(1.0, sscs, fast::clamp(v_53.ao_params.y * mix(1.0, 0.60000002384185791015625, indir_weight), 0.0, 1.0) * direct_lit_gate);
+                    float combined_factor = mix(ao_factor * sscs_factor, 1.0, emissive_protect);
+                    col *= combined_factor;
+                    gi_ao_mod = mix(1.0, ao, 0.7799999713897705078125) * mix(1.0, sscs, 0.449999988079071044921875 * direct_lit_gate);
+                }
+                if (need_ssgi)
+                {
+                    float3 gi_diff_alb = surf_albedo * mix(1.0, 0.119999997317790985107421875, metal_flag);
+                    float self_em_guard = 1.0 - smoothstep(1.2000000476837158203125, 3.0, peak_hdr);
+                    col += ((((ssgi_rgb * gi_diff_alb) * v_53.ssgi_params.y) * self_em_guard) * gi_ao_mod);
+                }
+            }
+        }
+    }
+    if (v_53.params.w > 0.5)
     {
         float3 bloom = fast::max(u_bloom.sample(u_bloomSmplr, in.frag_uv).xyz, float3(0.0));
-        col += (bloom * _60.params.y);
+        col += (bloom * v_53.params.y);
     }
-    col *= _60.params.x;
-    if (_60.params.z > 0.5)
+    col *= v_53.params.x;
+    if (v_53.params.z > 0.5)
     {
-        float3 param = col;
-        col = aces_fitted(param);
+        if (v_53.sharp_params.w < 0.5)
+        {
+            float3 param_14 = col;
+            col = tonemap_crisp_vulkan(param_14);
+        }
+        else
+        {
+            if (v_53.sharp_params.w < 1.5)
+            {
+                float3 param_15 = col;
+                col = aces_fitted(param_15);
+            }
+            else
+            {
+                col = fast::clamp(col, float3(0.0), float3(1.0));
+            }
+        }
     }
     else
     {

@@ -11,7 +11,7 @@ import engine "haati:engine"
 @(component={menu="Audio/AudioSource", ref_tags="Output"})
 @(typ_guid={guid="6f7fb020-d764-4ce1-bc09-d8088356bd22"})
 AudioSource :: struct {
-	using base:    engine.CompData `inspect:"-"`,
+	using base:    engine.CompData,
 	clip:                 engine.Asset_GUID `ext:"mp3,wav,ogg,flac"`,
 	volume:               f32,
 	pitch:                f32, // playback frequency ratio (1 = as authored)

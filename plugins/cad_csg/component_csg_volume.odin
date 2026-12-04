@@ -6,9 +6,9 @@ package cad_csg
 // partitioned at compile/runtime into 8m x 8m x 8m Spatial CSG Chunks (`CSG_Chunk`)
 // with an SOA AABB broadphase array (`brush_aabbs`) for cache-friendly culling.
 
-import jolt "haati:external/jolt"
 import engine "haati:engine"
 import gfx "haati:engine/gfx"
+import physics3d "haati:packages/physics3d"
 
 CSG_DEFAULT_CHUNK_SIZE :: f32(8.0)
 
@@ -52,18 +52,20 @@ CSG_Soft_Deform_Mode :: enum u8 {
 	Bulge_Outward    = 1, // Pulls/bulges surface outward along +Normal
 	Shockwave_Ripple = 2, // Damped sinusoidal concentric wave ring
 	Twist_Shear      = 3, // Tangential swirl / shear displacement in the surface plane
+	Bend_Beam        = 4, // Analytical Barr nonlinear hinge-bend (steel poles, girders, pipes)
 }
 
 // One active Soft Deformer coordinate-offset impulse stamp in volume-local space (`RAM-only` runtime state).
 // Deforms rendered visual vertices & the 2D Deformation Offset Texture (`p' = p + Δp`) with spring-damper
-// elastic recovery + permanent plastic denting while the underlying Jolt CSG collision stays 100% unchanged!
+// elastic recovery + permanent plastic denting while the underlying SDF collision evaluates analytical inverse warps!
 CSG_Soft_Deform_Stamp :: struct {
 	local_pos:      [3]f32,
 	local_normal:   [3]f32,
+	bend_axis:      [3]f32, // Unit longitudinal pole axis for `.Bend_Beam` (bend direction stored in `local_normal`)
 	radius:         f32,
-	plastic_depth:  f32, // Permanent plastic dent depth in meters
-	elastic_depth:  f32, // Transient elastic displacement in meters (oscillates & decays via spring-damper)
-	elastic_vel:    f32, // Current elastic velocity (m/s)
+	plastic_depth:  f32, // Permanent plastic dent depth (m) or bend angle (rad for `.Bend_Beam`)
+	elastic_depth:  f32, // Transient elastic displacement (m) or elastic bend angle (rad)
+	elastic_vel:    f32, // Current elastic velocity (m/s or rad/s)
 	stiffness:      f32, // Hooke spring constant k
 	damping:        f32, // Damping / recovery rate c
 	mode:           CSG_Soft_Deform_Mode,
@@ -106,73 +108,26 @@ CSG_Brush :: struct {
 	extrude_height:  f32,
 }
 
-CSG_VOXEL_RES   :: 24
-CSG_VOXEL_PTS   :: CSG_VOXEL_RES + 1
-CSG_BRICK_DIM   :: CSG_VOXEL_RES / 4 // 6 bricks per axis (each brick is 4x4x4 = 64 cells = 1 u64!)
-CSG_BRICK_COUNT :: CSG_BRICK_DIM * CSG_BRICK_DIM * CSG_BRICK_DIM // 216 u64 bricks per chunk
-
 CSG_Destruction_Backend :: enum u8 {
-	Lazy_Voxel_SDF  = 0, // Severed Steel Mode (Default): Pristine chunks stay exact polygons; blasted chunks convert on demand to O(1) 24^3 Voxel SDF + Surface Nets & Greedy Box Jolt colliders!
+	Lazy_Voxel_SDF  = 0, // Severed Steel Mode (Default): Pristine chunks stay exact polygons; blasted chunks convert on demand to sparse 64^3 Voxel SDF + Surface Nets & native SDF colliders!
 	Pure_Convex_CSG = 1, // Classic Half-Space Convex Polyhedron boolean splitting
 }
 
-// Per-chunk 24^3 Signed Distance Field (SDF) Voxel Grid for O(1) Severed Steel crater carving (~39 KB total, fits in L1/L2 cache!).
-// Accelerated by 64-bit `u64` 4x4x4 Brick Bitmasks (`surface_bricks`, `solid_bricks`, `cut_bricks`) + 4-bit nibble-packed materials.
-// Automatically turns any blasted CSG chunk into a self-hosted `.fmesh`:
-// - `base_shell_verts` / `base_shell_indices` retain the razor-sharp original CSG outer shell (clipped against `cut_sdf <= 0`),
-// - `sdf` + Surface Nets (`mat_slot == 1`, clipped inside `base_shell_hulls`) provide the 3D rocky crater/tunnel interior and Jolt collision!
-CSG_Voxel_Grid :: struct {
-	// 8-byte aligned dynamic arrays & 64-bit `u64` 4x4x4 Brick Bitmasks (1 bit per voxel cell = 64 cells per u64!)
-	base_shell_verts:         [dynamic]gfx.Vertex,
-	base_shell_indices:       [dynamic]u32,
-	base_shell_hulls:         [dynamic]CSG_Convex,
-	surface_bricks:           [CSG_BRICK_COUNT]u64, // Bit `b` = 1 iff cell crosses `sdf == 0` isosurface (`0 < neg_corners < 8`)
-	cut_bricks:               [CSG_BRICK_COUNT]u64, // Bit `b` = 1 iff cell is within the active cut narrow-band (`cut_sdf > -48`)
-
-	// 4-byte aligned f32 & u32 fields + 32-bit row bitmasks for 1-cycle bitwise flood-fill BFS & brick mask generation
-	origin:                   [3]f32, // Local chunk minimum corner
-	voxel_size:               f32,    // Size of 1 voxel cell in meters (chunk_span / 24.0)
-	uv_scale:                 f32,
-	cut_aabb_min:             [3]f32, // Tight local AABB of all carved blasts/slices for fast O(1) outer-shell triangle culling
-	cut_aabb_max:             [3]f32,
-	base_shell_slot0_count:   u32,
-	base_shell_submeshes:     [8]engine.Mesh_Submesh,
-	pt_solid_rows:            [CSG_VOXEL_PTS * CSG_VOXEL_PTS]u32, // Bit `x` = 1 iff `sdf[x,y,z] <= 0`
-
-	// 1-byte aligned SDF & 4-bit packed material arrays (zero internal padding!)
-	// Corner-sampled Signed Distance Field (`25 x 25 x 25`), quantized to `i8` where:
-	// `< 0` = inside solid, `> 0` = outside air, `0` = exact isosurface (`1 unit = voxel_size / 24.0`)
-	sdf:                      [CSG_VOXEL_PTS * CSG_VOXEL_PTS * CSG_VOXEL_PTS]i8,
-	// Pure Carving / Hole SDF (`25 x 25 x 25`), quantized to `i8` where:
-	// `< 0` = untouched by any blast/slice, `> 0` = carved away by a blast/slice, `0` = exact crater rim!
-	cut_sdf:                  [CSG_VOXEL_PTS * CSG_VOXEL_PTS * CSG_VOXEL_PTS]i8,
-	// 4-bit nibble-packed per-cell (`24 x 24 x 24 / 2 = 6,912` bytes) palette entry ID (`0..15`, 2 cells per byte!)
-	mat_packed:               [(CSG_VOXEL_RES * CSG_VOXEL_RES * CSG_VOXEL_RES) / 2]u8,
-	palette_colors:           [16][4]u8,
-	palette_mat_slots:        [16]u8,
-	base_color:               [4]u8, // Default outer chunk RGBA tint
-	cut_color:                [4]u8, // Carved crater / scorch RGBA tint
-	palette_count:            u8,
-	base_shell_submesh_count: u8,
-	has_cuts:                 bool,
-}
-
 // One 8m x 8m x 8m spatial cell inside a `CSGVolume` (like a Voxel Chunk, but for exact CSG polyhedra).
-// Owns its local convex polyhedra (or lazy-allocated Severed Steel `voxel_grid`), cached triangulated vertices/indices,
-// its own per-chunk GPU mesh GUID, and its own Jolt static BodyID.
+// Owns its local convex polyhedra (or lazy-allocated Severed Steel `voxel_grid64`), cached triangulated vertices/indices,
+// its own per-chunk GPU mesh GUID, and its own physics static BodyID.
 CSG_Chunk :: struct {
 	coord:                [3]i32,
 	aabb_min:             [3]f32,
 	aabb_max:             [3]f32,
 	destructible_hulls:   [dynamic]CSG_Convex,
 	indestructible_hulls: [dynamic]CSG_Convex,
-	voxel_grid:           ^CSG_Voxel_Grid,
+	voxel_grid64:         ^CSG_Voxel_Grid64,
 	verts:                [dynamic]gfx.Vertex,
 	indices:              [dynamic]u32,
 	submeshes:            [dynamic]engine.Mesh_Submesh,
 	chunk_mesh_guid:      engine.Asset_GUID,
-	jolt_shape:           ^jolt.Shape,
-	static_body:          jolt.BodyID,
+	static_body:          physics3d.BodyID,
 	dirty_physics:        bool,
 	dirty_gpu:            bool,
 }
@@ -181,7 +136,7 @@ CSG_Chunk :: struct {
 // PILLAR 2: CSG-BOUND MESH INSTANCE DECORATOR ("GOTHIC WALL / KITBASH LAYER")
 // ============================================================================
 // Purely visual architectural detail instances (`CSG_Detail_Instance`) attached to CSG surfaces.
-// - Zero Jolt physics collider overhead (`just for show`), batched into the volume's GPU render pass.
+// - Zero physics collider overhead (`just for show`), batched into the volume's GPU render pass.
 // - Automatically coupled to CSG destruction in RAM: when a Geo-Mod blast or 2-Point Clip Plane
 //   removes the backing CSG hull, unsupported detail instances set `destroyed_in_ram = true` and
 //   pop off as short-lived cosmetic debris on `physics3d.LAYER_DEBRIS_COSMETIC`!
@@ -216,10 +171,15 @@ CSG_Detail_Instance :: struct {
 // PILLAR 3: VALVE-STYLE 2D SHATTERABLE TEMPERED GLASS (`CSG_Glass_Pane`)
 // ============================================================================
 // 2D grid/Voronoi shatterable glass pane mounted in CSG window cutouts.
-// - Registers a thin static Jolt box collider on `physics3d.LAYER_GLASS_FENESTRATION` (`3`):
+// - Registers a thin static physics box collider on `physics3d.LAYER_GLASS_FENESTRATION` (`3`):
 //   • Blocks player & dynamic prop movement while intact
 //   • Transparent to AI Vision / Line-of-Sight (`physics3d.MASK_VISION_LOS`)
 //   • Intercepted & shattered by Weapon / Ballistic traces (`physics3d.MASK_WEAPON_TRACE`) and Geo-Mod blasts!
+
+CSG_Glass_Shard :: struct {
+	verts: [dynamic][2]f32,
+	area:  f32,
+}
 
 CSG_Glass_Pane :: struct {
 	id:                   u32,
@@ -238,12 +198,12 @@ CSG_Glass_Pane :: struct {
 	poly_points_2d:       [dynamic][2]f32, // Optional custom 2D polygon loop in (u_axis, v_axis) meters relative to `center`
 
 	// Runtime-only state in RAM (never written to `.scene` on disk; restored on scene reload / Reset Destruction!)
-	shattered_cells:      [dynamic]bool   `json:"-" inspect:"-"`,
-	shatter_impacts:      [dynamic][4]f32 `json:"-" inspect:"-"`, // (u_m, v_m, hole_radius_m, seed) for radial spiderweb fracture!
-	completely_shattered: bool            `json:"-" inspect:"-"`,
-	glass_body:           jolt.BodyID     `json:"-" inspect:"-"`,
-	glass_shape:          ^jolt.Shape     `json:"-" inspect:"-"`,
-	dirty_physics:        bool            `json:"-" inspect:"-"`,
+	shattered_cells:      [dynamic]bool           `json:"-" inspect:"-"`,
+	shatter_impacts:      [dynamic][4]f32         `json:"-" inspect:"-"`, // (u_m, v_m, hole_radius_m, seed) for diamond fracture!
+	shards:               [dynamic]CSG_Glass_Shard `json:"-" inspect:"-"`, // Surviving 2D convex glass shards after CSG diamond cuts
+	completely_shattered: bool                    `json:"-" inspect:"-"`,
+	glass_body:           physics3d.BodyID        `json:"-" inspect:"-"`,
+	dirty_physics:        bool                    `json:"-" inspect:"-"`,
 }
 
 CSG_Faker_Shape :: enum u8 {
@@ -253,23 +213,46 @@ CSG_Faker_Shape :: enum u8 {
 	Cylinder_Hull    = 3, // Cylinder CSG brush + margin
 }
 
-// How a 3D Mesh (or posed Skeletal Character / Statue) is decomposed & wrapped into a `CSGVolume`!
+// Analytical SDF primitive kind used by `Analytic_Primitive_Fit` and `Multi_Primitive_Compound` wrappers
+// (maps 1:1 to native `sdf.SDF_Shape_Kind` `.Sphere`, `.Box`, `.Capsule`, `.Cylinder` in `SDF_World`!).
+CSG_Analytic_Prim_Kind :: enum u8 {
+	Sphere   = 0,
+	Box      = 1,
+	Capsule  = 2,
+	Cylinder = 3,
+}
+
+CSG_Analytic_Prim :: struct {
+	kind:         CSG_Analytic_Prim_Kind,
+	local_pos:    [3]f32,
+	local_rot:    [4]f32, // Quaternion (x, y, z, w) in volume-local space
+	half_extents: [3]f32, // Box half-extents
+	radius:       f32,    // Sphere / Capsule / Cylinder radius (or Box corner bevel)
+	half_height:  f32,    // Capsule / Cylinder half-axis height along local Y
+}
+
+// How a 3D Mesh (or posed Skeletal Character / Statue) is decomposed & wrapped into a `CSGVolume` / SDF Collider!
 CSG_Mesh_Wrap_Mode :: enum u8 {
-	Exact_Face_Decompose  = 0, // Current Make CSG: Exact Concave-Plane Partitioning + 5-Ray Interior Classifier
-	Single_Bounding_Hull  = 1, // Fast 1-Hull Beveled k-DOP Envelope wrapping the whole mesh
-	Multi_Ray_Line_Trace  = 2, // Async Multi-Angle Line-Trace Sculptor: Fires a 3D grid of line traces across X/Y/Z + grazing rays to sculpt tight CSG spans
-	Anatomy_Sliced_Statue = 3, // Humanoid / Statue Sliced Line-Trace: Slices mesh into vertical/anatomical bands and fits ray-traced CSG hulls per section
+	Exact_Face_Decompose     = 0, // Exact Concave-Plane Partitioning + 5-Ray Interior Classifier (low-poly CAD)
+	Single_Bounding_Hull     = 1, // High-Density Geodesic k-DOP Hull (14..128 Fibonacci planes + tunable margin)
+	Multi_Ray_Line_Trace     = 2, // Multi-Section Spherical Ray-Traced Hulls (2..16 sections + multipass refine)
+	Anatomy_Sliced_Statue    = 3, // Humanoid / Statue Sliced Line-Trace (bands + limb/torso island separation)
+	Analytic_Primitive_Fit   = 4, // Exact Analytical SDF Primitive (Auto Best-Fit or Sphere / Capsule / Cylinder / Box)
+	Multi_Primitive_Compound = 5, // Jolt-Style Multi-Collider SDF Compound (2..64 packed Spheres + Capsules + Boxes)
+	FMesh_Brickmap_SDF       = 6, // Cached Mesh-SDF Brickmap + Sparse 64^3 Voxel Cuts (.fmesh)
 }
 
 @(component={menu="CSG/CSGVolume"})
 @(typ_guid={guid = "a48c7e21-9b34-4d12-8f65-3c91a7b4e210"})
 CSGVolume :: struct {
-	using base:                  engine.CompData `inspect:"-"`,
+	using base:                  engine.CompData,
 	chunk_size:                  f32,
 	ground_y:                    f32,
 	material_preset:             CSG_Material_Preset,
 	blast_resistance:            f32, // Custom resistance multiplier (default 1.0; >1.0 = harder to break, <1.0 = easier to break)
 	custom_material_guid:        engine.Asset_GUID `inspect:"-"`,
+	damage_material_guid:        engine.Asset_GUID `inspect:"-"`, // Optional bent/strained/scarred override material for submesh slot 1
+	damage_strain_threshold:     f32,
 	soft_deform_enabled:         bool,
 	deform_debug_heatmap:        bool `json:"-" inspect:"-"`,
 	enable_structural_collapse:  bool,
@@ -278,6 +261,9 @@ CSGVolume :: struct {
 	is_dynamic_rigidbody:        bool,
 	cast_planar_shadows:         bool,
 	debris_collider_mode:        Debris_Collider_Mode `inspect:"-"`,
+	collision_channel:           physics3d.Collision_Channel,
+	blocks_channels:             physics3d.Collision_Mask,
+	collision_mask:              physics3d.Collision_Mask,
 	next_brush_id:               u32 `inspect:"-"`,
 	brushes:                     [dynamic]CSG_Brush,
 
@@ -287,6 +273,7 @@ CSGVolume :: struct {
 	is_faker_mesh:               bool,
 	destruction_backend:         CSG_Destruction_Backend,
 	faker_mesh_guid:             engine.Asset_GUID `inspect:"-"`,
+	faker_mesh_local_id:         engine.Local_ID   `inspect:"-"`,
 	faker_material_guid:         engine.Asset_GUID `inspect:"-"`,
 	faker_cut_material_guid:     engine.Asset_GUID `inspect:"-"`, // Optional override material/texture for sliced/blasted interior (empty = fallback to mesh's own material!)
 	cut_material_palette:        [dynamic]engine.Asset_GUID `inspect:"-"`, // Per-destruction material slots `1..7` so each cut/blast keeps its own texture!
@@ -312,9 +299,12 @@ CSGVolume :: struct {
 	detail_instances:            [dynamic]CSG_Detail_Instance `inspect:"-"`,
 	glass_panes:                 [dynamic]CSG_Glass_Pane      `inspect:"-"`,
 
-	// Baked / converted convex hulls & recorded blast craters (persisted in .scene for Scene Composition!)
+	// Baked / converted convex hulls, analytical SDF primitives & recorded blast craters (persisted in .scene!)
 	runtime_hulls:               [dynamic]CSG_Convex         `inspect:"-"`, // Pre-carved / baked hulls (from Mesh->CSG, Bake CSG, or detached islands)
+	analytic_prims:              [dynamic]CSG_Analytic_Prim  `inspect:"-"`, // Exact SDF Sphere / Capsule / Cylinder / Box or Jolt-style Multi-Primitive Compound
+	wrap_mode_used:              CSG_Mesh_Wrap_Mode          `inspect:"-"`,
 	recorded_blasts:             [dynamic]CSG_Recorded_Blast `inspect:"-"`,
+	faker_slice_planes:          [dynamic][4]f32             `inspect:"-"`, // Volume-local cut planes for sliced .fmesh pieces (dot(n, p) - d > 0 is carved away)
 
 	// Runtime Soft Deformer Coordinate-Offset Stamps (`p' = p + Δp(x, t)` in RAM while CSG collision stays unchanged!)
 	soft_deform_stamps:          [dynamic]CSG_Soft_Deform_Stamp `json:"-" inspect:"-"`,
@@ -322,16 +312,35 @@ CSGVolume :: struct {
 	// Runtime / SOA broadphase state (never serialized to JSON)
 	brush_aabbs:                 [dynamic][2][3]f32          `json:"-" inspect:"-"`,
 	chunks:                      map[[3]i32]^CSG_Chunk       `json:"-" inspect:"-"`,
+	faker_cut_grid64:            ^CSG_Voxel_Grid64           `json:"-" inspect:"-"`,
+	faker_static_body:           physics3d.BodyID            `json:"-" inspect:"-"`,
 	mesh_guid:                   engine.Asset_GUID           `json:"-" inspect:"-"`,
 	shadow_mesh_guid:            engine.Asset_GUID           `json:"-" inspect:"-"`,
 	compiled:                    bool                        `json:"-" inspect:"-"`,
 	gpu_dirty:                   bool                        `json:"-" inspect:"-"`,
+	deform_gpu_dirty:            bool                        `json:"-" inspect:"-"`,
+	faker_clipped_empty:         bool                        `json:"-" inspect:"-"`,
+	faker_async_in_flight:       bool                        `json:"-" inspect:"-"`,
+	faker_async_clip_gen:        u32                         `json:"-" inspect:"-"`,
+	csg_tri_async_gen:           u32                         `json:"-" inspect:"-"`,
+	faker_hold_physics_until_clipped: bool                   `json:"-" inspect:"-"`,
+	faker_hide_until_clipped:    bool                        `json:"-" inspect:"-"`,
+	faker_stale_pivot_offset:    [3]f32                      `json:"-" inspect:"-"`,
+	last_custom_mat_white:       bool                        `json:"-" inspect:"-"`,
+	has_cached_local_aabb:       bool                        `json:"-" inspect:"-"`,
+	cached_local_aabb_min:       [3]f32                      `json:"-" inspect:"-"`,
+	cached_local_aabb_max:       [3]f32                      `json:"-" inspect:"-"`,
 	physics_world_id:            u64                         `json:"-" inspect:"-"`,
-	dynamic_body:                jolt.BodyID                 `json:"-" inspect:"-"`,
-	dynamic_shape:               ^jolt.Shape                 `json:"-" inspect:"-"`,
+	dynamic_body:                physics3d.BodyID            `json:"-" inspect:"-"`,
 	last_physics_pos:            [3]f32                      `json:"-" inspect:"-"`,
 	last_physics_rot:            [4]f32                      `json:"-" inspect:"-"`,
 	has_physics_sync:            bool                        `json:"-" inspect:"-"`,
+	pending_lin_vel:             [3]f32                      `json:"-" inspect:"-"`,
+	pending_ang_vel:             [3]f32                      `json:"-" inspect:"-"`,
+	has_pending_vel:             bool                        `json:"-" inspect:"-"`,
+	lazy_collider_tier:          u8                          `json:"-" inspect:"-"`,
+	fused_into_ground:           bool                        `json:"-" inspect:"-"`,
+	debris_settle_timer:         f32                         `json:"-" inspect:"-"`,
 }
 
 reset_CSGVolume :: proc(vol: ^CSGVolume) {
@@ -363,6 +372,10 @@ reset_CSGVolume :: proc(vol: ^CSGVolume) {
 			if gp.poly_points_2d != nil do delete(gp.poly_points_2d)
 			if gp.shattered_cells != nil do delete(gp.shattered_cells)
 			if gp.shatter_impacts != nil do delete(gp.shatter_impacts)
+			for &sh in gp.shards {
+				if sh.verts != nil do delete(sh.verts)
+			}
+			if gp.shards != nil do delete(gp.shards)
 		}
 		delete(vol.glass_panes)
 		vol.glass_panes = nil
@@ -379,17 +392,28 @@ reset_CSGVolume :: proc(vol: ^CSGVolume) {
 		delete(vol.recorded_blasts)
 		vol.recorded_blasts = nil
 	}
+	if vol.analytic_prims != nil {
+		delete(vol.analytic_prims)
+		vol.analytic_prims = nil
+	}
+	if vol.faker_slice_planes != nil {
+		delete(vol.faker_slice_planes)
+		vol.faker_slice_planes = nil
+	}
 	vol.chunk_size = CSG_DEFAULT_CHUNK_SIZE
 	vol.ground_y = 0.0
 	vol.material_preset = .Concrete
 	vol.blast_resistance = 1.0
 	vol.custom_material_guid = {}
+	vol.damage_material_guid = {}
+	vol.damage_strain_threshold = 0.35
 	vol.soft_deform_enabled = false
 	vol.deform_debug_heatmap = false
 	vol.is_faker_mesh = false
 	vol.destruction_backend = .Lazy_Voxel_SDF
 	vol.is_ghoul_bone_csg = false
 	vol.faker_mesh_guid = {}
+	vol.faker_mesh_local_id = 0
 	vol.faker_material_guid = {}
 	vol.faker_cut_material_guid = {}
 	vol.faker_shape_kind = .Auto_Convex_Hull
@@ -408,9 +432,24 @@ reset_CSGVolume :: proc(vol: ^CSGVolume) {
 	vol.is_dynamic_rigidbody = false
 	vol.cast_planar_shadows = true
 	vol.debris_collider_mode = .Drunken_Sphere
+	vol.collision_channel = .Solid_World
+	vol.blocks_channels   = physics3d.CHANNEL_SOLID_WORLD
+	vol.collision_mask    = physics3d.MASK_ALL
 	vol.next_brush_id = 1
 	vol.compiled = false
 	vol.gpu_dirty = false
+	vol.deform_gpu_dirty = false
+	vol.csg_tri_async_gen = 0
+	vol.faker_hold_physics_until_clipped = false
+	vol.faker_hide_until_clipped = false
+	vol.faker_stale_pivot_offset = {}
+	vol.has_pending_vel = false
+	vol.pending_lin_vel = {}
+	vol.pending_ang_vel = {}
+	vol.last_custom_mat_white = false
+	vol.lazy_collider_tier = 0
+	vol.fused_into_ground = false
+	vol.debris_settle_timer = 0
 }
 
 on_validate_CSGVolume :: proc(vol: ^CSGVolume) {
@@ -452,6 +491,10 @@ cleanup_CSGVolume :: proc(vol: ^CSGVolume) {
 			if gp.poly_points_2d != nil do delete(gp.poly_points_2d)
 			if gp.shattered_cells != nil do delete(gp.shattered_cells)
 			if gp.shatter_impacts != nil do delete(gp.shatter_impacts)
+			for &sh in gp.shards {
+				if sh.verts != nil do delete(sh.verts)
+			}
+			if gp.shards != nil do delete(gp.shards)
 		}
 		delete(vol.glass_panes)
 		vol.glass_panes = nil
@@ -467,6 +510,14 @@ cleanup_CSGVolume :: proc(vol: ^CSGVolume) {
 	if vol.recorded_blasts != nil {
 		delete(vol.recorded_blasts)
 		vol.recorded_blasts = nil
+	}
+	if vol.analytic_prims != nil {
+		delete(vol.analytic_prims)
+		vol.analytic_prims = nil
+	}
+	if vol.faker_slice_planes != nil {
+		delete(vol.faker_slice_planes)
+		vol.faker_slice_planes = nil
 	}
 	engine.comp_zero(vol)
 }

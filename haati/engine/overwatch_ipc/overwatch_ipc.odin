@@ -10,9 +10,11 @@ package overwatch_ipc
 // (`EXCEPTION_ACCESS_VIOLATION`) and infinite-loop hangs!
 
 import "base:intrinsics"
+import "core:strconv"
+import "core:strings"
 
 OW_MAGIC           :: u64(0x4D48_4F57_4950_4331) // "MHOWIPC1"
-OW_VERSION         :: u32(1)
+OW_VERSION         :: u32(2)
 OW_FRAME_RING_CAP  :: 2048
 OW_FRAME_RING_MASK :: u64(OW_FRAME_RING_CAP - 1)
 OW_EVENT_RING_CAP  :: 512
@@ -112,7 +114,9 @@ Overwatch_SHM_Header :: struct {
 	total_jobs_executed:   u64,
 	total_work_steals:     u64,
 	main_assist_jobs:      u64,
-	worker_jobs:           [16]u64,
+	worker_jobs:           [64]u64,
+	main_thread_id:        u32,
+	worker_thread_ids:     [64]u32,
 }
 
 Overwatch_SHM_Block :: struct {
@@ -208,4 +212,89 @@ push_event :: proc(
 	slot^ = ev
 	intrinsics.atomic_store_explicit(&slot.seq, next_seq, .Release)
 	intrinsics.atomic_store_explicit(&blk.header.event_write_seq, next_seq, .Release)
+}
+
+// Generic cross-platform shared-memory region handle (`relaunch_shm`, etc.).
+Raw_SHM_Mapping :: struct {
+	handle:   rawptr,
+	view:     rawptr,
+	size:     uint,
+	is_owner: bool,
+	fd:       i32,
+	shm_name: [160]u8,
+}
+
+// Normalizes a Windows/cross-platform SHM name (e.g. `Local\Haati_Vault_123`) into
+// an XNU- & Linux-safe POSIX `shm_open` name (`<= 30` chars including leading `/`,
+// satisfying macOS XNU's strict `PSHMNAMLEN = 31` byte limit!) null-terminated in `buf`.
+posix_shm_normalize_name :: proc(name: string, buf: []u8) -> string {
+	if len(buf) < 32 || name == "" do return ""
+	s := name
+	if strings.has_prefix(s, "Local\\") {
+		s = s[len("Local\\"):]
+	} else if strings.has_prefix(s, "Global\\") {
+		s = s[len("Global\\"):]
+	}
+	s = strings.trim_left(s, "/\\")
+	if s == "" do return ""
+
+	// XNU `PSHMNAMLEN` is 31 bytes including trailing NUL -> max 30 chars (`/` + 29 chars).
+	MAX_POSIX_SHM_BODY :: 29
+	if len(s) <= MAX_POSIX_SHM_BODY {
+		buf[0] = '/'
+		n := 1
+		for i := 0; i < len(s); i += 1 {
+			ch := s[i]
+			if ch == '\\' || ch == '/' do ch = '_'
+			buf[n] = ch
+			n += 1
+		}
+		buf[n] = 0
+		return string(buf[:n])
+	}
+
+	// Deterministically compact long names via 64-bit FNV-1a: `/ht_<8prefix>_<16hex>` (29 chars total).
+	h: u64 = 0xcbf29ce484222325
+	for i := 0; i < len(s); i += 1 {
+		ch := s[i]
+		if ch == '\\' || ch == '/' do ch = '_'
+		h ~= u64(ch)
+		h *= 0x100000001b3
+	}
+	prefix_clean: [8]u8
+	for i := 0; i < 8; i += 1 {
+		ch := s[i]
+		if ch == '\\' || ch == '/' do ch = '_'
+		prefix_clean[i] = ch
+	}
+	hex_digits := "0123456789abcdef"
+	buf[0] = '/'
+	buf[1] = 'h'
+	buf[2] = 't'
+	buf[3] = '_'
+	for i := 0; i < 8; i += 1 {
+		buf[4 + i] = prefix_clean[i]
+	}
+	buf[12] = '_'
+	for i := 0; i < 16; i += 1 {
+		shift := uint((15 - i) * 4)
+		buf[13 + i] = hex_digits[(h >> shift) & 0xf]
+	}
+	buf[29] = 0
+	return string(buf[:29])
+}
+
+// Parses `TracerPid:\t<pid>` from `/proc/<pid>/status` content.
+parse_linux_tracer_pid :: proc(status_txt: string) -> int {
+	rest := status_txt
+	for line in strings.split_lines_iterator(&rest) {
+		if strings.has_prefix(line, "TracerPid:") {
+			val_s := strings.trim_space(line[len("TracerPid:"):])
+			if pid, ok := strconv.parse_int(val_s); ok {
+				return pid
+			}
+			return 0
+		}
+	}
+	return 0
 }

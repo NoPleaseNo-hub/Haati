@@ -325,10 +325,9 @@ _rt_draw_position_block :: proc(driven: bool) {
 
 @(private = "file")
 _rt_draw_raw_toggle :: proc(size: f32) {
-	on := handles.rect_raw_edit // the click below flips the flag; the pop must match the push
-	if on do im.PushStyleColorImVec4(.Button, im.GetStyleColorVec4(.ButtonActive)^)
-	if im.Button("R", {size, size}) do handles.rect_raw_edit = !handles.rect_raw_edit
-	if on do im.PopStyleColor()
+	if widgets.toggle_button("R", handles.rect_raw_edit, {size, size}) {
+		handles.rect_raw_edit = !handles.rect_raw_edit
+	}
 	widgets.tooltip("Raw edit mode: anchor and pivot edits leave position and size as they are, so the rect moves")
 }
 

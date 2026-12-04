@@ -6,6 +6,7 @@ package audio_tests
 
 import "core:encoding/json"
 import "core:encoding/uuid"
+import "core:math"
 import "core:os"
 import "core:testing"
 import mix "vendor:sdl3/mixer"
@@ -14,6 +15,38 @@ import "haati:engine_editor/asset_pipeline"
 import audio "haati:packages/audio"
 import audio_editor "haati:packages/audio/editor"
 import common "haati:tests/common"
+
+@(private = "file")
+_write_test_wav :: proc(path: string) -> bool {
+	SAMPLE_RATE :: 22050
+	FRAMES :: 2205
+	AMPLITUDE :: 0.5
+	data_size := u32(FRAMES * 2)
+	out := make([dynamic]u8, 0, int(data_size) + 44, context.temp_allocator)
+	w_u16 :: proc(out: ^[dynamic]u8, v: u16) { append(out, u8(v), u8(v >> 8)) }
+	w_u32 :: proc(out: ^[dynamic]u8, v: u32) {
+		append(out, u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24))
+	}
+	append(&out, "RIFF")
+	w_u32(&out, 36 + data_size)
+	append(&out, "WAVE")
+	append(&out, "fmt ")
+	w_u32(&out, 16)
+	w_u16(&out, 1)
+	w_u16(&out, 1)
+	w_u32(&out, SAMPLE_RATE)
+	w_u32(&out, SAMPLE_RATE * 2)
+	w_u16(&out, 2)
+	w_u16(&out, 16)
+	append(&out, "data")
+	w_u32(&out, data_size)
+	for i in 0 ..< FRAMES {
+		s := AMPLITUDE * math.sin(2 * math.PI * 440 * f64(i) / SAMPLE_RATE)
+		v := i16(s * 32767)
+		w_u16(&out, u16(v))
+	}
+	return os.write_entire_file(path, out[:]) == nil
+}
 
 @(test)
 test_one_shot_lifecycle :: proc(t: ^testing.T) {
@@ -34,7 +67,7 @@ test_one_shot_lifecycle :: proc(t: ^testing.T) {
 		os.remove(wav)
 		os.remove(wav + ".meta")
 		os.remove(src_dir)
-		_remove_tree("library")
+		common.remove_tree("library")
 	}
 
 	asset_pipeline.asset_pipeline_init()
@@ -100,7 +133,7 @@ test_one_shot_pool_cap_stealing_and_shutdown :: proc(t: ^testing.T) {
 		os.remove(wav)
 		os.remove(wav + ".meta")
 		os.remove(src_dir)
-		_remove_tree("library")
+		common.remove_tree("library")
 	}
 
 	asset_pipeline.asset_pipeline_init()

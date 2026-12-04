@@ -142,12 +142,13 @@ _bw_json_value :: proc(w: ^_Bin_Writer, v: json.Value) {
 		}
 	case json.Object:
 		_bw_u8(w, u8(_Bin_JSON_Tag.Object))
-		_bw_u32(w, u32(len(val)))
-		if len(val) > 0 {
-			keys := make([dynamic]string, 0, len(val), context.temp_allocator)
-			for k in val {
-				append(&keys, k)
-			}
+		keys := make([dynamic]string, 0, len(val), context.temp_allocator)
+		for k in val {
+			if len(k) > 0 && k[0] == '_' && !strings.has_prefix(k, "__") do continue
+			append(&keys, k)
+		}
+		_bw_u32(w, u32(len(keys)))
+		if len(keys) > 0 {
 			slice.sort(keys[:])
 			for k in keys {
 				_bw_str(w, k)

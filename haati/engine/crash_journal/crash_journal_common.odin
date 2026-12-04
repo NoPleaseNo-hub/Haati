@@ -358,6 +358,7 @@ Sandbox_Fault_Info :: struct {
 	occurred:   bool,
 	code:       u32,
 	line:       i32,
+	fault_pc:   uintptr,
 	reason:     [256]byte,
 	reason_len: int,
 	file:       [260]byte,
@@ -381,14 +382,84 @@ sandbox_fault_proc :: proc(f: ^Sandbox_Fault_Info) -> string {
 	return string(f.proc_name[:min(f.proc_len, len(f.proc_name))])
 }
 
+// Human-friendly headline for WolfGuard banners and logs ("Good job, you played yourself! ...").
+sandbox_fault_headline :: proc(f: ^Sandbox_Fault_Info) -> string {
+	if f == nil do return "Good job, you played yourself! Script fault caught by WolfGuard"
+	switch f.code {
+	case SANDBOX_CODE_INFINITE_LOOP:
+		return "Good job, you played yourself! Infinite loop / script hang timed out"
+	case 0xC00000FD:
+		return "Good job, you played yourself! Stack overflow (infinite recursion)"
+	case 0xC0000094, 0xC000008E:
+		return "Good job, you played yourself! Divided by zero"
+	case 0xC000001D:
+		return "Good job, you played yourself! Runtime trap / illegal instruction (e.g. divide by zero)"
+	case 0xC0000005:
+		return "Good job, you played yourself! Dereferenced a nil / invalid pointer"
+	case 0x80000003, 0xC000008C:
+		return "Good job, you played yourself! Out-of-bounds index or runtime trap"
+	}
+	return "Good job, you played yourself! Script fault caught by WolfGuard"
+}
+
+// Unwinds immediately out of an active `sandbox_exec` block with a custom synthetic fault.
+sandbox_trigger_custom_fault :: proc(code: u32, reason, file, proc_name: string, line: i32 = 0) -> bool {
+	if _sandbox_depth <= 0 do return false
+	_sandbox_fault = {
+		occurred = true,
+		code     = code,
+		line     = line,
+	}
+	_sandbox_fault.reason_len = _sandbox_copy_str(_sandbox_fault.reason[:], reason)
+	_sandbox_fault.file_len   = _sandbox_copy_str(_sandbox_fault.file[:], file)
+	_sandbox_fault.proc_len   = _sandbox_copy_str(_sandbox_fault.proc_name[:], proc_name)
+	slot := _sandbox_depth - 1
+	_sandbox_depth = slot
+	libc.longjmp(&_sandbox_jmp_stack[slot], 1)
+}
+
+SANDBOX_MAX_DEPTH :: 4
+
+SANDBOX_CODE_INFINITE_LOOP :: u32(0xE000_100F)
+
+@(private = "package")
+_OS_Wolf_Guard_Hang_Token :: struct {
+	active:        bool,
+	gen:           u64,
+	prev_gen:      u64,
+	prev_deadline: i64,
+	prev_fault:    ^Sandbox_Fault_Info,
+	prev_thread:   rawptr,
+}
+
 @(thread_local)
-_sandbox_active: bool
+_sandbox_depth: int
 
 @(thread_local)
 _sandbox_fault: Sandbox_Fault_Info
 
 @(thread_local)
-_sandbox_jmp_buf: libc.jmp_buf
+_sandbox_jmp_stack: [SANDBOX_MAX_DEPTH]libc.jmp_buf
+
+@(private = "file")
+_unrecoverable_zone_depth: i32
+
+// Marks regions (e.g. active SDL_GPU command/render pass or SDF physics step)
+// where a VEH longjmp would wedge driver/allocator/worker locks and poison state.
+enter_unrecoverable_zone :: proc "contextless" () {
+	intrinsics.atomic_add_explicit(&_unrecoverable_zone_depth, 1, .Acq_Rel)
+}
+
+leave_unrecoverable_zone :: proc "contextless" () {
+	prev := intrinsics.atomic_sub_explicit(&_unrecoverable_zone_depth, 1, .Acq_Rel)
+	if prev <= 1 {
+		intrinsics.atomic_store_explicit(&_unrecoverable_zone_depth, 0, .Release)
+	}
+}
+
+in_unrecoverable_zone :: #force_inline proc "contextless" () -> bool {
+	return intrinsics.atomic_load_explicit(&_unrecoverable_zone_depth, .Acquire) > 0
+}
 
 @(private = "package")
 _sandbox_copy_cstr :: proc "contextless" (dst: []byte, s: cstring) -> int {
@@ -413,7 +484,7 @@ _sandbox_copy_str :: proc "contextless" (dst: []byte, s: string) -> int {
 }
 
 sandbox_record_assertion_fault :: proc "c" (msg, file, proc_name: cstring, line: i32) {
-	if !_sandbox_active do return
+	if _sandbox_depth <= 0 do return
 	_sandbox_fault = {
 		occurred = true,
 		code     = 1,
@@ -422,18 +493,19 @@ sandbox_record_assertion_fault :: proc "c" (msg, file, proc_name: cstring, line:
 	_sandbox_fault.reason_len = _sandbox_copy_cstr(_sandbox_fault.reason[:], msg)
 	_sandbox_fault.file_len   = _sandbox_copy_cstr(_sandbox_fault.file[:], file)
 	_sandbox_fault.proc_len   = _sandbox_copy_cstr(_sandbox_fault.proc_name[:], proc_name)
-	_sandbox_active = false
-	libc.longjmp(&_sandbox_jmp_buf, 1)
+	slot := _sandbox_depth - 1
+	_sandbox_depth = slot
+	libc.longjmp(&_sandbox_jmp_stack[slot], 1)
 }
 
 sandbox_is_active :: proc "contextless" () -> bool {
-	return _sandbox_active
+	return _sandbox_depth > 0
 }
 
 // Assertion failure handler usable inside `sandbox_exec` blocks: records fault location into fixed
 // static storage with zero heap allocations and unwinds cleanly back to `sandbox_exec`.
 sandbox_assertion_failure_proc :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
-	if _sandbox_active {
+	if _sandbox_depth > 0 {
 		_sandbox_fault = {
 			occurred = true,
 			code     = 1,
@@ -451,32 +523,43 @@ sandbox_assertion_failure_proc :: proc(prefix, message: string, loc: runtime.Sou
 		_sandbox_fault.reason_len = n
 		_sandbox_fault.file_len   = _sandbox_copy_str(_sandbox_fault.file[:], loc.file_path)
 		_sandbox_fault.proc_len   = _sandbox_copy_str(_sandbox_fault.proc_name[:], loc.procedure)
-		_sandbox_active = false
-		libc.longjmp(&_sandbox_jmp_buf, 1)
+		slot := _sandbox_depth - 1
+		_sandbox_depth = slot
+		libc.longjmp(&_sandbox_jmp_stack[slot], 1)
 	}
 	runtime.default_assertion_failure_proc(prefix, message, loc)
 }
 
 @(optimization_mode = "none")
-sandbox_exec :: proc(fn: proc "c" (rawptr), arg: rawptr) -> (fault: Sandbox_Fault_Info, ok: bool) {
+sandbox_exec_with_timeout :: proc(fn: proc "c" (rawptr), arg: rawptr, timeout_ms: i32) -> (fault: Sandbox_Fault_Info, ok: bool) {
 	if fn == nil do return {}, true
 	_ensure_sandbox_veh_installed()
-	prev_active := _sandbox_active
-	prev_fault  := _sandbox_fault
-	if prev_active {
+	if _sandbox_depth >= SANDBOX_MAX_DEPTH || in_unrecoverable_zone() {
 		fn(arg)
 		return {}, true
 	}
+	slot := _sandbox_depth
+	prev_fault := _sandbox_fault
 	_sandbox_fault = {}
-	_sandbox_active = true
-	if libc.setjmp(&_sandbox_jmp_buf) == 0 {
+	_sandbox_depth = slot + 1
+	wg_tok := _os_wolf_guard_hang_arm(timeout_ms, &_sandbox_fault)
+	if libc.setjmp(&_sandbox_jmp_stack[slot]) == 0 {
 		fn(arg)
-		_sandbox_active = false
-		_sandbox_fault  = prev_fault
+		_os_wolf_guard_hang_disarm(wg_tok)
+		_sandbox_depth = slot
+		_sandbox_fault = prev_fault
 		return {}, true
 	}
+	_os_wolf_guard_hang_disarm(wg_tok)
 	caught := _sandbox_fault
-	_sandbox_active = false
-	_sandbox_fault  = prev_fault
+	_sandbox_depth = slot
+	_sandbox_fault = prev_fault
+	_os_post_sandbox_unwind(&caught)
+	_resolve_sandbox_fault_symbols(&caught)
 	return caught, false
+}
+
+@(optimization_mode = "none")
+sandbox_exec :: proc(fn: proc "c" (rawptr), arg: rawptr) -> (fault: Sandbox_Fault_Info, ok: bool) {
+	return sandbox_exec_with_timeout(fn, arg, 0)
 }

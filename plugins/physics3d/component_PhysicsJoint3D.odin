@@ -1,11 +1,12 @@
 package physics3d
 
-// PhysicsJoint3D: Jolt TwoBodyConstraint component supporting Fixed, Hinge,
+// PhysicsJoint3D: SDF Two-Body Constraint component supporting Fixed, Hinge,
 // and SwingTwist joints between two Rigidbodies (or anchored to the world).
 
+import "base:runtime"
 import "core:math"
 import "core:math/linalg"
-import jolt "haati:external/jolt"
+import sdf "haati:packages/physics_sdf"
 import "haati:engine"
 
 PhysicsJoint_Kind :: enum u8 {
@@ -14,10 +15,14 @@ PhysicsJoint_Kind :: enum u8 {
 	Swing_Twist = 2,
 }
 
+Joint_Runtime :: struct {
+	id: u32,
+}
+
 @(component={menu="Physics/PhysicsJoint3D"})
 @(typ_guid={guid = "e4f5a6b7-2233-4d4e-9f00-112233445566"})
 PhysicsJoint3D :: struct {
-	using base:          engine.CompData `inspect:"-"`,
+	using base:          engine.CompData,
 	kind:                PhysicsJoint_Kind,
 	connected_body:      engine.Ref,
 	anchor_local:        [3]f32,
@@ -34,10 +39,10 @@ PhysicsJoint3D :: struct {
 
 	is_broken:           bool `json:"-"`,
 
-	constraint:          ^jolt.Constraint `json:"-" inspect:"-"`,
+	constraint:          ^Joint_Runtime    `json:"-" inspect:"-"`,
 	bound_kind:          PhysicsJoint_Kind `json:"-" inspect:"-"`,
-	bound_body_a:        jolt.BodyID      `json:"-" inspect:"-"`,
-	bound_body_b:        jolt.BodyID      `json:"-" inspect:"-"`,
+	bound_body_a:        BodyID            `json:"-" inspect:"-"`,
+	bound_body_b:        BodyID            `json:"-" inspect:"-"`,
 }
 
 reset_PhysicsJoint3D :: proc(joint: ^PhysicsJoint3D) {
@@ -55,10 +60,10 @@ reset_PhysicsJoint3D :: proc(joint: ^PhysicsJoint3D) {
 _destroy_joint_runtime :: proc(joint: ^PhysicsJoint3D) {
 	if joint == nil do return
 	if joint.constraint != nil {
-		if _state.world_ready && _state.system != nil {
-			jolt.PhysicsSystem_RemoveConstraint(_state.system, joint.constraint)
+		if _state.world_ready && _state.world != nil {
+			sdf.sdf_remove_joint(_state.world, joint.constraint.id)
 		}
-		jolt.Constraint_Destroy(joint.constraint)
+		free(joint.constraint, runtime.default_allocator())
 		joint.constraint = nil
 	}
 	joint.bound_body_a = 0
@@ -90,7 +95,7 @@ _resolve_joint_axes :: proc(axis, normal_axis: [3]f32) -> (ax, norm: [3]f32) {
 
 _sync_joints :: proc(w: ^engine.World) {
 	pool := physics_joint3_ds(w)
-	if pool == nil || !_state.world_ready || _state.system == nil do return
+	if pool == nil || !_state.world_ready || _state.world == nil do return
 
 	it := engine.pool_iterator(pool)
 	for joint, _ in engine.pool_next(&it) {
@@ -109,8 +114,7 @@ _sync_joints :: proc(w: ^engine.World) {
 			continue
 		}
 
-		body_b_id: jolt.BodyID = 0
-		body_b_ptr: ^jolt.Body = jolt.Body_GetFixedToWorldBody()
+		body_b_id: BodyID = 0
 		other_h: engine.Transform_Handle
 		if engine.pool_valid(&w.transforms, joint.connected_body.handle) {
 			other_h = engine.Transform_Handle(joint.connected_body.handle)
@@ -118,9 +122,7 @@ _sync_joints :: proc(w: ^engine.World) {
 		if other_h != {} && other_h != joint.owner {
 			if bid, has_b := body_of(other_h); has_b && is_body_valid(bid) {
 				body_b_id = bid
-				body_b_ptr = jolt.PhysicsSystem_GetBodyPtr(_state.system, bid)
 			} else {
-				// Connected target has no live Rigidbody yet — wait before creating constraint.
 				if joint.constraint != nil do _destroy_joint_runtime(joint)
 				continue
 			}
@@ -135,73 +137,54 @@ _sync_joints :: proc(w: ^engine.World) {
 
 		_destroy_joint_runtime(joint)
 
-		body_a_ptr := jolt.PhysicsSystem_GetBodyPtr(_state.system, body_a_id)
-		if body_a_ptr == nil || body_b_ptr == nil do continue
+		ba_sdf := body_id_to_sdf(body_a_id)
+		bb_sdf := body_id_to_sdf(body_b_id) if is_body_valid(body_b_id) else sdf.SDF_INVALID_BODY
+		if !sdf.sdf_body_is_valid(_state.world, ba_sdf) do continue
+		ba := &_state.world.bodies[ba_sdf]
+		bb: ^sdf.SDF_Body = &_state.world.bodies[bb_sdf] if (bb_sdf != sdf.SDF_INVALID_BODY && sdf.sdf_body_is_valid(_state.world, bb_sdf)) else nil
 
 		tw := engine.transform_world(joint.owner)
-		q := engine.quat_to_native(tw.rotation)
+		q := _world_quat(tw.rotation)
 		world_anchor := tw.position + linalg.quaternion128_mul_vector3(q, joint.anchor_local)
 		ax_local, norm_local := _resolve_joint_axes(joint.axis, joint.normal_axis)
 		ax_world := linalg.quaternion128_mul_vector3(q, ax_local)
 		norm_world := linalg.quaternion128_mul_vector3(q, norm_local)
 
-		c: ^jolt.Constraint
+		local_a := sdf.sdf_quat_inv_rotate(ba.rot, world_anchor - ba.pos)
+		local_b := sdf.sdf_quat_inv_rotate(bb.rot, world_anchor - bb.pos) if bb != nil else world_anchor
+		ax_a := sdf.sdf_quat_inv_rotate(ba.rot, ax_world)
+		ax_b := sdf.sdf_quat_inv_rotate(bb.rot, ax_world) if bb != nil else ax_world
+		na_a := sdf.sdf_quat_inv_rotate(ba.rot, norm_world)
+		na_b := sdf.sdf_quat_inv_rotate(bb.rot, norm_world) if bb != nil else norm_world
+
+		jid := sdf.SDF_INVALID_BODY
 		switch joint.kind {
 		case .Fixed:
-			cfg: jolt.FixedConstraintSettings
-			jolt.FixedConstraintSettings_Init(&cfg)
-			cfg.space = .WorldSpace
-			cfg.point1 = world_anchor
-			cfg.axisX1 = ax_world
-			cfg.axisY1 = norm_world
-			cfg.point2 = world_anchor
-			cfg.axisX2 = ax_world
-			cfg.axisY2 = norm_world
-			c = auto_cast jolt.FixedConstraint_Create(&cfg, body_a_ptr, body_b_ptr)
-
+			jid = sdf.sdf_add_fixed_joint(_state.world, ba_sdf, bb_sdf, local_a, local_b, 0.0, joint.break_force)
 		case .Hinge:
-			cfg: jolt.HingeConstraintSettings
-			jolt.HingeConstraintSettings_Init(&cfg)
-			cfg.space = .WorldSpace
-			cfg.point1 = world_anchor
-			cfg.hingeAxis1 = ax_world
-			cfg.normalAxis1 = norm_world
-			cfg.point2 = world_anchor
-			cfg.hingeAxis2 = ax_world
-			cfg.normalAxis2 = norm_world
-			cfg.maxFrictionTorque = max(joint.max_friction_torque, 0.0)
-			if joint.use_limits {
-				cfg.limitsMin = math.to_radians(joint.min_angle_deg)
-				cfg.limitsMax = math.to_radians(joint.max_angle_deg)
-			} else {
-				cfg.limitsMin = -math.PI
-				cfg.limitsMax = math.PI
-			}
-			c = auto_cast jolt.HingeConstraint_Create(&cfg, body_a_ptr, body_b_ptr)
-
+			min_lim := math.to_radians(joint.min_angle_deg) if joint.use_limits else -math.PI
+			max_lim := math.to_radians(joint.max_angle_deg) if joint.use_limits else math.PI
+			jid = sdf.sdf_add_hinge_joint(
+				_state.world, ba_sdf, bb_sdf,
+				local_a, local_b, ax_a, ax_b,
+				0.0, joint.break_force,
+				na_a, na_b, joint.use_limits, min_lim, max_lim, max(joint.max_friction_torque, 0.0),
+			)
 		case .Swing_Twist:
-			cfg: jolt.SwingTwistConstraintSettings
-			jolt.SwingTwistConstraintSettings_Init(&cfg)
-			cfg.space = .WorldSpace
-			cfg.position1 = world_anchor
-			cfg.twistAxis1 = ax_world
-			cfg.planeAxis1 = norm_world
-			cfg.position2 = world_anchor
-			cfg.twistAxis2 = ax_world
-			cfg.planeAxis2 = norm_world
 			half_cone := math.to_radians(clamp(joint.swing_half_cone_deg > 0 ? joint.swing_half_cone_deg : f32(45.0), f32(1.0), f32(175.0)))
-			cfg.normalHalfConeAngle = half_cone
-			cfg.planeHalfConeAngle = half_cone
-			cfg.twistMinAngle = math.to_radians(joint.twist_min_deg)
-			cfg.twistMaxAngle = math.to_radians(joint.twist_max_deg)
-			cfg.maxFrictionTorque = max(joint.max_friction_torque, 0.0)
-			c = auto_cast jolt.SwingTwistConstraint_Create(&cfg, body_a_ptr, body_b_ptr)
+			jid = sdf.sdf_add_swing_twist_joint(
+				_state.world, ba_sdf, bb_sdf,
+				local_a, local_b, ax_a, ax_b, na_a, na_b,
+				half_cone, math.to_radians(joint.twist_min_deg), math.to_radians(joint.twist_max_deg),
+				max(joint.max_friction_torque, 0.0), 0.0, joint.break_force,
+			)
 		}
 
-		if c != nil {
-			jolt.PhysicsSystem_AddConstraint(_state.system, c)
-			joint.constraint = c
-			joint.bound_kind = joint.kind
+		if jid != sdf.SDF_INVALID_BODY {
+			rt := new(Joint_Runtime, runtime.default_allocator())
+			rt.id = jid
+			joint.constraint   = rt
+			joint.bound_kind   = joint.kind
 			joint.bound_body_a = body_a_id
 			joint.bound_body_b = body_b_id
 		}
@@ -210,21 +193,15 @@ _sync_joints :: proc(w: ^engine.World) {
 
 _step_joints :: proc(w: ^engine.World) {
 	pool := physics_joint3_ds(w)
-	if pool == nil || !_state.world_ready || _state.system == nil do return
+	if pool == nil || !_state.world_ready || _state.world == nil do return
 
 	it := engine.pool_iterator(pool)
 	for joint, _ in engine.pool_next(&it) {
 		if joint.constraint == nil || joint.is_broken || joint.break_force <= 0.0 do continue
-		lambda_v: jolt.Vec3
-		switch joint.bound_kind {
-		case .Fixed:
-			jolt.FixedConstraint_GetTotalLambdaPosition(auto_cast joint.constraint, &lambda_v)
-		case .Hinge:
-			jolt.HingeConstraint_GetTotalLambdaPosition(auto_cast joint.constraint, &lambda_v)
-		case .Swing_Twist:
-			jolt.SwingTwistConstraint_GetTotalLambdaPosition(auto_cast joint.constraint, &lambda_v)
-		}
-		if linalg.length(lambda_v) > joint.break_force {
+		jid := int(joint.constraint.id)
+		if jid < 0 || jid >= len(_state.world.joints) do continue
+		j := &_state.world.joints[jid]
+		if !j.active || j.broken || j.last_impulse_mag > joint.break_force {
 			joint.is_broken = true
 			_destroy_joint_runtime(joint)
 		}

@@ -19,6 +19,7 @@ import engine "haati:engine"
 import gfx "haati:engine/gfx"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
+import undo "haati:editor/undo"
 import cad_csg "haati:packages/cad_csg"
 
 UV_Select_Mode :: enum u8 {
@@ -781,7 +782,7 @@ _uv_restore_and_apply_slider :: proc(commit: bool) {
 // 2D UV EDITOR WINDOW & INTERACTIVE CANVAS
 // ============================================================================
 
-@(editor_window={id="uv_editor", title="UV Editor", icon="IMAGE", width=880, height=640})
+@(editor_window={id="uv_editor", title="UV Editor", icon="GRID_4X4", width=880, height=640})
 draw_uv_editor_window :: proc() {
 	_ensure_uv_ed_init()
 	_ensure_mesh_ed_init()
@@ -1066,15 +1067,24 @@ _draw_uv_canvas :: proc(size: im.Vec2) {
 	canvas_hovered := im.IsItemHovered()
 
 	if canvas_hovered {
-		// Zoom with Mouse Wheel centered on cursor
-		wheel := im.GetIO().MouseWheel
-		if wheel != 0 && !im.GetIO().KeyCtrl {
+		// Zoom with Mouse Wheel OR Ctrl + Mouse Wheel centered on cursor (`Ctrl+0` resets zoom)
+		io_uv := im.GetIO()
+		wheel := io_uv.MouseWheel
+		if io_uv.KeyCtrl && (im.IsKeyPressed(._0, false) || im.IsKeyPressed(.Keypad0, false)) {
+			_uv_ed.zoom = 260.0
+			_uv_ed.pan  = {0, 0}
+			wnd.notify_zoom_hud("uv_editor", 1.0, "UV Zoom: 100% (Reset)")
+		} else if wheel != 0 {
+			if io_uv.KeyCtrl do io_uv.MouseWheel = 0
 			zoom_factor: f32 = 1.15 if wheel > 0 else (1.0 / 1.15)
 			mouse_uv := screen_to_uv(mouse, center_origin, _uv_ed.zoom)
 			_uv_ed.zoom = clamp(_uv_ed.zoom * zoom_factor, 40.0, 3000.0)
 			// Adjust pan so mouse_uv stays in the same screen spot
 			new_screen := uv_to_screen(mouse_uv, center_origin, _uv_ed.zoom)
 			_uv_ed.pan += mouse - new_screen
+			if io_uv.KeyCtrl {
+				wnd.notify_zoom_hud("uv_editor", _uv_ed.zoom / 260.0)
+			}
 		}
 
 		// Pan with MMB or RMB drag
@@ -1360,19 +1370,9 @@ _is_point_in_2d_poly :: proc(pt: im.Vec2, poly: []im.Vec2) -> bool {
 // DRAG-AND-DROP MATERIAL (.mat) & TEXTURE (.png/.jpg) ONTO 3D OBJECTS & FACE UVS
 // ============================================================================
 
-// Applies a dropped `.mat` or texture (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tga`) asset onto a 3D object
-// (`MeshRenderer`, `CSGVolume`, `Faker CSG`, `SkinnedMeshRenderer`, or `SpriteRenderer`) AND uses `drop_ray`
-// to auto-pick and sync the exact under-cursor polygon Face UV map (or CSG Brush)!
-apply_dropped_material_or_texture :: proc(
-	raw_path:  string,
-	target_tH: engine.Transform_Handle,
-	drop_ray:  engine.Ray = {},
-	has_ray:   bool = false,
-) -> bool {
-	_ensure_init()
-	_ensure_mesh_ed_init()
-	_ensure_uv_ed_init()
-
+// Resolves a dropped `.mat` or texture asset path into its Material Asset_GUID
+// (creating an accompanying Lit `.mat` when a bare texture is dropped).
+resolve_dropped_material_guid :: proc(raw_path: string) -> (mat_guid: engine.Asset_GUID, tex_guid: engine.Asset_GUID, ok: bool) {
 	clean_p, _ := filepath.clean(raw_path, context.temp_allocator)
 	norm_p, _  := strings.replace_all(clean_p, "\\", "/", context.temp_allocator)
 	rel_p      := norm_p
@@ -1393,17 +1393,14 @@ apply_dropped_material_or_texture :: proc(
 	ext := strings.to_lower(filepath.ext(rel_p), context.temp_allocator)
 	is_mat := (ext == ".mat")
 	is_tex := (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga")
-	if !is_mat && !is_tex do return false
+	if !is_mat && !is_tex do return {}, {}, false
 
 	engine.asset_db_request_refresh()
 	disk_id, found := engine.asset_db_get_guid(rel_p)
 	if !found {
 		disk_id, found = engine.asset_db_get_guid(norm_p)
 	}
-	if !found do return false
-
-	mat_guid: engine.Asset_GUID = {}
-	tex_guid: engine.Asset_GUID = {}
+	if !found do return {}, {}, false
 
 	if is_mat {
 		mat_guid = engine.Asset_GUID(disk_id)
@@ -1437,28 +1434,156 @@ apply_dropped_material_or_texture :: proc(
 			}
 		}
 	}
-	if engine.asset_guid_is_empty(mat_guid) do return false
+	return mat_guid, tex_guid, !engine.asset_guid_is_empty(mat_guid)
+}
+
+@(private = "file")
+_pick_static_mesh_material_slot :: proc(tH: engine.Transform_Handle, mf: ^engine.MeshFilter, drop_ray: engine.Ray) -> int {
+	if mf == nil || mf.mesh == {} || linalg.length2(drop_ray.direction) <= 1e-6 do return 0
+	mesh, ok := engine.mesh_load_filter(mf)
+	if !ok || mesh == nil || len(mesh.submeshes) <= 1 do return 0
+
+	verts := mesh.bind_vertices
+	inds := mesh.bind_indices
+	if len(verts) == 0 || len(inds) < 3 {
+		v_cpu, i_cpu, cpu_ok := engine.mesh_read_cpu_geometry(mf, context.temp_allocator)
+		if !cpu_ok do return 0
+		verts = v_cpu
+		inds = i_cpu
+	}
+	if len(verts) == 0 || len(inds) < 3 do return 0
+
+	tw := engine.transform_world(tH)
+	model := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
+	if abs(linalg.determinant(model)) < 1e-8 do return 0
+	inv := linalg.inverse(model)
+	local_o := (inv * [4]f32{drop_ray.origin.x, drop_ray.origin.y, drop_ray.origin.z, 1}).xyz
+	local_d := (inv * [4]f32{drop_ray.direction.x, drop_ray.direction.y, drop_ray.direction.z, 0}).xyz
+	local_ray := engine.Ray{origin = local_o, direction = local_d}
+
+	if slot, _, hit := engine.ray_hit_mesh_submesh(local_ray, verts, inds, mesh.submeshes); hit {
+		return slot
+	}
+	return 0
+}
+
+@(private = "file")
+_pick_skinned_mesh_material_slot :: proc(tH: engine.Transform_Handle, smr: ^engine.SkinnedMeshRenderer, drop_ray: engine.Ray) -> int {
+	if smr == nil || linalg.length2(drop_ray.direction) <= 1e-6 do return 0
+	_, mf := engine.transform_get_comp(tH, engine.MeshFilter)
+	if mf == nil || mf.mesh == {} do return 0
+	mesh, ok := engine.mesh_load_filter(mf)
+	if !ok || mesh == nil || len(mesh.submeshes) <= 1 || len(mesh.bind_vertices) == 0 || len(mesh.bind_indices) < 3 {
+		return 0
+	}
+
+	if len(smr.palette) > 0 && len(mesh.skin) == len(mesh.bind_vertices) {
+		posed := make([]gfx.Vertex, len(mesh.bind_vertices), context.temp_allocator)
+		for bv, vi in mesh.bind_vertices {
+			sv := mesh.skin[vi]
+			p4 := [4]f32{bv.position.x, bv.position.y, bv.position.z, 1.0}
+			acc := [3]f32{}
+			wsum := f32(0.0)
+			for k in 0 ..< 4 {
+				wt := sv.weights[k]
+				ji := int(sv.joints[k])
+				if wt > 0 && ji >= 0 && ji < len(smr.palette) {
+					acc += (smr.palette[ji] * p4).xyz * wt
+					wsum += wt
+				}
+			}
+			v := bv
+			if wsum > 1e-5 {
+				v.position = acc / wsum
+			}
+			posed[vi] = v
+		}
+		if slot, _, hit := engine.ray_hit_mesh_submesh(drop_ray, posed, mesh.bind_indices, mesh.submeshes); hit {
+			return slot
+		}
+	}
+
+	tw := engine.transform_world(tH)
+	model := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
+	if abs(linalg.determinant(model)) < 1e-8 do return 0
+	inv := linalg.inverse(model)
+	local_o := (inv * [4]f32{drop_ray.origin.x, drop_ray.origin.y, drop_ray.origin.z, 1}).xyz
+	local_d := (inv * [4]f32{drop_ray.direction.x, drop_ray.direction.y, drop_ray.direction.z, 0}).xyz
+	if slot, _, hit := engine.ray_hit_mesh_submesh(engine.Ray{origin = local_o, direction = local_d}, mesh.bind_vertices, mesh.bind_indices, mesh.submeshes); hit {
+		return slot
+	}
+	return 0
+}
+
+@(private = "file")
+_assign_material_slot_with_undo :: proc(
+	comp_h:   engine.Handle,
+	mats:     ^[dynamic]engine.Asset_GUID,
+	slot_idx: int,
+	mat_guid: engine.Asset_GUID,
+	label := "Apply Material",
+) {
+	if mats == nil do return
+	sess := undo.edit_session_begin({undo.edit_target_whole(comp_h)}, label)
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	slot := max(slot_idx, 0)
+	for len(mats^) <= slot {
+		append(mats, engine.Asset_GUID{})
+	}
+	mats^[slot] = mat_guid
+	context.allocator = prev_a
+	undo.edit_session_end(&sess)
+}
+
+// Applies a dropped `.mat` or texture (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.tga`) asset onto a 3D object
+// (`MeshRenderer`, `CSGVolume`, `Faker CSG`, `SkinnedMeshRenderer`, or `SpriteRenderer`) AND uses `drop_ray`
+// to auto-pick and sync the exact under-cursor material slot / polygon Face UV map (or CSG Brush)!
+apply_dropped_material_or_texture :: proc(
+	raw_path:  string,
+	target_tH: engine.Transform_Handle,
+	drop_ray:  engine.Ray = {},
+	has_ray:   bool = false,
+) -> bool {
+	_ensure_init()
+	_ensure_mesh_ed_init()
+	_ensure_uv_ed_init()
+
+	mat_guid, tex_guid, m_resolved := resolve_dropped_material_guid(raw_path)
+	if !m_resolved do return false
 
 	w := engine.ctx_world()
 	if w == nil do return false
 
 	dest_tH := target_tH
 	picked_face_idx := -1
+	hit_csg_b_idx   := -1
 
-	// If dropped in 3D Scene Viewport with a cursor ray, raycast against both Editable Poly Meshes and CSGVolumes
-	// so we pick the exact object AND the exact under-cursor Face UV map / CSG Brush!
+	// If dropped in 3D Scene Viewport with a cursor ray, inspect the under-cursor polygon Face UV map / CSG Brush.
+	// When `target_tH` is already picked by scene_view_pick, keep `dest_tH = target_tH` so a closer mesh never loses to background CSG!
 	if has_ray && linalg.length2(drop_ray.direction) > 1e-4 {
 		hit_mh, hit_fi, hit_mt, _, _, m_ok := _raycast_scene_poly_mesh_for_extrude(drop_ray)
 		_, _, c_dist, hit_vol, hit_b_idx, hit_cad := cad_csg.csg_raycast_world(drop_ray)
 
-		if m_ok && (!hit_cad || hit_mt <= c_dist) {
-			dest_tH         = hit_mh
-			picked_face_idx = hit_fi
-		} else if hit_cad && hit_vol != nil {
-			vol_h := engine.Transform_Handle(hit_vol.owner)
-			dest_tH = vol_h
-			if hit_b_idx >= 0 {
+		if dest_tH == {} {
+			if m_ok && (!hit_cad || hit_mt <= c_dist) {
+				dest_tH         = hit_mh
+				picked_face_idx = hit_fi
+			} else if hit_cad && hit_vol != nil {
+				vol_h := engine.Transform_Handle(hit_vol.owner)
+				dest_tH = vol_h
+				if hit_b_idx >= 0 {
+					_ed.selected_brush_idx = hit_b_idx
+					hit_csg_b_idx          = hit_b_idx
+				}
+			}
+		} else {
+			if m_ok && hit_mh == dest_tH {
+				picked_face_idx = hit_fi
+			}
+			if hit_cad && hit_vol != nil && engine.Transform_Handle(hit_vol.owner) == dest_tH && hit_b_idx >= 0 {
 				_ed.selected_brush_idx = hit_b_idx
+				hit_csg_b_idx          = hit_b_idx
 			}
 		}
 	}
@@ -1470,14 +1595,30 @@ apply_dropped_material_or_texture :: proc(
 		return false
 	}
 
+	g := undo.group_begin("Apply Material")
+	defer undo.group_end(&g)
 	applied := false
 
-	// 1. Apply to CSGVolume & Faker CSG (inner mesh instance + outer CSG cut surfaces)
+	// 1. Apply to CSGVolume & Faker CSG (inner mesh instance + outer CSG or subtractive/cut slot)
 	if _, vol := engine.transform_get_comp(dest_tH, cad_csg.CSGVolume); vol != nil && vol.enabled {
 		csg_history_ensure_baseline(vol)
-		vol.custom_material_guid = mat_guid
-		if vol.is_faker_mesh {
-			vol.faker_material_guid = mat_guid
+		vol_h, has_vh := engine.comp_handle_of(&vol.base)
+		vol_sess: undo.Edit_Session
+		if has_vh {
+			vol_sess = undo.edit_session_begin({undo.edit_target_whole(vol_h)}, "Apply Material")
+		}
+		drop_b_idx := hit_csg_b_idx if hit_csg_b_idx >= 0 else _ed.selected_brush_idx
+		is_cut_slot := drop_b_idx >= 0 && drop_b_idx < len(vol.brushes) && vol.brushes[drop_b_idx].op == .Subtract
+		if is_cut_slot {
+			vol.faker_cut_material_guid = mat_guid
+			if len(vol.cut_material_palette) > 0 {
+				vol.cut_material_palette[0] = mat_guid
+			}
+		} else {
+			vol.custom_material_guid = mat_guid
+			if vol.is_faker_mesh {
+				vol.faker_material_guid = mat_guid
+			}
 		}
 		// Ensure brush and runtime-hull vertex colors are pure white so dark default brush colors
 		// don't darken/tint the applied texture or material!
@@ -1491,27 +1632,37 @@ apply_dropped_material_or_texture :: proc(
 		}
 		cad_csg.csg_volume_rebuild(vol)
 		cad_csg.csg_volume_upload_gpu_now(vol)
+		if has_vh {
+			undo.edit_session_end(&vol_sess)
+		}
 		csg_history_commit(vol)
 		engine.inspector_request_select(dest_tH)
 		applied = true
 	}
 
-	// 2. Apply to MeshRenderer (+ auto-sync under-cursor Face UV map!)
+	// 2. Apply to MeshRenderer (+ under-cursor submesh material slot + auto-sync under-cursor Face UV map!)
 	_, mr := engine.transform_get_comp(dest_tH, engine.MeshRenderer)
 	_, mf := engine.transform_get_comp(dest_tH, engine.MeshFilter)
 	if mr == nil && mf != nil {
-		_, ptr := engine.transform_add_comp(dest_tH, .MeshRenderer)
+		added, ptr := engine.transform_add_comp(dest_tH, .MeshRenderer)
 		mr = cast(^engine.MeshRenderer)ptr
+		if t := engine.pool_get(&w.transforms, engine.Handle(dest_tH)); t != nil && len(t.components) > 0 {
+			undo.record_add_component(dest_tH, added.handle, len(t.components) - 1)
+		}
 	}
 	if mr != nil {
-		prev_a := context.allocator
-		context.allocator = runtime.default_allocator()
-		if len(mr.materials) == 0 {
-			append(&mr.materials, mat_guid)
+		slot_idx := _pick_static_mesh_material_slot(dest_tH, mf, drop_ray) if (has_ray && mf != nil) else 0
+		if mr_h, has_mr_h := engine.comp_handle_of(&mr.base); has_mr_h {
+			_assign_material_slot_with_undo(mr_h, &mr.materials, slot_idx, mat_guid, "Apply Material")
 		} else {
-			mr.materials[0] = mat_guid
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			for len(mr.materials) <= slot_idx {
+				append(&mr.materials, engine.Asset_GUID{})
+			}
+			mr.materials[slot_idx] = mat_guid
+			context.allocator = prev_a
 		}
-		context.allocator = prev_a
 		applied = true
 
 		// Ensure `_mesh_ed` is synced to `dest_tH` so we can select and inspect the under-cursor Face UV map!
@@ -1544,20 +1695,25 @@ apply_dropped_material_or_texture :: proc(
 		}
 	}
 
-	// 3. Apply to SkinnedMeshRenderer
+	// 3. Apply to SkinnedMeshRenderer (+ under-cursor submesh material slot)
 	if _, smr := engine.transform_get_comp(dest_tH, engine.SkinnedMeshRenderer); smr != nil {
-		prev_a := context.allocator
-		context.allocator = runtime.default_allocator()
-		if len(smr.materials) == 0 {
-			append(&smr.materials, mat_guid)
+		slot_idx := _pick_skinned_mesh_material_slot(dest_tH, smr, drop_ray) if has_ray else 0
+		if smr_h, has_smr_h := engine.comp_handle_of(&smr.base); has_smr_h {
+			_assign_material_slot_with_undo(smr_h, &smr.materials, slot_idx, mat_guid, "Apply Material")
 		} else {
-			smr.materials[0] = mat_guid
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			for len(smr.materials) <= slot_idx {
+				append(&smr.materials, engine.Asset_GUID{})
+			}
+			smr.materials[slot_idx] = mat_guid
+			context.allocator = prev_a
 		}
-		context.allocator = prev_a
 		applied = true
 	}
 
 	if applied {
+		undo.group_commit(&g)
 		if !engine.asset_guid_is_empty(tex_guid) {
 			_uv_ed.active_tex_guid = tex_guid
 		}

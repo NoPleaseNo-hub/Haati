@@ -15,7 +15,7 @@ import core "haati:packages/sequencer/core"
 @(component={menu="Playables/Tracks/TrackScript"})
 @(typ_guid={guid = "06f39202-753c-4bc9-a7c1-cfc876559f72"})
 TrackScript :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	// The track's default subject, handed to every script as ctx.target. A
 	// script addressing something else carries its own ref field.
@@ -25,7 +25,7 @@ TrackScript :: struct {
 @(component={menu="Playables/Clips/ClipScript"})
 @(typ_guid={guid = "bd5194a0-ff1c-4c4a-97de-512e26b7773b"})
 ClipScript :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 
 	scripts: [dynamic]ScriptUnion,
 }

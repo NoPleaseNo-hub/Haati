@@ -1,0 +1,6 @@
+{
+  "name": "physics_sdf",
+  "guid": "f73d4a91-8e2c-4b5a-9d61-2f8e0c4b7a31",
+  "description": "Macklin Physics — native SDF/Convex rigid-body, rope/chain, particle, and constraint physics engine for Haati (inspired by Moreau & Macklin).",
+  "dependencies": []
+}

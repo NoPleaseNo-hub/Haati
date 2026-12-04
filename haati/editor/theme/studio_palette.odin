@@ -30,35 +30,36 @@ Studio_Pin_Visual :: struct {
 
 @(rodata)
 STUDIO_PIN_TABLE := [hot.Hot_Pin_Type]Studio_Pin_Visual {
-	.Exec       = {"Exec",     {0.95, 0.96, 0.98, 1.0}, icons.ICON_MD_PLAY_ARROW,    false},
-	.Bool       = {"bool",     {0.92, 0.34, 0.34, 1.0}, icons.ICON_MD_CHECK,         true},
-	.Int        = {"i32",      {0.28, 0.86, 0.76, 1.0}, icons.ICON_MD_PENTAGON,      true},
-	.Float      = {"f32",      {0.38, 0.88, 0.48, 1.0}, icons.ICON_MD_SHOW_CHART,    true},
-	.Vec3       = {"Vec3",     {0.98, 0.78, 0.26, 1.0}, icons.ICON_MD_OPEN_WITH,     true},
-	.Quat       = {"Quat",     {0.94, 0.54, 0.86, 1.0}, icons.ICON_MD_3D_ROTATION,   true},
-	.Entity     = {"Entity",   {0.48, 0.72, 1.00, 1.0}, icons.ICON_MD_DEPLOYED_CODE, true},
-	.Delegate   = {"Delegate", {0.22, 0.94, 0.92, 1.0}, icons.ICON_MD_DIAMOND,       true},
-	.Vec2       = {"Vec2",     {0.96, 0.64, 0.28, 1.0}, icons.ICON_MD_STRAIGHTEN,    true},
-	.Vec4       = {"Vec4",     {0.94, 0.54, 0.86, 1.0}, icons.ICON_MD_VIEW_IN_AR,    true},
-	.Int64      = {"i64",      {0.22, 0.68, 0.94, 1.0}, icons.ICON_MD_PENTAGON,      true},
-	.String     = {"string",   {0.96, 0.46, 0.66, 1.0}, icons.ICON_MD_DESCRIPTION,   true},
-	.Asset      = {"Asset",    {0.96, 0.46, 0.66, 1.0}, icons.ICON_MD_FOLDER,        true},
-	.U8         = {"u8",       {0.26, 0.74, 0.86, 1.0}, icons.ICON_MD_HEXAGON,       true},
-	.I8         = {"i8",       {0.26, 0.74, 0.86, 1.0}, icons.ICON_MD_HEXAGON,       true},
-	.U16        = {"u16",      {0.30, 0.80, 0.80, 1.0}, icons.ICON_MD_HEXAGON,       true},
-	.I16        = {"i16",      {0.30, 0.80, 0.80, 1.0}, icons.ICON_MD_HEXAGON,       true},
-	.U32        = {"u32",      {0.28, 0.86, 0.76, 1.0}, icons.ICON_MD_PENTAGON,      true},
-	.U64        = {"u64",      {0.22, 0.68, 0.94, 1.0}, icons.ICON_MD_PENTAGON,      true},
-	.F64        = {"f64",      {0.22, 0.80, 0.42, 1.0}, icons.ICON_MD_SHOW_CHART,    true},
-	.Enum_U8    = {"Enum(u8)", {0.96, 0.82, 0.28, 1.0}, icons.ICON_MD_LIST_ALT,      true},
-	.BitSet_U8  = {"BitSet",   {0.98, 0.64, 0.24, 1.0}, icons.ICON_MD_TUNE,          true},
-	.Struct_Val = {"Struct",   {0.32, 0.64, 0.98, 1.0}, icons.ICON_MD_DATA_OBJECT,   true},
-	.Raw_Ptr    = {"rawptr",   {1.00, 0.40, 0.36, 1.0}, icons.ICON_MD_BOLT,          true},
+	.Exec         = {"Exec",        {0.95, 0.96, 0.98, 1.0}, icons.ICON_MD_LINE_END_ARROW_NOTCH, false},
+	.Bool         = {"bool",        {0.92, 0.34, 0.34, 1.0}, icons.ICON_MD_TOGGLE_ON,            true},
+	.Int          = {"i32",         {0.28, 0.86, 0.76, 1.0}, icons.ICON_MD_NUMBERS,              true},
+	.Float        = {"f32",         {0.38, 0.88, 0.48, 1.0}, icons.ICON_MD_SHOW_CHART,           true},
+	.Vec3         = {"Vec3",        {0.98, 0.78, 0.26, 1.0}, icons.ICON_MD_OPEN_WITH,            true},
+	.Quat         = {"Quat",        {0.94, 0.54, 0.86, 1.0}, icons.ICON_MD_ORBIT,                true},
+	.Entity       = {"Entity",      {0.48, 0.72, 1.00, 1.0}, icons.ICON_MD_DEPLOYED_CODE,        true},
+	.Delegate     = {"Delegate",    {0.22, 0.94, 0.92, 1.0}, icons.ICON_MD_MEDIATION,            true},
+	.Vec2         = {"Vec2",        {0.96, 0.64, 0.28, 1.0}, icons.ICON_MD_STRAIGHTEN,           true},
+	.Vec4         = {"Vec4",        {0.94, 0.54, 0.86, 1.0}, icons.ICON_MD_VIEW_IN_AR,           true},
+	.Int64        = {"i64",         {0.22, 0.68, 0.94, 1.0}, icons.ICON_MD_NUMBERS,              true},
+	.String       = {"string",      {0.96, 0.46, 0.66, 1.0}, icons.ICON_MD_TEXT_FIELDS,          true},
+	.Asset        = {"Asset",       {0.96, 0.46, 0.66, 1.0}, icons.ICON_MD_FOLDER,               true},
+	.U8           = {"u8",          {0.26, 0.74, 0.86, 1.0}, icons.ICON_MD_HEXAGON,              true},
+	.I8           = {"i8",          {0.26, 0.74, 0.86, 1.0}, icons.ICON_MD_HEXAGON,              true},
+	.U16          = {"u16",         {0.30, 0.80, 0.80, 1.0}, icons.ICON_MD_PENTAGON,             true},
+	.I16          = {"i16",         {0.30, 0.80, 0.80, 1.0}, icons.ICON_MD_PENTAGON,             true},
+	.U32          = {"u32",         {0.28, 0.86, 0.76, 1.0}, icons.ICON_MD_NUMBERS,              true},
+	.U64          = {"u64",         {0.22, 0.68, 0.94, 1.0}, icons.ICON_MD_NUMBERS,              true},
+	.F64          = {"f64",         {0.22, 0.80, 0.42, 1.0}, icons.ICON_MD_PERCENT,              true},
+	.Enum_U8      = {"Enum(u8)",    {0.96, 0.82, 0.28, 1.0}, icons.ICON_MD_CHECKLIST,            true},
+	.BitSet_U8    = {"BitSet",      {0.98, 0.64, 0.24, 1.0}, icons.ICON_MD_GRID_3X3,             true},
+	.Struct_Val   = {"Struct",      {0.32, 0.64, 0.98, 1.0}, icons.ICON_MD_DATA_OBJECT,          true},
+	.Raw_Ptr      = {"rawptr",      {1.00, 0.40, 0.36, 1.0}, icons.ICON_MD_MEMORY,               true},
+	.Gameplay_Tag = {"GameplayTag", {0.26, 0.88, 0.66, 1.0}, icons.ICON_MD_TAG,                  true},
 }
 
 // Ordered list displayed in Blueprint type pickers (`Variables`, `Struct Fields`, `Proc Params`).
 @(rodata)
-STUDIO_PICKER_TYPES := [23]hot.Hot_Pin_Type {
+STUDIO_PICKER_TYPES := [24]hot.Hot_Pin_Type {
 	.Bool,
 	.U8,
 	.I8,
@@ -82,6 +83,7 @@ STUDIO_PICKER_TYPES := [23]hot.Hot_Pin_Type {
 	.BitSet_U8,
 	.Struct_Val,
 	.Raw_Ptr,
+	.Gameplay_Tag,
 }
 
 // =============================================================================
@@ -108,14 +110,14 @@ Studio_Container_Visual :: struct {
 
 @(rodata)
 STUDIO_CONTAINER_TABLE := [Studio_Container_Kind]Studio_Container_Visual {
-	.Scalar_Copy   = {icons.ICON_MD_CIRCLE,     "Copy",     icons.ICON_MD_CIRCLE + " Copy",         {0.42, 0.88, 0.54, 1.0}},
-	.By_Ref_Ptr    = {icons.ICON_MD_DIAMOND,    "^Ref",     icons.ICON_MD_DIAMOND + " ^Ref",        {1.00, 0.46, 0.66, 1.0}},
-	.Fixed_Array   = {icons.ICON_MD_GRID_4X4,   "[N]",      icons.ICON_MD_GRID_4X4 + " [N]",        {0.38, 0.82, 0.98, 1.0}},
-	.Bounded_Array = {icons.ICON_MD_LAYERS,     "Bounded",  icons.ICON_MD_LAYERS + " Bounded",      {0.52, 0.76, 1.00, 1.0}},
-	.Delegate_Pin  = {icons.ICON_MD_DIAMOND,    "Delegate", icons.ICON_MD_DIAMOND + " Delegate",    {0.22, 0.94, 0.92, 1.0}},
-	.Exec_Flow     = {icons.ICON_MD_PLAY_ARROW, "Exec",     nil,                                    {0.95, 0.96, 0.98, 1.0}},
-	.Slice_View    = {icons.ICON_MD_GRID_4X4,   "[]",       icons.ICON_MD_GRID_4X4 + " [] Slice",   {0.34, 0.90, 0.92, 1.0}},
-	.Dynamic_Array = {icons.ICON_MD_LAYERS,     "[+]",      icons.ICON_MD_LAYERS + " [dynamic]",    {0.46, 0.84, 1.00, 1.0}},
+	.Scalar_Copy   = {icons.ICON_MD_LINE_END_CIRCLE,      "Copy",     icons.ICON_MD_LINE_END_CIRCLE + " Copy",      {0.42, 0.88, 0.54, 1.0}},
+	.By_Ref_Ptr    = {icons.ICON_MD_LINE_END_DIAMOND,     "^Ref",     icons.ICON_MD_LINE_END_DIAMOND + " ^Ref",     {1.00, 0.46, 0.66, 1.0}},
+	.Fixed_Array   = {icons.ICON_MD_GRID_3X3,             "[N]",      icons.ICON_MD_GRID_3X3 + " [N]",              {0.38, 0.82, 0.98, 1.0}},
+	.Bounded_Array = {icons.ICON_MD_DATA_ARRAY,           "Bounded",  icons.ICON_MD_DATA_ARRAY + " Bounded",        {0.52, 0.76, 1.00, 1.0}},
+	.Delegate_Pin  = {icons.ICON_MD_MEDIATION,            "Delegate", icons.ICON_MD_MEDIATION + " Delegate",        {0.22, 0.94, 0.92, 1.0}},
+	.Exec_Flow     = {icons.ICON_MD_LINE_END_ARROW_NOTCH, "Exec",     nil,                                          {0.95, 0.96, 0.98, 1.0}},
+	.Slice_View    = {icons.ICON_MD_VIEW_ARRAY,           "[]",       icons.ICON_MD_VIEW_ARRAY + " [] Slice",       {0.34, 0.90, 0.92, 1.0}},
+	.Dynamic_Array = {icons.ICON_MD_STACKS_LAYERS,        "[+]",      icons.ICON_MD_STACKS_LAYERS + " [dynamic]",   {0.46, 0.84, 1.00, 1.0}},
 }
 
 studio_resolve_container :: proc(
@@ -184,18 +186,18 @@ Studio_Namespace_Visual :: struct {
 
 @(rodata)
 STUDIO_NAMESPACE_TABLE := [Studio_Namespace]Studio_Namespace_Visual {
-	.Event     = {"EVENT",     icons.ICON_MD_BOLT,         {0.84, 0.28, 0.30, 1.0}},
-	.Flow      = {"FLOW",      icons.ICON_MD_CALL_SPLIT,   {0.58, 0.64, 0.78, 1.0}},
-	.Input     = {"INPUT",     icons.ICON_MD_GAMEPAD,      {0.94, 0.56, 0.18, 1.0}},
-	.Math      = {"MATH",      icons.ICON_MD_FUNCTIONS,    {0.26, 0.78, 0.48, 1.0}},
-	.Transform = {"TRANSFORM", icons.ICON_MD_OPEN_WITH,    {0.88, 0.62, 0.20, 1.0}},
-	.Anim      = {"ANIM",      icons.ICON_MD_ANIMATION,    {0.28, 0.72, 0.58, 1.0}},
-	.VFX       = {"VFX",       icons.ICON_MD_AUTO_AWESOME, {0.94, 0.48, 0.24, 1.0}},
-	.Audio     = {"AUDIO",     icons.ICON_MD_MUSIC_NOTE,   {0.28, 0.78, 0.88, 1.0}},
-	.AI        = {"AI",        icons.ICON_MD_HUB,          {0.34, 0.84, 0.56, 1.0}},
-	.Delegate  = {"DELEGATE",  icons.ICON_MD_DIAMOND,      {0.18, 0.82, 0.84, 1.0}},
-	.Odin      = {"ODIN",      icons.ICON_MD_CODE,         {0.66, 0.38, 0.94, 1.0}},
-	.Variable  = {"VARIABLE",  icons.ICON_MD_DATA_OBJECT,  {0.22, 0.66, 0.88, 1.0}},
+	.Event     = {"EVENT",     icons.ICON_MD_BOLT,        {0.84, 0.28, 0.30, 1.0}},
+	.Flow      = {"FLOW",      icons.ICON_MD_CALL_SPLIT,  {0.58, 0.64, 0.78, 1.0}},
+	.Input     = {"INPUT",     icons.ICON_MD_GAMEPAD,     {0.94, 0.56, 0.18, 1.0}},
+	.Math      = {"MATH",      icons.ICON_MD_FUNCTIONS,   {0.26, 0.78, 0.48, 1.0}},
+	.Transform = {"TRANSFORM", icons.ICON_MD_3D_ROTATION, {0.88, 0.62, 0.20, 1.0}},
+	.Anim      = {"ANIM",      icons.ICON_MD_ANIMATION,   {0.28, 0.72, 0.58, 1.0}},
+	.VFX       = {"VFX",       icons.ICON_MD_AUTO_AWESOME,{0.94, 0.48, 0.24, 1.0}},
+	.Audio     = {"AUDIO",     icons.ICON_MD_GRAPHIC_EQ,  {0.28, 0.78, 0.88, 1.0}},
+	.AI        = {"AI",        icons.ICON_MD_PSYCHOLOGY,  {0.34, 0.84, 0.56, 1.0}},
+	.Delegate  = {"DELEGATE",  icons.ICON_MD_MEDIATION,   {0.18, 0.82, 0.84, 1.0}},
+	.Odin      = {"ODIN",      icons.ICON_MD_CODE_BLOCKS, {0.66, 0.38, 0.94, 1.0}},
+	.Variable  = {"VARIABLE",  icons.ICON_MD_VARIABLES,   {0.22, 0.66, 0.88, 1.0}},
 }
 
 studio_namespace_style :: proc(ns: Studio_Namespace) -> (badge: cstring, icon: cstring, accent: im.Vec4) {
@@ -265,6 +267,8 @@ Studio_Symbol_Kind :: enum u8 {
 	Enum      = 9,
 	Type_Sym  = 10,
 	Keyword   = 11,
+	Union     = 12,
+	Constant  = 13,
 }
 
 Studio_Symbol_Visual :: struct {
@@ -275,18 +279,20 @@ Studio_Symbol_Visual :: struct {
 
 @(rodata)
 STUDIO_SYMBOL_TABLE := [Studio_Symbol_Kind]Studio_Symbol_Visual {
-	.Pin_Ref   = {icons.ICON_MD_DIAMOND,     "^Ref",   {1.00, 0.50, 0.66, 1.0}},
-	.Pin_Copy  = {icons.ICON_MD_CIRCLE,      "Copy",   {0.48, 0.84, 1.00, 1.0}},
-	.Pin_Out   = {icons.ICON_MD_ARROW_RIGHT, "-> Out", {0.46, 0.94, 0.62, 1.0}},
-	.Local_Var = {icons.ICON_MD_CODE,        "local",  {0.92, 0.82, 0.48, 1.0}},
-	.Field     = {icons.ICON_MD_TUNE,        "field",  {0.42, 0.88, 0.94, 1.0}},
-	.Hot_API   = {icons.ICON_MD_BOLT,        "hot",    {0.40, 0.96, 0.68, 1.0}},
-	.Procedure = {icons.ICON_MD_FUNCTIONS,   "proc",   {0.52, 0.78, 1.00, 1.0}},
-	.Hot_Proc  = {icons.ICON_MD_BOLT,        "hot",    {0.40, 0.96, 0.68, 1.0}},
-	.Struct    = {icons.ICON_MD_DATA_OBJECT, "struct", {0.42, 0.88, 0.94, 1.0}},
-	.Enum      = {icons.ICON_MD_LIST_ALT,    "enum",   {0.94, 0.78, 0.42, 1.0}},
-	.Type_Sym  = {icons.ICON_MD_CATEGORY,    "type",   {0.36, 0.84, 0.94, 1.0}},
-	.Keyword   = {icons.ICON_MD_LOCK,        "kw",     {0.80, 0.56, 0.98, 1.0}},
+	.Pin_Ref   = {icons.ICON_MD_LINE_END_DIAMOND, "^Ref",   {1.00, 0.50, 0.66, 1.0}},
+	.Pin_Copy  = {icons.ICON_MD_LINE_END_CIRCLE,  "Copy",   {0.48, 0.84, 1.00, 1.0}},
+	.Pin_Out   = {icons.ICON_MD_LINE_START_ARROW, "-> Out", {0.46, 0.94, 0.62, 1.0}},
+	.Local_Var = {icons.ICON_MD_VARIABLES,        "local",  {0.92, 0.82, 0.48, 1.0}},
+	.Field     = {icons.ICON_MD_LINE_END_SQUARE,  "field",  {0.42, 0.88, 0.94, 1.0}},
+	.Hot_API   = {icons.ICON_MD_ELECTRIC_BOLT,    "hot",    {0.40, 0.96, 0.68, 1.0}},
+	.Procedure = {icons.ICON_MD_FUNCTION,         "proc",   {0.52, 0.78, 1.00, 1.0}},
+	.Hot_Proc  = {icons.ICON_MD_BOLT,             "@hot",   {0.40, 0.96, 0.68, 1.0}},
+	.Struct    = {icons.ICON_MD_DATA_OBJECT,      "struct", {0.42, 0.88, 0.94, 1.0}},
+	.Enum      = {icons.ICON_MD_CHECKLIST,        "enum",   {0.94, 0.78, 0.42, 1.0}},
+	.Type_Sym  = {icons.ICON_MD_TOKEN,            "type",   {0.36, 0.84, 0.94, 1.0}},
+	.Keyword   = {icons.ICON_MD_KEY,              "kw",     {0.80, 0.56, 0.98, 1.0}},
+	.Union     = {icons.ICON_MD_JOIN_FULL,        "union",  {0.96, 0.64, 0.36, 1.0}},
+	.Constant  = {icons.ICON_MD_TAG,              "const",  {0.62, 0.90, 0.56, 1.0}},
 }
 
 studio_symbol_visual :: proc(k: Studio_Symbol_Kind) -> (icon: cstring, badge: cstring, col: im.Vec4) {

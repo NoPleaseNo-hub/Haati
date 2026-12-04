@@ -105,11 +105,30 @@ VG_Node_Kind :: enum u8 {
 	Cooldown_Gate            = 52, // Hot-swap-safe cooldown gate (`Duration`, `Reset` -> `Ready`, `Blocked`, `Remaining`)
 	Spawn_Prefab             = 53, // Instantiates a prefab scene by GUID/path at `Pos` & `Rot`
 	Destroy_Entity           = 54, // Safely destroys target `Hot_Entity` at frame boundary
-	Physics_Raycast          = 55, // Jolt channel-masked narrowphase raycast (`Hit`, `Point`, `Normal`, `Dist`, `Entity`)
+	Physics_Raycast          = 55, // SDF channel-masked narrowphase raycast (`Hit`, `Point`, `Normal`, `Dist`, `Entity`)
 	Physics_Overlap_Sphere   = 56, // Sphere overlap query returning count & closest entity
 	Physics_Add_Impulse      = 57, // Applies impulse or velocity change to target `Rigidbody`
-	Event_On_Trigger         = 58, // Event fired when Jolt trigger sensor / contact begins on `self` (`Exec`, `Other Entity`)
+	Event_On_Trigger         = 58, // Event fired when physics trigger sensor / contact begins on `self` (`Exec`, `Other Entity`)
 	CSG_Brush_Stamp          = 59, // Runtime Faker-CSG / Destructible CSG spherical cut/stamp on active scene volumes
+	Get_Component            = 60, // Sibling/target component lookup by type name -> `Raw_Ptr`, `Found: bool`
+	Print_String             = 61, // Unreal-style timed viewport HUD + log string print
+	Make_Vec2                = 62, // Pure inline `[2]f32` constructor (X, Y)
+	Make_Vec3                = 63, // Pure inline `[3]f32` constructor (X, Y, Z)
+	Make_Vec4                = 64, // Pure inline `[4]f32` constructor (X, Y, Z, W)
+	Make_Color               = 65, // Pure inline RGBA color literal/constructor (`[4]f32`)
+	Make_Literal             = 66, // Pure inline scalar/string/bool literal constructor (`f32`, `i32`, `bool`, `string`, `u8`)
+	Print_String_3D          = 67, // 3D world-space billboard debug print + log
+	EQS_Run_Query            = 68, // Async multi-core Environment Query System (Nav2D/Air3D + Physics LoS + Wall Clearance)
+	Math_Expr                = 69, // Inline Odin Math Expression node (`x * 2 + sin(t)` -> `result`, exec-less, < 1 ms VM)
+	CSG_Bend_Beam            = 70, // Nonlinear cantilevered steel/CSG bend around hinge with optional auto-fracture
+	CSG_Dent_Stamp           = 71, // Localized inward plastic/elastic surface dent stamp
+	CSG_Slice_Plane          = 72, // Plane slice `.Split_Both` across intersecting CSG / `.fmesh` volumes
+	CSG_Paint_Damage_Mat     = 73, // Assigns damage submesh material (slot 1) + strain threshold
+	Get_Transform_Axes       = 74, // World Forward (-Z), Right (+X), Up (+Y), and Local Euler Degrees
+	Set_Transform_Euler      = 75, // Sets local XYZ Euler rotation in degrees
+	Character_Move           = 76, // Sends horizontal velocity to CharacterController3D
+	Character_Jump           = 77, // Attempts grounded jump on CharacterController3D -> Jumped bool
+	Character_Get_State      = 78, // Reads Is Grounded, Velocity, and Ground Normal from CharacterController3D
 }
 
 VG_Graph_Domain :: enum u8 {
@@ -175,17 +194,19 @@ VG_Enum_Decl :: struct {
 }
 
 VG_Struct_Field :: struct {
-	name:         string,
-	pin_type:     hot.Hot_Pin_Type,
-	custom_type:  string,
-	default_f32:  f32,
-	default_int:  i32,
-	default_u64:  u64,
-	default_f64:  f64,
-	default_bool: bool,
-	default_vec2: [2]f32,
-	default_vec3: [3]f32,
-	default_vec4: [4]f32,
+	name:           string,
+	pin_type:       hot.Hot_Pin_Type,
+	custom_type:    string,
+	default_f32:    f32,
+	default_int:    i32,
+	default_u64:    u64,
+	default_f64:    f64,
+	default_bool:   bool,
+	default_vec2:   [2]f32,
+	default_vec3:   [3]f32,
+	default_vec4:   [4]f32,
+	is_hidden:      bool,
+	is_odin_string: bool,
 }
 
 VG_Struct_Decl :: struct {
@@ -261,6 +282,8 @@ VG_Node :: struct {
 	per_object_ts:      bool,                 // `Set_Time_Scale`: `true` = entity hierarchy, `false` = global world
 	hot_proc_target:    string,               // `Call_Hot_Proc` / `Odin_Function_Node` / `Custom_Proc_Entry` / fallback target
 	odin_body:          string,               // `Odin_Function_Node` / `Custom_Proc_Entry`: scoped Odin body statements!
+	is_pure:            bool,                 // `Odin_Function_Node`: true = exec-less Unreal-style Pure Function!
+	math_expr:          string,               // `Math_Expr`: inline Odin scalar expression (`x * 2 + sin(t)`)
 
 	// V6 Loop / Switch / Array / Struct / Cast configuration
 	for_mode:           VG_For_Mode,
@@ -308,15 +331,23 @@ Visual_Graph :: struct {
 	nodes:          [dynamic]VG_Node,
 	wires:          [dynamic]VG_Wire,
 	comments:       [dynamic]VG_Comment_Box,
+	vm_prog:        ^VG_VM_Program `json:"-"`, // Cached <1ms Register Bytecode VM program
 }
 
 // Runtime Blackboard held per entity (or preview session) for Tier-1 & Tier-2 execution.
 VG_MAX_VARS :: 32
 
 VG_Timer_Entry :: struct {
-	remaining:       f32,
-	is_cooldown:     bool,
-	last_tick_epoch: u64,
+	remaining:           f32,
+	duration:            f32,
+	is_cooldown:         bool,
+	last_tick_epoch:     u64,
+	last_step_epoch:     u64,
+	async_armed:         bool,
+	async_completed:     bool,
+	async_done_node_uid: int,
+	async_done_proc:     string,
+	async_done_slot:     i32,
 }
 
 VG_Raw_Seq_Entry :: struct {
@@ -332,11 +363,59 @@ VG_BLOB_CANARY_HEAD :: u64(0xDEAD_4841_4154_0001)
 VG_BLOB_CANARY_TAIL :: u64(0xBEEF_4841_4154_0002)
 VG_BLOB_TAIL_BYTES  :: 16
 
+VG_Migrated_Field_Meta :: struct {
+	name_hash: u64,
+	offset:    u32,
+	byte_size: u32,
+	pin_type:  hot.Hot_Pin_Type,
+	type_tag:  u64,
+}
+
+VG_State_Blob :: struct {
+	layout_hash:   u64,
+	payload_size:  int,
+	last_seen_gen: int,
+	buf:           [dynamic]u8,
+	fields:        [dynamic]VG_Migrated_Field_Meta,
+}
+
+VG_State_Blob_Snapshot :: struct {
+	key:           string,
+	layout_hash:   u64,
+	payload_size:  int,
+	last_seen_gen: int,
+	buf:           []u8,
+	fields:        []VG_Migrated_Field_Meta,
+}
+
+VG_Var_Blob_Snapshot :: struct {
+	key: string,
+	buf: []u8,
+}
+
+VG_Entity_Swap_Checkpoint :: struct {
+	valid:            bool,
+	entity:           Transform_Handle,
+	has_transform:    bool,
+	pre_pos:          [3]f32,
+	pre_rot:          [4]f32,
+	pre_scale:        [3]f32,
+	has_runner:       bool,
+	pre_state_accum:  f32,
+	pre_state_vec:    [3]f32,
+	had_entity_state: bool,
+	slots:            [VG_MAX_VARS]hot.Hot_Slot,
+	var_blobs:        []VG_Var_Blob_Snapshot,
+	state_blobs:      []VG_State_Blob_Snapshot,
+}
+
 VG_Runtime_Blackboard :: struct {
 	initialized:             bool,
 	slots:                   [VG_MAX_VARS]hot.Hot_Slot,
-	str_bufs:                [VG_MAX_VARS][128]u8,
+	str_heap:                [VG_MAX_VARS][dynamic]u8,
+	field_cstrs:             [dynamic]cstring,
 	var_blobs:               map[string][dynamic]u8,
+	state_blobs:             map[string]VG_State_Blob,
 	var_f32_seqs:            map[string][dynamic]f32,
 	var_seqs:                map[string]VG_Raw_Seq_Entry,
 	node_timers:             map[u32]VG_Timer_Entry,
@@ -350,6 +429,9 @@ VG_Runtime_Blackboard :: struct {
 	last_payload_f32:        f32,
 	last_payload_v2:         [2]f32,
 	last_pressed:            bool,
+	last_eqs_best_pos:       [3]f32,
+	last_eqs_count:          i32,
+	last_eqs_result_ptr:     rawptr,
 }
 
 // =============================================================================
@@ -359,16 +441,16 @@ VG_Runtime_Blackboard :: struct {
 @(component={max=1024, menu="Scripting/Blueprint Script Runner"})
 @(typ_guid={guid = "7b84c3d2-51e9-4a8c-94f2-6d1820ab39c4"})
 VisualScriptRunner :: struct {
-	using base: CompData `inspect:"-"`,
+	using base: CompData,
 	graph_path:         string,
 	compiled_proc_name: string,
 	live_preview:       bool,
 	param_a:            f32,
 	param_b:            f32,
 	instance_overrides: string, // Serialized `key=val;key2=val2` overrides for `👁 Instance Editable` vars
-	state_accum:        f32 `inspect:"-"`,
-	state_vec:          [3]f32 `inspect:"-"`,
-	init_fired:         bool `inspect:"-"`,
+	state_accum:        f32 `json:"-" inspect:"-"`,
+	state_vec:          [3]f32 `json:"-" inspect:"-"`,
+	init_fired:         bool `json:"-" inspect:"-"`,
 }
 
 on_destroy_VisualScriptRunner :: proc(r: ^VisualScriptRunner) {
@@ -426,10 +508,13 @@ Visual_Script_Trigger_Hit :: struct {
 }
 
 Visual_Script_Physics_Bridge :: struct {
-	raycast_masked: proc(origin, dir: [3]f32, max_dist: f32, mask: u32, ignore_owner: Transform_Handle) -> (hit: hot.Hot_Raycast_Hit, ok: bool),
-	overlap_sphere: proc(center: [3]f32, radius: f32, mask: u32, ignore_owner: Transform_Handle) -> (count: i32, closest: Transform_Handle),
-	add_impulse:    proc(target: Transform_Handle, impulse: [3]f32, is_velocity_change: bool),
-	poll_triggers:  proc(allocator: runtime.Allocator) -> []Visual_Script_Trigger_Hit,
+	raycast_masked:      proc(origin, dir: [3]f32, max_dist: f32, mask: u32, ignore_owner: Transform_Handle) -> (hit: hot.Hot_Raycast_Hit, ok: bool),
+	overlap_sphere:      proc(center: [3]f32, radius: f32, mask: u32, ignore_owner: Transform_Handle) -> (count: i32, closest: Transform_Handle),
+	add_impulse:         proc(target: Transform_Handle, impulse: [3]f32, is_velocity_change: bool),
+	poll_triggers:       proc(allocator: runtime.Allocator) -> []Visual_Script_Trigger_Hit,
+	character_move:      proc(target: Transform_Handle, vel: [3]f32),
+	character_jump:      proc(target: Transform_Handle, jump_speed: f32) -> bool,
+	character_get_state: proc(target: Transform_Handle) -> (is_grounded: bool, velocity: [3]f32, ground_normal: [3]f32),
 }
 
 Visual_Script_Audio_Bridge :: struct {
@@ -446,7 +531,11 @@ Visual_Script_Anim_Bridge :: struct {
 }
 
 Visual_Script_CSG_Bridge :: struct {
-	brush_stamp: proc(world_pos: [3]f32, radius, impulse: f32, cut_mat_str: string) -> i32,
+	brush_stamp:          proc(world_pos: [3]f32, radius, impulse: f32, cut_mat_str: string) -> i32,
+	bend_beam:            proc(world_pos, hit_dir, beam_axis: [3]f32, radius, angle_rad, auto_fracture_rad: f32) -> (i32, bool),
+	dent_stamp:           proc(world_pos, normal: [3]f32, radius, depth: f32) -> i32,
+	slice_plane:          proc(world_pos, plane_normal: [3]f32, split_gap: f32, cut_mat_str: string) -> i32,
+	paint_damage_mat:     proc(target: Transform_Handle, mat_str: string, strain_threshold: f32) -> bool,
 }
 
 @(private = "file") _vs_physics_bridge: Visual_Script_Physics_Bridge
@@ -517,6 +606,7 @@ _VS_Custom_Delegate_Listener :: struct {
 
 @(private = "file")
 _VS_Entity_State :: struct {
+	entity:           Transform_Handle,
 	bb:               VG_Runtime_Blackboard,
 	graph_path_bound: string,
 	custom_delegates: map[string][dynamic]_VS_Custom_Delegate_Listener,
@@ -615,12 +705,17 @@ _get_or_load_disk_graph :: proc(rel_or_abs: string) -> ^Visual_Graph {
 			}
 		}
 	}
-	if !vfs_exists(abs_p) do return nil
+	if !vfs_exists(abs_p) {
+		context.allocator = runtime.default_allocator()
+		_vs_rt.disk_graphs[strings.clone(rel_or_abs)] = nil
+		return nil
+	}
 
 	context.allocator = runtime.default_allocator()
 	g := new(Visual_Graph)
 	if !vg_load_from_file(g, abs_p) {
 		free(g)
+		_vs_rt.disk_graphs[strings.clone(rel_or_abs)] = nil
 		return nil
 	}
 	_vs_rt.disk_graphs[strings.clone(rel_or_abs)] = g
@@ -639,8 +734,10 @@ visual_script_invalidate_cached_graph :: proc(graph_path: string = "") {
 	if graph_path == "" {
 		for k, g in _vs_rt.disk_graphs {
 			delete(k)
-			vg_destroy_graph(g)
-			free(g)
+			if g != nil {
+				vg_destroy_graph(g)
+				free(g)
+			}
 		}
 		clear(&_vs_rt.disk_graphs)
 		return
@@ -648,8 +745,10 @@ visual_script_invalidate_cached_graph :: proc(graph_path: string = "") {
 	if g, ok := _vs_rt.disk_graphs[graph_path]; ok {
 		old_k, _ := delete_key(&_vs_rt.disk_graphs, graph_path)
 		if old_k != "" do delete(old_k)
-		vg_destroy_graph(g)
-		free(g)
+		if g != nil {
+			vg_destroy_graph(g)
+			free(g)
+		}
 	}
 }
 
@@ -720,6 +819,122 @@ vg_unescape_override_token :: proc(s: string, allocator := context.temp_allocato
 	return strings.to_string(sb)
 }
 
+@(private = "file")
+_bb_write_string_slot :: proc(bb: ^VG_Runtime_Blackboard, vi: int, s: string) {
+	if bb == nil || vi < 0 || vi >= VG_MAX_VARS do return
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+
+	needed := len(s) + 1
+	if bb.str_heap[vi] == nil {
+		bb.str_heap[vi] = make([dynamic]u8, needed)
+	} else {
+		resize(&bb.str_heap[vi], needed)
+	}
+	if len(s) > 0 do copy(bb.str_heap[vi][:len(s)], s)
+	bb.str_heap[vi][len(s)] = 0
+	cs := cstring(&bb.str_heap[vi][0])
+	bb.slots[vi].val_cstr = cs
+	bb.slots[vi].str_ptr = len(s) > 0 ? raw_data(bb.str_heap[vi][:]) : nil
+	bb.slots[vi].str_len = i32(len(s))
+}
+
+@(private = "file")
+_parse_tag_override :: proc(vval: string) -> Gameplay_Tag {
+	t := strings.trim_space(vval)
+	if t == "" || t == "None" || t == "0" do return GAMEPLAY_TAG_NONE
+	if uv, ok := strconv.parse_u64(t); ok {
+		return Gameplay_Tag(u32(uv))
+	}
+	return gameplay_tag_make(t)
+}
+
+@(private = "file")
+_apply_struct_field_override :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, root_var, field_name, vval: string) {
+	vi := vg_find_var_index(g, root_var)
+	if vi < 0 || vi >= VG_MAX_VARS do return
+	vd := g.variables[vi]
+	if vd.pin_type != .Struct_Val || vd.custom_type_name == "" do return
+	fl, total_sz, _ := vg_struct_layout(g, vd.custom_type_name, context.temp_allocator)
+	if total_sz <= 0 do return
+	payload := _vg_ensure_canary_blob_bb(bb, root_var, total_sz)
+	if len(payload) < total_sz do return
+
+	for f in fl {
+		if f.name != field_name do continue
+		if f.offset < 0 || f.offset + f.size > len(payload) do break
+		dst := rawptr(&payload[f.offset])
+		#partial switch f.pin_type {
+		case .Float:
+			if v, ok := strconv.parse_f32(vval); ok do (cast(^f32)dst)^ = v
+		case .F64:
+			if v, ok := strconv.parse_f64(vval); ok do (cast(^f64)dst)^ = v
+		case .Int:
+			if v, ok := strconv.parse_int(vval); ok do (cast(^i32)dst)^ = i32(v)
+		case .Int64:
+			if v, ok := strconv.parse_i64(vval); ok do (cast(^i64)dst)^ = v
+		case .U8, .Enum_U8, .BitSet_U8:
+			if v, ok := strconv.parse_u64(vval); ok do (cast(^u8)dst)^ = u8(clamp(v, 0, 255))
+		case .I8:
+			if v, ok := strconv.parse_i64(vval); ok do (cast(^i8)dst)^ = i8(clamp(v, -128, 127))
+		case .U16:
+			if v, ok := strconv.parse_u64(vval); ok do (cast(^u16)dst)^ = u16(clamp(v, 0, 65535))
+		case .I16:
+			if v, ok := strconv.parse_i64(vval); ok do (cast(^i16)dst)^ = i16(clamp(v, -32768, 32767))
+		case .U32:
+			if v, ok := strconv.parse_u64(vval); ok do (cast(^u32)dst)^ = u32(v)
+		case .U64:
+			if v, ok := strconv.parse_u64(vval); ok do (cast(^u64)dst)^ = v
+		case .Gameplay_Tag:
+			(cast(^u32)dst)^ = u32(_parse_tag_override(vval))
+		case .Bool:
+			(cast(^bool)dst)^ = (vval == "true" || vval == "1")
+		case .Vec2:
+			parts := strings.split(vval, ",", context.temp_allocator)
+			if len(parts) == 2 {
+				x, xok := strconv.parse_f32(strings.trim_space(parts[0]))
+				y, yok := strconv.parse_f32(strings.trim_space(parts[1]))
+				if xok && yok do (cast(^[2]f32)dst)^ = {x, y}
+			}
+		case .Vec3:
+			parts := strings.split(vval, ",", context.temp_allocator)
+			if len(parts) == 3 {
+				x, xok := strconv.parse_f32(strings.trim_space(parts[0]))
+				y, yok := strconv.parse_f32(strings.trim_space(parts[1]))
+				z, zok := strconv.parse_f32(strings.trim_space(parts[2]))
+				if xok && yok && zok do (cast(^[3]f32)dst)^ = {x, y, z}
+			}
+		case .Vec4, .Quat:
+			parts := strings.split(vval, ",", context.temp_allocator)
+			if len(parts) == 4 {
+				x, xok := strconv.parse_f32(strings.trim_space(parts[0]))
+				y, yok := strconv.parse_f32(strings.trim_space(parts[1]))
+				z, zok := strconv.parse_f32(strings.trim_space(parts[2]))
+				w, wok := strconv.parse_f32(strings.trim_space(parts[3]))
+				if xok && yok && zok && wok do (cast(^[4]f32)dst)^ = {x, y, z, w}
+			}
+		case .String, .Asset:
+			prev := context.allocator
+			context.allocator = runtime.default_allocator()
+			cs := strings.clone_to_cstring(vval, runtime.default_allocator())
+			append(&bb.field_cstrs, cs)
+			context.allocator = prev
+			if f.size == 16 {
+				(cast(^string)dst)^ = string(cs)
+			} else if f.size == 8 {
+				(cast(^cstring)dst)^ = cs
+			}
+		}
+		if total_sz <= hot.HOT_MAX_STRUCT_BYTES {
+			copy(bb.slots[vi].val_bytes[:total_sz], payload[:total_sz])
+			bb.slots[vi].val_byte_len = u8(total_sz)
+		}
+		bb.slots[vi].byte_size = u32(total_sz)
+		break
+	}
+}
+
 vg_apply_instance_overrides :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, overrides_str: string) {
 	if g == nil || bb == nil || overrides_str == "" do return
 	for pair in _split_unescaped_semicolons(overrides_str, context.temp_allocator) {
@@ -729,6 +944,10 @@ vg_apply_instance_overrides :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard
 		if eq <= 0 do continue
 		vname := vg_unescape_override_token(strings.trim_space(kv[:eq]), context.temp_allocator)
 		vval  := vg_unescape_override_token(strings.trim_space(kv[eq + 1:]), context.temp_allocator)
+		if dot := strings.index_byte(vname, '.'); dot > 0 && dot + 1 < len(vname) {
+			_apply_struct_field_override(g, bb, vname[:dot], vname[dot + 1:], vval)
+			continue
+		}
 		vi := vg_find_var_index(g, vname)
 		if vi < 0 || vi >= VG_MAX_VARS do continue
 		#partial switch g.variables[vi].pin_type {
@@ -750,6 +969,8 @@ vg_apply_instance_overrides :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard
 			if iv, ok := strconv.parse_i64(vval); ok do bb.slots[vi].val_i16 = i16(clamp(iv, -32768, 32767))
 		case .U32:
 			if uv, ok := strconv.parse_u64(vval); ok do bb.slots[vi].val_u32 = u32(uv)
+		case .Gameplay_Tag:
+			bb.slots[vi].val_u32 = u32(_parse_tag_override(vval))
 		case .U64:
 			if uv, ok := strconv.parse_u64(vval); ok do bb.slots[vi].val_u64 = uv
 		case .Enum_U8, .BitSet_U8:
@@ -795,10 +1016,7 @@ vg_apply_instance_overrides :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard
 				}
 			}
 		case .String, .Asset:
-			ncopy := min(len(vval), len(bb.str_bufs[vi]) - 1)
-			for k in 0 ..< len(bb.str_bufs[vi]) do bb.str_bufs[vi][k] = 0
-			if ncopy > 0 do copy(bb.str_bufs[vi][:ncopy], vval[:ncopy])
-			bb.slots[vi].val_cstr = cstring(&bb.str_bufs[vi][0])
+			_bb_write_string_slot(bb, vi, vval)
 		}
 		if g.variables[vi].pin_type == .Float && vg_resolve_container_kind(g.variables[vi]) != .Single {
 			seq := _vg_ensure_f32_seq_bb(g, bb, g.variables[vi].name)
@@ -863,11 +1081,15 @@ vg_get_instance_override_value :: proc(existing: string, var_name: string, alloc
 @(private = "file")
 _get_or_create_entity_state :: proc(tH: Transform_Handle, g_opt: ^Visual_Graph = nil, r_opt: ^VisualScriptRunner = nil) -> ^_VS_Entity_State {
 	_ensure_vs_rt()
+	if w := ctx_world(); w != nil && tH != {} && !pool_valid(&w.transforms, Handle(tH)) {
+		return nil
+	}
 	ek := _entity_key(tH)
 	st, exists := _vs_rt.entities[ek]
 	if !exists || st == nil {
 		context.allocator = runtime.default_allocator()
 		st = new(_VS_Entity_State)
+		st.entity             = tH
 		st.bb.last_exec_path  = make([dynamic]int, 0, 16)
 		st.bb.var_blobs       = make(map[string][dynamic]u8, 4)
 		st.bb.node_timers     = make(map[u32]VG_Timer_Entry, 4)
@@ -877,6 +1099,8 @@ _get_or_create_entity_state :: proc(tH: Transform_Handle, g_opt: ^Visual_Graph =
 			st.bb.slots[i].pin_type = .Float
 		}
 		_vs_rt.entities[ek] = st
+	} else if st.entity == {} {
+		st.entity = tH
 	}
 
 	g := g_opt
@@ -939,6 +1163,7 @@ visual_script_reset_loop_fuse :: proc(tH: Transform_Handle) {
 
 visual_script_report_loop_fuse :: proc(tH: Transform_Handle, node_uid: u32) {
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return
 	st.bb.loop_fuse_tripped_uid = int(node_uid)
 }
 
@@ -964,7 +1189,7 @@ _bb_slot_value_ptr :: proc(bb: ^VG_Runtime_Blackboard, var_index: int, fallback_
 	case .I8:         return &s.val_i8
 	case .U16:        return &s.val_u16
 	case .I16:        return &s.val_i16
-	case .U32:        return &s.val_u32
+	case .U32, .Gameplay_Tag: return &s.val_u32
 	case .U64:        return &s.val_u64
 	case .F64:        return &s.val_f64
 	case .Struct_Val: return &s.val_bytes[0]
@@ -977,6 +1202,7 @@ _bb_slot_value_ptr :: proc(bb: ^VG_Runtime_Blackboard, var_index: int, fallback_
 visual_script_get_entity_var_ptr :: proc(tH: Transform_Handle, var_index: int) -> rawptr {
 	if var_index < 0 || var_index >= VG_MAX_VARS do return nil
 	st := _get_or_create_entity_state(tH)
+	if st == nil || !st.bb.initialized do return nil
 	return _bb_slot_value_ptr(&st.bb, var_index)
 }
 
@@ -1017,8 +1243,521 @@ _vg_ensure_canary_blob_bb :: proc(bb: ^VG_Runtime_Blackboard, var_name: string, 
 visual_script_get_entity_var_blob_ptr :: proc(tH: Transform_Handle, var_name: string, byte_size: int) -> rawptr {
 	if var_name == "" do return nil
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return nil
 	payload := _vg_ensure_canary_blob_bb(&st.bb, var_name, byte_size)
 	return len(payload) > 0 ? rawptr(&payload[0]) : nil
+}
+
+// Persistent layout-hash-validated per-entity state blob (used by `hot.state(...)` and cross-delay captures).
+visual_script_get_entity_state_blob :: proc(tH: Transform_Handle, state_key: string, byte_size: int, layout_hash: u64) -> (ptr: rawptr, was_reset: bool) {
+	if state_key == "" do return nil, false
+	st := _get_or_create_entity_state(tH)
+	if st == nil do return nil, false
+	bb := &st.bb
+	sz := max(byte_size, 1)
+	total := sz + VG_BLOB_TAIL_BYTES
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	if bb.state_blobs == nil {
+		bb.state_blobs = make(map[string]VG_State_Blob, 4)
+	}
+	entry, exists := bb.state_blobs[state_key]
+	if !exists {
+		buf := make([dynamic]u8, total)
+		(cast(^u64)&buf[sz])^     = VG_BLOB_CANARY_TAIL
+		(cast(^u64)&buf[sz + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(sz)
+		bb.state_blobs[strings.clone(state_key)] = VG_State_Blob{
+			layout_hash  = layout_hash,
+			payload_size = sz,
+			buf          = buf,
+		}
+		return rawptr(&buf[0]), true
+	}
+	if entry.layout_hash != layout_hash || entry.payload_size != sz || len(entry.buf) < total {
+		if len(entry.buf) > 0 {
+			mem.zero(&entry.buf[0], len(entry.buf))
+		}
+		resize(&entry.buf, total)
+		clear(&entry.fields)
+		(cast(^u64)&entry.buf[sz])^     = VG_BLOB_CANARY_TAIL
+		(cast(^u64)&entry.buf[sz + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(sz)
+		entry.layout_hash  = layout_hash
+		entry.payload_size = sz
+		bb.state_blobs[state_key] = entry
+		return rawptr(&entry.buf[0]), true
+	}
+	return rawptr(&entry.buf[0]), false
+}
+
+@(private = "file")
+_vs_v2_migrated_blob_count: int
+
+visual_script_migrated_blob_count :: proc() -> int {
+	return _vs_v2_migrated_blob_count
+}
+
+@(private = "file")
+_pin_is_numeric_scalar :: proc "contextless" (p: hot.Hot_Pin_Type) -> bool {
+	#partial switch p {
+	case .I8, .U8, .I16, .U16, .Int, .U32, .Int64, .U64, .Float, .F64:
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_read_numeric_scalar_f64 :: proc "contextless" (src: []u8, p: hot.Hot_Pin_Type) -> (fval: f64, ival: i64, ok: bool) {
+	#partial switch p {
+	case .I8:
+		if len(src) >= 1 { v := transmute(i8)src[0]; return f64(v), i64(v), true }
+	case .U8:
+		if len(src) >= 1 { v := src[0]; return f64(v), i64(v), true }
+	case .I16:
+		if len(src) >= 2 { v := (cast(^i16)raw_data(src))^; return f64(v), i64(v), true }
+	case .U16:
+		if len(src) >= 2 { v := (cast(^u16)raw_data(src))^; return f64(v), i64(v), true }
+	case .Int:
+		if len(src) >= 4 { v := (cast(^i32)raw_data(src))^; return f64(v), i64(v), true }
+	case .U32:
+		if len(src) >= 4 { v := (cast(^u32)raw_data(src))^; return f64(v), i64(v), true }
+	case .Int64:
+		if len(src) >= 8 { v := (cast(^i64)raw_data(src))^; return f64(v), v, true }
+	case .U64:
+		if len(src) >= 8 { v := (cast(^u64)raw_data(src))^; return f64(v), i64(v), true }
+	case .Float:
+		if len(src) >= 4 { v := (cast(^f32)raw_data(src))^; return f64(v), i64(v), true }
+	case .F64:
+		if len(src) >= 8 { v := (cast(^f64)raw_data(src))^; return v, i64(v), true }
+	}
+	return 0, 0, false
+}
+
+@(private = "file")
+_write_numeric_scalar_f64 :: proc "contextless" (dst: []u8, p: hot.Hot_Pin_Type, fval: f64, ival: i64) -> bool {
+	#partial switch p {
+	case .I8:
+		if len(dst) >= 1 { dst[0] = transmute(u8)i8(ival); return true }
+	case .U8:
+		if len(dst) >= 1 { dst[0] = u8(max(ival, 0)); return true }
+	case .I16:
+		if len(dst) >= 2 { (cast(^i16)raw_data(dst))^ = i16(ival); return true }
+	case .U16:
+		if len(dst) >= 2 { (cast(^u16)raw_data(dst))^ = u16(max(ival, 0)); return true }
+	case .Int:
+		if len(dst) >= 4 { (cast(^i32)raw_data(dst))^ = i32(ival); return true }
+	case .U32:
+		if len(dst) >= 4 { (cast(^u32)raw_data(dst))^ = u32(max(ival, 0)); return true }
+	case .Int64:
+		if len(dst) >= 8 { (cast(^i64)raw_data(dst))^ = ival; return true }
+	case .U64:
+		if len(dst) >= 8 { (cast(^u64)raw_data(dst))^ = u64(max(ival, 0)); return true }
+	case .Float:
+		if len(dst) >= 4 { (cast(^f32)raw_data(dst))^ = f32(fval); return true }
+	case .F64:
+		if len(dst) >= 8 { (cast(^f64)raw_data(dst))^ = fval; return true }
+	}
+	return false
+}
+
+@(private = "file")
+_pin_is_float_vec :: proc "contextless" (p: hot.Hot_Pin_Type) -> bool {
+	return p == .Vec2 || p == .Vec3 || p == .Vec4
+}
+
+// Field-by-field hot state migrator: preserves matching fields across struct reordering,
+// additions/removals, numeric widening/narrowing, and vector dimension resizing.
+migrate_state_buffer_by_fields :: proc "contextless" (
+	old_payload: []u8,
+	old_fields:  []VG_Migrated_Field_Meta,
+	new_payload: []u8,
+	new_fields:  []hot.Hot_State_Field_Desc,
+) -> (migrated_count: int) {
+	for nf in new_fields {
+		if nf.byte_size == 0 || int(nf.offset + nf.byte_size) > len(new_payload) do continue
+		dst := new_payload[nf.offset : nf.offset + nf.byte_size]
+
+		matched := false
+		if nf.name_hash != 0 {
+			for of in old_fields {
+				if of.name_hash != nf.name_hash || of.byte_size == 0 do continue
+				if int(of.offset + of.byte_size) > len(old_payload) do continue
+				src := old_payload[of.offset : of.offset + of.byte_size]
+
+				if of.pin_type == nf.pin_type && of.byte_size == nf.byte_size &&
+				   (of.pin_type != .Struct_Val || of.type_tag == nf.type_tag || of.type_tag == 0 || nf.type_tag == 0) {
+					copy(dst, src)
+					migrated_count += 1
+					matched = true
+					break
+				}
+				if _pin_is_numeric_scalar(of.pin_type) && _pin_is_numeric_scalar(nf.pin_type) {
+					if fv, iv, ok := _read_numeric_scalar_f64(src, of.pin_type); ok {
+						if _write_numeric_scalar_f64(dst, nf.pin_type, fv, iv) {
+							migrated_count += 1
+							matched = true
+							break
+						}
+					}
+				}
+				if _pin_is_float_vec(of.pin_type) && _pin_is_float_vec(nf.pin_type) {
+					if nf.has_default && nf.byte_size <= hot.HOT_FIELD_DEFAULT_MAX {
+						def := nf.default_bytes
+						copy(dst, def[:nf.byte_size])
+					}
+					n_copy := min(len(dst), len(src))
+					copy(dst[:n_copy], src[:n_copy])
+					migrated_count += 1
+					matched = true
+					break
+				}
+			}
+		}
+
+		if !matched && nf.has_default && nf.byte_size <= hot.HOT_FIELD_DEFAULT_MAX {
+			def := nf.default_bytes
+			copy(dst, def[:nf.byte_size])
+		}
+	}
+	return migrated_count
+}
+
+@(private = "file")
+_stamp_schema_fields :: proc(dst: ^[dynamic]VG_Migrated_Field_Meta, schema: ^hot.Hot_State_Schema_Desc) {
+	clear(dst)
+	if schema == nil || schema.field_count <= 0 || schema.fields == nil do return
+	f_slice := schema.fields[:int(schema.field_count)]
+	reserve(dst, len(f_slice))
+	for fd in f_slice {
+		append(dst, VG_Migrated_Field_Meta{
+			name_hash = fd.name_hash,
+			offset    = fd.offset,
+			byte_size = fd.byte_size,
+			pin_type  = fd.pin_type,
+			type_tag  = fd.type_tag,
+		})
+	}
+}
+
+@(private = "file")
+_apply_schema_defaults_to_fresh_buf :: proc "contextless" (payload: []u8, schema: ^hot.Hot_State_Schema_Desc) {
+	if schema == nil || schema.field_count <= 0 || schema.fields == nil do return
+	for fd in schema.fields[:int(schema.field_count)] {
+		if !fd.has_default || fd.byte_size == 0 || fd.byte_size > hot.HOT_FIELD_DEFAULT_MAX do continue
+		if int(fd.offset + fd.byte_size) <= len(payload) {
+			def := fd.default_bytes
+			copy(payload[fd.offset : fd.offset + fd.byte_size], def[:fd.byte_size])
+		}
+	}
+}
+
+// V2 persistent per-entity state blob with automatic field-by-field migration across struct edits.
+visual_script_get_migrated_entity_state_blob :: proc(
+	tH:            Transform_Handle,
+	state_key:     string,
+	schema:        ^hot.Hot_State_Schema_Desc,
+	cartridge_gen: int,
+) -> (ptr: rawptr, was_reset: bool, was_migrated: bool, gen_advanced: bool) {
+	if state_key == "" || schema == nil do return nil, false, false, false
+	st := _get_or_create_entity_state(tH)
+	if st == nil do return nil, false, false, false
+	bb := &st.bb
+	sz := max(int(schema.total_size), 1)
+	total := sz + VG_BLOB_TAIL_BYTES
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	if bb.state_blobs == nil {
+		bb.state_blobs = make(map[string]VG_State_Blob, 4)
+	}
+	entry, exists := bb.state_blobs[state_key]
+	if !exists {
+		buf := make([dynamic]u8, total)
+		_apply_schema_defaults_to_fresh_buf(buf[:sz], schema)
+		(cast(^u64)&buf[sz])^     = VG_BLOB_CANARY_TAIL
+		(cast(^u64)&buf[sz + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(sz)
+		fields := make([dynamic]VG_Migrated_Field_Meta, 0, max(int(schema.field_count), 0))
+		_stamp_schema_fields(&fields, schema)
+		bb.state_blobs[strings.clone(state_key)] = VG_State_Blob{
+			layout_hash   = schema.layout_hash,
+			payload_size  = sz,
+			last_seen_gen = cartridge_gen,
+			buf           = buf,
+			fields        = fields,
+		}
+		return rawptr(&buf[0]), true, false, false
+	}
+
+	// Fast O(1) path: identical field layout
+	if entry.layout_hash == schema.layout_hash && entry.payload_size == sz && len(entry.buf) >= total {
+		if cartridge_gen >= 0 && entry.last_seen_gen != cartridge_gen {
+			gen_advanced        = true
+			entry.last_seen_gen = cartridge_gen
+			bb.state_blobs[state_key] = entry
+		}
+		return rawptr(&entry.buf[0]), false, false, gen_advanced
+	}
+
+	// Schema layout changed: migrate field-by-field if field metadata exists on both sides!
+	old_gen := entry.last_seen_gen
+	if len(entry.fields) > 0 && schema.field_count > 0 && schema.fields != nil && len(entry.buf) >= entry.payload_size {
+		new_buf := make([dynamic]u8, total)
+		migrate_state_buffer_by_fields(
+			entry.buf[:entry.payload_size],
+			entry.fields[:],
+			new_buf[:sz],
+			schema.fields[:int(schema.field_count)],
+		)
+		(cast(^u64)&new_buf[sz])^     = VG_BLOB_CANARY_TAIL
+		(cast(^u64)&new_buf[sz + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(sz)
+		delete(entry.buf)
+		entry.buf           = new_buf
+		entry.layout_hash   = schema.layout_hash
+		entry.payload_size  = sz
+		entry.last_seen_gen = cartridge_gen
+		_stamp_schema_fields(&entry.fields, schema)
+		bb.state_blobs[state_key] = entry
+		_vs_v2_migrated_blob_count += 1
+		return rawptr(&new_buf[0]), false, true, true
+	}
+
+	// Fallback when previous blob lacked field metadata (e.g. upgraded from raw V1 blob)
+	if len(entry.buf) > 0 {
+		mem.zero(&entry.buf[0], len(entry.buf))
+	}
+	resize(&entry.buf, total)
+	_apply_schema_defaults_to_fresh_buf(entry.buf[:sz], schema)
+	(cast(^u64)&entry.buf[sz])^     = VG_BLOB_CANARY_TAIL
+	(cast(^u64)&entry.buf[sz + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(sz)
+	entry.layout_hash   = schema.layout_hash
+	entry.payload_size  = sz
+	entry.last_seen_gen = cartridge_gen
+	_stamp_schema_fields(&entry.fields, schema)
+	bb.state_blobs[state_key] = entry
+	return rawptr(&entry.buf[0]), true, false, (cartridge_gen >= 0 && old_gen != cartridge_gen)
+}
+
+// Captures a full rollback checkpoint of an entity's Transform, Runner scratch, and Blackboard state blobs.
+visual_script_capture_entity_checkpoint :: proc(tH: Transform_Handle) -> (cp: VG_Entity_Swap_Checkpoint) {
+	if Handle(tH).index == 0 do return {}
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	cp.valid  = true
+	cp.entity = tH
+	if w := ctx_world(); w != nil && pool_valid(&w.transforms, Handle(tH)) {
+		if t := pool_get(&w.transforms, Handle(tH)); t != nil {
+			cp.has_transform = true
+			cp.pre_pos       = t.position
+			cp.pre_rot       = t.rotation
+			cp.pre_scale     = t.scale
+		}
+		if _, r := transform_get_comp(tH, VisualScriptRunner); r != nil {
+			cp.has_runner      = true
+			cp.pre_state_accum = r.state_accum
+			cp.pre_state_vec   = r.state_vec
+		}
+	}
+
+	if _vs_rt.initialized {
+		if st, ok := _vs_rt.entities[_entity_key(tH)]; ok && st != nil {
+			cp.had_entity_state = true
+			cp.slots            = st.bb.slots
+			if n_vb := len(st.bb.var_blobs); n_vb > 0 {
+				cp.var_blobs = make([]VG_Var_Blob_Snapshot, n_vb)
+				idx := 0
+				for k, v in st.bb.var_blobs {
+					b_copy := make([]u8, len(v))
+					copy(b_copy, v[:])
+					cp.var_blobs[idx] = VG_Var_Blob_Snapshot{key = strings.clone(k), buf = b_copy}
+					idx += 1
+				}
+			}
+			if n_sb := len(st.bb.state_blobs); n_sb > 0 {
+				cp.state_blobs = make([]VG_State_Blob_Snapshot, n_sb)
+				idx := 0
+				for k, entry in st.bb.state_blobs {
+					b_copy := make([]u8, len(entry.buf))
+					copy(b_copy, entry.buf[:])
+					var_f: []VG_Migrated_Field_Meta
+					if len(entry.fields) > 0 {
+						var_f = make([]VG_Migrated_Field_Meta, len(entry.fields))
+						copy(var_f, entry.fields[:])
+					}
+					cp.state_blobs[idx] = VG_State_Blob_Snapshot{
+						key           = strings.clone(k),
+						layout_hash   = entry.layout_hash,
+						payload_size  = entry.payload_size,
+						last_seen_gen = entry.last_seen_gen,
+						buf           = b_copy,
+						fields        = var_f,
+					}
+					idx += 1
+				}
+			}
+		}
+	}
+	return cp
+}
+
+// Restores an entity's Transform, Runner scratch, and Blackboard state blobs to a captured checkpoint.
+visual_script_restore_entity_checkpoint :: proc(cp: ^VG_Entity_Swap_Checkpoint) {
+	if cp == nil || !cp.valid do return
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	tH := cp.entity
+	if w := ctx_world(); w != nil && pool_valid(&w.transforms, Handle(tH)) {
+		if cp.has_transform {
+			if t := pool_get(&w.transforms, Handle(tH)); t != nil {
+				t.position = cp.pre_pos
+				t.rotation = cp.pre_rot
+				t.scale    = cp.pre_scale
+			}
+		}
+		if cp.has_runner {
+			if _, r := transform_get_comp(tH, VisualScriptRunner); r != nil {
+				r.state_accum = cp.pre_state_accum
+				r.state_vec   = cp.pre_state_vec
+			}
+		}
+	}
+
+	if !cp.had_entity_state {
+		visual_script_destroy_entity_state(tH)
+		return
+	}
+
+	st := _get_or_create_entity_state(tH)
+	if st == nil do return
+	bb := &st.bb
+	bb.slots = cp.slots
+
+	for k, v in bb.var_blobs {
+		delete(k)
+		delete(v)
+	}
+	clear(&bb.var_blobs)
+	if len(cp.var_blobs) > 0 {
+		if bb.var_blobs == nil {
+			bb.var_blobs = make(map[string][dynamic]u8, len(cp.var_blobs))
+		}
+		for snap in cp.var_blobs {
+			d := make([dynamic]u8, len(snap.buf))
+			copy(d[:], snap.buf)
+			bb.var_blobs[strings.clone(snap.key)] = d
+		}
+	}
+
+	for k, entry in bb.state_blobs {
+		delete(k)
+		delete(entry.buf)
+		delete(entry.fields)
+	}
+	clear(&bb.state_blobs)
+	if len(cp.state_blobs) > 0 {
+		if bb.state_blobs == nil {
+			bb.state_blobs = make(map[string]VG_State_Blob, len(cp.state_blobs))
+		}
+		for snap in cp.state_blobs {
+			d := make([dynamic]u8, len(snap.buf))
+			copy(d[:], snap.buf)
+			df := make([dynamic]VG_Migrated_Field_Meta, len(snap.fields))
+			if len(snap.fields) > 0 {
+				copy(df[:], snap.fields)
+			}
+			bb.state_blobs[strings.clone(snap.key)] = VG_State_Blob{
+				layout_hash   = snap.layout_hash,
+				payload_size  = snap.payload_size,
+				last_seen_gen = snap.last_seen_gen,
+				buf           = d,
+				fields        = df,
+			}
+		}
+	}
+}
+
+visual_script_free_entity_checkpoint :: proc(cp: ^VG_Entity_Swap_Checkpoint) {
+	if cp == nil || !cp.valid do return
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	for snap in cp.var_blobs {
+		delete(snap.key)
+		delete(snap.buf)
+	}
+	if cp.var_blobs != nil do delete(cp.var_blobs)
+
+	for snap in cp.state_blobs {
+		delete(snap.key)
+		delete(snap.buf)
+		if snap.fields != nil do delete(snap.fields)
+	}
+	if cp.state_blobs != nil do delete(cp.state_blobs)
+	cp^ = {}
+}
+
+// Lists live entities bound to `proc_name` via `VisualScriptRunner.compiled_proc_name` or live delegates.
+visual_script_entities_using_proc :: proc(proc_name: string, allocator := context.temp_allocator) -> []Transform_Handle {
+	if proc_name == "" do return nil
+	w := ctx_world()
+	if w == nil do return nil
+	out := make([dynamic]Transform_Handle, 0, 8, allocator)
+	seen := make(map[u64]bool, 8, context.temp_allocator)
+
+	if pool := visual_script_runners(w); pool != nil {
+		it := pool_iterator(pool)
+		for r, _ in pool_next(&it) {
+			if r == nil || !r.enabled || r.compiled_proc_name != proc_name do continue
+			if !pool_valid(&w.transforms, Handle(r.owner)) do continue
+			ek := _entity_key(r.owner)
+			if !seen[ek] {
+				seen[ek] = true
+				append(&out, r.owner)
+			}
+		}
+	}
+
+	if _vs_rt.initialized {
+		for b in _vs_rt.action_bindings {
+			if b.target_proc == proc_name && pool_valid(&w.transforms, Handle(b.entity)) {
+				ek := _entity_key(b.entity)
+				if !seen[ek] {
+					seen[ek] = true
+					append(&out, b.entity)
+				}
+			}
+		}
+		for b in _vs_rt.debug_bindings {
+			if b.target_proc == proc_name && pool_valid(&w.transforms, Handle(b.entity)) {
+				ek := _entity_key(b.entity)
+				if !seen[ek] {
+					seen[ek] = true
+					append(&out, b.entity)
+				}
+			}
+		}
+		for _, st in _vs_rt.entities {
+			if st == nil || !pool_valid(&w.transforms, Handle(st.entity)) do continue
+			for _, list in st.custom_delegates {
+				for item in list {
+					if item.target_proc == proc_name {
+						ek := _entity_key(st.entity)
+						if !seen[ek] {
+							seen[ek] = true
+							append(&out, st.entity)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out[:]
 }
 
 visual_script_get_entity_var_ptr_raw :: proc(tH: Transform_Handle, var_name: string, pin_type: hot.Hot_Pin_Type) -> rawptr {
@@ -1066,6 +1805,7 @@ _vg_ensure_f32_seq_bb :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, var_
 visual_script_get_entity_var_f32_seq_ptr :: proc(tH: Transform_Handle, var_name: string) -> (data: ^f32, length: i32, capacity: i32) {
 	if var_name == "" do return nil, 0, 0
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return nil, 0, 0
 	var_g: ^Visual_Graph = nil
 	if w := ctx_world(); w != nil && pool_valid(&w.transforms, Handle(tH)) {
 		if _, r := transform_get_comp(tH, VisualScriptRunner); r != nil && r.graph_path != "" {
@@ -1081,6 +1821,7 @@ visual_script_get_entity_var_f32_seq_ptr :: proc(tH: Transform_Handle, var_name:
 visual_script_sync_entity_var_f32_seq :: proc(tH: Transform_Handle, var_name: string, data: ^f32, length: i32, capacity: i32) {
 	if var_name == "" do return
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return
 	seq := _vg_ensure_f32_seq_bb(nil, &st.bb, var_name)
 	if seq == nil do return
 	n := max(int(length), 0)
@@ -1202,6 +1943,7 @@ _vg_ensure_seq_bb :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, var_name
 visual_script_get_entity_var_seq_ptr :: proc(tH: Transform_Handle, var_name: string, elem_size, elem_align: i32) -> (data: rawptr, length: i32, capacity: i32) {
 	if var_name == "" do return nil, 0, 0
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return nil, 0, 0
 	var_g: ^Visual_Graph = nil
 	if w := ctx_world(); w != nil && pool_valid(&w.transforms, Handle(tH)) {
 		if _, r := transform_get_comp(tH, VisualScriptRunner); r != nil && r.graph_path != "" {
@@ -1216,6 +1958,7 @@ visual_script_get_entity_var_seq_ptr :: proc(tH: Transform_Handle, var_name: str
 visual_script_sync_entity_var_seq :: proc(tH: Transform_Handle, var_name: string, data: rawptr, elem_size, elem_align, length, capacity: i32) {
 	if var_name == "" do return
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return
 	esz := max(int(elem_size), 1)
 	eal := max(int(elem_align), 8)
 	entry := _vg_ensure_seq_bb(nil, &st.bb, var_name, esz, eal)
@@ -1252,19 +1995,36 @@ visual_script_verify_and_repair_entity :: proc(
 	pre_rot:   [4]f32,
 	pre_scale: [3]f32,
 ) -> (corrupted_var: string, nan_repaired: bool) {
-	if bb := visual_script_get_entity_bb(tH); bb != nil && bb.var_blobs != nil {
-		for k, &buf in bb.var_blobs {
-			if len(buf) < VG_BLOB_TAIL_BYTES + 1 do continue
-			clean_len := len(buf) - VG_BLOB_TAIL_BYTES
-			tail := (cast(^u64)&buf[clean_len])^
-			tag  := (cast(^u64)&buf[clean_len + 8])^
-			if tail != VG_BLOB_CANARY_TAIL || tag != (VG_BLOB_CANARY_HEAD ~ u64(clean_len)) {
-				// Repair smashed trailing canary + clear poisoned payload so subsequent frames stay memory-safe
-				mem.zero(&buf[0], clean_len)
-				(cast(^u64)&buf[clean_len])^     = VG_BLOB_CANARY_TAIL
-				(cast(^u64)&buf[clean_len + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(clean_len)
-				corrupted_var = strings.clone(k, context.temp_allocator)
-				break
+	if bb := visual_script_get_entity_bb(tH); bb != nil {
+		if bb.var_blobs != nil {
+			for k, &buf in bb.var_blobs {
+				if len(buf) < VG_BLOB_TAIL_BYTES + 1 do continue
+				clean_len := len(buf) - VG_BLOB_TAIL_BYTES
+				tail := (cast(^u64)&buf[clean_len])^
+				tag  := (cast(^u64)&buf[clean_len + 8])^
+				if tail != VG_BLOB_CANARY_TAIL || tag != (VG_BLOB_CANARY_HEAD ~ u64(clean_len)) {
+					// Repair smashed trailing canary + clear poisoned payload so subsequent frames stay memory-safe
+					mem.zero(&buf[0], clean_len)
+					(cast(^u64)&buf[clean_len])^     = VG_BLOB_CANARY_TAIL
+					(cast(^u64)&buf[clean_len + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(clean_len)
+					corrupted_var = strings.clone(k, context.temp_allocator)
+					break
+				}
+			}
+		}
+		if corrupted_var == "" && bb.state_blobs != nil {
+			for k, &entry in bb.state_blobs {
+				clean_len := entry.payload_size
+				if clean_len <= 0 || len(entry.buf) < clean_len + VG_BLOB_TAIL_BYTES do continue
+				tail := (cast(^u64)&entry.buf[clean_len])^
+				tag  := (cast(^u64)&entry.buf[clean_len + 8])^
+				if tail != VG_BLOB_CANARY_TAIL || tag != (VG_BLOB_CANARY_HEAD ~ u64(clean_len)) {
+					mem.zero(&entry.buf[0], clean_len)
+					(cast(^u64)&entry.buf[clean_len])^     = VG_BLOB_CANARY_TAIL
+					(cast(^u64)&entry.buf[clean_len + 8])^ = VG_BLOB_CANARY_HEAD ~ u64(clean_len)
+					corrupted_var = strings.clone(k, context.temp_allocator)
+					break
+				}
 			}
 		}
 	}
@@ -1294,13 +2054,20 @@ visual_script_timer_step_runtime :: proc(
 	is_cooldown: bool,
 ) -> (ready: bool, rem: f32) {
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return false, 0.0
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
 	if st.bb.node_timers == nil {
-		context.allocator = runtime.default_allocator()
 		st.bb.node_timers = make(map[u32]VG_Timer_Entry, 4)
 	}
 	dur := max(duration, f32(0.0))
 	if is_cooldown {
 		if reset {
+			if existing, has_ex := st.bb.node_timers[node_uid]; has_ex && existing.async_done_proc != "" {
+				delete(existing.async_done_proc)
+			}
 			delete_key(&st.bb.node_timers, node_uid)
 			return true, f32(0.0)
 		}
@@ -1321,31 +2088,95 @@ visual_script_timer_step_runtime :: proc(
 		return false, entry.remaining
 	}
 
-	// Delay Timer
+	// Delay Timer (supports both synchronous Event_Tick polling and latent Event_Init continuation)
 	entry, exists := st.bb.node_timers[node_uid]
-	if !exists || reset {
+	if !exists || reset || entry.async_completed {
+		if exists && entry.async_done_proc != "" {
+			delete(entry.async_done_proc)
+		}
 		entry = VG_Timer_Entry{
-			remaining       = dur,
-			is_cooldown     = false,
-			last_tick_epoch = _vs_rt.tick_epoch,
+			remaining           = dur,
+			duration            = dur,
+			is_cooldown         = false,
+			last_tick_epoch     = reset ? _vs_rt.tick_epoch : 0,
+			last_step_epoch     = _vs_rt.tick_epoch,
+			async_armed         = reset && dur > 0.0,
+			async_completed     = false,
+			async_done_node_uid = int(node_uid),
+			async_done_slot     = -1,
 		}
 		if reset {
 			st.bb.node_timers[node_uid] = entry
 			return dur <= 0.0, entry.remaining
 		}
-		entry.last_tick_epoch = 0
+	} else {
+		entry.duration = dur
+		entry.last_step_epoch = _vs_rt.tick_epoch
 	}
 	if entry.remaining > 0.0 && (!_vs_rt.inside_runners_tick || entry.last_tick_epoch != _vs_rt.tick_epoch) {
 		entry.remaining = max(entry.remaining - dt, f32(0.0))
 		entry.last_tick_epoch = _vs_rt.tick_epoch
 	}
+	is_ready := entry.remaining <= 0.0
+	if is_ready {
+		entry.async_armed = false
+	} else {
+		entry.async_armed = true
+		entry.async_done_node_uid = int(node_uid)
+	}
 	st.bb.node_timers[node_uid] = entry
-	return entry.remaining <= 0.0, entry.remaining
+	return is_ready, entry.remaining
+}
+
+visual_script_timer_arm_async_runtime :: proc(tH: Transform_Handle, node_uid: u32, done_proc: string) {
+	st := _get_or_create_entity_state(tH)
+	if st == nil || st.bb.node_timers == nil do return
+	entry, exists := st.bb.node_timers[node_uid]
+	if !exists || entry.is_cooldown || entry.remaining <= 0.0 do return
+	entry.async_armed = true
+	entry.async_done_node_uid = int(node_uid)
+	if done_proc != "" && entry.async_done_proc != done_proc {
+		prev_alloc := context.allocator
+		context.allocator = runtime.default_allocator()
+		if entry.async_done_proc != "" do delete(entry.async_done_proc)
+		entry.async_done_proc = strings.clone(done_proc)
+		context.allocator = prev_alloc
+		entry.async_done_slot = hot_proc_slot_index(done_proc, true)
+	}
+	st.bb.node_timers[node_uid] = entry
+}
+
+@(private = "package")
+_f32_is_finite :: #force_inline proc "contextless" (v: f32) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+@(private = "package")
+_vec3_is_finite :: #force_inline proc "contextless" (v: [3]f32) -> bool {
+	return !math.is_nan(v.x) && !math.is_inf(v.x, 0) &&
+	       !math.is_nan(v.y) && !math.is_inf(v.y, 0) &&
+	       !math.is_nan(v.z) && !math.is_inf(v.z, 0)
+}
+
+@(private = "package")
+_vec4_is_finite :: #force_inline proc "contextless" (v: [4]f32) -> bool {
+	return !math.is_nan(v.x) && !math.is_inf(v.x, 0) &&
+	       !math.is_nan(v.y) && !math.is_inf(v.y, 0) &&
+	       !math.is_nan(v.z) && !math.is_inf(v.z, 0) &&
+	       !math.is_nan(v.w) && !math.is_inf(v.w, 0)
 }
 
 visual_script_spawn_prefab_runtime :: proc(prefab_guid_str: string, world_pos: [3]f32, world_rot: [4]f32) -> Transform_Handle {
 	w := ctx_world()
 	if w == nil do return {}
+	_ensure_vs_rt()
+
+	crash_journal.enter_unrecoverable_zone()
+	defer crash_journal.leave_unrecoverable_zone()
+
+	safe_pos := _vec3_is_finite(world_pos) ? world_pos : [3]f32{}
+	safe_rot := _vec4_is_finite(world_rot) ? world_rot : QUAT_IDENTITY
+
 	parent: Transform_Handle
 	if sc := sm_scene_get_active(); sc != nil {
 		parent = Transform_Handle(sc.root.handle)
@@ -1369,9 +2200,9 @@ visual_script_spawn_prefab_runtime :: proc(prefab_guid_str: string, world_pos: [
 		res = transform_new("SpawnedEntity", parent)
 	}
 	if res != {} && pool_valid(&w.transforms, Handle(res)) {
-		transform_set_world_position(res, world_pos)
-		if world_rot != ([4]f32{0, 0, 0, 0}) {
-			transform_set_world_rotation(res, world_rot)
+		transform_set_world_position(res, safe_pos)
+		if safe_rot != ([4]f32{0, 0, 0, 0}) {
+			transform_set_world_rotation(res, safe_rot)
 		}
 	}
 	return res
@@ -1426,6 +2257,26 @@ visual_script_physics_add_impulse_runtime :: proc(target: Transform_Handle, impu
 	}
 }
 
+visual_script_character_move_runtime :: proc(target: Transform_Handle, vel: [3]f32) {
+	if _vs_physics_bridge.character_move != nil {
+		_vs_physics_bridge.character_move(target, vel)
+	}
+}
+
+visual_script_character_jump_runtime :: proc(target: Transform_Handle, jump_speed: f32) -> bool {
+	if _vs_physics_bridge.character_jump != nil {
+		return _vs_physics_bridge.character_jump(target, jump_speed)
+	}
+	return false
+}
+
+visual_script_character_get_state_runtime :: proc(target: Transform_Handle) -> (is_grounded: bool, velocity: [3]f32, ground_normal: [3]f32) {
+	if _vs_physics_bridge.character_get_state != nil {
+		return _vs_physics_bridge.character_get_state(target)
+	}
+	return false, {}, {0, 1, 0}
+}
+
 visual_script_audio_play_3d_runtime :: proc(tH: Transform_Handle, cue_str: string, world_pos: [3]f32, volume: f32, pitch: f32) {
 	if _vs_audio_bridge.play_spatial_3d != nil {
 		_vs_audio_bridge.play_spatial_3d(tH, cue_str, world_pos, volume, pitch)
@@ -1457,13 +2308,39 @@ visual_script_csg_stamp_runtime :: proc(world_pos: [3]f32, radius: f32, impulse:
 	return 0
 }
 
+visual_script_csg_bend_runtime :: proc(world_pos, hit_dir, beam_axis: [3]f32, radius, angle_rad, auto_fracture_rad: f32) -> (i32, bool) {
+	if _vs_csg_bridge.bend_beam != nil {
+		return _vs_csg_bridge.bend_beam(world_pos, hit_dir, beam_axis, radius, angle_rad, auto_fracture_rad)
+	}
+	return 0, false
+}
+
+visual_script_csg_dent_runtime :: proc(world_pos, normal: [3]f32, radius, depth: f32) -> i32 {
+	if _vs_csg_bridge.dent_stamp != nil {
+		return _vs_csg_bridge.dent_stamp(world_pos, normal, radius, depth)
+	}
+	return 0
+}
+
+visual_script_csg_slice_runtime :: proc(world_pos, plane_normal: [3]f32, split_gap: f32, cut_mat_str: string) -> i32 {
+	if _vs_csg_bridge.slice_plane != nil {
+		return _vs_csg_bridge.slice_plane(world_pos, plane_normal, split_gap, cut_mat_str)
+	}
+	return 0
+}
+
+visual_script_csg_paint_damage_mat_runtime :: proc(target: Transform_Handle, mat_str: string, strain_threshold: f32) -> bool {
+	if _vs_csg_bridge.paint_damage_mat != nil {
+		return _vs_csg_bridge.paint_damage_mat(target, mat_str, strain_threshold)
+	}
+	return false
+}
+
 visual_script_set_entity_string_var :: proc(tH: Transform_Handle, var_index: int, val: string) {
 	if var_index < 0 || var_index >= VG_MAX_VARS do return
 	st := _get_or_create_entity_state(tH)
-	for k in 0 ..< len(st.bb.str_bufs[var_index]) do st.bb.str_bufs[var_index][k] = 0
-	ncopy := min(len(val), len(st.bb.str_bufs[var_index]) - 1)
-	if ncopy > 0 do copy(st.bb.str_bufs[var_index][:ncopy], val[:ncopy])
-	st.bb.slots[var_index].val_cstr = cstring(&st.bb.str_bufs[var_index][0])
+	if st == nil do return
+	_bb_write_string_slot(&st.bb, var_index, val)
 }
 
 // Invokes a bound Odin Delegate target (`Hot_Delegate` / `proc_slot` / Tier-1 `node_uid`).
@@ -1512,6 +2389,7 @@ _dispatch_bound_target :: proc(
 
 	// 3. Tier-1 disk `.mhgraph` fallback (works before first `F7` bake AND in headless unit tests!)
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return
 	var_g: ^Visual_Graph = nil
 	if w != nil && pool_valid(&w.transforms, Handle(tH)) {
 		if _, r := transform_get_comp(tH, VisualScriptRunner); r != nil && r.graph_path != "" {
@@ -1528,6 +2406,85 @@ _dispatch_bound_target :: proc(
 			vg_eval_custom_proc_live(var_g, &st.bb, tH, dt, target_proc, payload_f32, payload_v2, pressed)
 		}
 	}
+}
+
+// Dispatches an async EQS completion result on the main thread into either a compiled
+// `@(hot_proc)` / `.bodin` procedure (`frame.inputs[0..5]`) or Tier-1 live Blueprint evaluation.
+visual_script_dispatch_eqs_complete :: proc(tH: Transform_Handle, target_proc: string, node_uid: int, res: ^hot.Hot_EQS_Result) {
+	if res == nil do return
+	w := ctx_world()
+	if w != nil && tH != {} && !pool_valid(&w.transforms, Handle(tH)) do return
+	dt := _vs_rt.last_dt > 0 ? _vs_rt.last_dt : (1.0 / 60.0)
+	ok_flag := res.status == .Success && res.count > 0
+
+	if target_proc != "" && hot_proc_exists(target_proc) {
+		frame: hot.Hot_Call_Frame
+		frame.inputs[0] = {pin_type = .Float, val_f32 = res.best_score}
+		frame.inputs[1] = {pin_type = .Vec2,  val_vec2 = {res.best_pos.x, res.best_pos.z}}
+		frame.inputs[2] = {pin_type = .Bool,  val_bool = ok_flag}
+		frame.inputs[3] = {pin_type = .Raw_Ptr, val_ptr = res, byte_size = u32(size_of(hot.Hot_EQS_Result)), type_tag = hot.type_tag_hash("Hot_EQS_Result")}
+		frame.inputs[4] = {pin_type = .Vec3,  val_vec3 = res.best_pos}
+		frame.inputs[5] = {pin_type = .Int,   val_int  = res.count}
+		frame.input_count = 6
+		if hot_proc_invoke(target_proc, tH, dt, &frame) {
+			return
+		}
+	}
+
+	if tH == {} do return
+	st := _get_or_create_entity_state(tH)
+	if st == nil do return
+	st.bb.last_eqs_best_pos   = res.best_pos
+	st.bb.last_eqs_count      = res.count
+	st.bb.last_eqs_result_ptr = res
+	var_g: ^Visual_Graph = nil
+	if w != nil && pool_valid(&w.transforms, Handle(tH)) {
+		if _, r := transform_get_comp(tH, VisualScriptRunner); r != nil && r.graph_path != "" {
+			var_g = _get_or_load_disk_graph(r.graph_path)
+		}
+	}
+	if var_g != nil {
+		if node_uid > 0 {
+			st.bb.last_payload_f32 = res.best_score
+			st.bb.last_payload_v2  = {res.best_pos.x, res.best_pos.z}
+			st.bb.last_pressed     = ok_flag
+			vg_eval_from_entry_uid(var_g, &st.bb, tH, dt, node_uid)
+		} else if target_proc != "" {
+			vg_eval_custom_proc_live(var_g, &st.bb, tH, dt, target_proc, res.best_score, {res.best_pos.x, res.best_pos.z}, ok_flag)
+		}
+	}
+}
+
+vg_eqs_pack_sub_op :: #force_inline proc(
+	gen:        hot.Hot_EQS_Generator_Kind,
+	mode:       hot.Hot_EQS_Run_Mode,
+	debug_draw: bool,
+	los_filter: bool,
+	los_invert: bool,
+) -> int {
+	v := int(gen) & 0xF
+	v |= (int(mode) & 0xF) << 4
+	if debug_draw do v |= 1 << 8
+	if los_filter do v |= 1 << 9
+	if los_invert do v |= 1 << 10
+	return v
+}
+
+vg_eqs_unpack_sub_op :: #force_inline proc(sub_op: int) -> (
+	gen:        hot.Hot_EQS_Generator_Kind,
+	mode:       hot.Hot_EQS_Run_Mode,
+	debug_draw: bool,
+	los_filter: bool,
+	los_invert: bool,
+) {
+	gen_i := clamp(sub_op & 0xF, 0, 4)
+	mode_i := clamp((sub_op >> 4) & 0xF, 0, 3)
+	gen        = hot.Hot_EQS_Generator_Kind(gen_i)
+	mode       = hot.Hot_EQS_Run_Mode(mode_i)
+	debug_draw = ((sub_op >> 8) & 1) != 0
+	los_filter = ((sub_op >> 9) & 1) != 0
+	los_invert = ((sub_op >> 10) & 1) != 0
+	return
 }
 
 @(private = "file")
@@ -1727,6 +2684,7 @@ visual_script_unbind_all_for_entity :: proc(tH: Transform_Handle) {
 visual_script_bind_custom_delegate_runtime :: proc(tH: Transform_Handle, delegate_name: string, target_proc: string, node_uid: int) {
 	if delegate_name == "" || (target_proc == "" && node_uid <= 0) do return
 	st := _get_or_create_entity_state(tH)
+	if st == nil do return
 	context.allocator = runtime.default_allocator()
 	slot := target_proc != "" ? hot_proc_slot_index(target_proc, true) : -1
 
@@ -1788,11 +2746,24 @@ vg_destroy_blackboard :: proc(bb: ^VG_Runtime_Blackboard) {
 	if bb == nil do return
 	context.allocator = runtime.default_allocator()
 	delete(bb.last_exec_path)
+	for i in 0 ..< VG_MAX_VARS {
+		delete(bb.str_heap[i])
+	}
+	for cs in bb.field_cstrs {
+		delete(cs)
+	}
+	delete(bb.field_cstrs)
 	for k, v in bb.var_blobs {
 		delete(k)
 		delete(v)
 	}
 	delete(bb.var_blobs)
+	for k, entry in bb.state_blobs {
+		delete(k)
+		delete(entry.buf)
+		delete(entry.fields)
+	}
+	delete(bb.state_blobs)
 	for k, v in bb.var_f32_seqs {
 		delete(k)
 		delete(v)
@@ -1805,6 +2776,9 @@ vg_destroy_blackboard :: proc(bb: ^VG_Runtime_Blackboard) {
 		}
 	}
 	delete(bb.var_seqs)
+	for _, entry in bb.node_timers {
+		if entry.async_done_proc != "" do delete(entry.async_done_proc)
+	}
 	delete(bb.node_timers)
 	delete(bb.live_pin_values)
 	bb^ = {}
@@ -1838,6 +2812,13 @@ visual_script_destroy_entity_state :: proc(tH: Transform_Handle) {
 	}
 }
 
+// Ensures every VisualScriptRunner starts Play Mode with fresh runtime state (`init_fired = false`),
+// even when loading legacy `.scene` files saved before `init_fired` carried `json:"-"`.
+@(phase={key=Phase.EnteredPlayMode, order=-50})
+visual_script_entering_play_mode :: proc() {
+	visual_script_reset_runtime_state()
+}
+
 // Resets all runtime Blueprint bindings & per-entity Blackboards when Play/Simulate stops!
 @(phase={key=Phase.ExitingPlayMode, order=0})
 visual_script_exiting_play_mode :: proc() {
@@ -1846,42 +2827,47 @@ visual_script_exiting_play_mode :: proc() {
 
 visual_script_reset_runtime_state :: proc() {
 	hot_cartridge_clear_faults()
-	if !_vs_rt.initialized do return
-	context.allocator = runtime.default_allocator()
-	for b in _vs_rt.action_bindings {
-		if _vs_input_bridge.release_action != nil {
-			_vs_input_bridge.release_action(b.action_name, _token_to_owner(b.token_id))
+	if _vs_rt.initialized {
+		context.allocator = runtime.default_allocator()
+		for b in _vs_rt.action_bindings {
+			if _vs_input_bridge.release_action != nil {
+				_vs_input_bridge.release_action(b.action_name, _token_to_owner(b.token_id))
+			}
+			delete(b.action_name)
+			if b.target_proc != "" do delete(b.target_proc)
 		}
-		delete(b.action_name)
-		if b.target_proc != "" do delete(b.target_proc)
-	}
-	clear(&_vs_rt.action_bindings)
+		clear(&_vs_rt.action_bindings)
 
-	for b in _vs_rt.vector_bindings {
-		if b.is_look {
-			if _vs_input_bridge.release_look != nil do _vs_input_bridge.release_look(_token_to_owner(b.token_id))
-		} else {
-			if _vs_input_bridge.release_movement != nil do _vs_input_bridge.release_movement(_token_to_owner(b.token_id))
+		for b in _vs_rt.vector_bindings {
+			if b.is_look {
+				if _vs_input_bridge.release_look != nil do _vs_input_bridge.release_look(_token_to_owner(b.token_id))
+			} else {
+				if _vs_input_bridge.release_movement != nil do _vs_input_bridge.release_movement(_token_to_owner(b.token_id))
+			}
+			if b.target_proc != "" do delete(b.target_proc)
 		}
-		if b.target_proc != "" do delete(b.target_proc)
-	}
-	clear(&_vs_rt.vector_bindings)
+		clear(&_vs_rt.vector_bindings)
 
-	for b in _vs_rt.debug_bindings {
-		if b.target_proc != "" do delete(b.target_proc)
-	}
-	clear(&_vs_rt.debug_bindings)
+		for b in _vs_rt.debug_bindings {
+			if b.target_proc != "" do delete(b.target_proc)
+		}
+		clear(&_vs_rt.debug_bindings)
 
-	for _, st in _vs_rt.entities {
-		_free_entity_state(st)
+		for _, st in _vs_rt.entities {
+			_free_entity_state(st)
+		}
+		clear(&_vs_rt.entities)
 	}
-	clear(&_vs_rt.entities)
 
 	if w := ctx_world(); w != nil {
 		if pool := visual_script_runners(w); pool != nil {
 			it := pool_iterator(pool)
 			for r, _ in pool_next(&it) {
-				if r != nil do r.init_fired = false
+				if r != nil {
+					r.init_fired  = false
+					r.state_accum = 0.0
+					r.state_vec   = {}
+				}
 			}
 		}
 	}
@@ -1959,8 +2945,9 @@ _fire_runner_destroy_event :: proc(r: ^VisualScriptRunner) {
 	}
 	if r.graph_path != "" {
 		if g := _get_or_load_disk_graph(r.graph_path); g != nil {
-			st := _get_or_create_entity_state(tH, g, r)
-			vg_eval_event_live(g, &st.bb, tH, 0.0, .Event_Destroy)
+			if st := _get_or_create_entity_state(tH, g, r); st != nil {
+				vg_eval_event_live(g, &st.bb, tH, 0.0, .Event_Destroy)
+			}
 		}
 	}
 }
@@ -1979,9 +2966,10 @@ visual_script_runners_tick :: proc(dt: f32) {
 	// 0. Advance active Blueprint Delay & Cooldown timers ONCE per tick frame.
 	for _, st in _vs_rt.entities {
 		if st == nil || st.bb.node_timers == nil do continue
+		obj_dt := (st.entity != {} && pool_valid(&w.transforms, Handle(st.entity))) ? transform_dt(st.entity, dt) : dt
 		for _, &entry in st.bb.node_timers {
 			if entry.remaining > 0.0 && entry.last_tick_epoch != _vs_rt.tick_epoch {
-				entry.remaining = max(entry.remaining - dt, f32(0.0))
+				entry.remaining = max(entry.remaining - obj_dt, f32(0.0))
 				entry.last_tick_epoch = _vs_rt.tick_epoch
 			}
 		}
@@ -2011,6 +2999,7 @@ visual_script_runners_tick :: proc(dt: f32) {
 			if h.self_entity == {} || !pool_valid(&w.transforms, Handle(h.self_entity)) do continue
 			if _, r := transform_get_comp(h.self_entity, VisualScriptRunner); r != nil && r.enabled {
 				st := _get_or_create_entity_state(h.self_entity, nil, r)
+				if st == nil do continue
 				st.bb.trigger_other_entity = h.other_entity
 				trig_sym := fmt.tprintf("%s__on_trigger", r.compiled_proc_name)
 				if r.compiled_proc_name != "" && hot_proc_exists(trig_sym) {
@@ -2026,51 +3015,82 @@ visual_script_runners_tick :: proc(dt: f32) {
 	}
 
 	pool := visual_script_runners(w)
-	if pool == nil do return
+	if pool != nil {
+		it := pool_iterator(pool)
+		for r, _ in pool_next(&it) {
+			if r == nil || !r.enabled do continue
+			tH := r.owner
+			if !pool_valid(&w.transforms, Handle(tH)) do continue
 
-	it := pool_iterator(pool)
-	for r, _ in pool_next(&it) {
-		if r == nil || !r.enabled do continue
-		tH := r.owner
-		if !pool_valid(&w.transforms, Handle(tH)) do continue
-
-		// 2. If the Blueprint Studio has unsaved live edits open for this graph, evaluate Tier-1 (0 ms)!
-		if r.live_preview && visual_script_live_editor_hook != nil && r.graph_path != "" {
-			if visual_script_live_editor_hook(r.graph_path, tH, dt, r) {
-				continue
+			// 2. If the Blueprint Studio has unsaved live edits open for this graph, evaluate Tier-1 (0 ms)!
+			if r.live_preview && visual_script_live_editor_hook != nil && r.graph_path != "" {
+				if visual_script_live_editor_hook(r.graph_path, tH, dt, r) {
+					continue
+				}
 			}
-		}
 
-		// 3. Fire `Event_Init` (`BeginPlay`) ONCE per entity before any Tick!
-		if !r.init_fired {
-			r.init_fired = true
-			g_disk := _get_or_load_disk_graph(r.graph_path)
-			st := _get_or_create_entity_state(tH, g_disk, r)
-			init_sym := fmt.tprintf("%s__on_init", r.compiled_proc_name)
-			if r.compiled_proc_name != "" && hot_proc_exists(init_sym) {
-				hot_proc_invoke(init_sym, tH, dt, nil)
-			} else if g_disk != nil {
-				vg_eval_event_live(g_disk, &st.bb, tH, dt, .Event_Init)
-			}
-		}
-
-		// 4. Opt-In Tick: If compiled `r.compiled_proc_name` exists, run native machine code;
-		//    if not compiled yet (or `Event_Tick` was omitted for pure event-driven Blueprints!),
-		//    skip in `0 ns` when `Event_Tick` is absent!
-		if r.compiled_proc_name != "" && hot_proc_exists(r.compiled_proc_name) {
-			frame: hot.Hot_Call_Frame
-			frame.inputs[0] = {pin_type = .Float, pass_mode = .Copy_Value,   val_f32 = r.param_a}
-			frame.inputs[1] = {pin_type = .Float, pass_mode = .Copy_Value,   val_f32 = r.param_b}
-			frame.inputs[2] = {pin_type = .Float, pass_mode = .By_Reference, ref_ptr = &r.state_accum}
-			frame.inputs[3] = {pin_type = .Vec3,  pass_mode = .By_Reference, ref_ptr = &r.state_vec}
-			frame.input_count = 4
-			hot_proc_invoke(r.compiled_proc_name, tH, dt, &frame)
-		} else if r.graph_path != "" {
-			if g_disk := _get_or_load_disk_graph(r.graph_path); g_disk != nil && vg_has_tick_event(g_disk) {
+			// 3. Fire `Event_Init` (`BeginPlay`) ONCE per entity before any Tick!
+			if !r.init_fired {
+				r.init_fired = true
+				g_disk := _get_or_load_disk_graph(r.graph_path)
 				st := _get_or_create_entity_state(tH, g_disk, r)
-				vg_eval_graph_live(g_disk, &st.bb, tH, dt)
+				init_sym := fmt.tprintf("%s__on_init", r.compiled_proc_name)
+				if r.compiled_proc_name != "" && hot_proc_exists(init_sym) {
+					hot_proc_invoke(init_sym, tH, dt, nil)
+				} else if g_disk != nil && st != nil {
+					vg_eval_event_live(g_disk, &st.bb, tH, dt, .Event_Init)
+				}
+			}
+
+			// 4. Opt-In Tick: If compiled `r.compiled_proc_name` exists, run native machine code;
+			//    if not compiled yet (or `Event_Tick` was omitted for pure event-driven Blueprints!),
+			//    skip in `0 ns` when `Event_Tick` is absent!
+			if r.compiled_proc_name != "" && hot_proc_exists(r.compiled_proc_name) {
+				frame: hot.Hot_Call_Frame
+				frame.inputs[0] = {pin_type = .Float, pass_mode = .Copy_Value,   val_f32 = r.param_a}
+				frame.inputs[1] = {pin_type = .Float, pass_mode = .Copy_Value,   val_f32 = r.param_b}
+				frame.inputs[2] = {pin_type = .Float, pass_mode = .By_Reference, ref_ptr = &r.state_accum}
+				frame.inputs[3] = {pin_type = .Vec3,  pass_mode = .By_Reference, ref_ptr = &r.state_vec}
+				frame.input_count = 4
+				hot_proc_invoke(r.compiled_proc_name, tH, dt, &frame)
+			} else if r.graph_path != "" {
+				if g_disk := _get_or_load_disk_graph(r.graph_path); g_disk != nil && vg_has_tick_event(g_disk) {
+					if st := _get_or_create_entity_state(tH, g_disk, r); st != nil {
+						vg_eval_graph_live(g_disk, &st.bb, tH, dt)
+					}
+				}
 			}
 		}
+	}
+
+	// 5. Fire async/latent Delay_Timer completions that were NOT already stepped synchronously by Event_Tick this frame.
+	_Pending_Delay_Fire :: struct {
+		entity:    Transform_Handle,
+		node_uid:  int,
+		done_proc: string,
+		done_slot: i32,
+		duration:  f32,
+	}
+	expired := make([dynamic]_Pending_Delay_Fire, 0, 4, context.temp_allocator)
+	for _, st in _vs_rt.entities {
+		if st == nil || st.bb.node_timers == nil || st.entity == {} do continue
+		if !pool_valid(&w.transforms, Handle(st.entity)) do continue
+		for n_uid, &entry in st.bb.node_timers {
+			if !entry.is_cooldown && entry.async_armed && entry.remaining <= 0.0 && entry.last_step_epoch != _vs_rt.tick_epoch {
+				entry.async_armed     = false
+				entry.async_completed = true
+				append(&expired, _Pending_Delay_Fire{
+					entity    = st.entity,
+					node_uid  = entry.async_done_node_uid > 0 ? entry.async_done_node_uid : int(n_uid),
+					done_proc = entry.async_done_proc != "" ? strings.clone(entry.async_done_proc, context.temp_allocator) : "",
+					done_slot = entry.async_done_slot,
+					duration  = entry.duration,
+				})
+			}
+		}
+	}
+	for ex in expired {
+		_dispatch_bound_target(ex.entity, ex.done_proc, ex.done_slot, ex.node_uid, ex.duration, {}, true)
 	}
 }
 
@@ -2102,8 +3122,9 @@ _PIN_ODIN_SCALAR_TYPE := [hot.Hot_Pin_Type]string{
 	.F64        = "f64",
 	.Enum_U8    = "u8",
 	.BitSet_U8  = "u8",
-	.Struct_Val = "rawptr",
-	.Raw_Ptr    = "rawptr",
+	.Struct_Val   = "rawptr",
+	.Raw_Ptr      = "rawptr",
+	.Gameplay_Tag = "hot.Hot_Gameplay_Tag",
 }
 
 @(rodata)
@@ -2130,8 +3151,9 @@ _PIN_ODIN_ARRAY_TYPE := [hot.Hot_Pin_Type]string{
 	.F64        = "[8]f64",
 	.Enum_U8    = "[8]u8",
 	.BitSet_U8  = "[8]u8",
-	.Struct_Val = "[8]rawptr",
-	.Raw_Ptr    = "[8]rawptr",
+	.Struct_Val   = "[8]rawptr",
+	.Raw_Ptr      = "[8]rawptr",
+	.Gameplay_Tag = "[8]hot.Hot_Gameplay_Tag",
 }
 
 vg_pin_odin_type :: proc(pt: hot.Hot_Pin_Type, is_array: bool = false) -> string {
@@ -2194,6 +3216,7 @@ vg_scalar_type_size :: proc(g: ^Visual_Graph, pt: hot.Hot_Pin_Type, custom_type:
 	case .Delegate:   return size_of(hot.Hot_Delegate), align_of(hot.Hot_Delegate)
 	case .String, .Asset: return size_of(cstring), align_of(cstring)
 	case .Raw_Ptr:    return size_of(rawptr), align_of(rawptr)
+	case .Gameplay_Tag: return size_of(hot.Hot_Gameplay_Tag), align_of(hot.Hot_Gameplay_Tag)
 	case .Struct_Val:
 		if depth >= 4 || g == nil || custom_type == "" do return 16, 4
 		_, total_sz, total_al := vg_struct_layout(g, custom_type, context.temp_allocator, depth + 1)
@@ -2227,6 +3250,9 @@ vg_struct_layout :: proc(
 
 	for f in sd.fields {
 		f_sz, f_al := vg_scalar_type_size(g, f.pin_type, f.custom_type, depth + 1)
+		if f.pin_type == .String && f.is_odin_string {
+			f_sz, f_al = size_of(string), align_of(string)
+		}
 		f_al = max(f_al, 1)
 		cur_off = (cur_off + f_al - 1) &~ (f_al - 1)
 		append(&out, VG_Struct_Field_Layout{
@@ -2281,7 +3307,9 @@ vg_pin_container_kind :: #force_inline proc(p: VG_Pin_Def) -> VG_Container_Kind 
 
 vg_var_odin_type_ex :: proc(g: ^Visual_Graph, v: VG_Var_Decl, allocator := context.temp_allocator) -> string {
 	base := vg_pin_odin_type(v.pin_type, false)
-	if v.pin_type == .Enum_U8 && v.custom_type_name != "" {
+	if v.pin_type == .String && v.custom_type_name == "string" {
+		base = "string"
+	} else if v.pin_type == .Enum_U8 && v.custom_type_name != "" {
 		base = v.custom_type_name
 	} else if v.pin_type == .BitSet_U8 && v.custom_type_name != "" {
 		if ed := vg_find_enum_decl(g, v.custom_type_name); ed != nil {
@@ -2368,6 +3396,7 @@ vg_destroy_node :: proc(n: ^VG_Node) {
 	delete(n.var_name)
 	delete(n.hot_proc_target)
 	delete(n.odin_body)
+	delete(n.math_expr)
 	delete(n.action_name)
 	delete(n.delegate_name)
 	delete(n.target_var_or_type)
@@ -2379,6 +3408,10 @@ vg_destroy_node :: proc(n: ^VG_Node) {
 }
 
 vg_destroy_graph :: proc(g: ^Visual_Graph) {
+	if g.vm_prog != nil {
+		vg_vm_destroy(g.vm_prog)
+		g.vm_prog = nil
+	}
 	delete(g.name)
 	delete(g.package_target)
 	for s in g.using_spaces do delete(s)
@@ -2521,6 +3554,7 @@ vg_clone_graph :: proc(src: ^Visual_Graph, allocator := context.allocator) -> Vi
 		cn.var_name           = n.var_name != "" ? strings.clone(n.var_name, allocator) : ""
 		cn.hot_proc_target    = n.hot_proc_target != "" ? strings.clone(n.hot_proc_target, allocator) : ""
 		cn.odin_body          = n.odin_body != "" ? strings.clone(n.odin_body, allocator) : ""
+		cn.math_expr          = n.math_expr != "" ? strings.clone(n.math_expr, allocator) : ""
 		cn.action_name        = n.action_name != "" ? strings.clone(n.action_name, allocator) : ""
 		cn.delegate_name      = n.delegate_name != "" ? strings.clone(n.delegate_name, allocator) : ""
 		cn.target_var_or_type = n.target_var_or_type != "" ? strings.clone(n.target_var_or_type, allocator) : ""
@@ -2580,10 +3614,10 @@ vg_graphs_equal :: proc(a, b: ^Visual_Graph) -> bool {
 	}
 	for i in 0 ..< len(a.nodes) {
 		na, nb := &a.nodes[i], &b.nodes[i]
-		if na.uid != nb.uid || na.kind != nb.kind || na.pos != nb.pos || na.enabled != nb.enabled || na.proc_use_odin_body != nb.proc_use_odin_body || na.var_as_ref != nb.var_as_ref || na.math_op != nb.math_op || na.per_object_ts != nb.per_object_ts || na.for_mode != nb.for_mode || na.loop_reverse != nb.loop_reverse || na.sub_op != nb.sub_op || na.trigger_edge != nb.trigger_edge || na.input_priority != nb.input_priority || na.consume_input != nb.consume_input || na.is_look_vector != nb.is_look_vector || na.debug_key_code != nb.debug_key_code {
+		if na.uid != nb.uid || na.kind != nb.kind || na.pos != nb.pos || na.enabled != nb.enabled || na.proc_use_odin_body != nb.proc_use_odin_body || na.is_pure != nb.is_pure || na.var_as_ref != nb.var_as_ref || na.math_op != nb.math_op || na.per_object_ts != nb.per_object_ts || na.for_mode != nb.for_mode || na.loop_reverse != nb.loop_reverse || na.sub_op != nb.sub_op || na.trigger_edge != nb.trigger_edge || na.input_priority != nb.input_priority || na.consume_input != nb.consume_input || na.is_look_vector != nb.is_look_vector || na.debug_key_code != nb.debug_key_code {
 			return false
 		}
-		if na.title != nb.title || na.owner_proc != nb.owner_proc || na.var_name != nb.var_name || na.hot_proc_target != nb.hot_proc_target || na.odin_body != nb.odin_body || na.action_name != nb.action_name || na.delegate_name != nb.delegate_name || na.target_var_or_type != nb.target_var_or_type {
+		if na.title != nb.title || na.owner_proc != nb.owner_proc || na.var_name != nb.var_name || na.hot_proc_target != nb.hot_proc_target || na.odin_body != nb.odin_body || na.math_expr != nb.math_expr || na.action_name != nb.action_name || na.delegate_name != nb.delegate_name || na.target_var_or_type != nb.target_var_or_type {
 			return false
 		}
 		if !_vg_pins_equal(na.inputs[:], nb.inputs[:]) || !_vg_pins_equal(na.outputs[:], nb.outputs[:]) {
@@ -2656,7 +3690,7 @@ vg_can_connect_pins :: proc(src: VG_Pin_Def, dst: VG_Pin_Def) -> (ok: bool, reas
 }
 
 _vg_is_scalar_castable :: #force_inline proc(pt: hot.Hot_Pin_Type) -> bool {
-	return pt in (bit_set[hot.Hot_Pin_Type]{.Int, .Int64, .Float, .U8, .I8, .U16, .I16, .U32, .U64, .F64, .Enum_U8})
+	return pt in (bit_set[hot.Hot_Pin_Type]{.Int, .Int64, .Float, .U8, .I8, .U16, .I16, .U32, .U64, .F64, .Enum_U8, .Gameplay_Tag})
 }
 
 vg_are_types_autocastable :: proc(src: VG_Pin_Def, dst: VG_Pin_Def) -> bool {
@@ -2665,6 +3699,7 @@ vg_are_types_autocastable :: proc(src: VG_Pin_Def, dst: VG_Pin_Def) -> bool {
 	if dst.pass_mode == .By_Reference do return false
 	if dst.pin_type == .Raw_Ptr && src.is_addressable do return true
 	if src.pin_type == .Raw_Ptr && dst.pin_type not_in (bit_set[hot.Hot_Pin_Type]{.Exec, .Delegate}) do return true
+	if dst.pin_type == .String && src.pin_type not_in (bit_set[hot.Hot_Pin_Type]{.Exec, .Delegate, .Struct_Val, .BitSet_U8}) do return true
 	if src.pin_type in (bit_set[hot.Hot_Pin_Type]{.Exec, .Delegate, .Bool, .Struct_Val, .BitSet_U8, .String, .Asset, .Entity, .Raw_Ptr}) do return false
 	if dst.pin_type in (bit_set[hot.Hot_Pin_Type]{.Exec, .Delegate, .Bool, .Struct_Val, .BitSet_U8, .String, .Asset, .Entity, .Raw_Ptr}) do return false
 	if _vg_is_scalar_castable(src.pin_type) && _vg_is_scalar_castable(dst.pin_type) do return true
@@ -3273,6 +4308,17 @@ vg_add_node :: proc(g: ^Visual_Graph, kind: VG_Node_Kind, pos: [2]f32, custom_na
 		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Tolerance"), pin_type = .Float, default_f32 = 0.25})
 		append(&n.outputs, VG_Pin_Def{name = strings.clone("Arrived"),   pin_type = .Bool})
 
+	case .EQS_Run_Query:
+		n.title = strings.clone("[AI] EQS Run Query")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),        pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Origin"),      pin_type = .Vec3})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target Pos"),  pin_type = .Vec3})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Radius"),      pin_type = .Float, default_f32 = 16.0})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Step Size"),   pin_type = .Float, default_f32 = 2.0})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("On Complete"), pin_type = .Delegate})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),        pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Query ID"),    pin_type = .Int64})
+
 	case .Sequence:
 		n.title = strings.clone("Sequence")
 		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),   pin_type = .Exec})
@@ -3411,6 +4457,193 @@ vg_add_node :: proc(g: ^Visual_Graph, kind: VG_Node_Kind, pos: [2]f32, custom_na
 		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Impulse"),   pin_type = .Float, default_f32 = 12.0})
 		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),           pin_type = .Exec})
 		append(&n.outputs, VG_Pin_Def{name = strings.clone("Affected Count"), pin_type = .Int})
+
+	case .CSG_Bend_Beam:
+		n.title = strings.clone("[Destruct] Bend Beam / Pole")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),          pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("World Pos"),     pin_type = .Vec3})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Hit Dir"),       pin_type = .Vec3,  default_vec3 = {0, 0, 1}})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Beam Axis"),     pin_type = .Vec3,  default_vec3 = {0, 1, 0}})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Radius"),        pin_type = .Float, default_f32 = 1.2})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Angle Rad"),     pin_type = .Float, default_f32 = 0.45})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Auto Fracture"), pin_type = .Float, default_f32 = 1.05})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),          pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Affected"),      pin_type = .Int})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Fractured"),     pin_type = .Bool})
+
+	case .CSG_Dent_Stamp:
+		n.title = strings.clone("[Destruct] Dent Stamp")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),      pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("World Pos"), pin_type = .Vec3})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Normal"),    pin_type = .Vec3,  default_vec3 = {0, 1, 0}})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Radius"),    pin_type = .Float, default_f32 = 1.2})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Depth"),     pin_type = .Float, default_f32 = 0.35})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),      pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Affected"),  pin_type = .Int})
+
+	case .CSG_Slice_Plane:
+		n.title = strings.clone("[Destruct] Slice Plane")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),         pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("World Pos"),    pin_type = .Vec3})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Plane Normal"), pin_type = .Vec3,  default_vec3 = {0, 1, 0}})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Split Gap"),    pin_type = .Float, default_f32 = 0.0})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),         pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Sliced"),       pin_type = .Int})
+
+	case .CSG_Paint_Damage_Mat:
+		n.title = strings.clone("[Destruct] Paint Damage Material")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),             pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"),           pin_type = .Entity})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Material"),         pin_type = .String, default_str = strings.clone("")})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Strain Threshold"), pin_type = .Float,  default_f32 = 0.35})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),             pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Applied"),          pin_type = .Bool})
+
+	case .Get_Transform_Axes:
+		n.title = strings.clone("[Transform] Get Axes (Forward / Right / Up / Euler)")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"),    pin_type = .Entity})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Forward"),   pin_type = .Vec3})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Right"),     pin_type = .Vec3})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Up"),        pin_type = .Vec3})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Euler Deg"), pin_type = .Vec3})
+
+	case .Set_Transform_Euler:
+		n.title = strings.clone("[Transform] Set Rotation (Euler Deg)")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),   pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"), pin_type = .Entity})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Pitch"),  pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Yaw"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Roll"),   pin_type = .Float})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),   pin_type = .Exec})
+
+	case .Character_Move:
+		n.title = strings.clone("[Character] Move (Velocity)")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),     pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"),   pin_type = .Entity})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Velocity"), pin_type = .Vec3})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),     pin_type = .Exec})
+
+	case .Character_Jump:
+		n.title = strings.clone("[Character] Jump")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),       pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"),     pin_type = .Entity})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Jump Speed"), pin_type = .Float, default_f32 = 7.5})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),       pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Jumped"),     pin_type = .Bool})
+
+	case .Character_Get_State:
+		n.title = strings.clone("[Character] Get State (Grounded / Vel)")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"),        pin_type = .Entity})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Is Grounded"),   pin_type = .Bool})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Velocity"),      pin_type = .Vec3})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Ground Normal"), pin_type = .Vec3})
+
+	case .Get_Component:
+		cname := custom_name != "" ? custom_name : "Light"
+		n.title = strings.clone(fmt.tprintf("Get Component: %s", cname))
+		n.target_var_or_type = strings.clone(cname)
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),   pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Target"), pin_type = .Entity})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),      pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Component"), pin_type = .Raw_Ptr, custom_type_name = strings.clone(cname)})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Found"),     pin_type = .Bool})
+
+	case .Print_String:
+		n.title = strings.clone("Print String")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),            pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Text"),            pin_type = .String, default_str = strings.clone(custom_name != "" ? custom_name : "Hello")})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Print to Screen"), pin_type = .Bool,   default_bool = true})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Print to Log"),    pin_type = .Bool,   default_bool = true})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Duration"),        pin_type = .Float,  default_f32 = 3.0})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Color"),           pin_type = .Vec4,   default_vec4 = {0.20, 0.86, 1.0, 1.0}})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),            pin_type = .Exec})
+
+	case .Print_String_3D:
+		n.title = strings.clone("Print String 3D")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"),            pin_type = .Exec})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Text"),            pin_type = .String, default_str = strings.clone(custom_name != "" ? custom_name : "Hello")})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("World Pos"),       pin_type = .Vec3,   default_vec3 = {0, 2, 0}})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Print to Screen"), pin_type = .Bool,   default_bool = true})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Print to Log"),    pin_type = .Bool,   default_bool = true})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Duration"),        pin_type = .Float,  default_f32 = 3.0})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Color"),           pin_type = .Vec4,   default_vec4 = {1.0, 0.92, 0.35, 1.0}})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Font Scale"),      pin_type = .Float,  default_f32 = 1.0})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"),            pin_type = .Exec})
+
+	case .Make_Vec2:
+		n.title = strings.clone("Make Vec2")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("X"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Y"),    pin_type = .Float})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Vec2"), pin_type = .Vec2})
+
+	case .Make_Vec3:
+		n.title = strings.clone("Make Vec3")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("X"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Y"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Z"),    pin_type = .Float})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Vec3"), pin_type = .Vec3})
+
+	case .Make_Vec4:
+		n.title = strings.clone("Make Vec4")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("X"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Y"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Z"),    pin_type = .Float})
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("W"),    pin_type = .Float, default_f32 = 1.0})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Vec4"), pin_type = .Vec4})
+
+	case .Make_Color:
+		n.title = strings.clone("Make Color (RGBA)")
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Color"), pin_type = .Vec4, default_vec4 = {0.20, 0.86, 1.0, 1.0}})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Color"), pin_type = .Vec4})
+
+	case .Make_Literal:
+		lit_kind := strings.to_lower(strings.trim_space(custom_name), context.temp_allocator)
+		pt := hot.Hot_Pin_Type.Float
+		def_title := "Literal Float (f32)"
+		def_f32 := f32(1.0)
+		def_bool := false
+		def_str := ""
+		switch lit_kind {
+		case "i32", "int":
+			pt = .Int
+			def_title = "Literal Int (i32)"
+			def_f32 = 0
+		case "bool":
+			pt = .Bool
+			def_title = "Literal Bool"
+			def_f32 = 0
+			def_bool = true
+		case "string", "cstring":
+			pt = .String
+			def_title = "Literal String"
+			def_f32 = 0
+			def_str = "Hello"
+		case "u8", "byte":
+			pt = .U8
+			def_title = "Literal Byte (u8)"
+			def_f32 = 0
+		}
+		n.title = strings.clone(def_title)
+		n.target_var_or_type = strings.clone(lit_kind != "" ? lit_kind : "f32")
+		in_pin := VG_Pin_Def{
+			name         = strings.clone("Value"),
+			pin_type     = pt,
+			default_f32  = def_f32,
+			default_bool = def_bool,
+			default_str  = def_str != "" ? strings.clone(def_str) : "",
+		}
+		out_pin := VG_Pin_Def{
+			name     = strings.clone("Value"),
+			pin_type = pt,
+		}
+		append(&n.inputs, in_pin)
+		append(&n.outputs, out_pin)
+
+	case .Math_Expr:
+		expr_init := strings.trim_space(custom_name) != "" ? strings.trim_space(custom_name) : "a + b"
+		n.title     = strings.clone("Math Expression")
+		n.math_expr = strings.clone(expr_init)
+		vg_sync_math_expr_pins(nil, &n)
 	}
 
 	append(&g.nodes, n)
@@ -3958,11 +5191,19 @@ BODIN_GENERATED_END   :: "// @BODIN_GENERATED_END"
 BODIN_GRAPH_BEGIN     :: "// @BODIN_GRAPH_V1"
 BODIN_GRAPH_END       :: "// @BODIN_GRAPH_END"
 
-// Extracts the user-owned Zone 1 Odin source above `// @BODIN_GENERATED_BEGIN` from a
-// `.bodin` buffer or file on disk so Blueprint bakes never clobber custom user Odin code.
+// Extracts the user-owned Zone 1 Odin source above a standalone `// @BODIN_GENERATED_BEGIN` line
+// from a `.bodin` buffer or file on disk so Blueprint bakes never clobber custom user Odin code.
 vg_extract_bodin_user_zone :: proc(raw_bodin: string, allocator := context.temp_allocator) -> (user_zone: string, has_zone: bool) {
-	if gen_i := strings.index(raw_bodin, BODIN_GENERATED_BEGIN); gen_i >= 0 {
-		return strings.clone(strings.trim_right_space(raw_bodin[:gen_i]), allocator), true
+	pos := 0
+	for pos < len(raw_bodin) {
+		nl_rel := strings.index_byte(raw_bodin[pos:], '\n')
+		line_end := nl_rel >= 0 ? pos + nl_rel : len(raw_bodin)
+		line := strings.trim_suffix(raw_bodin[pos:line_end], "\r")
+		if strings.trim_space(line) == BODIN_GENERATED_BEGIN {
+			return strings.clone(strings.trim_right_space(raw_bodin[:pos]), allocator), true
+		}
+		if nl_rel < 0 do break
+		pos = line_end + 1
 	}
 	return "", false
 }
@@ -4016,9 +5257,12 @@ vg_save_to_file :: proc(g: ^Visual_Graph, path: string) -> bool {
 	return os.write_entire_file(path, bytes) == nil
 }
 
-vg_load_from_file :: proc(g: ^Visual_Graph, path: string) -> bool {
-	data, rerr := vfs_read_entire_file(path, context.temp_allocator)
-	if rerr != nil do return false
+vg_load_from_bytes :: proc(g: ^Visual_Graph, data: []u8) -> bool {
+	if g == nil || len(data) == 0 do return false
+	if vg_is_bodin_v2_bytes(data) {
+		_, _, _, ok_v2 := vg_parse_bodin_v2(g, string(data))
+		return ok_v2
+	}
 	payload := data
 	raw_str := string(data)
 	if b_idx := strings.index(raw_str, BODIN_GRAPH_BEGIN); b_idx >= 0 {
@@ -4090,6 +5334,23 @@ vg_load_from_file :: proc(g: ^Visual_Graph, path: string) -> bool {
 	return ok
 }
 
+vg_load_from_file :: proc(g: ^Visual_Graph, path: string) -> bool {
+	data, rerr := vfs_read_entire_file(path, context.temp_allocator)
+	if rerr != nil do return false
+	low := strings.to_lower(path, context.temp_allocator)
+	if strings.has_suffix(low, ".odin") {
+		_, ok := vg_lift_odin_source_to_graph(g, string(data), strings.trim_suffix(filepath.base(path), ".odin"))
+		if ok {
+			sib_b2 := vg_odin_sibling_bodin_path(path, context.temp_allocator)
+			if bdata, berr := vfs_read_entire_file(sib_b2, context.temp_allocator); berr == nil && vg_is_bodin_v2_bytes(bdata) {
+				_, _, _, _ = vg_apply_bodin_v2_layout_overlay(g, string(bdata))
+			}
+		}
+		return ok
+	}
+	return vg_load_from_bytes(g, data)
+}
+
 // Scrubs any `val_cstr` pointers inside entity blackboards that point outside
 // `bb.str_bufs[vi]` (e.g. `.rodata` string literals from a hot-reloaded DLL)
 // by copying them into host-owned inline `str_bufs` and clearing volatile
@@ -4102,16 +5363,14 @@ visual_script_scrub_external_cstrings :: proc() {
 		for vi in 0 ..< VG_MAX_VARS {
 			slot := &bb.slots[vi]
 			if slot.pin_type != .String && slot.pin_type != .Asset do continue
-			if slot.val_cstr == nil do continue
-			buf_start := uintptr(&bb.str_bufs[vi][0])
-			buf_end   := buf_start + uintptr(len(bb.str_bufs[vi]))
-			ptr_val   := uintptr(rawptr(slot.val_cstr))
-			if ptr_val >= buf_start && ptr_val < buf_end do continue
-			s := string(slot.val_cstr)
-			ncopy := min(len(s), len(bb.str_bufs[vi]) - 1)
-			for k in 0 ..< len(bb.str_bufs[vi]) do bb.str_bufs[vi][k] = 0
-			if ncopy > 0 do copy(bb.str_bufs[vi][:ncopy], s[:ncopy])
-			slot.val_cstr = cstring(&bb.str_bufs[vi][0])
+			s := hot.slot_read_string(slot)
+			if len(bb.str_heap[vi]) > 0 {
+				buf_start := uintptr(raw_data(bb.str_heap[vi][:]))
+				buf_end   := buf_start + uintptr(len(bb.str_heap[vi]))
+				ptr_val   := slot.val_cstr != nil ? uintptr(rawptr(slot.val_cstr)) : uintptr(slot.str_ptr)
+				if ptr_val >= buf_start && ptr_val < buf_end do continue
+			}
+			_bb_write_string_slot(bb, vi, s)
 		}
 		if bb.live_pin_values != nil {
 			clear(&bb.live_pin_values)
@@ -4140,7 +5399,7 @@ _slot_write_to_ptr :: proc(dst: rawptr, pt: hot.Hot_Pin_Type, val: ^hot.Hot_Slot
 	case .I8:         (cast(^i8)dst)^             = hot.slot_read_i8(val)
 	case .U16:        (cast(^u16)dst)^            = hot.slot_read_u16(val)
 	case .I16:        (cast(^i16)dst)^            = hot.slot_read_i16(val)
-	case .U32:        (cast(^u32)dst)^            = hot.slot_read_u32(val)
+	case .U32, .Gameplay_Tag: (cast(^u32)dst)^ = hot.slot_read_u32(val)
 	case .U64:        (cast(^u64)dst)^            = hot.slot_read_u64(val)
 	case .Vec2:       (cast(^[2]f32)dst)^         = hot.slot_read_vec2(val)
 	case .Vec3:       (cast(^[3]f32)dst)^         = hot.slot_read_vec3(val)
@@ -4151,7 +5410,7 @@ _slot_write_to_ptr :: proc(dst: rawptr, pt: hot.Hot_Pin_Type, val: ^hot.Hot_Slot
 	case .String, .Asset: (cast(^cstring)dst)^    = hot.slot_read_cstr(val)
 	case .Raw_Ptr:    (cast(^rawptr)dst)^         = hot.slot_read_rawptr(val)
 	case .Struct_Val:
-		nbytes := clamp(copy_bytes > 0 ? copy_bytes : int(val.val_byte_len), 0, hot.HOT_MAX_STRUCT_BYTES)
+		nbytes := copy_bytes > 0 ? copy_bytes : int(val.byte_size != 0 ? val.byte_size : u32(val.val_byte_len))
 		if nbytes > 0 {
 			src := hot.slot_ref_struct_bytes(val)
 			runtime.mem_copy(dst, src, nbytes)
@@ -4176,7 +5435,7 @@ _slot_read_from_ptr :: proc(src: rawptr, pt: hot.Hot_Pin_Type, by_ref: bool = fa
 	case .I8:         out.val_i8       = (cast(^i8)src)^
 	case .U16:        out.val_u16      = (cast(^u16)src)^
 	case .I16:        out.val_i16      = (cast(^i16)src)^
-	case .U32:        out.val_u32      = (cast(^u32)src)^
+	case .U32, .Gameplay_Tag: out.val_u32 = (cast(^u32)src)^
 	case .U64:        out.val_u64      = (cast(^u64)src)^
 	case .Vec2:       out.val_vec2     = (cast(^[2]f32)src)^
 	case .Vec3:       out.val_vec3     = (cast(^[3]f32)src)^
@@ -4184,13 +5443,18 @@ _slot_read_from_ptr :: proc(src: rawptr, pt: hot.Hot_Pin_Type, by_ref: bool = fa
 	case .Quat:       out.val_quat     = (cast(^[4]f32)src)^
 	case .Entity:     out.val_ent      = (cast(^hot.Hot_Entity)src)^
 	case .Delegate:   out.val_delegate = (cast(^hot.Hot_Delegate)src)^
-	case .String, .Asset: out.val_cstr = (cast(^cstring)src)^
+	case .String, .Asset: hot.slot_write_cstring(&out, (cast(^cstring)src)^)
 	case .Raw_Ptr:    out.val_ptr      = (cast(^rawptr)src)^
 	case .Struct_Val:
-		nbytes := clamp(copy_bytes > 0 ? copy_bytes : hot.HOT_MAX_STRUCT_BYTES, 0, hot.HOT_MAX_STRUCT_BYTES)
-		out.val_byte_len = u8(nbytes)
-		if nbytes > 0 {
+		nbytes := copy_bytes > 0 ? copy_bytes : hot.HOT_MAX_STRUCT_BYTES
+		out.byte_size = u32(nbytes)
+		if nbytes <= hot.HOT_MAX_STRUCT_BYTES {
+			out.val_byte_len = u8(nbytes)
 			runtime.mem_copy(&out.val_bytes[0], src, nbytes)
+		} else {
+			buf := make([]u8, nbytes, context.temp_allocator)
+			runtime.mem_copy(raw_data(buf), src, nbytes)
+			out.ref_ptr = raw_data(buf)
 		}
 	}
 	return out
@@ -4198,6 +5462,47 @@ _slot_read_from_ptr :: proc(src: rawptr, pt: hot.Hot_Pin_Type, by_ref: bool = fa
 
 _cast_hot_slot :: proc(in_s: hot.Hot_Slot, target_pt: hot.Hot_Pin_Type) -> hot.Hot_Slot {
 	s := in_s
+	if target_pt == .String {
+		s_fmt := ""
+		#partial switch s.pin_type {
+		case .String, .Asset:
+			s_fmt = hot.slot_read_string(&s)
+		case .Bool:
+			s_fmt = s.val_bool ? "true" : "false"
+		case .Float, .F64:
+			fv := s.pin_type == .F64 ? s.val_f64 : f64(hot.slot_read_f32(&s))
+			s_fmt = fmt.tprintf("%.3f", fv)
+		case .Int, .I8, .I16:
+			s_fmt = fmt.tprintf("%d", hot.slot_read_int(&s))
+		case .Int64:
+			s_fmt = fmt.tprintf("%d", hot.slot_read_i64(&s))
+		case .U8, .U16, .U32, .Enum_U8:
+			s_fmt = fmt.tprintf("%u", hot.slot_read_u32(&s))
+		case .U64:
+			s_fmt = fmt.tprintf("%u", hot.slot_read_u64(&s))
+		case .Gameplay_Tag:
+			tn := gameplay_tag_name(hot.slot_read_tag(&s))
+			s_fmt = tn != "" ? tn : "None"
+		case .Vec2:
+			v := hot.slot_read_vec2(&s)
+			s_fmt = fmt.tprintf("(%.2f, %.2f)", v.x, v.y)
+		case .Vec3:
+			v := hot.slot_read_vec3(&s)
+			s_fmt = fmt.tprintf("(%.2f, %.2f, %.2f)", v.x, v.y, v.z)
+		case .Vec4, .Quat:
+			v := s.pin_type == .Quat ? hot.slot_read_quat(&s) : hot.slot_read_vec4(&s)
+			s_fmt = fmt.tprintf("(%.2f, %.2f, %.2f, %.2f)", v.x, v.y, v.z, v.w)
+		case .Entity:
+			e := hot.slot_read_entity(&s)
+			s_fmt = fmt.tprintf("Entity(%u:%u)", e.index, e.generation)
+		case .Raw_Ptr:
+			s_fmt = fmt.tprintf("%p", hot.slot_read_rawptr(&s))
+		}
+		cs := strings.clone_to_cstring(s_fmt, context.temp_allocator)
+		out := hot.Hot_Slot{pin_type = .String, pass_mode = .Copy_Value}
+		hot.slot_write_cstring(&out, cs)
+		return out
+	}
 	if target_pt == .Raw_Ptr {
 		ptr := s.pass_mode == .By_Reference && s.ref_ptr != nil && s.pin_type != .Raw_Ptr ? s.ref_ptr : hot.slot_read_rawptr(&s)
 		return {pin_type = .Raw_Ptr, pass_mode = .Copy_Value, val_ptr = ptr}
@@ -4220,7 +5525,7 @@ _cast_hot_slot :: proc(in_s: hot.Hot_Slot, target_pt: hot.Hot_Pin_Type) -> hot.H
 	case .I8:    out.val_i8   = hot.slot_read_i8(&s)
 	case .U16:   out.val_u16  = hot.slot_read_u16(&s)
 	case .I16:   out.val_i16  = hot.slot_read_i16(&s)
-	case .U32:   out.val_u32  = hot.slot_read_u32(&s)
+	case .U32, .Gameplay_Tag: out.val_u32 = hot.slot_read_u32(&s)
 	case .U64:   out.val_u64  = hot.slot_read_u64(&s)
 	case .Vec2:
 		if s.pin_type == .Float || s.pin_type == .F64 {
@@ -4258,35 +5563,64 @@ _vg_get_var_blob :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, var_name:
 	return v, payload, true
 }
 
+@(private)
+_slot_init_from_defaults :: proc(
+	pin_type:     hot.Hot_Pin_Type,
+	default_f32:  f32,
+	default_f64:  f64,
+	default_int:  i32,
+	default_i64:  i64,
+	default_u64:  u64,
+	default_bool: bool,
+	default_vec2: [2]f32,
+	default_vec3: [3]f32,
+	default_vec4: [4]f32,
+	default_str:  string,
+	alloc_cstr:   bool,
+) -> (slot: hot.Hot_Slot) {
+	slot = hot.Hot_Slot{
+		pin_type  = pin_type,
+		pass_mode = .Copy_Value,
+	}
+	#partial switch pin_type {
+	case .Float:                    slot.val_f32  = default_f32
+	case .F64:                      slot.val_f64  = default_f64 != 0 ? default_f64 : f64(default_f32)
+	case .Int:                      slot.val_int  = default_int
+	case .Int64:                    slot.val_i64  = default_i64 != 0 ? default_i64 : i64(default_int)
+	case .U8, .Enum_U8, .BitSet_U8: slot.val_u8   = u8(clamp(default_u64, 0, 255))
+	case .I8:                       slot.val_i8   = i8(clamp(default_int, -128, 127))
+	case .U16:                      slot.val_u16  = u16(clamp(default_u64, 0, 65535))
+	case .I16:                      slot.val_i16  = i16(clamp(default_int, -32768, 32767))
+	case .U32:                      slot.val_u32  = u32(default_u64)
+	case .U64:                      slot.val_u64  = default_u64
+	case .Bool:                     slot.val_bool = default_bool
+	case .Vec2:                     slot.val_vec2 = default_vec2
+	case .Vec3:                     slot.val_vec3 = default_vec3
+	case .Vec4:                     slot.val_vec4 = default_vec4
+	case .Quat:                     slot.val_quat = default_vec4 == ({0, 0, 0, 0}) ? {0, 0, 0, 1} : default_vec4
+	case .Gameplay_Tag:
+		slot.val_u32 = default_str != "" ? u32(gameplay_tag_make(default_str)) : u32(default_u64)
+	}
+	if alloc_cstr {
+		slot.val_cstr = default_str != "" ? strings.clone_to_cstring(default_str, context.temp_allocator) : cstring("")
+	}
+	return slot
+}
+
 vg_sync_blackboard :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard) {
 	if bb.initialized do return
 	bb.initialized = true
 	for v, i in g.variables {
 		if i >= VG_MAX_VARS do break
-		for k in 0 ..< len(bb.str_bufs[i]) do bb.str_bufs[i][k] = 0
-		if v.default_str != "" {
-			ncopy := min(len(v.default_str), len(bb.str_bufs[i]) - 1)
-			if ncopy > 0 do copy(bb.str_bufs[i][:ncopy], v.default_str[:ncopy])
-		}
-		bb.slots[i] = hot.Hot_Slot{
-			pin_type  = v.pin_type,
-			pass_mode = .Copy_Value,
-			val_f32   = v.default_f32,
-			val_f64   = v.default_f64 != 0 ? v.default_f64 : f64(v.default_f32),
-			val_int   = v.default_int,
-			val_i64   = v.default_i64 != 0 ? v.default_i64 : i64(v.default_int),
-			val_u8    = u8(clamp(v.default_u64, 0, 255)),
-			val_i8    = i8(clamp(v.default_int, -128, 127)),
-			val_u16   = u16(clamp(v.default_u64, 0, 65535)),
-			val_i16   = i16(clamp(v.default_int, -32768, 32767)),
-			val_u32   = u32(v.default_u64),
-			val_u64   = v.default_u64,
-			val_bool  = v.default_bool,
-			val_vec2  = v.default_vec2,
-			val_vec3  = v.default_vec3,
-			val_vec4  = v.default_vec4,
-			val_quat  = v.pin_type == .Quat ? {0, 0, 0, 1} : v.default_vec4,
-			val_cstr  = cstring(&bb.str_bufs[i][0]),
+		bb.slots[i] = _slot_init_from_defaults(
+			v.pin_type,
+			v.default_f32, v.default_f64,
+			v.default_int, v.default_i64, v.default_u64,
+			v.default_bool, v.default_vec2, v.default_vec3, v.default_vec4,
+			v.default_str, alloc_cstr = false,
+		)
+		if v.pin_type == .String || v.pin_type == .Asset || v.default_str != "" {
+			_bb_write_string_slot(bb, i, v.default_str)
 		}
 		ck := vg_resolve_container_kind(v)
 		if ck == .Slice || ck == .Dynamic_Array {
@@ -4353,7 +5687,7 @@ _vg_extract_split_child :: proc(
 	return {pin_type = child_pt}
 }
 
-@(private = "file")
+@(private)
 _eval_pure_pin :: proc(
 	g: ^Visual_Graph,
 	bb: ^VG_Runtime_Blackboard,
@@ -4388,6 +5722,24 @@ _eval_pure_pin :: proc(
 	handled := true
 
 	#partial switch n.kind {
+	case .Math_Expr:
+		if vm_res, ok_vm := vg_vm_eval_standalone_pure_node(g, bb, tH, raw_dt, n, out_pin_idx, depth); ok_vm {
+			res = vm_res
+		} else {
+			res = {pin_type = .Float}
+		}
+
+	case .Odin_Function_Node:
+		if n.is_pure {
+			if vm_res, ok_vm := vg_vm_eval_standalone_pure_node(g, bb, tH, raw_dt, n, out_pin_idx, depth); ok_vm {
+				res = vm_res
+			} else {
+				handled = false
+			}
+		} else {
+			handled = false
+		}
+
 	case .Event_Tick:
 		if out_pin_idx == 1      do res = {pin_type = .Float, val_f32 = raw_dt}
 		else if out_pin_idx == 2 do res = {pin_type = .Float, val_f32 = obj_dt}
@@ -4502,6 +5854,43 @@ _eval_pure_pin :: proc(
 		}
 		if res.pin_type == .Exec do res = {pin_type = .Vec3}
 
+	case .Get_Transform_Axes:
+		tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+		te := hot.slot_read_entity(&tgt_s)
+		tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
+		if w != nil && pool_valid(&w.transforms, Handle(tgt_h)) {
+			q := quat_to_native(transform_world(tgt_h).rotation)
+			if out_pin_idx == 0 {
+				res = {pin_type = .Vec3, val_vec3 = linalg.quaternion128_mul_vector3(q, [3]f32{0, 0, -1})}
+			} else if out_pin_idx == 1 {
+				res = {pin_type = .Vec3, val_vec3 = linalg.quaternion128_mul_vector3(q, [3]f32{1, 0, 0})}
+			} else if out_pin_idx == 2 {
+				res = {pin_type = .Vec3, val_vec3 = linalg.quaternion128_mul_vector3(q, [3]f32{0, 1, 0})}
+			} else {
+				t := pool_get(&w.transforms, Handle(tgt_h))
+				eul := t != nil ? quat_to_euler_xyz(t.rotation) : [3]f32{}
+				res = {pin_type = .Vec3, val_vec3 = eul}
+			}
+		} else {
+			if out_pin_idx == 0      do res = {pin_type = .Vec3, val_vec3 = {0, 0, -1}}
+			else if out_pin_idx == 1 do res = {pin_type = .Vec3, val_vec3 = {1, 0, 0}}
+			else if out_pin_idx == 2 do res = {pin_type = .Vec3, val_vec3 = {0, 1, 0}}
+			else                     do res = {pin_type = .Vec3}
+		}
+
+	case .Character_Get_State:
+		tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+		te := hot.slot_read_entity(&tgt_s)
+		tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
+		grounded, vel, gn := visual_script_character_get_state_runtime(tgt_h)
+		if out_pin_idx == 0 {
+			res = {pin_type = .Bool, val_bool = grounded}
+		} else if out_pin_idx == 1 {
+			res = {pin_type = .Vec3, val_vec3 = vel}
+		} else {
+			res = {pin_type = .Vec3, val_vec3 = gn}
+		}
+
 	case .Math_Float:
 		a_slot := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
 		b_slot := _eval_node_input(g, bb, tH, raw_dt, n, 1, depth + 1)
@@ -4529,6 +5918,31 @@ _eval_pure_pin :: proc(
 		res = _cast_hot_slot(in_s, op_def.pin_type)
 
 	case .Reroute_Knot:
+		res = _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+
+	case .Make_Vec2:
+		sx := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+		sy := _eval_node_input(g, bb, tH, raw_dt, n, 1, depth + 1)
+		res = {pin_type = .Vec2, val_vec2 = {hot.slot_read_f32(&sx), hot.slot_read_f32(&sy)}}
+
+	case .Make_Vec3:
+		sx := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+		sy := _eval_node_input(g, bb, tH, raw_dt, n, 1, depth + 1)
+		sz := _eval_node_input(g, bb, tH, raw_dt, n, 2, depth + 1)
+		res = {pin_type = .Vec3, val_vec3 = {hot.slot_read_f32(&sx), hot.slot_read_f32(&sy), hot.slot_read_f32(&sz)}}
+
+	case .Make_Vec4:
+		sx := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+		sy := _eval_node_input(g, bb, tH, raw_dt, n, 1, depth + 1)
+		sz := _eval_node_input(g, bb, tH, raw_dt, n, 2, depth + 1)
+		sw := _eval_node_input(g, bb, tH, raw_dt, n, 3, depth + 1)
+		res = {pin_type = .Vec4, val_vec4 = {hot.slot_read_f32(&sx), hot.slot_read_f32(&sy), hot.slot_read_f32(&sz), hot.slot_read_f32(&sw)}}
+
+	case .Make_Color:
+		sc := _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
+		res = {pin_type = .Vec4, val_vec4 = hot.slot_read_vec4(&sc)}
+
+	case .Make_Literal:
 		res = _eval_node_input(g, bb, tH, raw_dt, n, 0, depth + 1)
 
 	case .Make_Struct:
@@ -4733,7 +6147,7 @@ _eval_pure_pin :: proc(
 	return res
 }
 
-@(private = "file")
+@(private)
 _eval_node_input :: proc(
 	g: ^Visual_Graph,
 	bb: ^VG_Runtime_Blackboard,
@@ -4798,26 +6212,13 @@ _eval_node_input :: proc(
 		}
 	}
 
-	return hot.Hot_Slot{
-		pin_type  = pdef.pin_type,
-		pass_mode = .Copy_Value,
-		val_f32   = pdef.default_f32,
-		val_f64   = pdef.default_f64 != 0 ? pdef.default_f64 : f64(pdef.default_f32),
-		val_int   = pdef.default_int,
-		val_i64   = pdef.default_i64 != 0 ? pdef.default_i64 : i64(pdef.default_int),
-		val_u8    = u8(clamp(pdef.default_u64, 0, 255)),
-		val_i8    = i8(clamp(pdef.default_int, -128, 127)),
-		val_u16   = u16(clamp(pdef.default_u64, 0, 65535)),
-		val_i16   = i16(clamp(pdef.default_int, -32768, 32767)),
-		val_u32   = u32(pdef.default_u64),
-		val_u64   = pdef.default_u64,
-		val_bool  = pdef.default_bool,
-		val_vec2  = pdef.default_vec2,
-		val_vec3  = pdef.default_vec3,
-		val_vec4  = pdef.default_vec4,
-		val_quat  = pdef.pin_type == .Quat && pdef.default_vec4 == ({0, 0, 0, 0}) ? {0, 0, 0, 1} : pdef.default_vec4,
-		val_cstr  = pdef.default_str != "" ? strings.clone_to_cstring(pdef.default_str, context.temp_allocator) : cstring(""),
-	}
+	return _slot_init_from_defaults(
+		pdef.pin_type,
+		pdef.default_f32, pdef.default_f64,
+		pdef.default_int, pdef.default_i64, pdef.default_u64,
+		pdef.default_bool, pdef.default_vec2, pdef.default_vec3, pdef.default_vec4,
+		pdef.default_str, alloc_cstr = true,
+	)
 }
 
 @(private = "file")
@@ -4865,13 +6266,18 @@ vg_eval_from_entry_uid :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, tH:
 	if entry_node == nil || !entry_node.enabled do return
 	append(&bb.last_exec_path, entry_node_uid)
 
-	// `Custom_Proc_Entry` has `◇ Delegate` on output 0 and `▷ Exec` on output 1!
-	start_exec_pin := entry_node.kind == .Custom_Proc_Entry ? 1 : 0
+	// Option B Unified Register Bytecode VM (< 1 ms compile, zero external compiler / DLL!)
+	if vg_vm_run_entry(g, bb, tH, raw_dt, entry_node_uid, call_depth) {
+		return
+	}
+
+	// `Custom_Proc_Entry` (`◇ Delegate` = 0, `▷ Exec` = 1) and `Delay_Timer` (`Active` = 0, `Completed` = 1) start at output 1!
+	start_exec_pin := (entry_node.kind == .Custom_Proc_Entry || entry_node.kind == .Delay_Timer) ? 1 : 0
 	cur_uid := _find_exec_target(g, entry_node_uid, start_exec_pin)
 	_eval_exec_chain_from_uid(g, bb, tH, raw_dt, cur_uid, call_depth)
 }
 
-@(private = "file")
+@(private)
 _eval_exec_chain_from_uid :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, tH: Transform_Handle, raw_dt: f32, start_uid: int, call_depth: int) {
 	if start_uid <= 0 || call_depth > 16 do return
 	cur_uid := start_uid
@@ -4926,11 +6332,19 @@ _eval_exec_chain_from_uid :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, 
 						_, blob, bok := _vg_get_var_blob(g, bb, vdecl.name)
 						if bok && len(blob) > 0 {
 							if vdecl.pin_type == .Struct_Val {
-								nc := min(len(blob), hot.HOT_MAX_STRUCT_BYTES)
+								in_sz := in_val.byte_size > 0 ? int(in_val.byte_size) : len(blob)
+								nc := min(len(blob), in_sz)
 								src := hot.slot_ref_struct_bytes(&in_val)
-								runtime.mem_copy(&blob[0], src, nc)
-								runtime.mem_copy(&bb.slots[vi].val_bytes[0], src, nc)
-								bb.slots[vi].val_byte_len = u8(nc)
+								if src != nil && nc > 0 {
+									runtime.mem_copy(&blob[0], src, nc)
+									if nc <= hot.HOT_MAX_STRUCT_BYTES {
+										runtime.mem_copy(&bb.slots[vi].val_bytes[0], src, nc)
+										bb.slots[vi].val_byte_len = u8(nc)
+									} else {
+										bb.slots[vi].ref_ptr = &blob[0]
+									}
+									bb.slots[vi].byte_size = u32(nc)
+								}
 							}
 						}
 					} else {
@@ -4940,12 +6354,12 @@ _eval_exec_chain_from_uid :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, 
 							ent_bb.slots[vi].pin_type = vdecl.pin_type
 							_slot_write_to_ptr(_bb_slot_value_ptr(ent_bb, vi, vdecl.pin_type), vdecl.pin_type, &in_val)
 						}
-						if cs_in := hot.slot_read_cstr(&in_val); cs_in != "" {
-							s_in := string(cs_in)
-							for k in 0 ..< len(bb.str_bufs[vi]) do bb.str_bufs[vi][k] = 0
-							ncopy := min(len(s_in), len(bb.str_bufs[vi]) - 1)
-							if ncopy > 0 do copy(bb.str_bufs[vi][:ncopy], s_in[:ncopy])
-							bb.slots[vi].val_cstr = cstring(&bb.str_bufs[vi][0])
+						if vdecl.pin_type == .String || vdecl.pin_type == .Asset {
+							s_in := hot.slot_read_string(&in_val)
+							_bb_write_string_slot(bb, vi, s_in)
+							if ent_bb := visual_script_get_entity_bb(tH); ent_bb != nil && ent_bb != bb {
+								_bb_write_string_slot(ent_bb, vi, s_in)
+							}
 						}
 					}
 					_bb_set_live_pin(bb, cur_uid, 1, in_val)
@@ -5400,12 +6814,133 @@ _eval_exec_chain_from_uid :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, 
 				tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
 				visual_script_physics_add_impulse_runtime(tgt_h, hot.slot_read_vec3(&imp_s), hot.slot_read_bool(&vc_s))
 
+			case .Set_Transform_Euler:
+				tgt_s   := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				pitch_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				yaw_s   := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				roll_s  := _eval_node_input(g, bb, tH, raw_dt, n, 4, 0)
+				te      := hot.slot_read_entity(&tgt_s)
+				tgt_h   := te.index != 0 ? hot_entity_to_transform(te) : tH
+				if w != nil {
+					if t := pool_get(&w.transforms, Handle(tgt_h)); t != nil {
+						t.rotation = quat_from_euler_xyz(hot.slot_read_f32(&pitch_s), hot.slot_read_f32(&yaw_s), hot.slot_read_f32(&roll_s))
+					}
+				}
+
+			case .Character_Move:
+				tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				vel_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				te    := hot.slot_read_entity(&tgt_s)
+				tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
+				visual_script_character_move_runtime(tgt_h, hot.slot_read_vec3(&vel_s))
+
+			case .Character_Jump:
+				tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				spd_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				te    := hot.slot_read_entity(&tgt_s)
+				tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
+				jumped := visual_script_character_jump_runtime(tgt_h, hot.slot_read_f32(&spd_s))
+				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Bool, val_bool = jumped})
+
 			case .CSG_Brush_Stamp:
 				pos_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
 				rad_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
 				imp_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
 				aff   := visual_script_csg_stamp_runtime(hot.slot_read_vec3(&pos_s), hot.slot_read_f32(&rad_s), hot.slot_read_f32(&imp_s), "")
 				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Int, val_int = aff})
+
+			case .CSG_Bend_Beam:
+				pos_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				dir_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				ax_s  := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				rad_s := _eval_node_input(g, bb, tH, raw_dt, n, 4, 0)
+				ang_s := _eval_node_input(g, bb, tH, raw_dt, n, 5, 0)
+				frc_s := _eval_node_input(g, bb, tH, raw_dt, n, 6, 0)
+				aff, frac := visual_script_csg_bend_runtime(
+					hot.slot_read_vec3(&pos_s),
+					hot.slot_read_vec3(&dir_s),
+					hot.slot_read_vec3(&ax_s),
+					hot.slot_read_f32(&rad_s),
+					hot.slot_read_f32(&ang_s),
+					hot.slot_read_f32(&frc_s),
+				)
+				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Int, val_int = aff})
+				_bb_set_live_pin(bb, cur_uid, 2, {pin_type = .Bool, val_bool = frac})
+
+			case .CSG_Dent_Stamp:
+				pos_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				nrm_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				rad_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				dep_s := _eval_node_input(g, bb, tH, raw_dt, n, 4, 0)
+				aff := visual_script_csg_dent_runtime(hot.slot_read_vec3(&pos_s), hot.slot_read_vec3(&nrm_s), hot.slot_read_f32(&rad_s), hot.slot_read_f32(&dep_s))
+				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Int, val_int = aff})
+
+			case .CSG_Slice_Plane:
+				pos_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				nrm_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				gap_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				cnt := visual_script_csg_slice_runtime(hot.slot_read_vec3(&pos_s), hot.slot_read_vec3(&nrm_s), hot.slot_read_f32(&gap_s), "")
+				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Int, val_int = cnt})
+
+			case .CSG_Paint_Damage_Mat:
+				tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				mat_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				thr_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				te    := hot.slot_read_entity(&tgt_s)
+				tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
+				app := visual_script_csg_paint_damage_mat_runtime(tgt_h, hot.slot_read_string(&mat_s), hot.slot_read_f32(&thr_s))
+				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Bool, val_bool = app})
+
+			case .Get_Component:
+				tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				te    := hot.slot_read_entity(&tgt_s)
+				tgt_h := te.index != 0 ? hot_entity_to_transform(te) : tH
+				cname := n.target_var_or_type != "" ? n.target_var_or_type : "Light"
+				comp_ptr, comp_sz := get_component_by_name_raw(tgt_h, cname)
+				_bb_set_live_pin(bb, cur_uid, 1, {
+					pin_type  = .Raw_Ptr,
+					val_ptr   = comp_ptr,
+					byte_size = comp_sz,
+					type_tag  = hot.type_tag_hash(cname),
+				})
+				_bb_set_live_pin(bb, cur_uid, 2, {pin_type = .Bool, val_bool = comp_ptr != nil})
+
+			case .Print_String:
+				txt_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				scr_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				log_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				dur_s := _eval_node_input(g, bb, tH, raw_dt, n, 4, 0)
+				col_s := _eval_node_input(g, bb, tH, raw_dt, n, 5, 0)
+				msg_txt := hot.slot_read_string(&txt_s)
+				to_scr  := hot.slot_read_bool(&scr_s)
+				to_log  := hot.slot_read_bool(&log_s)
+				dur     := hot.slot_read_f32(&dur_s)
+				col     := hot.slot_read_vec4(&col_s)
+				if to_scr || to_log {
+					print_screen(msg_txt, to_scr ? dur : 0, col, 0, to_log)
+				}
+
+			case .Print_String_3D:
+				txt_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				pos_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				scr_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				log_s := _eval_node_input(g, bb, tH, raw_dt, n, 4, 0)
+				dur_s := _eval_node_input(g, bb, tH, raw_dt, n, 5, 0)
+				col_s := _eval_node_input(g, bb, tH, raw_dt, n, 6, 0)
+				fscale: f32 = 1.0
+				if len(n.inputs) > 7 {
+					fsc_s := _eval_node_input(g, bb, tH, raw_dt, n, 7, 0)
+					fscale = hot.slot_read_f32(&fsc_s)
+				}
+				msg_txt := hot.slot_read_string(&txt_s)
+				wpos    := hot.slot_read_vec3(&pos_s)
+				to_scr  := hot.slot_read_bool(&scr_s)
+				to_log  := hot.slot_read_bool(&log_s)
+				dur     := hot.slot_read_f32(&dur_s)
+				col     := hot.slot_read_vec4(&col_s)
+				if to_scr || to_log {
+					print_world_3d(msg_txt, wpos, to_scr ? dur : 0, col, fscale, 0, to_log)
+				}
 
 			case .Set_Time_Scale:
 				sc_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
@@ -5483,6 +7018,41 @@ _eval_exec_chain_from_uid :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, 
 				pos_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
 				spd_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
 				_ = visual_script_ai_move_runtime(tH, hot.slot_read_vec3(&pos_s), hot.slot_read_f32(&spd_s))
+
+			case .EQS_Run_Query:
+				org_s := _eval_node_input(g, bb, tH, raw_dt, n, 1, 0)
+				tgt_s := _eval_node_input(g, bb, tH, raw_dt, n, 2, 0)
+				rad_s := _eval_node_input(g, bb, tH, raw_dt, n, 3, 0)
+				stp_s := _eval_node_input(g, bb, tH, raw_dt, n, 4, 0)
+				tp, tuid := _resolve_delegate_target_on_node(g, bb, tH, raw_dt, n, 5)
+				gen, mode, dbg, los_flt, los_inv := vg_eqs_unpack_sub_op(n.sub_op)
+
+				desc := hot.Hot_EQS_Query_Desc{
+					owner         = transform_to_hot_entity(tH),
+					generator     = gen,
+					run_mode      = mode,
+					debug_draw    = dbg,
+					origin        = hot.slot_read_vec3(&org_s),
+					target_pos    = hot.slot_read_vec3(&tgt_s),
+					radius        = max(hot.slot_read_f32(&rad_s), f32(1.0)),
+					step_size     = max(hot.slot_read_f32(&stp_s), f32(0.5)),
+					vertical_span = 4.0,
+					vertical_step = max(hot.slot_read_f32(&stp_s), f32(0.5)),
+				}
+				sc_i := 0
+				desc.scorers[sc_i] = {kind = .Distance_To_Target, weight = 1.0}; sc_i += 1
+				if gen == .Air3D_Grid || gen == .Air3D_Donut {
+					desc.scorers[sc_i] = {kind = .Wall_Clearance_3D, weight = 0.6}; sc_i += 1
+				}
+				if los_flt {
+					desc.scorers[sc_i] = {kind = .Physics_Line_Of_Sight, filter_only = true, invert = los_inv, weight = 1.0}; sc_i += 1
+				}
+				desc.scorer_count = i32(sc_i)
+				if tp != "" {
+					desc.on_complete_proc = strings.clone_to_cstring(tp, context.temp_allocator)
+				}
+				qid := eqs_submit_query(desc, bp_node_uid = tuid)
+				_bb_set_live_pin(bb, cur_uid, 1, {pin_type = .Int64, val_i64 = i64(qid)})
 
 			case .Call_Hot_Proc, .Odin_Function_Node:
 				frame: hot.Hot_Call_Frame
@@ -5575,7 +7145,7 @@ _vg_live_exec_thunk_proc :: proc "c" (arg: rawptr) {
 }
 
 // Evaluates `Event_Tick` in Tier-1 Safe In-RAM Mode (`0.00 ms` when `Event_Tick` is absent!)
-// behind the Watchdog assertion + VEH sandbox so faulting live graphs trip cleanly without crashing.
+// behind the Wolf Guard assertion + VEH sandbox so faulting live graphs trip cleanly without crashing.
 vg_eval_graph_live :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, tH: Transform_Handle, raw_dt: f32) {
 	if g == nil || (bb != nil && bb.loop_fuse_tripped_uid != 0) do return
 	thunk := _VG_Live_Exec_Thunk{
@@ -5592,6 +7162,6 @@ vg_eval_graph_live :: proc(g: ^Visual_Graph, bb: ^VG_Runtime_Blackboard, tH: Tra
 		}
 		reason := crash_journal.sandbox_fault_reason(&fault)
 		ffile  := crash_journal.sandbox_fault_file(&fault)
-		fmt.printfln("[Watchdog Sandbox] Live Blueprint '%s' faulted (%s:%d): %s", g.name, ffile, fault.line, reason)
+		fmt.printfln("[Wolf Guard] Live Blueprint '%s' faulted (%s:%d): %s", g.name, ffile, fault.line, reason)
 	}
 }

@@ -28,8 +28,10 @@ import "widgets"
 
 @(private = "file")
 _ow_ctrl: struct {
+	hooks_installed:    bool,
 	proc_handle:        os.Process,
 	has_proc_handle:    bool,
+	attached_guardian:  bool,
 	last_sel_handle:    engine.Transform_Handle,
 	last_sim_active:    bool,
 	last_hot_gen:       int,
@@ -40,12 +42,32 @@ _ow_ctrl: struct {
 
 @(private = "file")
 _on_window_hook :: proc(action: string, id: string) {
+	if !engine.overwatch_any_sink_active() do return
 	engine.overwatch_record_event(.Window_Tab, "Window", fmt.tprintf("%s: %s", action, id))
 }
 
 @(private = "file")
 _on_undo_hook :: proc(action: string, label: string) {
+	if !engine.overwatch_any_sink_active() do return
 	engine.overwatch_record_event(.Undo_Redo, action, fmt.tprintf("%s: %s", action, label))
+}
+
+@(private = "file")
+_on_window_slow_draw_hook :: proc(id: string, duration_ms: f32) {
+	if !engine.overwatch_hooks_extended() do return
+	engine.overwatch_record_event(.Frame_Spike, "PluginWinSplit", fmt.tprintf("Panel '%s' took %.1f ms", id, duration_ms), duration_ms)
+}
+
+overwatch_controller_init :: proc() {
+	if _ow_ctrl.hooks_installed do return
+	_ow_ctrl.hooks_installed = true
+	wnd.on_window_event_hook     = _on_window_hook
+	wnd.on_window_slow_draw_hook = _on_window_slow_draw_hook
+	undo.on_undo_event_hook      = _on_undo_hook
+	_ow_ctrl.last_sel_handle = {}
+	_ow_ctrl.last_sim_active = sim_is_active()
+	_, hot_gen, _, _, _ := engine.hot_cartridge_status()
+	_ow_ctrl.last_hot_gen    = hot_gen
 }
 
 overwatch_recorder_is_active :: proc() -> bool {
@@ -70,8 +92,7 @@ overwatch_recorder_start :: proc(headless := false) -> bool {
 		return false
 	}
 
-	wnd.on_window_event_hook = _on_window_hook
-	undo.on_undo_event_hook  = _on_undo_hook
+	overwatch_controller_init()
 	_ow_ctrl.started_grace_sec  = 3.0
 	_ow_ctrl.last_sel_handle    = {}
 	_ow_ctrl.last_sim_active    = sim_is_active()
@@ -80,7 +101,15 @@ overwatch_recorder_start :: proc(headless := false) -> bool {
 	_ow_ctrl.last_moving_window = false
 	_ow_ctrl.last_drag_drop     = false
 
-	// 2. Locate (or auto-build if missing) `builds/Haati_Overwatch.exe` and spawn detached!
+	// 2a. Fast path: attach directly to the already-running Unified Overwatch+Guardian daemon!
+	if engine.wolf_guard_notify_unified_overwatch(true, !headless, shm_name) {
+		_ow_ctrl.attached_guardian = true
+		log.infof("[Overwatch] Attached live SHM (%s) to running Unified Guardian daemon — Engine hooks EXTENDED", shm_name)
+		return true
+	}
+	_ow_ctrl.attached_guardian = false
+
+	// 2b. Standalone fallback (when Wolf Guard Guardian is disabled): locate or build `Haati_Overwatch.exe`.
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
 	exe_ext :: ".exe" when ODIN_OS == .Windows else ""
 	bin_abs, _ := filepath.join({repo_root, "builds", "Haati_Overwatch" + exe_ext}, context.temp_allocator)
@@ -120,11 +149,13 @@ overwatch_recorder_start :: proc(headless := false) -> bool {
 }
 
 overwatch_recorder_stop :: proc(reason := "Stopped from Corner Island Button") {
-	// 1. RETRACT editor & engine hooks immediately -> back to 0ns cost!
-	wnd.on_window_event_hook = nil
-	undo.on_undo_event_hook  = nil
 	if engine.g_overwatch_state_sync_hook != nil {
 		engine.g_overwatch_state_sync_hook(false, &engine.g_overwatch_output_dir, &engine.g_overwatch_alert_threshold_ms)
+	}
+
+	if _ow_ctrl.attached_guardian {
+		_ = engine.wolf_guard_notify_unified_overwatch(false, false, "")
+		_ow_ctrl.attached_guardian = false
 	}
 
 	if engine.overwatch_hooks_extended() {
@@ -146,32 +177,41 @@ overwatch_recorder_shutdown :: proc() {
 		_, _ = os.process_wait(_ow_ctrl.proc_handle, 0)
 		_ow_ctrl.has_proc_handle = false
 	}
+	if _ow_ctrl.hooks_installed {
+		wnd.on_window_event_hook     = nil
+		wnd.on_window_slow_draw_hook = nil
+		undo.on_undo_event_hook      = nil
+		_ow_ctrl.hooks_installed     = false
+	}
 }
 
-// Polled once per frame in `main.odin`: 1 predicted branch when stopped!
+// Polled once per frame in `main.odin`: 1 predicted branch when stopped & disarmed!
 overwatch_recorder_tick :: proc(dt_sec: f32) {
-	if !engine.overwatch_hooks_extended() do return
+	if !engine.overwatch_any_sink_active() do return
 
-	if _ow_ctrl.started_grace_sec > 0 {
-		_ow_ctrl.started_grace_sec = max(_ow_ctrl.started_grace_sec - dt_sec, 0)
-	}
+	if engine.overwatch_hooks_extended() {
+		if _ow_ctrl.started_grace_sec > 0 {
+			_ow_ctrl.started_grace_sec = max(_ow_ctrl.started_grace_sec - dt_sec, 0)
+		}
 
-	// 1. Auto-retract if the external Overwatch window clicked "Stop & Save" or was closed!
-	if engine.overwatch_stop_requested_by_recorder() {
-		overwatch_recorder_stop("Stopped from external Overwatch Recorder window")
-		return
-	}
-	rec_pid := engine.overwatch_recorder_pid()
-	if rec_pid != 0 && _ow_ctrl.started_grace_sec <= 0 {
-		alive, _ := ow.is_pid_alive(rec_pid)
-		if !alive {
-			overwatch_recorder_stop("External Overwatch process closed")
+		// 1. Auto-retract if the external Overwatch window clicked "Stop & Save" or was closed!
+		if engine.overwatch_stop_requested_by_recorder() {
+			overwatch_recorder_stop("Stopped from external Overwatch Recorder window")
 			return
+		}
+		if !_ow_ctrl.attached_guardian {
+			rec_pid := engine.overwatch_recorder_pid()
+			if rec_pid != 0 && _ow_ctrl.started_grace_sec <= 0 {
+				alive, _ := ow.is_pid_alive(rec_pid)
+				if !alive {
+					overwatch_recorder_stop("External Overwatch process closed")
+					return
+				}
+			}
 		}
 	}
 
-	// 2. Capture "What You Did" milestones automatically while hooks are extended!
-	// 2a. Scene & Active Selection Diff
+	// 2. Capture "What You Did" milestones automatically (feeds SHM and/or always-on Wolf Guard black-box ring!)
 	sc := engine.sm_scene_get_active()
 	sc_path := (sc != nil && sc.path != "") ? sc.path : "(unsaved scene)"
 	sel_h := sel_scene_active()
@@ -183,7 +223,9 @@ overwatch_recorder_tick :: proc(dt_sec: f32) {
 			}
 		}
 	}
-	engine.overwatch_set_context_snapshot(sc_path, sel_name)
+	if engine.overwatch_hooks_extended() {
+		engine.overwatch_set_context_snapshot(sc_path, sel_name)
+	}
 
 	if sel_h != _ow_ctrl.last_sel_handle {
 		_ow_ctrl.last_sel_handle = sel_h

@@ -1,0 +1,595 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct BrickGrid
+{
+    uint brick_grid[1];
+};
+
+struct SuperGrid
+{
+    uint2 super_grid[1];
+};
+
+struct BrickGeom
+{
+    uint4 occ_coord;
+    float4 albedo_rough;
+    float4 emissive_pad;
+};
+
+struct BrickGeomBuf
+{
+    BrickGeom brick_geom[1];
+};
+
+struct BrickmapBounceUBO
+{
+    float4 bm_origin_voxel;
+    uint4 counts;
+    float4 sky_col_pad;
+};
+
+struct BrickRad
+{
+    float4 face_rad[6];
+};
+
+struct BrickRadDirectBuf
+{
+    BrickRad brick_rad_direct[1];
+};
+
+struct BrickGeom_1
+{
+    uint4 occ_coord;
+    float4 albedo_rough;
+    float4 emissive_pad;
+};
+
+struct BrickRadOutBuf
+{
+    BrickRad brick_rad_out[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
+
+constant spvUnsafeArray<int3, 6> _1127 = spvUnsafeArray<int3, 6>({ int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1) });
+constant spvUnsafeArray<float3, 6> _1142 = spvUnsafeArray<float3, 6>({ float3(1.0, 0.0, 0.0), float3(-1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, -1.0, 0.0), float3(0.0, 0.0, 1.0), float3(0.0, 0.0, -1.0) });
+
+// Implementation of the GLSL findLSB() function
+template<typename T>
+inline T spvFindLSB(T x)
+{
+    return select(ctz(x), T(-1), x == T(0));
+}
+
+static inline __attribute__((always_inline))
+bool brick_bit_is_set(thread const uint2& occ, thread const int& bit)
+{
+    bool _76;
+    if (bit < 32)
+    {
+        _76 = ((occ.x >> uint(bit)) & 1u) != 0u;
+    }
+    else
+    {
+        _76 = ((occ.y >> uint(bit - 32)) & 1u) != 0u;
+    }
+    return _76;
+}
+
+static inline __attribute__((always_inline))
+uint load_brick_idx(thread const int3& bc, const device BrickGrid& v_119)
+{
+    uint idx = uint((((bc.z * 64) + bc.y) * 128) + bc.x);
+    return (v_119.brick_grid[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u;
+}
+
+static inline __attribute__((always_inline))
+uint2 load_neighbor_occ(thread const int3& nbc, const device BrickGrid& v_119, const device SuperGrid& v_173, const device BrickGeomBuf& v_218)
+{
+    bool _139 = any(nbc < int3(0));
+    bool _147;
+    if (!_139)
+    {
+        _147 = any(nbc >= int3(128, 64, 128));
+    }
+    else
+    {
+        _147 = _139;
+    }
+    if (_147)
+    {
+        return uint2(0u);
+    }
+    int3 sc = nbc >> int3(2);
+    int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
+    uint2 sm = v_173.super_grid[s_idx];
+    int s_bit = (((nbc.z & 3) << 4) | ((nbc.y & 3) << 2)) | (nbc.x & 3);
+    uint2 param = sm;
+    int param_1 = s_bit;
+    if (!brick_bit_is_set(param, param_1))
+    {
+        return uint2(0u);
+    }
+    int3 param_2 = nbc;
+    uint bi1 = load_brick_idx(param_2, v_119);
+    if (bi1 == 0u)
+    {
+        return uint2(0u);
+    }
+    return v_218.brick_geom[bi1 - 1u].occ_coord.xy;
+}
+
+static inline __attribute__((always_inline))
+uint2 compute_exposed_mask(thread const uint2& occ, thread const uint2& nb, thread const int& f)
+{
+    uint2 nb_solid;
+    if (f == 0)
+    {
+        nb_solid = ((occ >> uint2(1u)) & uint2(2004318071u)) | ((nb & uint2(286331153u)) << uint2(3u));
+    }
+    else
+    {
+        if (f == 1)
+        {
+            nb_solid = ((occ << uint2(1u)) & uint2(4008636142u)) | ((nb & uint2(2290649224u)) >> uint2(3u));
+        }
+        else
+        {
+            if (f == 2)
+            {
+                nb_solid = ((occ >> uint2(4u)) & uint2(268374015u)) | ((nb & uint2(983055u)) << uint2(12u));
+            }
+            else
+            {
+                if (f == 3)
+                {
+                    nb_solid = ((occ << uint2(4u)) & uint2(4293984240u)) | ((nb & uint2(4026593280u)) >> uint2(12u));
+                }
+                else
+                {
+                    if (f == 4)
+                    {
+                        nb_solid.x = (occ.x >> 16u) | (occ.y << 16u);
+                        nb_solid.y = (occ.y >> 16u) | (nb.x << 16u);
+                    }
+                    else
+                    {
+                        nb_solid.x = (nb.y >> 16u) | (occ.x << 16u);
+                        nb_solid.y = (occ.x >> 16u) | (occ.y << 16u);
+                    }
+                }
+            }
+        }
+    }
+    return occ & (~nb_solid);
+}
+
+static inline __attribute__((always_inline))
+float3 exposed_local_centroid(thread const uint2& m, thread const int& cnt)
+{
+    int sx = ((int(popcount(m.x & 572662306u)) + int(popcount(m.y & 572662306u))) + (2 * (int(popcount(m.x & 1145324612u)) + int(popcount(m.y & 1145324612u))))) + (3 * (int(popcount(m.x & 2290649224u)) + int(popcount(m.y & 2290649224u))));
+    int sy = ((int(popcount(m.x & 15728880u)) + int(popcount(m.y & 15728880u))) + (2 * (int(popcount(m.x & 251662080u)) + int(popcount(m.y & 251662080u))))) + (3 * (int(popcount(m.x & 4026593280u)) + int(popcount(m.y & 4026593280u))));
+    int sz = (int(popcount(m.x >> 16u)) + (2 * int(popcount(m.y & 65535u)))) + (3 * int(popcount(m.y >> 16u)));
+    return float3(float(sx), float(sy), float(sz)) / float3(float(cnt));
+}
+
+static inline __attribute__((always_inline))
+bool bm_point_is_solid(thread const float3& wp, const device BrickGrid& v_119, const device SuperGrid& v_173, const device BrickGeomBuf& v_218, constant BrickmapBounceUBO& v_457)
+{
+    float inv_vx = 1.0 / fast::max(v_457.bm_origin_voxel.w, 9.9999997473787516355514526367188e-05);
+    int3 iv = int3(floor((wp - v_457.bm_origin_voxel.xyz) * inv_vx));
+    bool _637 = any(iv < int3(0));
+    bool _647;
+    if (!_637)
+    {
+        _647 = any(iv >= int3(512, 256, 512));
+    }
+    else
+    {
+        _647 = _637;
+    }
+    if (_647)
+    {
+        return false;
+    }
+    int3 bc = iv >> int3(2);
+    int3 sc = bc >> int3(2);
+    int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
+    uint2 sm = v_173.super_grid[s_idx];
+    int s_bit = (((bc.z & 3) << 4) | ((bc.y & 3) << 2)) | (bc.x & 3);
+    uint2 param = sm;
+    int param_1 = s_bit;
+    if (!brick_bit_is_set(param, param_1))
+    {
+        return false;
+    }
+    int3 param_2 = bc;
+    uint bi1 = load_brick_idx(param_2, v_119);
+    if (bi1 == 0u)
+    {
+        return false;
+    }
+    int vbit = (((iv.z & 3) << 4) | ((iv.y & 3) << 2)) | (iv.x & 3);
+    uint2 param_3 = v_218.brick_geom[bi1 - 1u].occ_coord.xy;
+    int param_4 = vbit;
+    return brick_bit_is_set(param_3, param_4);
+}
+
+static inline __attribute__((always_inline))
+int first_exposed_bit(thread const uint2& m)
+{
+    if (m.x != 0u)
+    {
+        return int(spvFindLSB(m.x));
+    }
+    return 32 + int(spvFindLSB(m.y));
+}
+
+static inline __attribute__((always_inline))
+float3 exposed_bit_air_pt(thread const int3& base_iv, thread const int& bit, thread const float3& nf, thread const float& vox, constant BrickmapBounceUBO& v_457)
+{
+    int3 loc = int3(bit & 3, (bit >> 2) & 3, (bit >> 4) & 3);
+    return v_457.bm_origin_voxel.xyz + (((float3(base_iv + loc) + float3(0.5)) + (nf * 0.62000000476837158203125)) * vox);
+}
+
+static inline __attribute__((always_inline))
+float slab_exit_t(thread const float3& ro_v, thread const float3& rd, thread const float3& inv_rd, thread const int3& iv, thread const int& cell_sz, thread int& out_axis)
+{
+    int3 cmin = (iv / int3(cell_sz)) * int3(cell_sz);
+    float _508;
+    if (rd.x >= 0.0)
+    {
+        _508 = float(cell_sz);
+    }
+    else
+    {
+        _508 = 0.0;
+    }
+    float _518;
+    if (rd.y >= 0.0)
+    {
+        _518 = float(cell_sz);
+    }
+    else
+    {
+        _518 = 0.0;
+    }
+    float _528;
+    if (rd.z >= 0.0)
+    {
+        _528 = float(cell_sz);
+    }
+    else
+    {
+        _528 = 0.0;
+    }
+    float3 bnd = float3(cmin) + float3(_508, _518, _528);
+    float _543;
+    if (abs(rd.x) > 9.9999999747524270787835121154785e-07)
+    {
+        _543 = (bnd.x - ro_v.x) * inv_rd.x;
+    }
+    else
+    {
+        _543 = 1000000015047466219876688855040.0;
+    }
+    float tx = _543;
+    float _562;
+    if (abs(rd.y) > 9.9999999747524270787835121154785e-07)
+    {
+        _562 = (bnd.y - ro_v.y) * inv_rd.y;
+    }
+    else
+    {
+        _562 = 1000000015047466219876688855040.0;
+    }
+    float ty = _562;
+    float _580;
+    if (abs(rd.z) > 9.9999999747524270787835121154785e-07)
+    {
+        _580 = (bnd.z - ro_v.z) * inv_rd.z;
+    }
+    else
+    {
+        _580 = 1000000015047466219876688855040.0;
+    }
+    float tz = _580;
+    if ((tx <= ty) && (tx <= tz))
+    {
+        out_axis = 0;
+        return fast::max(tx, 0.0);
+    }
+    if (ty <= tz)
+    {
+        out_axis = 1;
+        return fast::max(ty, 0.0);
+    }
+    out_axis = 2;
+    return fast::max(tz, 0.0);
+}
+
+static inline __attribute__((always_inline))
+float3 trace_direct_bounce_ray(thread const float3& ro_world, thread const float3& rd, thread const float& max_dist_m, const device BrickGrid& v_119, const device SuperGrid& v_173, const device BrickGeomBuf& v_218, constant BrickmapBounceUBO& v_457, const device BrickRadDirectBuf& v_990)
+{
+    float vox = v_457.bm_origin_voxel.w;
+    float inv_vx = 1.0 / fast::max(vox, 9.9999997473787516355514526367188e-05);
+    float3 ro_v = (ro_world - v_457.bm_origin_voxel.xyz) * inv_vx;
+    float t_cur = 0.001000000047497451305389404296875;
+    float t_max = max_dist_m * inv_vx;
+    if (t_max <= t_cur)
+    {
+        return float3(0.0);
+    }
+    float _765;
+    if (abs(rd.x) > 9.9999999747524270787835121154785e-07)
+    {
+        _765 = 1.0 / rd.x;
+    }
+    else
+    {
+        _765 = 1000000015047466219876688855040.0;
+    }
+    float _777;
+    if (abs(rd.y) > 9.9999999747524270787835121154785e-07)
+    {
+        _777 = 1.0 / rd.y;
+    }
+    else
+    {
+        _777 = 1000000015047466219876688855040.0;
+    }
+    float _789;
+    if (abs(rd.z) > 9.9999999747524270787835121154785e-07)
+    {
+        _789 = 1.0 / rd.z;
+    }
+    else
+    {
+        _789 = 1000000015047466219876688855040.0;
+    }
+    float3 inv_rd = float3(_765, _777, _789);
+    float3 ard = abs(rd);
+    bool _806 = ard.y >= ard.x;
+    bool _814;
+    if (_806)
+    {
+        _814 = ard.y >= ard.z;
+    }
+    else
+    {
+        _814 = _806;
+    }
+    int _815;
+    if (_814)
+    {
+        _815 = 1;
+    }
+    else
+    {
+        _815 = (ard.z >= ard.x) ? 2 : 0;
+    }
+    int enter_axis = _815;
+    float3 _866;
+    int param_10;
+    for (int _step = 0; _step < 48; _step++)
+    {
+        if (t_cur >= t_max)
+        {
+            break;
+        }
+        float3 p = ro_v + (rd * t_cur);
+        int3 iv = int3(floor(p));
+        bool _853 = any(iv < int3(0));
+        bool _860;
+        if (!_853)
+        {
+            _860 = any(iv >= int3(512, 256, 512));
+        }
+        else
+        {
+            _860 = _853;
+        }
+        if (_860)
+        {
+            if (v_457.sky_col_pad.w > 0.001000000047497451305389404296875)
+            {
+                _866 = fast::max(v_457.sky_col_pad.xyz, float3(0.0)) * v_457.sky_col_pad.w;
+            }
+            else
+            {
+                _866 = float3(0.0);
+            }
+            return _866;
+        }
+        int3 bc = iv >> int3(2);
+        int3 sc = bc >> int3(2);
+        int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
+        uint2 sm = v_173.super_grid[s_idx];
+        int step_sz = 1;
+        if ((sm.x | sm.y) == 0u)
+        {
+            step_sz = 16;
+        }
+        else
+        {
+            int s_bit = (((bc.z & 3) << 4) | ((bc.y & 3) << 2)) | (bc.x & 3);
+            uint2 param = sm;
+            int param_1 = s_bit;
+            if (!brick_bit_is_set(param, param_1))
+            {
+                step_sz = 4;
+            }
+            else
+            {
+                int3 param_2 = bc;
+                uint bi1 = load_brick_idx(param_2, v_119);
+                if (bi1 == 0u)
+                {
+                    step_sz = 4;
+                }
+                else
+                {
+                    uint bi = bi1 - 1u;
+                    uint2 occ = v_218.brick_geom[bi].occ_coord.xy;
+                    int vbit = (((iv.z & 3) << 4) | ((iv.y & 3) << 2)) | (iv.x & 3);
+                    uint2 param_3 = occ;
+                    int param_4 = vbit;
+                    if (brick_bit_is_set(param_3, param_4))
+                    {
+                        int hit_face = (enter_axis * 2) + int(rd[enter_axis] > 0.0);
+                        float4 fr = v_990.brick_rad_direct[bi].face_rad[hit_face];
+                        if (fr.w < 0.5)
+                        {
+                            return float3(0.0);
+                        }
+                        return fast::max(fr.xyz, float3(0.0));
+                    }
+                    step_sz = 1;
+                }
+            }
+        }
+        int next_axis = 0;
+        float3 param_5 = ro_v;
+        float3 param_6 = rd;
+        float3 param_7 = inv_rd;
+        int3 param_8 = iv;
+        int param_9 = step_sz;
+        float _1018 = slab_exit_t(param_5, param_6, param_7, param_8, param_9, param_10);
+        next_axis = param_10;
+        float t_exit = _1018;
+        t_cur = fast::max(t_exit + 0.001000000047497451305389404296875, t_cur + 0.039999999105930328369140625);
+        enter_axis = next_axis;
+    }
+    return float3(0.0);
+}
+
+kernel void main0(const device SuperGrid& v_173 [[buffer(0)]], constant BrickmapBounceUBO& v_457 [[buffer(0)]], device BrickRadOutBuf& _1112 [[buffer(0)]], const device BrickGrid& v_119 [[buffer(1)]], const device BrickGeomBuf& v_218 [[buffer(2)]], const device BrickRadDirectBuf& v_990 [[buffer(3)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint bi = gl_GlobalInvocationID.x;
+    if (bi >= v_457.counts.x)
+    {
+        return;
+    }
+    BrickGeom_1 g;
+    g.occ_coord = v_218.brick_geom[bi].occ_coord;
+    g.albedo_rough = v_218.brick_geom[bi].albedo_rough;
+    g.emissive_pad = v_218.brick_geom[bi].emissive_pad;
+    uint2 occ = g.occ_coord.xy;
+    int3 bc = int3(int(g.occ_coord.z & 65535u), int(g.occ_coord.z >> 16u), int(g.occ_coord.w));
+    int3 base_iv = bc << int3(2);
+    float3 albedo = fast::clamp(g.albedo_rough.xyz, float3(0.0), float3(0.949999988079071044921875));
+    float vox = v_457.bm_origin_voxel.w;
+    for (int f = 0; f < 6; f++)
+    {
+        float4 direct = v_990.brick_rad_direct[bi].face_rad[f];
+        if (direct.w < 0.5)
+        {
+            _1112.brick_rad_out[bi].face_rad[f] = float4(0.0);
+            continue;
+        }
+        int3 nf_i = _1127[f];
+        float3 nf = _1142[f];
+        int3 param = bc + nf_i;
+        uint2 nb_occ = load_neighbor_occ(param, v_119, v_173, v_218);
+        uint2 param_1 = occ;
+        uint2 param_2 = nb_occ;
+        int param_3 = f;
+        uint2 exp_mask = compute_exposed_mask(param_1, param_2, param_3);
+        int exposed_cnt = int(popcount(exp_mask.x)) + int(popcount(exp_mask.y));
+        if (exposed_cnt == 0)
+        {
+            _1112.brick_rad_out[bi].face_rad[f] = direct;
+            continue;
+        }
+        uint2 param_4 = exp_mask;
+        int param_5 = exposed_cnt;
+        float3 centroid_v = float3(base_iv) + exposed_local_centroid(param_4, param_5);
+        float3 p_face = v_457.bm_origin_voxel.xyz + (((centroid_v + float3(0.5)) + (nf * 0.62000000476837158203125)) * vox);
+        float3 param_6 = p_face;
+        if (bm_point_is_solid(param_6, v_119, v_173, v_218, v_457))
+        {
+            uint2 param_7 = exp_mask;
+            int3 param_8 = base_iv;
+            int param_9 = first_exposed_bit(param_7);
+            float3 param_10 = nf;
+            float param_11 = vox;
+            p_face = exposed_bit_air_pt(param_8, param_9, param_10, param_11, v_457);
+        }
+        float3 up_ref = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(nf.y) < 0.89999997615814208984375));
+        float3 T = normalize(cross(up_ref, nf));
+        float3 B = cross(nf, T);
+        float3 bounce_acc = float3(0.0);
+        for (int r = 0; r < 24; r++)
+        {
+            float u1 = (float(r) + 0.5) / 24.0;
+            float phi = 0.37000000476837158203125 + (float(r) * 2.3999631404876708984375);
+            float sin_theta = sqrt(u1);
+            float cos_theta = sqrt(fast::max(1.0 - u1, 0.0));
+            float3 rd = normalize(((T * (cos(phi) * sin_theta)) + (B * (sin(phi) * sin_theta))) + (nf * cos_theta));
+            float3 param_12 = p_face;
+            float3 param_13 = rd;
+            float param_14 = 16.0;
+            float3 hr = trace_direct_bounce_ray(param_12, param_13, param_14, v_119, v_173, v_218, v_457, v_990);
+            float pk = fast::max(hr.x, fast::max(hr.y, hr.z));
+            if (pk > 6.0)
+            {
+                hr *= (6.0 / pk);
+            }
+            bounce_acc += hr;
+        }
+        float3 sec = (albedo * (bounce_acc / float3(24.0))) * 0.36000001430511474609375;
+        float sec_pk = fast::max(sec.x, fast::max(sec.y, sec.z));
+        if (sec_pk > 2.5)
+        {
+            sec *= (2.5 / sec_pk);
+        }
+        _1112.brick_rad_out[bi].face_rad[f] = float4(fast::max(direct.xyz + sec, float3(0.0)), 1.0);
+    }
+}
+

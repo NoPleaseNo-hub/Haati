@@ -244,10 +244,11 @@ _mouse_pos :: proc() -> [2]f32 {
 // frame's events. Skipped in relative mode, where the cursor is pinned.
 sync_global_mouse :: proc() {
 	if _window == nil || !_input.is_focused || _input.relative do return
-	gx, gy: f32
-	_ = sdl.GetGlobalMouseState(&gx, &gy)
+	if drv := sdl.GetCurrentVideoDriver(); drv != nil && string(drv) == "wayland" do return
 	wx, wy: i32
 	if !sdl.GetWindowPosition(_window, &wx, &wy) do return
+	gx, gy: f32
+	_ = sdl.GetGlobalMouseState(&gx, &gy)
 	_input.mouse_pos = {gx - f32(wx), gy - f32(wy)}
 }
 

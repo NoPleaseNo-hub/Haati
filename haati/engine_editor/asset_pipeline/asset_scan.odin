@@ -13,17 +13,15 @@ import "core:path/filepath"
 import "core:path/slashpath"
 import "core:slice"
 import "core:strings"
-import "core:thread"
-import "core:sync"
 import "haati:engine"
 import "haati:engine/log"
 
 @(private = "file")
-_refresh_thread: ^thread.Thread
+_refresh_fence: engine.Job_Fence
+@(private = "file")
+_refresh_active: bool
 @(private = "file")
 _async_walk: ^_Async_Walk
-@(private = "file")
-_async_done: bool
 
 _Async_Walk :: struct {
 	files:         map[string]engine.Asset_File_Stamp,
@@ -55,16 +53,13 @@ _free_async_walk :: proc(w: ^_Async_Walk) {
 
 @(private = "file")
 _is_scene_or_level_tree :: proc(dir_path: string) -> bool {
-	return dir_path == "Scenes" ||
-		dir_path == "Levels" ||
-		strings.has_prefix(dir_path, "Scenes/") ||
-		strings.has_prefix(dir_path, "Scenes\\") ||
-		strings.has_prefix(dir_path, "Levels/") ||
-		strings.has_prefix(dir_path, "Levels\\") ||
-		strings.contains(dir_path, "/Scenes") ||
-		strings.contains(dir_path, "\\Scenes") ||
-		strings.contains(dir_path, "/Levels") ||
-		strings.contains(dir_path, "\\Levels")
+	norm := strings.to_lower(dir_path, context.temp_allocator)
+	for seg in strings.split(norm, "/", context.temp_allocator) {
+		for sub in strings.split(seg, "\\", context.temp_allocator) {
+			if sub == "scenes" || sub == "levels" do return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -94,7 +89,7 @@ _async_db_walk :: proc(dir_path: string, walk: ^_Async_Walk) {
 		if strings.has_prefix(entry.name, ".") do continue
 		full_path := slashpath.join({dir_path, entry.name}, context.allocator)
 		if entry.type == .Directory {
-			if scene_tree {
+			if scene_tree || _is_scene_or_level_tree(full_path) {
 				_async_db_walk(full_path, walk)
 				delete(full_path)
 			} else {
@@ -134,15 +129,13 @@ _async_refresh_worker_proc :: proc(data: rawptr) {
 	for root in w.package_roots {
 		_async_db_walk(root, w)
 	}
-
-	sync.atomic_store(&_async_done, true)
 }
 
-// Asynchronously refreshes the asset database in a background worker thread.
+// Asynchronously refreshes the asset database on the `.Background` job lane.
 // Used when the window regains focus so that disk scanning never pauses the main render loop.
 asset_db_refresh_async :: proc() {
 	if engine.asset_db.pipeline == .Catalog do return
-	if _refresh_thread != nil do return // already running
+	if _refresh_active do return // already running
 
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
@@ -159,25 +152,19 @@ asset_db_refresh_async :: proc() {
 	}
 
 	_async_walk = w
-	sync.atomic_store(&_async_done, false)
-	_refresh_thread = thread.create_and_start_with_data(w, _async_refresh_worker_proc)
-	if _refresh_thread == nil {
-		_free_async_walk(w)
-		free(w, runtime.default_allocator())
-		_async_walk = nil
-	}
+	_refresh_active = true
+	engine.job_dispatch(_async_refresh_worker_proc, w, &_refresh_fence, lane = .Background)
 }
 
 // Polled once per frame on the main thread. When the async worker finishes,
 // diffs the file tree in-memory in fractions of a millisecond with zero frame hitch.
 // Returns true if any files or directories were created, modified, or deleted.
 asset_db_refresh_tick :: proc() -> bool {
-	if _refresh_thread == nil do return false
-	if !sync.atomic_load(&_async_done) do return false
+	if !_refresh_active do return false
+	if !engine.job_fence_is_done(&_refresh_fence) do return false
 
-	thread.join(_refresh_thread)
-	thread.destroy(_refresh_thread)
-	_refresh_thread = nil
+	engine.job_wait(&_refresh_fence, assist_bg = true)
+	_refresh_active = false
 
 	any_changes := false
 	if _async_walk != nil {
@@ -186,22 +173,19 @@ asset_db_refresh_tick :: proc() -> bool {
 		free(_async_walk, runtime.default_allocator())
 		_async_walk = nil
 	}
-	sync.atomic_store(&_async_done, false)
 	return any_changes
 }
 
 asset_db_refresh_shutdown :: proc() {
-	if _refresh_thread != nil {
-		thread.join(_refresh_thread)
-		thread.destroy(_refresh_thread)
-		_refresh_thread = nil
+	if _refresh_active {
+		engine.job_wait(&_refresh_fence, assist_bg = true)
+		_refresh_active = false
 	}
 	if _async_walk != nil {
 		_free_async_walk(_async_walk)
 		free(_async_walk, runtime.default_allocator())
 		_async_walk = nil
 	}
-	sync.atomic_store(&_async_done, false)
 }
 
 // Incremental refresh (Unity model): enumerate the tree (stat only), diff
@@ -211,12 +195,9 @@ asset_db_refresh_shutdown :: proc() {
 // travels with the file (project view moves it), so the guid stays stable.
 asset_db_refresh :: proc() {
 	if engine.asset_db.pipeline == .Catalog do return
-	if _refresh_thread != nil {
-		asset_db_refresh_tick()
-		if _refresh_thread != nil {
-			thread.join(_refresh_thread)
-			asset_db_refresh_tick()
-		}
+	if _refresh_active {
+		engine.job_wait(&_refresh_fence, assist_bg = true)
+		_ = asset_db_refresh_tick()
 	}
 
 	walk: _Db_Walk
@@ -351,7 +332,7 @@ _db_walk :: proc(dir_path: string, walk: ^_Db_Walk) {
 		if strings.has_prefix(entry.name, ".") do continue
 		full_path := slashpath.join({dir_path, entry.name}, context.temp_allocator)
 		if entry.type == .Directory {
-			if !scene_tree {
+			if !scene_tree && !_is_scene_or_level_tree(full_path) {
 				walk.files[full_path] = {}
 			}
 			_db_walk(full_path, walk)

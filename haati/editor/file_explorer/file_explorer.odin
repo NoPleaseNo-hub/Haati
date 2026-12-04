@@ -14,7 +14,6 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:time"
-import "core:sys/windows"
 import "core:unicode/utf8"
 import engine "haati:engine"
 
@@ -392,6 +391,8 @@ classify_file :: proc(name: string, is_dir: bool) -> (kind: File_Type_Kind, type
 		return .Audio, "Audio Sound", "\ue405", {1.0, 0.45, 0.65, 1.0}
 	case ".odin":
 		return .Script, "Odin Script", "\ue86f", {0.35, 0.70, 1.0, 1.0}
+	case ".bodin", ".mhgraph":
+		return .Script, "Blueprint Script (.bodin)", "\ue97a", {0.18, 0.86, 0.94, 1.0}
 	case ".gd":
 		return .Script, "GDScript", "\ue86f", {0.45, 0.75, 1.0, 1.0}
 	case ".cs":
@@ -694,32 +695,10 @@ get_os_explorer_name :: proc() -> string {
 		return "Windows Explorer"
 	} else when ODIN_OS == .Darwin {
 		return "Finder (macOS)"
+	} else when ODIN_OS == .Linux {
+		return "Dolphin / File Manager"
 	} else {
 		return "OS File Explorer"
-	}
-}
-
-// Resolves a relative or `../`-prefixed workspace path into a canonical, dot-dot-free OS path.
-// Crucial on Windows because `explorer.exe /select,"..."` rejects paths containing `\..\`!
-canonicalize_os_path :: proc(path: string, allocator := context.temp_allocator) -> string {
-	resolved := path
-	if r, ok := resolve_source_file_path(path, allocator); ok && len(r) > 0 {
-		resolved = r
-	} else {
-		clean_first, _ := filepath.clean(path, allocator)
-		if abs_p, err := filepath.abs(clean_first, allocator); err == nil && len(abs_p) > 0 {
-			resolved = abs_p
-		} else {
-			resolved = clean_first
-		}
-	}
-	// Clean AFTER `filepath.abs` to strip any `..` segments that `filepath.abs` concatenated!
-	clean_abs, _ := filepath.clean(resolved, allocator)
-	when ODIN_OS == .Windows {
-		win_p, _ := strings.replace_all(clean_abs, "/", "\\", allocator)
-		return win_p
-	} else {
-		return clean_abs
 	}
 }
 
@@ -767,7 +746,7 @@ resolve_source_file_path :: proc(raw_path: string, allocator := context.temp_all
 		abs_d, err := filepath.abs(clean_d, context.temp_allocator)
 		val := err == nil ? abs_d : clean_d
 		for r in roots^ {
-			if strings.equal_fold(r, val) do return
+			if engine.paths_equal(r, val) do return
 		}
 		append(roots, val)
 	}
@@ -802,7 +781,7 @@ resolve_source_file_path :: proc(raw_path: string, allocator := context.temp_all
 		if proj_root != "" {
 			if slug := engine.active_project_slug(context.temp_allocator); slug != "" {
 				slug_prefix := strings.concatenate({slug, "/"}, context.temp_allocator)
-				if len(pkg_sub) >= len(slug_prefix) && strings.equal_fold(pkg_sub[:len(slug_prefix)], slug_prefix) {
+				if len(pkg_sub) >= len(slug_prefix) && engine.paths_equal(pkg_sub[:len(slug_prefix)], slug_prefix) {
 					if c, err := filepath.join({proj_root, pkg_sub[len(slug_prefix):]}, context.temp_allocator); err == nil {
 						append(&candidates, c)
 					}
@@ -936,12 +915,7 @@ classify_script_jump_target :: proc(path: string, allocator := context.temp_allo
 @(private = "file")
 _win_shell_launch :: proc(exe_path: string, params: string, win_dir: string) -> bool {
 	when ODIN_OS == .Windows {
-		w_exe := windows.utf8_to_wstring(exe_path, context.temp_allocator)
-		w_params := windows.utf8_to_wstring(params, context.temp_allocator)
-		w_dir := windows.utf8_to_wstring(win_dir, context.temp_allocator)
-		show_cmd: i32 = strings.has_suffix(strings.to_lower(exe_path, context.temp_allocator), ".cmd") ? 0 : 1
-		res := windows.ShellExecuteW(nil, nil, w_exe, w_params, w_dir, show_cmd)
-		return int(uintptr(res)) > 32
+		return _os_shell_launch(exe_path, params, win_dir)
 	} else {
 		return false
 	}
@@ -972,7 +946,6 @@ _launch_external_ide_preset :: proc(preset: External_IDE_Preset, custom_exe: str
 				? fmt.tprintf("\"%s\" --line %d \"%s\"", win_r, line, win_f) \
 				: fmt.tprintf("\"%s\" \"%s\"", win_r, win_f)
 			cands := make([dynamic]string, context.temp_allocator)
-			append(&cands, "H:\\JetBrains Rider 2025.3.0.4\\bin\\rider64.exe")
 			if prog_files != "" {
 				append(&cands, fmt.tprintf("%s\\JetBrains\\JetBrains Rider\\bin\\rider64.exe", prog_files))
 				append(&cands, fmt.tprintf("%s\\JetBrains\\Rider\\bin\\rider64.exe", prog_files))
@@ -1044,7 +1017,7 @@ _launch_external_ide_preset :: proc(preset: External_IDE_Preset, custom_exe: str
 		}
 		return false
 	} else {
-		return false
+		return _os_launch_external_ide(preset, custom_exe, win_r, win_f, line)
 	}
 }
 
@@ -1056,14 +1029,13 @@ open_script_in_external_ide :: proc(file_path: string, line: int = 1) -> bool {
 
 	clean_f, _ := filepath.clean(target_file, context.temp_allocator)
 	abs_f, _ := filepath.abs(clean_f, context.temp_allocator)
-	win_f, _ := strings.replace_all(abs_f, "/", "\\", context.temp_allocator)
 	norm_f, _ := strings.replace_all(abs_f, "\\", "/", context.temp_allocator)
 
 	root := ""
 	if engine.has_active_project() {
 		proj_norm, _ := strings.replace_all(engine.active_project_root(), "\\", "/", context.temp_allocator)
 		proj_norm = strings.trim_right(proj_norm, "/")
-		if proj_norm != "" && len(norm_f) >= len(proj_norm) && strings.equal_fold(norm_f[:len(proj_norm)], proj_norm) {
+		if proj_norm != "" && len(norm_f) >= len(proj_norm) && engine.paths_equal(norm_f[:len(proj_norm)], proj_norm) {
 			root = proj_norm
 		}
 	}
@@ -1076,10 +1048,16 @@ open_script_in_external_ide :: proc(file_path: string, line: int = 1) -> bool {
 	}
 	clean_r, _ := filepath.clean(root, context.temp_allocator)
 	abs_r, _ := filepath.abs(clean_r, context.temp_allocator)
-	win_r, _ := strings.replace_all(abs_r, "/", "\\", context.temp_allocator)
+
+	launch_r := abs_r
+	launch_f := norm_f
+	when ODIN_OS == .Windows {
+		launch_r, _ = strings.replace_all(abs_r, "/", "\\", context.temp_allocator)
+		launch_f, _ = strings.replace_all(abs_f, "/", "\\", context.temp_allocator)
+	}
 
 	custom_exe := _ide_custom_exe != "" ? _ide_custom_exe : settings.ide_executable
-	if _launch_external_ide_preset(_ide_preset, custom_exe, win_r, win_f, line) {
+	if _launch_external_ide_preset(_ide_preset, custom_exe, launch_r, launch_f, line) {
 		return true
 	}
 	return open_in_os(target_file)
@@ -1288,13 +1266,9 @@ copy_entry :: proc(src_path: string, dest_dir: string) -> (string, bool) {
 		if ok do return strings.clone(target_path), true
 		return "", false
 	} else {
-		when ODIN_OS == .Windows {
-			src_w := windows.utf8_to_wstring(src_path, context.temp_allocator)
-			dest_w := windows.utf8_to_wstring(target_path, context.temp_allocator)
-			if bool(windows.CopyFileW(src_w, dest_w, false)) {
-				_ = sync_odin_script_package_for_dir(target_path)
-				return strings.clone(target_path), true
-			}
+		if _os_copy_file_fast(src_path, target_path) {
+			_ = sync_odin_script_package_for_dir(target_path)
+			return strings.clone(target_path), true
 		}
 		bytes, err := os.read_entire_file(src_path, context.temp_allocator)
 		if err != nil do return "", false
@@ -1325,72 +1299,11 @@ create_level_scene :: proc(dir: string, name: string, template_idx: int = 0) -> 
 // ODIN SCRIPT CREATION & PACKAGE HEADER SYNC
 // ─────────────────────────────────────────────────────────────
 
-// Computes the required Odin `package <name>` declaration for any directory:
-// 1. If sibling `.odin` files already exist in `dir`, matches their `package <name>` declaration so compilation never breaks.
-// 2. Otherwise computes the package name from `plugins/<root>/<sub...>` or the folder basename.
+// Computes the required Odin `package <name>` declaration for any directory via the shared
+// engine resolver (matches existing sibling `.odin` files first, else sanitized folder name).
 expected_odin_package_for_dir :: proc(dir: string, exclude_file: string = "") -> string {
-	clean_dir, _ := filepath.clean(dir, context.temp_allocator)
-	norm_dir, _ := strings.replace_all(clean_dir, "\\", "/", context.temp_allocator)
-	exclude_base := filepath.base(exclude_file) if len(exclude_file) > 0 else ""
-
-	if h, err := os.open(clean_dir); err == nil {
-		defer os.close(h)
-		if entries, rerr := os.read_dir(h, -1, context.temp_allocator); rerr == nil {
-			defer os.file_info_slice_delete(entries, context.temp_allocator)
-			for e in entries {
-				if e.type == .Directory do continue
-				if len(exclude_base) > 0 && strings.equal_fold(e.name, exclude_base) do continue
-				if strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") {
-					sib_path, _ := filepath.join({clean_dir, e.name}, context.temp_allocator)
-					if raw, ferr := os.read_entire_file(sib_path, context.temp_allocator); ferr == nil {
-						for line in strings.split_lines(string(raw), context.temp_allocator) {
-							trimmed := strings.trim_space(line)
-							if strings.has_prefix(trimmed, "package ") {
-								fields := strings.fields(trimmed, context.temp_allocator)
-								if len(fields) >= 2 && len(fields[1]) > 0 {
-									return fields[1]
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	norm_dir = strings.trim(norm_dir, "/")
-	if engine.has_active_project() {
-		proj_root, _ := strings.replace_all(engine.active_project_root(), "\\", "/", context.temp_allocator)
-		proj_root = strings.trim_right(proj_root, "/")
-		if norm_dir == "." || norm_dir == "" || (len(norm_dir) == len(proj_root) && strings.equal_fold(norm_dir, proj_root)) {
-			if slug := engine.active_project_slug(context.temp_allocator); slug != "" do return slug
-		}
-		proj_prefix := strings.concatenate({proj_root, "/"}, context.temp_allocator)
-		if len(norm_dir) > len(proj_prefix) && strings.equal_fold(norm_dir[:len(proj_prefix)], proj_prefix) {
-			rest := strings.trim(norm_dir[len(proj_prefix):], "/")
-			if len(rest) > 0 {
-				flat, _ := strings.replace_all(rest, "/", "_", context.temp_allocator)
-				flat, _ = strings.replace_all(flat, "-", "_", context.temp_allocator)
-				return flat
-			}
-		}
-	}
-	for marker in ([?]string{"plugins/", "packages/"}) {
-		if idx := strings.index(norm_dir, marker); idx >= 0 {
-			rest := strings.trim(norm_dir[idx + len(marker):], "/")
-			if len(rest) > 0 {
-				flat, _ := strings.replace_all(rest, "/", "_", context.temp_allocator)
-				return flat
-			}
-		}
-	}
-	base := filepath.base(norm_dir)
-	if len(base) > 0 && base != "." && base != ".." {
-		flat, _ := strings.replace_all(base, "-", "_", context.temp_allocator)
-		return flat
-	}
-	if slug := engine.active_project_slug(context.temp_allocator); slug != "" do return slug
-	return "game"
+	pkg, _ := engine.expected_odin_package_for_dir(dir, exclude_file, context.temp_allocator)
+	return pkg
 }
 
 // Updates the top-of-file `package <old>` declaration of a `.odin` script when copied or moved to a new folder.
@@ -1436,7 +1349,7 @@ create_odin_script :: proc(dir: string, name: string, template_idx: int = 0) -> 
 
 	b := strings.builder_make(context.temp_allocator)
 	for r, idx in stem {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (idx > 0 && r >= '0' && r >= '9') {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (idx > 0 && r >= '0' && r <= '9') {
 			strings.write_rune(&b, r)
 		}
 	}
@@ -1464,7 +1377,7 @@ format_new_component_scaffold :: proc(pkg_name, struct_name: string, allocator :
 		u64((h2 >> 16) & 0xffffffffffff),
 	)
 	return fmt.aprintf(
-		"package %s\n\nimport \"haati:engine\"\n\n@" + "(component={{menu=\"Custom/%s\"}})\n@" + "(typ_guid={{guid = \"%s\"}})\n%s :: struct {{\n\tusing base: engine.CompData,\n\t// Tip: Use engine.Ref_Local to reference a Scene Node,\n\t// or f32, int, bool, [3]f32 for tunable Inspector variables.\n}}\n\nreset_%s :: proc(c: ^%s) {{\n}}\n",
+		"package %s\n\nimport \"haati:engine\"\n\n@" + "(component={{menu=\"Custom/%s\"}})\n@" + "(typ_guid={{guid = \"%s\"}})\n%s :: struct {{\n\tusing base: engine.CompData,\n\t// Tip: Use engine.Ref_Local to reference a Scene Node,\n\t// or f32, int, bool, [3]f32 for tunable Inspector variables.\n}}\n\nreset_%s :: proc(c: ^%s) {{\n\t_ = c\n}}\n",
 		pkg_name,
 		struct_name,
 		guid_str,

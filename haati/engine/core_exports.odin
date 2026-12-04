@@ -115,11 +115,12 @@ quaternion128_y     :: core.quaternion128_y
 quaternion128_z     :: core.quaternion128_z
 quaternion128_w     :: core.quaternion128_w
 
-// Worker thread pool & parallel-for job system.
+// Jobs V2 ("IronLane"): work-stealing, priority lanes, fence continuations & commit ring.
 MAX_WORKER_THREADS         :: core.MAX_WORKER_THREADS
+Job_Lane                   :: core.Job_Lane
 Job_Proc                   :: core.Job_Proc
 Parallel_For_Proc          :: core.Parallel_For_Proc
-Job_Counter                :: core.Job_Counter
+Job_Fence                  :: core.Job_Fence
 Job_Desc                   :: core.Job_Desc
 Job_Telemetry_Snapshot     :: core.Job_Telemetry_Snapshot
 cpu_logical_core_count     :: core.cpu_logical_core_count
@@ -130,8 +131,15 @@ job_current_worker_index   :: core.job_current_worker_index
 job_system_telemetry       :: core.job_system_telemetry
 job_system_reset_telemetry :: core.job_system_reset_telemetry
 job_dispatch               :: core.job_dispatch
+job_dispatch_after         :: core.job_dispatch_after
 job_wait                   :: core.job_wait
+job_fence_is_done          :: core.job_fence_is_done
 job_parallel_for           :: core.job_parallel_for
+job_burst_begin            :: core.job_burst_begin
+job_burst_end              :: core.job_burst_end
+job_commit_main            :: core.job_commit_main
+job_drain_commits          :: core.job_drain_commits
+job_flush_commits          :: core.job_flush_commits
 
 // Bounded fixed C-string buffer helpers (`buf[:]`).
 buf_str                    :: core.buf_str

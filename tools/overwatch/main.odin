@@ -52,6 +52,7 @@ Recorder_Session :: struct {
 	engine_pid:        u32,
 	engine_exit_code:  u32,
 	health:            Engine_Health,
+	guardian_mode:     bool,
 
 	frame_read_seq:    u64,
 	event_read_seq:    u64,
@@ -59,6 +60,7 @@ Recorder_Session :: struct {
 	// Rolling sparkline & statistics
 	sparkline_ms:      [SPARKLINE_CAP]f32,
 	sparkline_flags:   [SPARKLINE_CAP]u8,
+	sparkline_samples: [SPARKLINE_CAP]ow.Overwatch_Frame_Sample,
 	sparkline_head:    int,
 	sparkline_count:   int,
 
@@ -74,6 +76,7 @@ Recorder_Session :: struct {
 	// Histogram / sample reservoir for p50 / p95 / p99
 	dt_samples:        [dynamic]f32,
 	top_spikes:        [dynamic]ow.Overwatch_Frame_Sample,
+	spike_samples:     [dynamic]ow.Overwatch_Frame_Sample,
 	events_log:        [dynamic]ow.Overwatch_Event,
 
 	// Last observed engine header snapshot (survives even after SHM closes)
@@ -87,15 +90,26 @@ Recorder_Session :: struct {
 	crash_log_excerpt: string,
 
 	// Multi-core job system snapshot
-	worker_count:      u32,
-	frame_jobs:        u32,
-	total_jobs:        u64,
-	total_steals:      u64,
-	main_assist_jobs:  u64,
-	worker_jobs:       [16]u64,
+	worker_count:          u32,
+	frame_jobs:            u32,
+	total_jobs:            u64,
+	total_steals:          u64,
+	main_assist_jobs:      u64,
+	worker_jobs:           [64]u64,
+	main_thread_id:        u32,
+	worker_tids:           [64]u32,
 
-	last_md_flush:     time.Tick,
-	finalized:         bool,
+	// Overwatch V2: Out-of-process hardware telemetry, UI toggles & peaks
+	ui_cfg:                Overwatch_UI_Config,
+	paused_display:        bool,
+	sysmon:                Sysmon_Snapshot,
+	peak_engine_cpu_pct:   f32,
+	peak_main_thread_pct:  f32,
+	peak_engine_gpu_pct:   f32,
+	peak_vram_ded_mb:      f32,
+
+	last_md_flush:         time.Tick,
+	finalized:             bool,
 }
 
 g_session: Recorder_Session
@@ -117,8 +131,209 @@ _has_flag :: proc(args: []string, key: string) -> bool {
 	return false
 }
 
+// Deterministic sleep victim entry point for automated remote-stack-walker unit tests.
+@(optimization_mode = "none")
+wolf_guard_test_hang_victim_loop :: proc(ms: int, vault_name: string) {
+	if vault_name != "" {
+		if vm, ok := ow.vault_shm_open(vault_name); ok && vm.header != nil {
+			intrinsics.atomic_store_explicit(&vm.header.main_thread_id, ow.current_thread_id(), .Release)
+			ow.vault_shm_close(&vm)
+		}
+	}
+	steps := max(ms / 20, 1)
+	for _ in 0 ..< steps {
+		time.sleep(20 * time.Millisecond)
+	}
+}
+
+Guardian_Config :: struct {
+	editor_pid:      int,
+	vault_name:      string,
+	repo_root:       string,
+	restart_exe:     string,
+	restart_args:    []string,
+	hang_timeout_ms: int,
+	headless:        bool,
+	auto_kill_hang:  bool,
+}
+
+resolve_logs_base_dir :: proc(repo_root: string, allocator := context.temp_allocator) -> string {
+	mh_sub, _ := filepath.join({repo_root, "haati"}, context.temp_allocator)
+	base_dir := os.exists(mh_sub) ? mh_sub : repo_root
+	return strings.clone(base_dir, allocator)
+}
+
+resolve_overwatch_out_dir :: proc(repo_root: string, rel_out := "logs/overwatch", allocator := context.temp_allocator) -> string {
+	base_dir := resolve_logs_base_dir(repo_root, context.temp_allocator)
+	out_abs, _ := filepath.join({base_dir, rel_out != "" ? rel_out : "logs/overwatch"}, context.temp_allocator)
+	os.make_directory_all(out_abs)
+	return strings.clone(out_abs, allocator)
+}
+
+session_reset_for_reuse :: proc(s: ^Recorder_Session) {
+	sysmon_stop()
+	if s.csv_file != nil {
+		os.close(s.csv_file)
+		s.csv_file = nil
+	}
+	ow.shm_close(&s.mapping)
+
+	delete(s.shm_name)
+	delete(s.repo_root)
+	delete(s.out_dir_abs)
+	delete(s.csv_path)
+	delete(s.md_latest_path)
+	delete(s.md_session_path)
+	delete(s.last_context)
+	delete(s.last_scene)
+	delete(s.last_selected)
+	delete(s.last_pawn_state)
+	delete(s.crash_log_excerpt)
+
+	delete(s.dt_samples)
+	delete(s.top_spikes)
+	delete(s.spike_samples)
+	delete(s.events_log)
+
+	keep_guardian := s.guardian_mode
+	s^ = Recorder_Session{
+		guardian_mode   = keep_guardian,
+		health          = .Connecting,
+		alert_thresh_ms = 16.6667,
+		ui_cfg          = overwatch_ui_config_default(),
+		last_md_flush   = time.tick_now(),
+	}
+}
+
+session_begin_live :: proc(s: ^Recorder_Session, shm_name: string, engine_pid: u32, repo_root: string) -> bool {
+	session_reset_for_reuse(s)
+	s.shm_name   = strings.clone(shm_name)
+	s.repo_root  = strings.clone(repo_root)
+	s.engine_pid = engine_pid
+	s.ui_cfg     = overwatch_ui_config_load(repo_root)
+
+	deadline := time.now()._nsec + i64(1500 * time.Millisecond)
+	for time.now()._nsec < deadline {
+		if m, ok := ow.shm_open(s.shm_name); ok && m.block != nil {
+			if m.block.header.magic == ow.OW_MAGIC {
+				s.mapping = m
+				break
+			}
+			ow.shm_close(&m)
+		}
+		time.sleep(15 * time.Millisecond)
+	}
+	if s.mapping.block == nil {
+		return false
+	}
+
+	blk := s.mapping.block
+	if s.engine_pid == 0 {
+		s.engine_pid = blk.header.engine_pid
+	}
+	intrinsics.atomic_store_explicit(&blk.header.recorder_pid, u32(os.get_pid()), .Release)
+	s.health = .Recording
+	sysmon_start(s.engine_pid)
+	_init_output_files(s)
+	return true
+}
+
 main :: proc() {
 	args := os.args[1:]
+
+	// Test-only probe path for automated Guardian resurrection verification:
+	// only applies to the resurrected target process (never `--guardian` or `--sleep-victim-ms` itself),
+	// recording received CLI args and marking `consumed = 1` on the Wolf Guard Vault.
+	if !_has_flag(args, "--guardian") && _flag_val(args, "--sleep-victim-ms") == "" {
+		if probe, has_probe := os.lookup_env("HAATI_WD_TEST_CONSUME_ONLY", context.temp_allocator); has_probe && probe == "1" {
+			if args_out, has_out := os.lookup_env("HAATI_WD_TEST_ARGS_OUT", context.temp_allocator); has_out && args_out != "" {
+				joined := strings.join(os.args, "\n", context.temp_allocator)
+				_ = os.write_entire_file(args_out, transmute([]u8)joined)
+			}
+			if vault_env, has_v := os.lookup_env("HAATI_WOLF_GUARD_VAULT", context.temp_allocator); has_v && vault_env != "" {
+				if m, mok := ow.vault_shm_open(vault_env); mok && m.header != nil {
+					intrinsics.atomic_store(&m.header.consumed, 1)
+					ow.vault_shm_close(&m)
+				}
+			}
+			return
+		}
+	}
+
+	// Mode 0: Automated Hang Victim Mode for unit test verification (`--sleep-victim-ms=N`)
+	if victim_ms_s := _flag_val(args, "--sleep-victim-ms"); victim_ms_s != "" {
+		ms := 4000
+		if parsed, ok := strconv.parse_int(victim_ms_s); ok && parsed > 0 {
+			ms = parsed
+		}
+		wolf_guard_test_hang_victim_loop(ms, _flag_val(args, "--vault"))
+		return
+	}
+
+	// Mode 1: Unified Out-of-Process Wolf Guard Guardian + On-Demand Overwatch Daemon (`--guardian`)
+	if _has_flag(args, "--guardian") {
+		code := 0
+		{
+			vault_name  := strings.clone(_flag_val(args, "--vault"), context.allocator)
+			pid_s       := _flag_val(args, "--pid")
+			repo_root   := strings.clone(_flag_val(args, "--repo"), context.allocator)
+			restart_exe := strings.clone(_flag_val(args, "--restart-exe"), context.allocator)
+			hang_ms_s   := _flag_val(args, "--hang-timeout-ms")
+			headless    := _has_flag(args, "--headless")
+			auto_kill   := _has_flag(args, "--auto-kill-hang")
+			defer {
+				delete(vault_name)
+				delete(repo_root)
+				delete(restart_exe)
+			}
+
+			if repo_root == "" {
+				delete(repo_root)
+				if cwd, err := os.get_working_directory(context.temp_allocator); err == nil {
+					repo_root = strings.clone(cwd, context.allocator)
+				} else {
+					repo_root = strings.clone(".", context.allocator)
+				}
+			}
+
+			parsed_pid := 0
+			if pid_s != "" {
+				if p, ok := strconv.parse_int(pid_s); ok do parsed_pid = p
+			}
+			hang_ms := 5000
+			if hang_ms_s != "" {
+				if hm, ok := strconv.parse_int(hang_ms_s); ok && hm >= 100 {
+					hang_ms = hm
+				}
+			}
+
+			// Heap-allocated so guardian loop `free_all(context.temp_allocator)` never invalidates `cfg.restart_args`.
+			restart_args := make([dynamic]string, 0, 4, context.allocator)
+			defer {
+				for s in restart_args do delete(s)
+				delete(restart_args)
+			}
+			for a in args {
+				if a == "--project-hub" || strings.has_prefix(a, "--project=") {
+					append(&restart_args, strings.clone(a, context.allocator))
+				}
+			}
+
+			code = run_unified_guardian(Guardian_Config{
+				editor_pid      = parsed_pid,
+				vault_name      = vault_name,
+				repo_root       = repo_root,
+				restart_exe     = restart_exe,
+				restart_args    = restart_args[:],
+				hang_timeout_ms = hang_ms,
+				headless        = headless,
+				auto_kill_hang  = auto_kill,
+			})
+		}
+		os.exit(code)
+	}
+
+	// Mode 2: Standalone Overwatch Flight Recorder (`--shm=...`)
 	shm_name  := _flag_val(args, "--shm")
 	pid_s     := _flag_val(args, "--pid")
 	repo_root := _flag_val(args, "--repo")
@@ -146,6 +361,7 @@ main :: proc() {
 	g_session.engine_pid      = u32(parsed_pid)
 	g_session.health          = .Connecting
 	g_session.alert_thresh_ms = 16.6667
+	g_session.ui_cfg          = overwatch_ui_config_load(repo_root)
 	g_session.last_md_flush   = time.tick_now()
 
 	// Try connecting to Shared Memory (retry up to 2.5s in case launched concurrently)
@@ -169,6 +385,7 @@ main :: proc() {
 		intrinsics.atomic_store_explicit(&blk.header.recorder_pid, u32(os.get_pid()), .Release)
 		g_session.health = .Recording
 	}
+	sysmon_start(g_session.engine_pid)
 
 	_init_output_files(&g_session)
 
@@ -206,11 +423,7 @@ _init_output_files :: proc(s: ^Recorder_Session) {
 		if cfg_out != "" do rel_out = cfg_out
 	}
 
-	// Place under `<repo_root>/moonhug/<rel_out>` if `<repo_root>/moonhug` exists, else `<repo_root>/<rel_out>`
-	mh_sub, _ := filepath.join({s.repo_root, "haati"}, context.temp_allocator)
-	base_dir := os.exists(mh_sub) ? mh_sub : s.repo_root
-	out_abs, _ := filepath.join({base_dir, rel_out}, context.temp_allocator)
-	os.make_directory_all(out_abs)
+	out_abs := resolve_overwatch_out_dir(s.repo_root, rel_out, context.temp_allocator)
 	s.out_dir_abs = strings.clone(out_abs)
 
 	ts_ms := time.now()._nsec / 1_000_000
@@ -220,7 +433,7 @@ _init_output_files :: proc(s: ^Recorder_Session) {
 
 	if f, err := os.open(s.csv_path, os.File_Flags{.Write, .Create, .Trunc}); err == nil {
 		s.csv_file = f
-		_, _ = os.write_string(f, "frame,elapsed_ms,dt_ms,fps,sim_ms,ui_ms,render_ms,present_ms,mem_mb,transforms,raycasts,culprit_phase,spike_flag\n")
+		_, _ = os.write_string(f, "frame,elapsed_ms,dt_ms,fps,sim_ms,ui_ms,render_ms,present_ms,mem_mb,transforms,raycasts,culprit_phase,spike_flag,cpu_pct,main_thr_pct,gpu_pct,vram_mb\n")
 	}
 }
 
@@ -261,8 +474,29 @@ session_poll_and_drain :: proc(s: ^Recorder_Session) {
 	s.total_jobs       = intrinsics.atomic_load_explicit(&blk.header.total_jobs_executed, .Relaxed)
 	s.total_steals     = intrinsics.atomic_load_explicit(&blk.header.total_work_steals, .Relaxed)
 	s.main_assist_jobs = intrinsics.atomic_load_explicit(&blk.header.main_assist_jobs, .Relaxed)
+	s.main_thread_id   = intrinsics.atomic_load_explicit(&blk.header.main_thread_id, .Relaxed)
 	for wi in 0 ..< len(s.worker_jobs) {
 		s.worker_jobs[wi] = intrinsics.atomic_load_explicit(&blk.header.worker_jobs[wi], .Relaxed)
+		s.worker_tids[wi] = intrinsics.atomic_load_explicit(&blk.header.worker_thread_ids[wi], .Relaxed)
+	}
+
+	// Sync out-of-process hardware sampler targets & active card toggles (0.00 ns engine cost!)
+	sysmon_update_targets(
+		s.engine_pid,
+		s.main_thread_id,
+		s.worker_count,
+		s.worker_tids,
+		s.ui_cfg.show_cpu,
+		s.ui_cfg.show_threads,
+		s.ui_cfg.show_gpu,
+		s.ui_cfg.show_memory,
+	)
+	s.sysmon = sysmon_read_snapshot()
+	if s.sysmon.valid {
+		if s.sysmon.engine_cpu_pct > s.peak_engine_cpu_pct do s.peak_engine_cpu_pct = s.sysmon.engine_cpu_pct
+		if s.sysmon.main_thread_pct > s.peak_main_thread_pct do s.peak_main_thread_pct = s.sysmon.main_thread_pct
+		if s.sysmon.engine_gpu_pct > s.peak_engine_gpu_pct do s.peak_engine_gpu_pct = s.sysmon.engine_gpu_pct
+		if s.sysmon.engine_vram_ded_mb > s.peak_vram_ded_mb do s.peak_vram_ded_mb = s.sysmon.engine_vram_ded_mb
 	}
 
 	// 2. Drain lock-free Frame Ring Buffer
@@ -329,20 +563,27 @@ session_poll_and_drain :: proc(s: ^Recorder_Session) {
 			return
 		}
 
-		// Alive — check heartbeat for infinite loop / deadlock hang!
-		hb_ns := intrinsics.atomic_load_explicit(&blk.header.engine_heartbeat_ns, .Acquire)
-		if hb_ns > 0 {
-			stall_ms := f64(time.now()._nsec - hb_ns) / 1_000_000.0
-			if stall_ms >= 2500.0 {
-				was_frozen := s.health == .Frozen
-				s.health = .Frozen
-				s.hang_duration_ms = stall_ms
-				if !was_frozen {
-					_write_markdown_report(s)
-				}
-			} else if s.health == .Frozen {
+		// Alive — check heartbeat for infinite loop / deadlock hang (skip while debugger attached!)
+		if ow.is_process_being_debugged(s.engine_pid) {
+			if s.health == .Frozen {
 				s.health = .Recording
 				s.hang_duration_ms = 0
+			}
+		} else {
+			hb_ns := intrinsics.atomic_load_explicit(&blk.header.engine_heartbeat_ns, .Acquire)
+			if hb_ns > 0 {
+				stall_ms := f64(time.now()._nsec - hb_ns) / 1_000_000.0
+				if stall_ms >= 2500.0 {
+					was_frozen := s.health == .Frozen
+					s.health = .Frozen
+					s.hang_duration_ms = stall_ms
+					if !was_frozen {
+						_write_markdown_report(s)
+					}
+				} else if s.health == .Frozen {
+					s.health = .Recording
+					s.hang_duration_ms = 0
+				}
 			}
 		}
 	}
@@ -372,11 +613,16 @@ _ingest_frame :: proc(s: ^Recorder_Session, sample: ow.Overwatch_Frame_Sample) {
 			s.severe_spikes += 1
 		}
 		_record_top_spike(s, sample)
+		if len(s.spike_samples) >= RECENT_EVENTS_CAP {
+			ordered_remove(&s.spike_samples, 0)
+		}
+		append(&s.spike_samples, sample)
 	}
 
 	// Sparkline circular buffer
-	s.sparkline_ms[s.sparkline_head]    = sample.dt_ms
-	s.sparkline_flags[s.sparkline_head] = sample.flags
+	s.sparkline_ms[s.sparkline_head]      = sample.dt_ms
+	s.sparkline_flags[s.sparkline_head]   = sample.flags
+	s.sparkline_samples[s.sparkline_head] = sample
 	s.sparkline_head = (s.sparkline_head + 1) % SPARKLINE_CAP
 	if s.sparkline_count < SPARKLINE_CAP do s.sparkline_count += 1
 
@@ -386,7 +632,7 @@ _ingest_frame :: proc(s: ^Recorder_Session, sample: ow.Overwatch_Frame_Sample) {
 
 	if s.csv_file != nil {
 		line := fmt.tprintf(
-			"%d,%.2f,%.3f,%.1f,%.3f,%.3f,%.3f,%.3f,%.1f,%d,%d,%s,%d\n",
+			"%d,%.2f,%.3f,%.1f,%.3f,%.3f,%.3f,%.3f,%.1f,%d,%d,%s,%d,%.1f,%.1f,%.1f,%.1f\n",
 			sample.frame_number,
 			sample.elapsed_ms,
 			sample.dt_ms,
@@ -400,6 +646,10 @@ _ingest_frame :: proc(s: ^Recorder_Session, sample: ow.Overwatch_Frame_Sample) {
 			sample.raycast_count,
 			ow.phase_name(sample.culprit_phase),
 			sample.flags,
+			s.sysmon.engine_cpu_pct,
+			s.sysmon.main_thread_pct,
+			s.sysmon.engine_gpu_pct,
+			s.sysmon.engine_vram_ded_mb,
 		)
 		_, _ = os.write_string(s.csv_file, line)
 	}
@@ -423,9 +673,9 @@ _record_top_spike :: proc(s: ^Recorder_Session, sample: ow.Overwatch_Frame_Sampl
 @(private = "file")
 _try_attach_crash_log :: proc(s: ^Recorder_Session) {
 	candidates := [3]string{
+		fmt.tprintf("%s/logs/crash_%d.log", s.repo_root, s.engine_pid),
 		fmt.tprintf("%s/haati/logs/crash_%d.log", s.repo_root, s.engine_pid),
 		fmt.tprintf("%s/moonhug/logs/crash_%d.log", s.repo_root, s.engine_pid),
-		fmt.tprintf("%s/logs/crash_%d.log", s.repo_root, s.engine_pid),
 	}
 	for p in candidates {
 		if raw, err := os.read_entire_file(p, context.temp_allocator); err == nil && len(raw) > 0 {
@@ -483,6 +733,37 @@ _write_markdown_report :: proc(s: ^Recorder_Session) {
 	fmt.sbprintfln(&b, "| Worst Frame Spike (`max`) | `%.2f ms` |", s.max_dt_ms)
 	fmt.sbprintfln(&b, "| Spikes (`>= %.1f ms` / `>= 33.3 ms`) | `%d` warn / `%d` severe |", s.alert_thresh_ms, s.total_spikes, s.severe_spikes)
 	fmt.sbprintfln(&b, "| Process Working Set RAM | `%.1f MB` → `%.1f MB` |", s.min_mem_mb, s.max_mem_mb)
+	fmt.sbprintln(&b)
+
+	fmt.sbprintln(&b, "### Hardware, Threads & GPU Telemetry (Out-of-Process, 0 ns Engine Cost)")
+	fmt.sbprintln(&b)
+	fmt.sbprintln(&b, "| Metric | Value |")
+	fmt.sbprintln(&b, "| :--- | :--- |")
+	_, bn_lbl := sysmon_classify_bottleneck(&s.sysmon)
+	fmt.sbprintfln(&b, "| Live Bottleneck Classification | `%s` |", bn_lbl)
+	if s.sysmon.cpu_logical_cores > 0 {
+		fmt.sbprintfln(&b, "| CPU Cores | `%d Physical / %d Logical` (`%d` Engine Workers) |", s.sysmon.cpu_physical_cores, s.sysmon.cpu_logical_cores, s.worker_count)
+	}
+	fmt.sbprintfln(&b, "| Engine CPU Usage | `%.1f%%` (Peak `%.1f%%`, `%.2f` cores; System `%.1f%%`) |", s.sysmon.engine_cpu_pct, s.peak_engine_cpu_pct, s.sysmon.engine_cpu_cores_used, s.sysmon.sys_cpu_pct)
+	fmt.sbprintfln(&b, "| Main Thread CPU | `%.1f%%` of 1 core (Peak `%.1f%%`) |", s.sysmon.main_thread_pct, s.peak_main_thread_pct)
+	fmt.sbprintfln(&b, "| Worker Threads CPU | `avg %.1f%%` (`%.2f` cores across `%d` workers; Other threads `%.2f` cores) |", s.sysmon.workers_avg_pct, s.sysmon.workers_cores_used, s.sysmon.active_worker_tids, s.sysmon.other_threads_cores_used)
+	if gpu_nm := sysmon_gpu_name_str(&s.sysmon); gpu_nm != "" {
+		fmt.sbprintfln(&b, "| Primary GPU | `%s` (`%.1f GB` Dedicated VRAM) |", gpu_nm, s.sysmon.gpu_vram_total_mb / 1024.0)
+	}
+	if s.sysmon.gpu_counters_ok {
+		fmt.sbprintfln(&b, "| Engine GPU Usage | `%.1f%%` (Peak `%.1f%%` — 3D: `%.1f%%`, Compute: `%.1f%%`, Copy: `%.1f%%`; System `%.1f%%`) |",
+			s.sysmon.engine_gpu_pct, s.peak_engine_gpu_pct, s.sysmon.engine_gpu_3d_pct, s.sysmon.engine_gpu_compute_pct, s.sysmon.engine_gpu_copy_pct, s.sysmon.sys_gpu_pct)
+		fmt.sbprintfln(&b, "| Engine GPU VRAM | `%.0f MB` Dedicated (Peak `%.0f MB`) + `%.0f MB` Shared (System `%.1f / %.1f GB`) |",
+			s.sysmon.engine_vram_ded_mb, s.peak_vram_ded_mb, s.sysmon.engine_vram_shared_mb, s.sysmon.sys_vram_ded_mb / 1024.0, s.sysmon.gpu_vram_total_mb / 1024.0)
+	}
+	if s.sysmon.sys_ram_total_mb > 0 {
+		fmt.sbprintfln(&b, "| CPU RAM | Engine `%.0f MB` WS (`%.0f MB` Private) / System `%.1f / %.1f GB` (`%.0f%%`) |",
+			s.sysmon.engine_ram_working_mb > 0 ? s.sysmon.engine_ram_working_mb : s.latest_frame.working_set_mb,
+			s.sysmon.engine_ram_private_mb,
+			s.sysmon.sys_ram_used_mb / 1024.0,
+			s.sysmon.sys_ram_total_mb / 1024.0,
+			s.sysmon.sys_ram_pct)
+	}
 	fmt.sbprintln(&b)
 
 	fmt.sbprintln(&b, "### Multi-Core Job System Telemetry")
@@ -578,5 +859,6 @@ session_finalize :: proc(s: ^Recorder_Session) {
 		os.close(s.csv_file)
 		s.csv_file = nil
 	}
+	sysmon_stop()
 	ow.shm_close(&s.mapping)
 }

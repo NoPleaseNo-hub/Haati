@@ -2,7 +2,8 @@ package mh
 
 // Standalone shipping packager (`mh package`): builds optimized `packages/app`
 // binary, stages & packs runtime assets into `<name>.pak` via `pack_assets`,
-// copies required runtime DLLs, and strips debug artifacts from `<out>`.
+// copies required runtime shared libraries (`.dll` / `.so` / `.dylib`), and emits
+// native macOS `<Name>.app` bundles and SteamOS/Linux `<Name>.sh` + `.desktop` launchers.
 //
 // Imports ONLY `core:*` (never `moonhug:`!).
 
@@ -21,7 +22,6 @@ _Pkg_Manifest :: struct {
 RUNTIME_DLLS := []string{
 	"SDL3.dll",
 	"SDL3_mixer.dll",
-	"joltc.dll",
 	"libgme.dll",
 	"libogg-0.dll",
 	"libopus-0.dll",
@@ -34,13 +34,45 @@ RUNTIME_DLLS := []string{
 _copy_file :: proc(src, dst: string) -> bool {
 	data, err := os.read_entire_file(src, context.temp_allocator)
 	if err != nil do return false
+	when ODIN_OS != .Windows {
+		if os.exists(dst) do _ = os.remove(dst)
+	}
 	return os.write_entire_file(dst, data) == nil
 }
 
-// sync_runtime_dlls copies Windows runtime DLLs (SDL3, SDL3_mixer, joltc, audio codecs)
+@(private = "file")
+_chmod_executable_posix :: proc(path: string) {
+	when ODIN_OS != .Windows {
+		if !os.exists(path) do return
+		for bin in ([?]string{"/bin/chmod", "/usr/bin/chmod"}) {
+			if os.exists(bin) {
+				p, err := os.process_start({command = {bin, "+x", path}})
+				if err == nil {
+					_, _ = os.process_wait(p)
+				}
+				break
+			}
+		}
+	} else {
+		_ = path
+	}
+}
+
+@(private = "file")
+_matches_runtime_lib_prefix :: proc(name: string) -> bool {
+	return strings.has_prefix(name, "libSDL3") ||
+		strings.has_prefix(name, "libgme") ||
+		strings.has_prefix(name, "libogg") ||
+		strings.has_prefix(name, "libopus") ||
+		strings.has_prefix(name, "libwavpack") ||
+		strings.has_prefix(name, "libxmp")
+}
+
+// sync_runtime_dlls copies runtime shared libraries (SDL3, SDL3_mixer, audio codecs)
 // into `dst_dir`, skipping files whose size already matches so running builds stay untouched.
-sync_runtime_dlls :: proc(dst_dir: string, strict: bool = false) -> bool {
+sync_runtime_dlls :: proc(dst_dir: string, strict: bool = false, bundle_system_libs: bool = false) -> bool {
 	when ODIN_OS == .Windows {
+		_ = bundle_system_libs
 		os.make_directory_all(dst_dir)
 		for dll in RUNTIME_DLLS {
 			src := ""
@@ -72,8 +104,170 @@ sync_runtime_dlls :: proc(dst_dir: string, strict: bool = false) -> bool {
 				if strict do return false
 			}
 		}
+	} else when ODIN_OS == .Linux {
+		os.make_directory_all(dst_dir)
+		search_dirs := make([dynamic]string, 0, 8, context.temp_allocator)
+		append(&search_dirs, "haati/lib/linux", "haati")
+		if bundle_system_libs {
+			append(
+				&search_dirs,
+				"/usr/local/lib",
+				"/usr/lib",
+				"/usr/lib64",
+				"/usr/lib/x86_64-linux-gnu",
+				"/usr/lib/aarch64-linux-gnu",
+			)
+		}
+		copied_names := make(map[string]bool, 16, context.temp_allocator)
+		for src_dir in search_dirs {
+			dh, derr := os.open(src_dir)
+			if derr != nil do continue
+			entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
+			os.close(dh)
+			if rerr != nil do continue
+			for e in entries {
+				if e.type == .Directory || copied_names[e.name] do continue
+				if !strings.has_suffix(e.name, ".so") && !strings.contains(e.name, ".so.") do continue
+				if !_matches_runtime_lib_prefix(e.name) do continue
+				src := fmt.tprintf("%s/%s", src_dir, e.name)
+				dst := fmt.tprintf("%s/%s", dst_dir, e.name)
+				src_info, serr := os.stat(src, context.temp_allocator)
+				if serr != nil do continue
+				dst_info, dserr := os.stat(dst, context.temp_allocator)
+				if dserr == nil && src_info.size == dst_info.size {
+					copied_names[strings.clone(e.name, context.temp_allocator)] = true
+					continue
+				}
+				if _copy_file(src, dst) {
+					_chmod_executable_posix(dst)
+					copied_names[strings.clone(e.name, context.temp_allocator)] = true
+				} else if strict {
+					fmt.eprintfln("haati: failed to copy %s -> %s", src, dst)
+					return false
+				}
+			}
+		}
+	} else when ODIN_OS == .Darwin {
+		os.make_directory_all(dst_dir)
+		search_dirs := make([dynamic]string, 0, 6, context.temp_allocator)
+		append(&search_dirs, "haati/lib/darwin", "haati")
+		if bundle_system_libs {
+			append(&search_dirs, "/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib")
+		}
+		copied_names := make(map[string]bool, 16, context.temp_allocator)
+		for src_dir in search_dirs {
+			dh, derr := os.open(src_dir)
+			if derr != nil do continue
+			entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
+			os.close(dh)
+			if rerr != nil do continue
+			for e in entries {
+				if e.type == .Directory || copied_names[e.name] do continue
+				if !strings.has_suffix(e.name, ".dylib") do continue
+				if !_matches_runtime_lib_prefix(e.name) do continue
+				src := fmt.tprintf("%s/%s", src_dir, e.name)
+				dst := fmt.tprintf("%s/%s", dst_dir, e.name)
+				src_info, serr := os.stat(src, context.temp_allocator)
+				if serr != nil do continue
+				dst_info, dserr := os.stat(dst, context.temp_allocator)
+				if dserr == nil && src_info.size == dst_info.size {
+					copied_names[strings.clone(e.name, context.temp_allocator)] = true
+					continue
+				}
+				if _copy_file(src, dst) {
+					_chmod_executable_posix(dst)
+					adhoc_codesign_darwin(dst)
+					copied_names[strings.clone(e.name, context.temp_allocator)] = true
+				} else if strict {
+					fmt.eprintfln("haati: failed to copy %s -> %s", src, dst)
+					return false
+				}
+			}
+		}
 	}
 	return true
+}
+
+@(private = "file")
+_emit_macos_app_bundle :: proc(out_dir, app_name, exe_out, pak_out: string) {
+	bundle_dir     := fmt.tprintf("%s/%s.app", out_dir, app_name)
+	contents_dir   := fmt.tprintf("%s/Contents", bundle_dir)
+	macos_dir      := fmt.tprintf("%s/MacOS", contents_dir)
+	resources_dir  := fmt.tprintf("%s/Resources", contents_dir)
+	frameworks_dir := fmt.tprintf("%s/Frameworks", contents_dir)
+	_ = os.make_directory_all(macos_dir)
+	_ = os.make_directory_all(resources_dir)
+	_ = os.make_directory_all(frameworks_dir)
+
+	bundle_exe := fmt.tprintf("%s/%s", macos_dir, app_name)
+	_ = _copy_file(exe_out, bundle_exe)
+	_chmod_executable_posix(bundle_exe)
+	// Place `.pak` beside `Contents/MacOS/<AppName>` and in `Contents/Resources/` for CWD-agnostic VFS mounting!
+	_ = _copy_file(pak_out, fmt.tprintf("%s/%s.pak", macos_dir, app_name))
+	if os.exists("EditorIcon.png") {
+		_ = _copy_file("EditorIcon.png", fmt.tprintf("%s/AppIcon.png", resources_dir))
+	}
+	_ = sync_runtime_dlls(frameworks_dir, false, true)
+
+	plist := fmt.tprintf(
+		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+		"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+		"<plist version=\"1.0\">\n" +
+		"<dict>\n" +
+		"\t<key>CFBundleExecutable</key>\n\t<string>%s</string>\n" +
+		"\t<key>CFBundleIdentifier</key>\n\t<string>com.haati.%s</string>\n" +
+		"\t<key>CFBundleName</key>\n\t<string>%s</string>\n" +
+		"\t<key>CFBundlePackageType</key>\n\t<string>APPL</string>\n" +
+		"\t<key>CFBundleShortVersionString</key>\n\t<string>1.0.0</string>\n" +
+		"\t<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>\n" +
+		"\t<key>NSHighResolutionCapable</key>\n\t<true/>\n" +
+		"</dict>\n" +
+		"</plist>\n",
+		app_name,
+		strings.to_lower(app_name, context.temp_allocator),
+		app_name,
+	)
+	_ = os.write_entire_file(fmt.tprintf("%s/Info.plist", contents_dir), transmute([]u8)plist)
+	adhoc_codesign_darwin(bundle_dir)
+}
+
+@(private = "file")
+_emit_linux_steamos_launchers :: proc(out_dir, app_name: string) {
+	sh_path := fmt.tprintf("%s/%s.sh", out_dir, app_name)
+	sh_src := fmt.tprintf(
+		"#!/usr/bin/env sh\n" +
+		"set -eu\n" +
+		"HERE=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n" +
+		"export LD_LIBRARY_PATH=\"$HERE:${{LD_LIBRARY_PATH:-}}\"\n" +
+		"export SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=1\n" +
+		"cd \"$HERE\"\n" +
+		"exec \"$HERE/%s\" \"$@\"\n",
+		app_name,
+	)
+	_ = os.write_entire_file(sh_path, transmute([]u8)sh_src)
+	_chmod_executable_posix(sh_path)
+	_chmod_executable_posix(fmt.tprintf("%s/%s", out_dir, app_name))
+
+	if os.exists("EditorIcon.png") {
+		_ = _copy_file("EditorIcon.png", fmt.tprintf("%s/%s.png", out_dir, app_name))
+	}
+	desktop_path := fmt.tprintf("%s/%s.desktop", out_dir, app_name)
+	desktop_src := fmt.tprintf(
+		"[Desktop Entry]\n" +
+		"Type=Application\n" +
+		"Name=%s\n" +
+		"Exec=./%s.sh\n" +
+		"Icon=%s\n" +
+		"Categories=Game;\n" +
+		"Terminal=false\n" +
+		"StartupWMClass=%s\n",
+		app_name,
+		app_name,
+		app_name,
+		app_name,
+	)
+	_ = os.write_entire_file(desktop_path, transmute([]u8)desktop_src)
+	_chmod_executable_posix(desktop_path)
 }
 
 cmd_package :: proc(args: []string) -> int {
@@ -113,12 +307,18 @@ cmd_package :: proc(args: []string) -> int {
 	if !prebuild_for_project(mount.compiled_project_dir) do return 1
 	if !shaders_if_available() do return 1
 	{
+		dll_ext :: ".dll" when ODIN_OS == .Windows else (".dylib" when ODIN_OS == .Darwin else ".so")
+		verify_dll := fmt.tprintf("builds/hot_cartridge_pkg_verify%s", dll_ext)
 		hot_args := make([dynamic]string, context.temp_allocator)
-		append(&hot_args, "--fast", "--release")
+		append(&hot_args, "--fast", "--release", fmt.tprintf("--out=%s", verify_dll))
 		if mount.project_dir != "" {
 			append(&hot_args, fmt.tprintf("--project=%s", mount.project_dir))
 		}
-		if cmd_hot_res := hot_build_internal(hot_args[:], manage_mount = false); cmd_hot_res != 0 do return 1
+		cmd_hot_res := hot_build_internal(hot_args[:], manage_mount = false)
+		for ext in ([?]string{".dll", ".pdb", ".lib", ".exp", ".rdi", ".dylib", ".so"}) {
+			_ = os.remove(fmt.tprintf("builds/hot_cartridge_pkg_verify%s", ext))
+		}
+		if cmd_hot_res != 0 do return 1
 	}
 
 	os.make_directory_all(out_dir)
@@ -135,8 +335,14 @@ cmd_package :: proc(args: []string) -> int {
 		if os.exists(WIN_ICON_RC) {
 			append(&build_cmd, fmt.tprintf("-resource:%s", WIN_ICON_RC))
 		}
+	} else {
+		_ = want_console
+		if lf := host_extra_linker_flags(false); lf != "" {
+			append(&build_cmd, lf)
+		}
 	}
 	if !step("shipping executable build", ..build_cmd[:]) do return 1
+	adhoc_codesign_darwin(exe_out)
 
 	if !os.exists(src_catalog) {
 		fmt.printfln("mh: %s missing — bootstrapping headlessly from .meta files", src_catalog)
@@ -165,6 +371,12 @@ cmd_package :: proc(args: []string) -> int {
 
 	when ODIN_OS == .Windows {
 		if !sync_runtime_dlls(out_dir, strict = true) do return 1
+	} else when ODIN_OS == .Linux {
+		_ = sync_runtime_dlls(out_dir, false, true)
+		_emit_linux_steamos_launchers(out_dir, app_name)
+	} else when ODIN_OS == .Darwin {
+		_ = sync_runtime_dlls(out_dir, false, true)
+		_emit_macos_app_bundle(out_dir, app_name, exe_out, pak_out)
 	}
 
 	// Strip debug & linker artifacts from the shipping directory.

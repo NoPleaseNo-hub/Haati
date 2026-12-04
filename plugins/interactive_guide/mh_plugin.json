@@ -1,0 +1,6 @@
+{
+  "name": "interactive_guide",
+  "guid": "f4c9a812-3b6e-4d19-9a51-8e2c7f04d6b3",
+  "description": "Beginner-friendly interactive engine guide with hover jargon/acronym tooltips, 3-tier nested search, hands-on DIY Character Controller & App tracks, and live scene checks",
+  "dependencies": ["essentials", "physics3d", "input_manager", "cad_csg", "mhgui"]
+}

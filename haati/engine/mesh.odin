@@ -14,11 +14,12 @@ import "core:encoding/uuid"
 import "core:strings"
 
 Mesh :: struct {
-    guid:      Asset_GUID,
-    aabb_min:  [3]f32, // local-space bounds, for picking and selection outline
-    aabb_max:  [3]f32,
-    submeshes: []Mesh_Submesh, // per-material index ranges (owned, ≥1)
-    gpu:       gfx.Mesh,
+    guid:         Asset_GUID,
+    aabb_min:     [3]f32, // local-space bounds, for picking and selection outline
+    aabb_max:     [3]f32,
+    submeshes:    []Mesh_Submesh, // per-material index ranges (owned, ≥1)
+    gpu:          gfx.Mesh,
+    external_gpu: bool, // when true, caller (e.g. GPU compute deformer) owns `gpu` buffer lifetime
 
     // Skin, empty when the mesh is not skinned. All owned by the cache entry.
     //
@@ -85,7 +86,9 @@ _mesh_destroy :: proc(mesh: ^Mesh) {
     prev_alloc := context.allocator
     context.allocator = mesh_cache.allocator if mesh_cache.allocator.procedure != nil else runtime.default_allocator()
     defer context.allocator = prev_alloc
-    gfx.mesh_destroy(&mesh.gpu)
+    if !mesh.external_gpu {
+        gfx.mesh_destroy(&mesh.gpu)
+    }
     delete(mesh.submeshes)
     gfx.skin_source_destroy(&mesh.skin_gpu)
     delete(mesh.skin)
@@ -241,6 +244,15 @@ mesh_is_cached :: proc(guid: Asset_GUID, part: i32 = 0) -> bool {
     return false
 }
 
+// Returns cached local AABB bounds if `(guid, part)` is resident in `mesh_cache` with non-degenerate bounds.
+mesh_cached_bounds :: proc(guid: Asset_GUID, part: i32 = 0) -> (aabb_min, aabb_max: [3]f32, ok: bool) {
+    if !_mesh_cache_ready && len(mesh_cache) == 0 do return {}, {}, false
+    if m, found := &mesh_cache[Mesh_Key{guid, part}]; found {
+        return m.aabb_min, m.aabb_max, m.aabb_max != m.aabb_min
+    }
+    return {}, {}, false
+}
+
 mesh_load :: proc(guid: Asset_GUID, part: i32 = 0) -> (^Mesh, bool) {
     key := Mesh_Key{guid, part}
     if mesh, ok := &mesh_cache[key]; ok {
@@ -257,22 +269,25 @@ mesh_load :: proc(guid: Asset_GUID, part: i32 = 0) -> (^Mesh, bool) {
 
     whole := _artifact_path(uuid.Identifier(guid))
     defer delete(whole)
-    artifact := whole
-    if part > 0 {
-        artifact = mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator)
+    artifact := ""
+    if whole != "" {
+        artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
     }
 
     header: Mesh_Artifact_Header
     vertices: []gfx.Vertex
     indices: []u32
     submeshes: []Mesh_Submesh
+    blob: []u8
     parse_ok := false
-    blob, read_err := vfs_read_entire_file(artifact, context.temp_allocator)
-    if read_err == nil {
-        header, vertices, indices, submeshes, parse_ok = _mesh_artifact_parse(blob)
+    if artifact != "" {
+        if b, read_err := vfs_read_entire_file(artifact, context.temp_allocator); read_err == nil {
+            blob = b
+            header, vertices, indices, submeshes, parse_ok = _mesh_artifact_parse(blob)
+        }
     }
     if !parse_ok {
-        // Artifact missing (fresh clone, cleaned library/) or stale (format
+        // Artifact missing (fresh clone, cleaned library/, lazy package) or stale (format
         // bump): import from source and retry once. Every exit below marks the
         // key failed — the retry is once per session, not once per frame.
         source_path, path_ok := asset_db_get_path(uuid.Identifier(guid))
@@ -280,19 +295,27 @@ mesh_load :: proc(guid: Asset_GUID, part: i32 = 0) -> (^Mesh, bool) {
             _mesh_failed[key] = true
             return nil, false
         }
-        if !asset_pipeline_request_import(source_path, force = true) {
+        if !asset_pipeline_request_import(source_path, force = whole != "") {
             _mesh_failed[key] = true
             return nil, false
         }
-        blob, read_err = vfs_read_entire_file(artifact, context.temp_allocator)
-        if read_err != nil {
+        delete(whole)
+        whole = _artifact_path(uuid.Identifier(guid))
+        if whole == "" {
+            _mesh_failed[key] = true
+            return nil, false
+        }
+        artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
+        if b, retry_err := vfs_read_entire_file(artifact, context.temp_allocator); retry_err == nil {
+            blob = b
+            header, vertices, indices, submeshes, parse_ok = _mesh_artifact_parse(blob)
+            if !parse_ok {
+                log.errorf("[Mesh] artifact unparseable after re-import: %s (part %d)", artifact, part)
+                _mesh_failed[key] = true
+                return nil, false
+            }
+        } else {
             log.errorf("[Mesh] artifact unreadable after re-import: %s (part %d)", artifact, part)
-            _mesh_failed[key] = true
-            return nil, false
-        }
-        header, vertices, indices, submeshes, parse_ok = _mesh_artifact_parse(blob)
-        if !parse_ok {
-            log.errorf("[Mesh] artifact unparseable after re-import: %s (part %d)", artifact, part)
             _mesh_failed[key] = true
             return nil, false
         }
@@ -331,15 +354,33 @@ mesh_load :: proc(guid: Asset_GUID, part: i32 = 0) -> (^Mesh, bool) {
         for n, i in split do m.joint_names[i] = strings.clone(n)
     }
     mesh_cache[key] = m
+    _mark_sdf_dirty_runtime()
     return &mesh_cache[key], true
+}
+
+@(private = "file")
+_mark_sdf_dirty_runtime :: #force_inline proc() {
+    if gfx.device() != nil {
+        world_sdf_mark_dirty_debounced(12)
+    } else {
+        world_sdf_mark_dirty()
+    }
 }
 
 // Drops every cached part of the asset, and lets failed parts try again — this
 // is the call a re-import makes, and the new artifact deserves a fresh attempt.
 mesh_unload :: proc(guid: Asset_GUID) {
+    _mesh_unload_impl(guid, true)
+}
+
+@(private = "file")
+_mesh_unload_impl :: proc(guid: Asset_GUID, mark_sdf_dirty: bool) {
     prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
     defer context.allocator = prev_alloc
+    if mark_sdf_dirty {
+        _mark_sdf_dirty_runtime()
+    }
     _mesh_parts_free(guid)
     delete_key(&_mesh_parts, guid)
     _mesh_clips_free(guid)
@@ -373,6 +414,7 @@ mesh_upsert_procedural :: proc(
     indices:          []u32,
     submeshes:        []Mesh_Submesh = nil,
     keep_cpu_buffers: bool = true,
+    mark_sdf_dirty:   bool = true,
 ) -> (^Mesh, bool) {
     if len(vertices) == 0 || len(indices) == 0 do return nil, false
     alloc := mesh_cache.allocator if mesh_cache.allocator.procedure != nil else runtime.default_allocator()
@@ -433,12 +475,67 @@ mesh_upsert_procedural :: proc(
         copy(m.bind_indices, indices)
     }
     mesh_cache[key] = m
+    if mark_sdf_dirty {
+        _mark_sdf_dirty_runtime()
+    }
     return &mesh_cache[key], true
 }
 
-mesh_remove_procedural :: proc(guid: Asset_GUID) {
-    if !_mesh_cache_ready do return
-    mesh_unload(guid)
+// Registers or updates a procedural cache entry whose GPU vertex/index buffers are owned externally
+// (e.g. GPU compute soft deformer cycling buffers), bypassing CPU staging and GPU recreate churn.
+mesh_upsert_external_gpu :: proc(
+    guid:           Asset_GUID,
+    gpu:            gfx.Mesh,
+    aabb_min:       [3]f32,
+    aabb_max:       [3]f32,
+    submeshes:      []Mesh_Submesh = nil,
+    mark_sdf_dirty: bool = false,
+) -> (^Mesh, bool) {
+    if gpu.vbuf == nil || gpu.ibuf == nil || gpu.index_count == 0 do return nil, false
+    alloc := mesh_cache.allocator if mesh_cache.allocator.procedure != nil else runtime.default_allocator()
+    prev_alloc := context.allocator
+    context.allocator = alloc
+    defer context.allocator = prev_alloc
+    if mesh_cache == nil {
+        mesh_cache = make(map[Mesh_Key]Mesh, alloc)
+    }
+
+    key := Mesh_Key{guid, 0}
+    delete_key(&_mesh_failed, key)
+    if existing, ok := &mesh_cache[key]; ok {
+        _mesh_destroy(existing)
+        delete_key(&mesh_cache, key)
+    }
+
+    owned_submeshes: []Mesh_Submesh
+    if len(submeshes) > 0 {
+        owned_submeshes = make([]Mesh_Submesh, len(submeshes), alloc)
+        copy(owned_submeshes, submeshes)
+    } else {
+        owned_submeshes = make([]Mesh_Submesh, 1, alloc)
+        owned_submeshes[0] = Mesh_Submesh{
+            first_index = 0,
+            index_count = gpu.index_count,
+        }
+    }
+
+    mesh_cache[key] = Mesh{
+        guid         = guid,
+        aabb_min     = aabb_min,
+        aabb_max     = aabb_max,
+        submeshes    = owned_submeshes,
+        gpu          = gpu,
+        external_gpu = true,
+    }
+    if mark_sdf_dirty {
+        _mark_sdf_dirty_runtime()
+    }
+    return &mesh_cache[key], true
+}
+
+mesh_remove_procedural :: proc(guid: Asset_GUID, mark_sdf_dirty: bool = true) {
+    if !_mesh_cache_ready && len(mesh_cache) == 0 do return
+    _mesh_unload_impl(guid, mark_sdf_dirty)
 }
 
 mesh_local_bounds :: proc(guid: Asset_GUID, part: i32 = 0) -> (bmin, bmax: [3]f32, ok: bool) {
@@ -470,13 +567,37 @@ mesh_read_cpu_geometry :: proc(mf: ^MeshFilter, alloc := context.temp_allocator)
 
     whole := _artifact_path(uuid.Identifier(mf.mesh.guid))
     defer delete(whole)
-    artifact := whole
-    if part > 0 {
-        artifact = mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator)
+    artifact := ""
+    if whole != "" {
+        artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
     }
-    blob, read_err := vfs_read_entire_file(artifact, alloc)
-    if read_err != nil do return nil, nil, false
-    _, verts, inds, _, parse_ok := _mesh_artifact_parse(blob)
+    verts: []gfx.Vertex
+    inds: []u32
+    parse_ok := false
+    if artifact != "" {
+        if blob, read_err := vfs_read_entire_file(artifact, alloc); read_err == nil {
+            _, verts, inds, _, parse_ok = _mesh_artifact_parse(blob)
+            if !parse_ok || len(verts) == 0 || len(inds) == 0 {
+                delete(blob, alloc)
+            }
+        }
+    }
+    if !parse_ok || len(verts) == 0 || len(inds) == 0 {
+        if source_path, path_ok := asset_db_get_path(uuid.Identifier(mf.mesh.guid)); path_ok &&
+           asset_pipeline_request_import(source_path, force = whole != "") {
+            delete(whole)
+            whole = _artifact_path(uuid.Identifier(mf.mesh.guid))
+            if whole != "" {
+                artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
+                if blob2, err2 := vfs_read_entire_file(artifact, alloc); err2 == nil {
+                    _, verts, inds, _, parse_ok = _mesh_artifact_parse(blob2)
+                    if !parse_ok || len(verts) == 0 || len(inds) == 0 {
+                        delete(blob2, alloc)
+                    }
+                }
+            }
+        }
+    }
     if !parse_ok || len(verts) == 0 || len(inds) == 0 do return nil, nil, false
 
     // Cache CPU vertices/indices on the resident `Mesh` entry so repeated queries never hit disk

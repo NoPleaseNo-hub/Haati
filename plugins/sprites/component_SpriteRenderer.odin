@@ -5,7 +5,7 @@ import "haati:engine"
 @(component={menu="Rendering/SpriteRenderer"})
 @(typ_guid={guid = "b7e2a1c3-5d4f-4e8a-9f1b-3c6d8e0a2b4f"})
 SpriteRenderer :: struct {
-    using base: engine.CompData `inspect:"-"`,
+    using base: engine.CompData,
     // Unity's guid+fileID sub-asset reference: guid = the texture,
     // local_id = the slice's persistent id from the texture's import
     // settings, 0 = the whole texture (Single mode). Hidden from the default

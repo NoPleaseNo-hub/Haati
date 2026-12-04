@@ -1,6 +1,6 @@
 package core
 
-import "core:mem"
+@(require) import "core:mem"
 
 Transform_Handle :: distinct Handle
 

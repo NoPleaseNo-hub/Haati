@@ -50,8 +50,11 @@ _ow_state: struct {
 	frame_number:        u64,
 	accum_sim_ms:        f32,
 	accum_ui_ms:         f32,
+	accum_plugin_ms:     f32,
 	accum_render_ms:     f32,
 	accum_present_ms:    f32,
+	max_render_ms:       f32,
+	max_render_phase:    ow.Overwatch_Phase,
 	frame_raycasts:      u16,
 	mem_sample_cooldown: u32,
 	cached_mem_mb:       f32,
@@ -60,9 +63,28 @@ _ow_state: struct {
 	prev_total_jobs:     u64,
 }
 
+@(private = "file")
+_bb_state: struct {
+	frame_start_tick: time.Tick,
+	phase_start_tick: time.Tick,
+	active_phase:     ow.Overwatch_Phase,
+	accum_sim_ms:     f32,
+	accum_ui_ms:      f32,
+	accum_plugin_ms:  f32,
+	accum_render_ms:  f32,
+	accum_present_ms: f32,
+	max_render_ms:    f32,
+	max_render_phase: ow.Overwatch_Phase,
+}
+
 @(optimization_mode = "favor_size")
 overwatch_hooks_extended :: #force_inline proc "contextless" () -> bool {
 	return intrinsics.atomic_load_explicit(&g_overwatch_hooks_extended, .Relaxed)
+}
+
+@(optimization_mode = "favor_size")
+overwatch_any_sink_active :: #force_inline proc "contextless" () -> bool {
+	return overwatch_hooks_extended() || wolf_guard_active_vault_header() != nil
 }
 
 overwatch_shm_name :: proc() -> string {
@@ -106,6 +128,7 @@ overwatch_extend_hooks :: proc(shm_name := "", output_dir := "logs/overwatch", a
 	blk.header.magic                 = ow.OW_MAGIC
 	blk.header.version               = ow.OW_VERSION
 	blk.header.engine_pid            = pid
+	blk.header.main_thread_id        = ow.current_thread_id()
 	blk.header.recorder_pid          = 0
 	blk.header.stop_requested        = false
 	blk.header.marker_requested      = false
@@ -168,16 +191,35 @@ overwatch_retract_hooks :: proc(reason := "User stopped recording") {
 }
 
 // =============================================================================
-// Zero-Overhead Hook Entry Points (1 branch when retracted!)
+// Zero-Overhead Hook Entry Points (1 branch when retracted & Wolf Guard disarmed!)
 // =============================================================================
 
 overwatch_frame_begin :: #force_inline proc() {
-	if !overwatch_hooks_extended() do return
+	ext := overwatch_hooks_extended()
+	vh  := wolf_guard_active_vault_header()
+	if !ext && vh == nil do return
+
+	if vh != nil {
+		_bb_state.frame_start_tick = time.tick_now()
+		_bb_state.accum_sim_ms     = 0
+		_bb_state.accum_ui_ms      = 0
+		_bb_state.accum_plugin_ms  = 0
+		_bb_state.accum_render_ms  = 0
+		_bb_state.accum_present_ms = 0
+		_bb_state.max_render_ms    = 0
+		_bb_state.max_render_phase = .Scene_3D_View
+		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.now()._nsec, .Release)
+	}
+
+	if !ext do return
 	_ow_state.frame_start_tick = time.tick_now()
 	_ow_state.accum_sim_ms     = 0
 	_ow_state.accum_ui_ms      = 0
+	_ow_state.accum_plugin_ms  = 0
 	_ow_state.accum_render_ms  = 0
 	_ow_state.accum_present_ms = 0
+	_ow_state.max_render_ms    = 0
+	_ow_state.max_render_phase = .Scene_3D_View
 	_ow_state.frame_raycasts   = 0
 	if blk := _ow_state.mapping.block; blk != nil {
 		intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.now()._nsec, .Release)
@@ -189,23 +231,55 @@ overwatch_frame_begin :: #force_inline proc() {
 }
 
 overwatch_phase_begin :: #force_inline proc(phase: ow.Overwatch_Phase, ctx_label := "") {
-	if !overwatch_hooks_extended() do return
-	if fn := _ow_hooks.on_phase_begin; fn != nil do fn(phase, ctx_label)
+	ext := overwatch_hooks_extended()
+	vh  := wolf_guard_active_vault_header()
+	if !ext && vh == nil do return
+
+	if vh != nil {
+		_wd_bb_phase_begin(vh, phase, ctx_label, !ext)
+	}
+	if ext {
+		if fn := _ow_hooks.on_phase_begin; fn != nil do fn(phase, ctx_label)
+	}
 }
 
 overwatch_phase_end :: #force_inline proc(phase: ow.Overwatch_Phase) {
-	if !overwatch_hooks_extended() do return
-	if fn := _ow_hooks.on_phase_end; fn != nil do fn(phase)
+	ext := overwatch_hooks_extended()
+	vh  := wolf_guard_active_vault_header()
+	if !ext && vh == nil do return
+
+	if vh != nil {
+		_wd_bb_phase_end(vh, phase)
+	}
+	if ext {
+		if fn := _ow_hooks.on_phase_end; fn != nil do fn(phase)
+	}
 }
 
 overwatch_record_event :: #force_inline proc(kind: ow.Overwatch_Event_Kind, category: string, detail: string, duration_ms: f32 = 0) {
-	if !overwatch_hooks_extended() do return
-	if fn := _ow_hooks.on_event; fn != nil do fn(kind, category, detail, duration_ms)
+	ext := overwatch_hooks_extended()
+	vh  := wolf_guard_active_vault_header()
+	if !ext && vh == nil do return
+
+	if vh != nil {
+		_wd_bb_record_event(vh, kind, category, detail, duration_ms, !ext)
+	}
+	if ext {
+		if fn := _ow_hooks.on_event; fn != nil do fn(kind, category, detail, duration_ms)
+	}
 }
 
 overwatch_frame_end :: #force_inline proc(dt_sec: f32, sim_active: bool) {
-	if !overwatch_hooks_extended() do return
-	if fn := _ow_hooks.on_frame_end; fn != nil do fn(dt_sec, sim_active)
+	ext := overwatch_hooks_extended()
+	vh  := wolf_guard_active_vault_header()
+	if !ext && vh == nil do return
+
+	if vh != nil {
+		_wd_bb_frame_end(vh, dt_sec, sim_active)
+	}
+	if ext {
+		if fn := _ow_hooks.on_frame_end; fn != nil do fn(dt_sec, sim_active)
+	}
 }
 
 overwatch_set_context_snapshot :: #force_inline proc(scene_path: string, selected_name: string) {
@@ -250,10 +324,17 @@ _impl_phase_end :: proc(phase: ow.Overwatch_Phase) {
 	#partial switch phase {
 	case .Sim_Tick:
 		_ow_state.accum_sim_ms += dur_ms
-	case .Editor_UI, .Plugin_Windows, .Asset_Refresh, .Hot_Cartridge:
+	case .Editor_UI, .Asset_Refresh, .Hot_Cartridge:
 		_ow_state.accum_ui_ms += dur_ms
+	case .Plugin_Windows:
+		_ow_state.accum_ui_ms     += dur_ms
+		_ow_state.accum_plugin_ms += dur_ms
 	case .Thumbnails, .Gizmo_Pass, .Scene_3D_View, .Scene_2D_View, .Game_View:
 		_ow_state.accum_render_ms += dur_ms
+		if dur_ms > _ow_state.max_render_ms {
+			_ow_state.max_render_ms    = dur_ms
+			_ow_state.max_render_phase = phase
+		}
 	case .Swapchain_Present:
 		_ow_state.accum_present_ms += dur_ms
 	}
@@ -298,7 +379,7 @@ _impl_frame_end :: proc(dt_sec: f32, sim_active: bool) {
 	}
 
 	// Find dominant subsystem phase for this frame
-	culprit := ow.Overwatch_Phase.Editor_UI
+	culprit := (_ow_state.accum_plugin_ms > (_ow_state.accum_ui_ms - _ow_state.accum_plugin_ms)) ? ow.Overwatch_Phase.Plugin_Windows : ow.Overwatch_Phase.Editor_UI
 	best_p  := _ow_state.accum_ui_ms
 	if _ow_state.accum_sim_ms > best_p {
 		best_p  = _ow_state.accum_sim_ms
@@ -306,7 +387,7 @@ _impl_frame_end :: proc(dt_sec: f32, sim_active: bool) {
 	}
 	if _ow_state.accum_render_ms > best_p {
 		best_p  = _ow_state.accum_render_ms
-		culprit = .Scene_3D_View
+		culprit = _ow_state.max_render_phase
 	}
 	if _ow_state.accum_present_ms > best_p {
 		best_p  = _ow_state.accum_present_ms
@@ -335,6 +416,9 @@ _impl_frame_end :: proc(dt_sec: f32, sim_active: bool) {
 	intrinsics.atomic_store_explicit(&blk.header.main_assist_jobs, js.main_assist_jobs, .Relaxed)
 	for wi in 0 ..< min(len(js.worker_jobs), len(blk.header.worker_jobs)) {
 		intrinsics.atomic_store_explicit(&blk.header.worker_jobs[wi], js.worker_jobs[wi], .Relaxed)
+		if wi < js.num_workers && js.worker_tids[wi] != 0 && blk.header.worker_thread_ids[wi] != js.worker_tids[wi] {
+			intrinsics.atomic_store_explicit(&blk.header.worker_thread_ids[wi], js.worker_tids[wi], .Relaxed)
+		}
 	}
 
 	ow.push_frame_sample(blk, ow.Overwatch_Frame_Sample{
@@ -377,4 +461,85 @@ _impl_frame_end :: proc(dt_sec: f32, sim_active: bool) {
 	}
 
 	intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.now()._nsec, .Release)
+}
+
+// =============================================================================
+// Always-On Wolf Guard Vault Black-Box Ring Helpers (< 15 ns/call, 0 heap allocs)
+// =============================================================================
+
+@(private = "file")
+_wd_bb_phase_begin :: proc(vh: ^ow.Wolf_Guard_Vault_Header, phase: ow.Overwatch_Phase, ctx_label: string, update_crumb: bool) {
+	_bb_state.active_phase     = phase
+	_bb_state.phase_start_tick = time.tick_now()
+	intrinsics.atomic_store_explicit(&vh.inflight_enter_ns, time.now()._nsec, .Relaxed)
+	intrinsics.atomic_store_explicit(&vh.inflight_phase, u32(phase), .Release)
+	lbl := ctx_label != "" ? ctx_label : ow.phase_name(phase)
+	ow.write_fixed_str(vh.inflight_label[:], lbl)
+	if update_crumb {
+		crash_journal.breadcrumb(lbl)
+	}
+}
+
+@(private = "file")
+_wd_bb_phase_end :: proc(vh: ^ow.Wolf_Guard_Vault_Header, phase: ow.Overwatch_Phase) {
+	dur_ms := f32(time.duration_milliseconds(time.tick_since(_bb_state.phase_start_tick)))
+	#partial switch phase {
+	case .Sim_Tick:
+		_bb_state.accum_sim_ms += dur_ms
+	case .Editor_UI, .Asset_Refresh, .Hot_Cartridge:
+		_bb_state.accum_ui_ms += dur_ms
+	case .Plugin_Windows:
+		_bb_state.accum_ui_ms     += dur_ms
+		_bb_state.accum_plugin_ms += dur_ms
+	case .Thumbnails, .Gizmo_Pass, .Scene_3D_View, .Scene_2D_View, .Game_View:
+		_bb_state.accum_render_ms += dur_ms
+		if dur_ms > _bb_state.max_render_ms {
+			_bb_state.max_render_ms    = dur_ms
+			_bb_state.max_render_phase = phase
+		}
+	case .Swapchain_Present:
+		_bb_state.accum_present_ms += dur_ms
+	}
+	_bb_state.active_phase = .Idle
+	intrinsics.atomic_store_explicit(&vh.inflight_phase, u32(ow.Overwatch_Phase.Idle), .Release)
+}
+
+@(private = "file")
+_wd_bb_record_event :: proc(vh: ^ow.Wolf_Guard_Vault_Header, kind: ow.Overwatch_Event_Kind, category: string, detail: string, duration_ms: f32, update_crumb: bool) {
+	if update_crumb && kind != .Frame_Spike && kind != .Session_Lifecycle {
+		crash_journal.breadcrumb(detail)
+	}
+	now_ns     := time.now()._nsec
+	start_ns   := intrinsics.atomic_load_explicit(&vh.bb_session_start_ns, .Relaxed)
+	elapsed_ms := start_ns > 0 ? f64(now_ns - start_ns) / 1_000_000.0 : 0.0
+	fnum       := intrinsics.atomic_load_explicit(&vh.frame_counter, .Relaxed)
+	ow.wd_push_blackbox_event(vh, fnum, elapsed_ms, kind, _bb_state.active_phase, duration_ms, category, detail)
+}
+
+@(private = "file")
+_wd_bb_frame_end :: proc(vh: ^ow.Wolf_Guard_Vault_Header, dt_sec: f32, sim_active: bool) {
+	fnum := intrinsics.atomic_add_explicit(&vh.frame_counter, 1, .Relaxed) + 1
+	measured_ms := f32(time.duration_milliseconds(time.tick_since(_bb_state.frame_start_tick)))
+	dt_ms := measured_ms > 0.001 ? measured_ms : (dt_sec * 1000.0)
+
+	culprit := (_bb_state.accum_plugin_ms > (_bb_state.accum_ui_ms - _bb_state.accum_plugin_ms)) ? ow.Overwatch_Phase.Plugin_Windows : ow.Overwatch_Phase.Editor_UI
+	best_p  := _bb_state.accum_ui_ms
+	if _bb_state.accum_sim_ms > best_p {
+		best_p  = _bb_state.accum_sim_ms
+		culprit = .Sim_Tick
+	}
+	if _bb_state.accum_render_ms > best_p {
+		best_p  = _bb_state.accum_render_ms
+		culprit = _bb_state.max_render_phase
+	}
+	if _bb_state.accum_present_ms > best_p {
+		culprit = .Swapchain_Present
+	}
+
+	flags: u8 = 0
+	if sim_active do flags |= ow.OW_FLAG_SIM_ACTIVE
+	if dt_ms >= 16.6667 do flags |= ow.OW_FLAG_SPIKE_WARN
+	if dt_ms >= 33.3333 do flags |= ow.OW_FLAG_SPIKE_SEVERE
+	ow.wd_push_blackbox_frame(vh, fnum, dt_ms, culprit, flags)
+	intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.now()._nsec, .Release)
 }

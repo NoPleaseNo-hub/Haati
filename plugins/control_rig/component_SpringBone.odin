@@ -16,7 +16,7 @@ import engine "haati:engine"
 @(component={menu="Physics/SpringBone"})
 @(typ_guid={guid = "7c3b9e14-2a5d-4f81-9b0e-6c8d1f2a3e54"})
 SpringBone :: struct {
-	using base:       engine.CompData `inspect:"-"`,
+	using base:       engine.CompData,
 
 	// Physical simulation parameters
 	stiffness:        f32,        // Restoring spring tension force (default 45.0, range 1.0 - 200.0)

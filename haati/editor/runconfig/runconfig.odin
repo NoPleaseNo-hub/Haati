@@ -227,7 +227,7 @@ build :: proc(cfg: Config) -> (exe: string, ok: bool) {
 	odin_exe := _resolve_odin_exe()
 	cmd := make([dynamic]string, context.temp_allocator)
 	append(&cmd, odin_exe, "build", cfg.package_path)
-	// Every package in this repo needs these flags (dual collection keeps void_odin working).
+	// Every package in this repo needs these flags (`moonhug` kept as compatibility alias for `haati`).
 	append(&cmd, "-ignore-unknown-attributes", "-collection:haati=haati", "-collection:moonhug=haati")
 	append(&cmd, ..cfg.flags)
 	append(&cmd, fmt.tprintf("-out:%s", rel))

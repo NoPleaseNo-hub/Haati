@@ -1,0 +1,83 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ProbeAccumUBO
+{
+    float4 params;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 rgb_to_ycocg(thread const float3& c)
+{
+    float y = ((0.25 * c.x) + (0.5 * c.y)) + (0.25 * c.z);
+    float co = (0.5 * c.x) - (0.5 * c.z);
+    float cg = (((-0.25) * c.x) + (0.5 * c.y)) - (0.25 * c.z);
+    return float3(y, co, cg);
+}
+
+static inline __attribute__((always_inline))
+float3 ycocg_to_rgb(thread const float3& ycc)
+{
+    float tmp = ycc.x - ycc.z;
+    float r = tmp + ycc.y;
+    float g = ycc.x + ycc.z;
+    float b = tmp - ycc.y;
+    return fast::max(float3(r, g, b), float3(0.0));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant ProbeAccumUBO& _172 [[buffer(0)]], texture2d<float> u_new_face [[texture(0)]], texture2d<float> u_probe_atlas [[texture(1)]], sampler u_new_faceSmplr [[sampler(0)]], sampler u_probe_atlasSmplr [[sampler(1)]])
+{
+    main0_out out = {};
+    float inv_cap = 0.0078125;
+    float2 sub_off = float2(0.5 * inv_cap);
+    float3 c0 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(-sub_off.x, -sub_off.y))).xyz, float3(0.0));
+    float3 c1 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(sub_off.x, -sub_off.y))).xyz, float3(0.0));
+    float3 c2 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(-sub_off.x, sub_off.y))).xyz, float3(0.0));
+    float3 c3 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(sub_off.x, sub_off.y))).xyz, float3(0.0));
+    float3 curr = (((c0 + c1) + c2) + c3) * 0.25;
+    float alpha = fast::clamp(_172.params.z, 0.0500000007450580596923828125, 1.0);
+    if (alpha >= 0.999000012874603271484375)
+    {
+        out.out_color = float4(curr, 1.0);
+        return out;
+    }
+    float3 ycc_min = float3(100000002004087734272.0);
+    float3 ycc_max = float3(-100000002004087734272.0);
+    float mip0_step = 0.015625;
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            float2 nuv = fast::clamp(in.frag_uv + (float2(float(dx), float(dy)) * mip0_step), float2(0.5 * inv_cap), float2(1.0 - (0.5 * inv_cap)));
+            float3 s = fast::max(u_new_face.sample(u_new_faceSmplr, nuv).xyz, float3(0.0));
+            float3 param = s;
+            float3 ycc = rgb_to_ycocg(param);
+            ycc_min = fast::min(ycc_min, ycc);
+            ycc_max = fast::max(ycc_max, ycc);
+        }
+    }
+    float2 prev_px = _172.params.xy + (in.frag_uv * 64.0);
+    float2 prev_uv = prev_px * _172.params.w;
+    float3 prev = fast::max(u_probe_atlas.sample(u_probe_atlasSmplr, prev_uv).xyz, float3(0.0));
+    float3 param_1 = prev;
+    float3 prev_ycc = fast::clamp(rgb_to_ycocg(param_1), ycc_min, ycc_max);
+    float3 param_2 = prev_ycc;
+    float3 prev_clamped = ycocg_to_rgb(param_2);
+    out.out_color = float4(fast::max(mix(prev_clamped, curr, float3(alpha)), float3(0.0)), 1.0);
+    return out;
+}
+

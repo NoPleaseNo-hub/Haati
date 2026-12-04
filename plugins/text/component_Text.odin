@@ -14,7 +14,7 @@ import "haati:engine"
 @(component={menu="UI/Text"})
 @(typ_guid={guid = "32d4e528-8898-4fd3-9fc4-2ac0cc34609e"})
 Text :: struct {
-	using base:    engine.CompData `inspect:"-"`,
+	using base:    engine.CompData,
 	// The fields every graphic shares. `material` must be an SDF material
 	// (TextSDF.mat ships with the package); the plain unlit shader would draw
 	// the raw distance field.

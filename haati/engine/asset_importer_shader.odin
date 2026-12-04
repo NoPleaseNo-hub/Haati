@@ -42,17 +42,29 @@ Shader_Texture :: struct {
 
 // Fragment sampler slots the engine will bind per draw (SDL_GPU wants the
 // exact count the pipeline declares). Shaders with more samplers fail import.
-SHADER_MAX_SAMPLERS :: 8
-SHADER_SHADOW_SAMPLER_BINDING :: 7
+SHADER_MAX_SAMPLERS             :: 12
+SHADER_PROBE_SAMPLER_BINDING    :: 6
+SHADER_SHADOW_SAMPLER_BINDING   :: 7
+SHADER_DDGI_IRRADIANCE_BINDING  :: 8
+SHADER_DDGI_DEPTH_BINDING       :: 9
+SHADER_WORLD_SDF_NEAR_BINDING   :: 10
+SHADER_WORLD_SDF_FAR_BINDING    :: 11
 
 // Artifact layout (little-endian): header | spirv | msl | property table
 // (per property: offset u32 | size u32 | name_len u32 | name bytes) |
 // texture table (per texture: binding u32 | name_len u32 | name bytes).
 // v2 added the property table + block_size; v3 fixed MSL buffer indices
 // (--msl-decoration-binding); v4 added the texture table (multi-texture
-// materials); v5 added shared shadow atlas binding (slot 7) & LightUBO v5.
+// materials); v5 added shared shadow atlas binding (slot 7) & LightUBO v5;
+// v6 added shared reflection probe atlas binding (slot 6) & LightUBO v6;
+// v7 upgraded shadow sampling to hardware bilinear sampler2DShadow &
+// expanded the probe atlas to 64 resident slots (2048x2048, 32-probe UBO);
+// v8 upgraded the 4096x4096 shadow atlas to variable-resolution 2048px CSM,
+// world-space normal-offset bias, 3x3 bilinear tent PCF, and cascade cross-fade;
+// v9 added DDGI toroidal irradiance/depth atlas bindings (slots 8 & 9) & LightUBO v9;
+// v10 added 2-cascade World SDF 3D sampler bindings (slots 10 & 11) & LightUBO v10.
 // Stale artifacts fail the magic check and shader_load reimports from source.
-SHADER_ARTIFACT_MAGIC :: "MHSHDR5\x00"
+SHADER_ARTIFACT_MAGIC :: "MHSHDR10"
 
 Shader_Artifact_Header :: struct #packed {
     magic:               [8]u8,

@@ -31,12 +31,12 @@ vec3_finite :: proc(v: [3]f32) -> bool {
 	       !math.is_nan(v.z) && !math.is_inf(v.z)
 }
 
-// 1. High-churn Jolt physics + CSG soak test:
+// 1. High-churn SDF physics + CSG soak test:
 //    8 waves x 30 fixed steps (240 ticks) destroying/spawning mixed dynamic colliders
 //    (Box/Sphere/Capsule), Hinge PhysicsJoint3D pendulums, CharacterController3D movers,
 //    masked raycasts, glass shattering, CSG blast carving, and crater resets.
 @(test)
-stress_jolt_csg_and_entity_churn_soak :: proc(t: ^testing.T) {
+stress_physics_csg_and_entity_churn_soak :: proc(t: ^testing.T) {
 	tc := new(common.TestCtx)
 	defer free(tc)
 	common.setup(tc)
@@ -407,8 +407,9 @@ stress_async_checker_and_autocomplete_rapid_typing_contention :: proc(t: ^testin
 	}
 
 	for iter in 0 ..< 250 {
-		ov_path := fmt.tprintf("C:/Haati_Stress_Tmp/dir_%d/ov_%d.bodin", iter % 8, iter)
-		sub_path := fmt.tprintf("C:/Haati_Stress_Tmp/dir_%d/main_%d.bodin", iter % 8, iter)
+		base_tmp, _ := os.temp_dir(context.temp_allocator)
+		ov_path  := fmt.tprintf("%s/Haati_Stress_Tmp/dir_%d/ov_%d.bodin", base_tmp, iter % 8, iter)
+		sub_path := fmt.tprintf("%s/Haati_Stress_Tmp/dir_%d/main_%d.bodin", base_tmp, iter % 8, iter)
 
 		is_scoped := (iter % 2) == 0
 		code := fmt.tprintf(
@@ -444,7 +445,7 @@ stress_async_checker_and_autocomplete_rapid_typing_contention :: proc(t: ^testin
 
 @(private = "file")
 _Vault_Writer_Args :: struct {
-	vh:      engine.Watchdog_Vault_Handle,
+	vh:      engine.Wolf_Guard_Vault_Handle,
 	tabs_a:  string,
 	tabs_b:  string,
 	scene_a: string,
@@ -481,9 +482,9 @@ _vault_writer_proc :: proc(t_ptr: ^thread.Thread) {
 	step := 0
 	for !intrinsics.atomic_load(&args.stop) {
 		if (step % 2) == 0 {
-			_ = engine.watchdog_vault_write(args.vh, snap_a, transmute([]byte)args.tabs_a)
+			_ = engine.wolf_guard_vault_write(args.vh, snap_a, transmute([]byte)args.tabs_a)
 		} else {
-			_ = engine.watchdog_vault_write(args.vh, snap_b, transmute([]byte)args.tabs_b)
+			_ = engine.wolf_guard_vault_write(args.vh, snap_b, transmute([]byte)args.tabs_b)
 		}
 		step += 1
 		if (step % 8) == 0 {
@@ -493,7 +494,7 @@ _vault_writer_proc :: proc(t_ptr: ^thread.Thread) {
 }
 
 // 4. Visual Script smart 3-tier wire-remap + transpiler torture (120 steps) AND
-//    concurrent Watchdog Kernel RAM Vault seqlock contention (writer thread vs 400 reader probes).
+//    concurrent Wolf Guard Kernel RAM Vault seqlock contention (writer thread vs 400 reader probes).
 @(test)
 stress_visual_script_wire_remap_transpile_and_vault_seqlock_contention :: proc(t: ^testing.T) {
 	// Part A: Visual Script wire-remap + transpiler torture (120 steps)
@@ -545,14 +546,14 @@ stress_visual_script_wire_remap_transpile_and_vault_seqlock_contention :: proc(t
 		}
 	}
 
-	// Part B: Watchdog Vault Seqlock Contention (Windows)
-	when ODIN_OS == .Windows {
+	// Part B: Wolf Guard Vault Seqlock Contention (Windows, Linux, macOS)
+	when ODIN_OS == .Windows || ODIN_OS == .Linux || ODIN_OS == .Darwin {
 		vault_name := fmt.aprintf("Local\\Haati_WD_Stress_%d", os.get_pid())
 		defer delete(vault_name)
-		vh, vok := engine.watchdog_vault_create(vault_name)
-		testing.expect(t, vok && vh != nil, "watchdog_vault_create must succeed for seqlock stress")
+		vh, vok := engine.wolf_guard_vault_create(vault_name)
+		testing.expect(t, vok && vh != nil, "wolf_guard_vault_create must succeed for seqlock stress")
 		if !vok || vh == nil do return
-		defer engine.watchdog_vault_close(vh)
+		defer engine.wolf_guard_vault_close(vh)
 
 		pad_a := strings.repeat("A", 8192)
 		pad_b := strings.repeat("B", 12288)
@@ -572,7 +573,7 @@ stress_visual_script_wire_remap_transpile_and_vault_seqlock_contention :: proc(t
 
 		// Seed initial valid A state before starting reader probes
 		seed_lids := [?]u64{101, 102}
-		_ = engine.watchdog_vault_write(vh, engine.Relaunch_SHM_Snapshot{
+		_ = engine.wolf_guard_vault_write(vh, engine.Relaunch_SHM_Snapshot{
 			has_scene_bytes = true,
 			cam_pos         = {11.0, 2.0, 3.0},
 			cam_yaw         = 11.0,
@@ -616,7 +617,7 @@ stress_visual_script_wire_remap_transpile_and_vault_seqlock_contention :: proc(t
 		valid_scene_reads := 0
 		for _ in 0 ..< 400 {
 			free_all(context.temp_allocator)
-			rsnap, rtabs, rok := engine.watchdog_vault_read_and_consume(vault_name, context.temp_allocator)
+			rsnap, rtabs, rok := engine.wolf_guard_vault_read_and_consume(vault_name, context.temp_allocator)
 			if rok {
 				if rsnap.cam_yaw != 0 {
 					is_a := rsnap.cam_pos.x == 11.0 && rsnap.cam_yaw == 11.0 && rsnap.scene_path == "assets/stress_a.scene" &&

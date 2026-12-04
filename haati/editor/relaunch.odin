@@ -35,12 +35,13 @@ RELAUNCH_MARKER :: "builds/relaunch_ready" // relative to the repository root
 
 @(private = "file")
 _relaunch: struct {
-	pending:   bool,
-	process:   engine.BG_Process,
-	marker:    string, // absolute path of the ready marker
-	log_file:  string, // compiler output log (`builds/relaunch_build.log`)
-	repo_root: string,
-	shm_name:  string, // OS kernel RAM section name (`Local\MoonHug_SHM_<pid>`)
+	pending:           bool,
+	skip_shm_snapshot: bool,
+	process:           engine.BG_Process,
+	marker:            string, // absolute path of the ready marker
+	log_file:          string, // compiler output log (`builds/relaunch_build.log`)
+	repo_root:         string,
+	shm_name:          string, // OS kernel RAM section name (`Local\MoonHug_SHM_<pid>`)
 }
 
 @(private = "file")
@@ -147,8 +148,8 @@ _odin_bin :: proc() -> string {
 	return engine.resolve_odin_binary(context.temp_allocator)
 }
 
-// Opportunistically removes any stale unlocked `builds/mh_relaunch*` or `builds/MoonHug_relaunch*`
-// binaries left over from earlier sessions so `builds/` never accumulates helper executables.
+// Opportunistically removes any stale unlocked `builds/mh_relaunch*`, `builds/MoonHug_relaunch*`,
+// `builds/Haati_relaunch*`, or `builds/relaunch_*.log` files left over from earlier sessions.
 @(private = "file")
 _sweep_stale_relaunch_bins :: proc(root: string) {
 	builds_dir, err := filepath.join({root, "builds"}, context.temp_allocator)
@@ -156,7 +157,11 @@ _sweep_stale_relaunch_bins :: proc(root: string) {
 	entries, derr := os.read_all_directory_by_path(builds_dir, context.temp_allocator)
 	if derr != nil do return
 	for fi in entries {
-		if strings.has_prefix(fi.name, "mh_relaunch") || strings.has_prefix(fi.name, "MoonHug_relaunch") || strings.has_prefix(fi.name, "Haati_relaunch") {
+		is_stale_relaunch := strings.has_prefix(fi.name, "mh_relaunch") ||
+			strings.has_prefix(fi.name, "MoonHug_relaunch") ||
+			strings.has_prefix(fi.name, "Haati_relaunch") ||
+			(strings.has_prefix(fi.name, "relaunch_") && strings.has_suffix(fi.name, ".log"))
+		if is_stale_relaunch {
 			_ = os.remove(fi.fullpath) // silently ignored if still locked by an exiting helper
 		}
 	}
@@ -183,20 +188,13 @@ relaunch_needs_project_rebuild :: proc(proj_dir: string) -> bool {
 	if proj_dir == "" do return false
 	if !engine.project_dir_has_odin_code(proj_dir) do return false
 	if registration.COMPILED_PROJECT_DIR == "" {
-		// Pre-split transitional case: `plugins/void_odin` is already compiled
-		// when permanently linked in `haati/packages/`.
-		eng_plugins := engine.engine_plugins_dir(context.temp_allocator)
-		void_legacy, _ := filepath.join({eng_plugins, "void_odin"}, context.temp_allocator)
-		if eng_plugins != "" && os.is_dir(void_legacy) && engine.paths_equal(proj_dir, void_legacy) {
-			return false
-		}
 		return true
 	}
 	return !engine.paths_equal(registration.COMPILED_PROJECT_DIR, proj_dir)
 }
 
 @(private = "file")
-_relaunch_spawn :: proc(extra_mh_args: []string, mark_project_rebuilt: bool) {
+_relaunch_spawn :: proc(extra_mh_args: []string, mark_project_rebuilt: bool, skip_shm_snapshot: bool = false) {
 	if _relaunch.pending do return
 	root := _repo_root()
 	mode := relaunch_mode()
@@ -208,7 +206,7 @@ _relaunch_spawn :: proc(extra_mh_args: []string, mark_project_rebuilt: bool) {
 
 	pid := os.get_pid()
 	_relaunch_seq += 1
-	shm_name := fmt.tprintf("Local\\Haati_SHM_%d_%d", pid, _relaunch_seq)
+	shm_name := "" if skip_shm_snapshot else fmt.tprintf("Local\\Haati_SHM_%d_%d", pid, _relaunch_seq)
 
 	env := make([dynamic]string, context.temp_allocator)
 	if cur, err := os.environ(context.temp_allocator); err == nil {
@@ -218,8 +216,8 @@ _relaunch_spawn :: proc(extra_mh_args: []string, mark_project_rebuilt: bool) {
 			   strings.has_prefix(kv, "MH_SHM_NAME=") ||
 			   strings.has_prefix(kv, "MH_SHM_HANDOFF=") ||
 			   strings.has_prefix(kv, "MH_PROJECT_REBUILT=") ||
-			   strings.has_prefix(kv, "HAATI_WATCHDOG_VAULT=") ||
-			   strings.has_prefix(kv, "HAATI_WATCHDOG_EXIT_CODE=") ||
+			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_VAULT=") ||
+			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") ||
 			   strings.has_prefix(kv, "HAATI_WD_COOLDOWN_EPOCH=") ||
 			   strings.has_prefix(kv, "HAATI_WD_CRASH_STREAK=") ||
 			   strings.has_prefix(kv, "HAATI_WD_SAFE_HUB=") {
@@ -230,7 +228,9 @@ _relaunch_spawn :: proc(extra_mh_args: []string, mark_project_rebuilt: bool) {
 	}
 	append(&env, fmt.tprintf("MH_RELAUNCH_PID=%d", pid))
 	append(&env, fmt.tprintf("MH_RELAUNCH_SEQ=%d", _relaunch_seq))
-	append(&env, fmt.tprintf("MH_SHM_NAME=%s", shm_name))
+	if !skip_shm_snapshot && shm_name != "" {
+		append(&env, fmt.tprintf("MH_SHM_NAME=%s", shm_name))
+	}
 	if mark_project_rebuilt || relaunch_is_project_rebuilt_env() {
 		append(&env, "MH_PROJECT_REBUILT=1")
 	}
@@ -261,12 +261,13 @@ _relaunch_spawn :: proc(extra_mh_args: []string, mark_project_rebuilt: bool) {
 	}
 	_relaunch_err_clear()
 	_relaunch = {
-		pending   = true,
-		process   = process,
-		marker    = strings.clone(marker),
-		log_file  = strings.clone(log_path),
-		repo_root = strings.clone(root),
-		shm_name  = strings.clone(shm_name),
+		pending           = true,
+		skip_shm_snapshot = skip_shm_snapshot,
+		process           = process,
+		marker            = strings.clone(marker),
+		log_file          = strings.clone(log_path),
+		repo_root         = strings.clone(root),
+		shm_name          = strings.clone(shm_name),
 	}
 	log.infof("[relaunch] building silently with `%s`, the editor restarts with zero-disk RAM handoff when it succeeds", relaunch_command())
 }
@@ -281,9 +282,9 @@ relaunch_request :: proc() {
 	}
 }
 
-relaunch_request_project :: proc(project_dir: string) {
+relaunch_request_project :: proc(project_dir: string, skip_shm_snapshot: bool = false) {
 	if project_dir == "" do return
-	_relaunch_spawn({fmt.tprintf("--project=%s", project_dir)}, true)
+	_relaunch_spawn({fmt.tprintf("--project=%s", project_dir)}, true, skip_shm_snapshot)
 }
 
 open_or_switch_project :: proc(project_dir: string) -> (ok: bool, err_msg: string) {
@@ -305,7 +306,7 @@ open_or_switch_project :: proc(project_dir: string) -> (ok: bool, err_msg: strin
 
 	if relaunch_needs_project_rebuild(norm) {
 		log.infof("[project] '%s' contains Odin scripts — compiling project package before switching...", norm)
-		relaunch_request_project(norm)
+		relaunch_request_project(norm, skip_shm_snapshot = true)
 		return true, ""
 	}
 
@@ -313,7 +314,7 @@ open_or_switch_project :: proc(project_dir: string) -> (ok: bool, err_msg: strin
 		return false, "Project path is too long."
 	}
 	_pending_direct_switch_len = copy(_pending_direct_switch_buf[:], norm)
-	watchdog_notify_clean_exit()
+	wolf_guard_notify_clean_exit()
 	menu.quit_requested = true
 	return true, ""
 }
@@ -321,7 +322,7 @@ open_or_switch_project :: proc(project_dir: string) -> (ok: bool, err_msg: strin
 relaunch_boot_to_project_hub :: proc() {
 	_pending_hub_switch = true
 	_pending_direct_switch_len = 0
-	watchdog_notify_clean_exit()
+	wolf_guard_notify_clean_exit()
 	menu.quit_requested = true
 }
 
@@ -338,8 +339,8 @@ relaunch_execute_pending_direct_switch :: proc() {
 				   strings.has_prefix(kv, "MH_SHM_NAME=") ||
 				   strings.has_prefix(kv, "MH_SHM_HANDOFF=") ||
 				   strings.has_prefix(kv, "HAATI_PROJECT=") ||
-				   strings.has_prefix(kv, "HAATI_WATCHDOG_VAULT=") ||
-				   strings.has_prefix(kv, "HAATI_WATCHDOG_EXIT_CODE=") ||
+				   strings.has_prefix(kv, "HAATI_WOLF_GUARD_VAULT=") ||
+				   strings.has_prefix(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") ||
 				   strings.has_prefix(kv, "HAATI_WD_COOLDOWN_EPOCH=") ||
 				   strings.has_prefix(kv, "HAATI_WD_CRASH_STREAK=") ||
 				   strings.has_prefix(kv, "HAATI_WD_SAFE_HUB=") {
@@ -348,10 +349,12 @@ relaunch_execute_pending_direct_switch :: proc() {
 				append(&env, kv)
 			}
 		}
+		root := _repo_root()
+		work_dir := root != "" ? root : filepath.dir(exe_path)
 		p, perr := os.process_start({
 			command     = {exe_path, "--project-hub"},
 			env         = env[:],
-			working_dir = filepath.dir(exe_path),
+			working_dir = work_dir,
 		})
 		if perr != nil {
 			fmt.eprintfln("[project] failed to launch Project Hub: %v", perr)
@@ -375,8 +378,8 @@ relaunch_execute_pending_direct_switch :: proc() {
 			   strings.has_prefix(kv, "MH_SHM_NAME=") ||
 			   strings.has_prefix(kv, "MH_SHM_HANDOFF=") ||
 			   strings.has_prefix(kv, "HAATI_PROJECT=") ||
-			   strings.has_prefix(kv, "HAATI_WATCHDOG_VAULT=") ||
-			   strings.has_prefix(kv, "HAATI_WATCHDOG_EXIT_CODE=") ||
+			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_VAULT=") ||
+			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") ||
 			   strings.has_prefix(kv, "HAATI_WD_COOLDOWN_EPOCH=") ||
 			   strings.has_prefix(kv, "HAATI_WD_CRASH_STREAK=") ||
 			   strings.has_prefix(kv, "HAATI_WD_SAFE_HUB=") {
@@ -385,11 +388,13 @@ relaunch_execute_pending_direct_switch :: proc() {
 			append(&env, kv)
 		}
 	}
+	root := _repo_root()
+	work_dir := root != "" ? root : filepath.dir(exe_path)
 	proj_flag := fmt.tprintf("--project=%s", target_dir)
 	p, perr := os.process_start({
 		command     = {exe_path, proj_flag},
 		env         = env[:],
-		working_dir = filepath.dir(exe_path),
+		working_dir = work_dir,
 	})
 	_pending_direct_switch_len = 0
 	if perr != nil {
@@ -412,10 +417,14 @@ relaunch_tick :: proc() {
 	if !_relaunch.pending do return
 
 	if os.exists(_relaunch.marker) {
-		_relaunch_capture_to_shm(_relaunch.shm_name)
-		log.infof("[relaunch] build ready, restarting (RAM snapshot bridged)")
+		if !_relaunch.skip_shm_snapshot && _relaunch.shm_name != "" {
+			_relaunch_capture_to_shm(_relaunch.shm_name)
+			log.infof("[relaunch] build ready, restarting (RAM snapshot bridged)")
+		} else {
+			log.infof("[relaunch] build ready, restarting")
+		}
 		_relaunch_clear()
-		watchdog_notify_clean_exit()
+		wolf_guard_notify_clean_exit()
 		menu.quit_requested = true
 		return
 	}
@@ -552,9 +561,17 @@ relaunch_apply_snapshot :: proc(snap: ^engine.Relaunch_SHM_Snapshot) {
 		}
 
 		if target_sc != nil {
-			var_sc = engine.scene_reload_in_place_bytes(target_sc, snap.scene_bytes, guid, snap.scene_path)
+			if engine.wg_snapshot_is_v4_bytes(snap.scene_bytes) {
+				var_sc = engine.wg_snapshot_reload_in_place(target_sc, snap.scene_bytes, guid, snap.scene_path)
+			} else {
+				var_sc = engine.scene_reload_in_place_bytes(target_sc, snap.scene_bytes, guid, snap.scene_path)
+			}
 		} else {
-			var_sc = engine.scene_load_single_bytes(snap.scene_bytes, guid, snap.scene_path)
+			if engine.wg_snapshot_is_v4_bytes(snap.scene_bytes) {
+				var_sc = engine.wg_snapshot_load_single(snap.scene_bytes, guid, snap.scene_path)
+			} else {
+				var_sc = engine.scene_load_single_bytes(snap.scene_bytes, guid, snap.scene_path)
+			}
 		}
 		if var_sc != nil {
 			var_sc.dirty = true

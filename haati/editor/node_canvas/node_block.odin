@@ -592,6 +592,72 @@ canvas_node_kv :: proc(b: ^Node_Block_Ctx, label: cstring, value: cstring, custo
 	b.intrinsic_body_w = max(b.intrinsic_body_w, req_w)
 }
 
+// 2-column pin row with an inline clickable toggle-switch pill right beside the left label
+// (e.g. Copy Value `T` vs Mutable Reference `^T` switch on `Odin_Function_Node` pins).
+canvas_node_kv_with_switch :: proc(
+	b:              ^Node_Block_Ctx,
+	label:          cstring,
+	switch_id:      cstring,
+	switch_on:      bool,
+	switch_col:     im.Vec4,
+	value:          cstring,
+	custom_val_col: im.Vec4 = {},
+) -> (toggled: bool, switch_hovered: bool) {
+	p      := thm.palette()
+	cur    := im.GetCursorScreenPos()
+	lw     := label != nil ? im.CalcTextSize(label).x : 0.0
+	vw     := value != nil ? im.CalcTextSize(value).x : 0.0
+	font_h := im.GetFontSize()
+	row_h  := font_h + 3.0 * b.zm
+	sw_w   := max(24.0 * b.zm, 18.0)
+	sw_h   := clamp(font_h * 0.78, 10.0, row_h - 3.0 * b.zm)
+	sw_gap := 6.0 * b.zm
+	sw_tot := sw_gap + sw_w
+	gutter := value != nil ? (16.0 * b.zm) : 0.0
+	req_w  := lw + sw_tot + gutter + vw
+	span_w := max(b.visual_inner_w, req_w)
+
+	if label != nil {
+		im.DrawList_AddText(b.dl, {cur.x, cur.y + 1.0 * b.zm}, im.GetColorU32ImVec4(p.text_secondary), label)
+	}
+
+	// Compact inline switch pill (`○ Copy` <-> `◆ ^Ref`)
+	sx0 := cur.x + lw + sw_gap
+	sy0 := cur.y + (row_h - sw_h) * 0.5
+	sx1 := sx0 + sw_w
+	sy1 := sy0 + sw_h
+	im.SetCursorScreenPos({sx0, sy0})
+	if im.InvisibleButton(switch_id, {sw_w, sw_h}) {
+		toggled = true
+	}
+	switch_hovered = im.IsItemHovered()
+	if switch_hovered {
+		im.SetMouseCursor(.Hand)
+	}
+
+	track_c := switch_on \
+		? thm.with_alpha(switch_col, switch_hovered ? 0.92 : 0.76) \
+		: thm.lerp_col(p.bg_canvas, p.border_subtle, switch_hovered ? 0.65 : 0.42)
+	border_c := switch_on ? switch_col : (switch_hovered ? p.accent : p.border_subtle)
+	im.DrawList_AddRectFilled(b.dl, {sx0, sy0}, {sx1, sy1}, im.GetColorU32ImVec4(track_c), sw_h * 0.5)
+	im.DrawList_AddRect(b.dl, {sx0, sy0}, {sx1, sy1}, im.GetColorU32ImVec4(border_c), sw_h * 0.5, max(1.0 * b.zm, 1.0))
+
+	knob_r := max(sw_h * 0.36, 3.0)
+	knob_x := switch_on ? (sx1 - sw_h * 0.5) : (sx0 + sw_h * 0.5)
+	knob_y := (sy0 + sy1) * 0.5
+	knob_c := switch_on ? im.Vec4{1.0, 1.0, 1.0, 0.96} : p.text_secondary
+	im.DrawList_AddCircleFilled(b.dl, {knob_x, knob_y}, knob_r, im.GetColorU32ImVec4(knob_c), 12)
+
+	if value != nil {
+		vc := custom_val_col.w > 0.0 ? custom_val_col : p.text_primary
+		im.DrawList_AddText(b.dl, {cur.x + span_w - vw, cur.y + 1.0 * b.zm}, im.GetColorU32ImVec4(vc), value)
+	}
+	im.SetCursorScreenPos(cur)
+	im.Dummy({req_w, row_h})
+	b.intrinsic_body_w = max(b.intrinsic_body_w, req_w)
+	return toggled, switch_hovered
+}
+
 // Haati Node inline telemetry bar (label on left, recessed progress meter with value text on right).
 canvas_node_meter :: proc(b: ^Node_Block_Ctx, label: cstring, fraction_01: f32, overlay: cstring, fill_col: im.Vec4) {
 	p      := thm.palette()
@@ -669,10 +735,11 @@ canvas_bp_node_text            :: canvas_node_text
 canvas_bp_node_end             :: canvas_node_block_end
 canvas_bp_node_section         :: canvas_node_section
 canvas_bp_node_kv              :: canvas_node_kv
+canvas_bp_node_kv_with_switch  :: canvas_node_kv_with_switch
 canvas_bp_node_meter           :: canvas_node_meter
 canvas_bp_node_param           :: canvas_node_param
 
-// Legacy symbol aliases preserved so external/game plugins (`void_odin`) remain zero-touch compatible.
+// Legacy symbol aliases preserved so external/game plugins remain source-compatible.
 NIAGARA_HEADER_H              :: NODE_HEADER_H
 NIAGARA_PIN_STRIP_H           :: NODE_PIN_STRIP_H
 NIAGARA_PAD_X                 :: NODE_PAD_X

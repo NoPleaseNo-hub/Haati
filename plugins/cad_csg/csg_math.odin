@@ -12,9 +12,9 @@ package cad_csg
 //    (Sutherland-Hodgman polygon clipping) with plane quantization and redundant-plane
 //    pruning. Every surviving piece is guaranteed by convexity to be a closed,
 //    watertight convex polyhedron — never producing open holes or T-junctions.
-// 3. Direct JoltC Compatibility:
+// 3. Direct physics_sdf Compatibility:
 //    Each surviving `CSG_Convex` directly yields its extreme vertices for lock-free
-//    off-thread `jolt.ConvexHullShapeSettings_Create` cooking or chunked `MeshShape`
+//    off-thread `SDF_Convex_Proxy` building and analytic convex collision
 //    with `FavorBuildSpeed`.
 
 import "core:math"
@@ -46,9 +46,12 @@ Brush_Primitive :: enum u8 {
 
 // One 2D control point on a WorkPlane for `Brush_Primitive.Profile_2D`.
 CSG_Profile_Point :: struct {
-	uv:      [2]f32, // 2D coordinates (U, V) in meters on the brush's sketch plane
-	smooth:  bool,   // false = Sharp CAD Corner, true = Smooth Catmull-Rom Spline Curve
-	tension: f32,    // Curve tension (0.0 = standard Catmull-Rom, 0.5 = tighter spline)
+	uv:             [2]f32, // 2D coordinates (U, V) in meters on the brush's sketch plane
+	smooth:         bool,   // false = Sharp CAD Corner, true = Smooth Catmull-Rom / Bezier Spline Curve
+	tension:        f32,    // Curve tension (0.0 = standard Catmull-Rom, 0.5 = tighter spline)
+	has_bezier:     bool,   // When true, uses explicit Cubic Bezier tangents instead of auto Catmull-Rom
+	tangent_in_uv:  [2]f32, // Incoming tangent handle offset relative to `uv`
+	tangent_out_uv: [2]f32, // Outgoing tangent handle offset relative to `uv`
 }
 
 // Half-space plane: dot(normal, x) <= dist
@@ -347,7 +350,7 @@ convex_extract_faces :: proc(hull: CSG_Convex, out_faces: ^[dynamic]CSG_Face_Pol
 	}
 }
 
-// Extracts deduplicated extreme vertices of `hull` (for JoltC `ConvexHullShapeSettings_Create`
+// Extracts deduplicated extreme vertices of `hull` (for `SDF_Convex_Proxy` construction
 // and Separating Axis Theorem tests).
 convex_extract_vertices :: proc(hull: CSG_Convex, out_verts: ^[dynamic][3]f32) {
 	clear(out_verts)
@@ -367,44 +370,6 @@ convex_extract_vertices :: proc(hull: CSG_Convex, out_verts: ^[dynamic][3]f32) {
 			}
 		}
 	}
-}
-
-// Tests whether two convex polyhedra actually overlap in 3D space using Half-Space / SAT check.
-convex_intersects :: proc(a, b: CSG_Convex) -> bool {
-	if !aabb_overlaps(a.aabb_min, a.aabb_max, b.aabb_min, b.aabb_max, -1e-4) {
-		return false
-	}
-	verts_a := make([dynamic][3]f32, 0, 32, context.temp_allocator)
-	convex_extract_vertices(a, &verts_a)
-	if len(verts_a) == 0 do return false
-
-	// If all vertices of `a` lie on or outside a single plane of `b`, they do not intersect!
-	for pb in b.planes {
-		all_outside := true
-		for v in verts_a {
-			if linalg.dot(pb.normal, v) - pb.dist < -CSG_PLANE_EPS * 4.0 {
-				all_outside = false
-				break
-			}
-		}
-		if all_outside do return false
-	}
-
-	verts_b := make([dynamic][3]f32, 0, 32, context.temp_allocator)
-	convex_extract_vertices(b, &verts_b)
-	if len(verts_b) == 0 do return false
-
-	for pa in a.planes {
-		all_outside := true
-		for v in verts_b {
-			if linalg.dot(pa.normal, v) - pa.dist < -CSG_PLANE_EPS * 4.0 {
-				all_outside = false
-				break
-			}
-		}
-		if all_outside do return false
-	}
-	return true
 }
 
 // Watertight Boolean Subtraction: `subject \ cutter`.
@@ -1038,10 +1003,9 @@ _subtract_hull_from_face_poly :: proc(
 		return
 	}
 
-	// Fast check: if all vertices of `f` lie outside any single non-parallel side plane of `hj`, `f` is completely outside `hj`!
+	// Fast check: if all vertices of `f` lie outside any single plane of `hj` (including parallel slab caps), `f` is completely outside `hj`!
 	all_inside_hj := true
 	for pb in hj.planes {
-		if abs(linalg.dot(pb.normal, f.normal)) >= 0.995 do continue
 		min_d := max(f32)
 		max_d := -max(f32)
 		for v in f.verts {
@@ -1049,6 +1013,11 @@ _subtract_hull_from_face_poly :: proc(
 			min_d = min(min_d, d)
 			max_d = max(max_d, d)
 		}
+		if min_d > 0.002 {
+			append(out_pieces, f)
+			return
+		}
+		if abs(linalg.dot(pb.normal, f.normal)) >= 0.995 do continue
 		if min_d >= -0.0015 && max_d > 0.002 {
 			append(out_pieces, f)
 			return
@@ -1146,12 +1115,17 @@ _clip_face_poly_against_sibling_hulls :: proc(
 	append(&curr_list, f_init)
 
 	v0 := f_init.verts[0]
+	fc := [3]f32{0, 0, 0}
+	for fv in f_init.verts do fc += fv
+	fc /= f32(len(f_init.verts))
 	for hj, j in hulls {
 		if j == f.hull_idx || len(curr_list) == 0 do continue
 
 		has_opposing_seam := false
 		for pb in hj.planes {
-			if linalg.dot(pb.normal, f.normal) < -0.9985 && abs(linalg.dot(pb.normal, v0) - pb.dist) <= 0.004 {
+			if linalg.dot(pb.normal, f.normal) < -0.9985 &&
+			   abs(linalg.dot(pb.normal, v0) - pb.dist) <= 0.004 &&
+			   abs(linalg.dot(pb.normal, fc) - pb.dist) <= 0.004 {
 				has_opposing_seam = true
 				break
 			}
@@ -1169,7 +1143,9 @@ _clip_face_poly_against_sibling_hulls :: proc(
 		if len(curr_list) == 0 do break
 		has_opposing_seam := false
 		for pb in hj.planes {
-			if linalg.dot(pb.normal, f.normal) < -0.9985 && abs(linalg.dot(pb.normal, v0) - pb.dist) <= 0.004 {
+			if linalg.dot(pb.normal, f.normal) < -0.9985 &&
+			   abs(linalg.dot(pb.normal, v0) - pb.dist) <= 0.004 &&
+			   abs(linalg.dot(pb.normal, fc) - pb.dist) <= 0.004 {
 				has_opposing_seam = true
 				break
 			}
@@ -1231,8 +1207,10 @@ _merge_coplanar_csg_face_polys :: proc(faces: ^[dynamic]CSG_Face_Poly, alloc := 
 							for k in 0 ..< nb - 1 {
 								append(&comb, fb.verts[(eb + 1 + k) % nb])
 							}
+							area_before := polygon_area(fa.verts[:]) + polygon_area(fb.verts[:])
 							csg_clean_and_simplify_face_poly(&comb)
-							if len(comb) >= 3 && csg_is_face_poly_convex(comb[:], fa.normal) && polygon_area(comb[:]) > 1e-4 {
+							area_after := polygon_area(comb[:])
+							if len(comb) >= 3 && csg_is_face_poly_convex(comb[:], fa.normal) && area_after > 1e-4 && abs(area_after - area_before) <= 1e-3 {
 								faces[i].verts = comb
 								ordered_remove(faces, j)
 								merged = true
@@ -1278,11 +1256,12 @@ _stitch_coplanar_t_junctions :: proc(faces: ^[dynamic]CSG_Face_Poly) {
 				for e := 0; e < len(fa.verts); e += 1 {
 					va := fa.verts[e]
 					vb := fa.verts[(e + 1) % len(fa.verts)]
+					if linalg.length2(vk - va) <= 2.5e-5 || linalg.length2(vk - vb) <= 2.5e-5 do continue
 					ab := vb - va
 					ab_len2 := linalg.length2(ab)
 					if ab_len2 < 1e-4 do continue
 					t := linalg.dot(vk - va, ab) / ab_len2
-					if t <= 0.01 || t >= 0.99 do continue
+					if t <= 0.0 || t >= 1.0 do continue
 					proj := va + ab * t
 					if linalg.length2(vk - proj) <= 2.5e-5 {
 						inject_at(&fa.verts, e + 1, vk)
@@ -1300,7 +1279,7 @@ _stitch_coplanar_t_junctions :: proc(faces: ^[dynamic]CSG_Face_Poly) {
 // `F2` has `(vi -> vt)` (or vice-versa), removing `vi` from `F1` (`vt -> vc`) and replacing `vi` with `vc` in `F2`
 // (`vc -> vt`) pivots the vertical split seam into a clean corner-to-corner miter seam and eliminates `vi`!
 @(private = "file")
-_dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, alloc := context.temp_allocator) {
+_dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, alloc := context.temp_allocator, extra_sibling_hulls: []CSG_Convex = nil) {
 	if faces == nil || len(faces) <= 1 do return
 
 	same_pt :: #force_inline proc(a, b: [3]f32) -> bool {
@@ -1320,6 +1299,17 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 
 			for k1 in 0 ..< n1 {
 				vi := f1.verts[k1]
+				touches_extra := false
+				for hj in extra_sibling_hulls {
+					if vi.x >= hj.aabb_min.x - 0.01 && vi.x <= hj.aabb_max.x + 0.01 &&
+					   vi.y >= hj.aabb_min.y - 0.01 && vi.y <= hj.aabb_max.y + 0.01 &&
+					   vi.z >= hj.aabb_min.z - 0.01 && vi.z <= hj.aabb_max.z + 0.01 {
+						touches_extra = true
+						break
+					}
+				}
+				if touches_extra do continue
+
 				// Count how many faces in `faces` contain `vi`
 				ref_count := 0
 				f2_idx := -1
@@ -1343,6 +1333,7 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 				f2 := &faces[f2_idx]
 				n2 := len(f2.verts)
 				if n2 < 3 do continue
+				if f1.mat_slot != f2.mat_slot || f1.color != f2.color do continue
 				if linalg.dot(f1.normal, f2.normal) < 0.9995 do continue
 				if abs(linalg.dot(f1.normal, f2.verts[0] - f1.verts[0])) > 0.003 do continue
 
@@ -1350,15 +1341,17 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 				next1 := f1.verts[(k1 + 1) % n1]
 				prev2 := f2.verts[(k2_found - 1 + n2) % n2]
 				next2 := f2.verts[(k2_found + 1) % n2]
+				area_before := polygon_area(f1.verts[:]) + polygon_area(f2.verts[:])
 
 				// Case 1: `prev1 == next2` (shared interior corner `vt = prev1`, outer corner `vc = next1`).
-				// Only remove `vi` from `f1` if `vt = prev1` is a collinear T-junction in `f1` (so `f1` is the 5/6-vert T-bar face,
-				// never turning a 4-vert sill/lintel quad into a 3-vert triangle!).
+				// Only remove `vi` from `f1` if `vt = prev1` is a collinear T-junction in `f1` AND `prev2 -> vi -> vc` is strictly collinear!
 				if same_pt(prev1, next2) && !same_pt(next1, prev2) {
 					prev_prev1 := f1.verts[(k1 - 2 + n1) % n1]
 					dir_in  := linalg.normalize0(prev1 - prev_prev1)
 					dir_out := linalg.normalize0(vi - prev1)
-					if linalg.dot(dir_in, dir_out) > 0.995 {
+					dir_f2a := linalg.normalize0(vi - prev2)
+					dir_f2b := linalg.normalize0(next1 - vi)
+					if linalg.dot(dir_in, dir_out) > 0.995 && linalg.dot(dir_f2a, dir_f2b) > 0.999 {
 						vc := next1
 						cand1 := make([dynamic][3]f32, 0, n1 - 1, alloc)
 						for m in 0 ..< n1 {
@@ -1368,7 +1361,10 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 						copy(cand2[:], f2.verts[:])
 						cand2[k2_found] = vc
 
-						if csg_is_face_poly_convex(cand1[:], f1.normal) && csg_is_face_poly_convex(cand2[:], f2.normal) {
+						area_after := polygon_area(cand1[:]) + polygon_area(cand2[:])
+						if polygon_area(cand1[:]) > 1e-4 && polygon_area(cand2[:]) > 1e-4 &&
+						   abs(area_after - area_before) <= 1e-3 &&
+						   csg_is_face_poly_convex(cand1[:], f1.normal) && csg_is_face_poly_convex(cand2[:], f2.normal) {
 							f1.verts = cand1
 							f2.verts = cand2
 							changed = true
@@ -1378,12 +1374,14 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 				}
 
 				// Case 2: `next1 == prev2` (shared interior corner `vt = next1`, outer corner `vc = prev1`).
-				// Only remove `vi` from `f1` if `vt = next1` is a collinear T-junction in `f1`.
+				// Only remove `vi` from `f1` if `vt = next1` is a collinear T-junction in `f1` AND `next2 -> vi -> vc` is strictly collinear!
 				if same_pt(next1, prev2) && !same_pt(prev1, next2) {
 					next_next1 := f1.verts[(k1 + 2) % n1]
 					dir_in  := linalg.normalize0(next1 - vi)
 					dir_out := linalg.normalize0(next_next1 - next1)
-					if linalg.dot(dir_in, dir_out) > 0.995 {
+					dir_f2a := linalg.normalize0(vi - next2)
+					dir_f2b := linalg.normalize0(prev1 - vi)
+					if linalg.dot(dir_in, dir_out) > 0.995 && linalg.dot(dir_f2a, dir_f2b) > 0.999 {
 						vc := prev1
 						cand1 := make([dynamic][3]f32, 0, n1 - 1, alloc)
 						for m in 0 ..< n1 {
@@ -1393,7 +1391,10 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 						copy(cand2[:], f2.verts[:])
 						cand2[k2_found] = vc
 
-						if csg_is_face_poly_convex(cand1[:], f1.normal) && csg_is_face_poly_convex(cand2[:], f2.normal) {
+						area_after := polygon_area(cand1[:]) + polygon_area(cand2[:])
+						if polygon_area(cand1[:]) > 1e-4 && polygon_area(cand2[:]) > 1e-4 &&
+						   abs(area_after - area_before) <= 1e-3 &&
+						   csg_is_face_poly_convex(cand1[:], f1.normal) && csg_is_face_poly_convex(cand2[:], f2.normal) {
 							f1.verts = cand1
 							f2.verts = cand2
 							changed = true
@@ -1406,11 +1407,49 @@ _dissolve_coplanar_seam_miter_vertices :: proc(faces: ^[dynamic]CSG_Face_Poly, a
 	}
 }
 
-// Stitches any remaining T-junction vertices across ALL faces (including perpendicular pillar/slab junctions)
-// after 2-face coplanar miter seams have already been dissolved.
+// Stitches any remaining T-junction vertices across ALL faces (including perpendicular pillar/slab
+// junctions AND symmetric inter-chunk seam vertices shared with `extra_sibling_hulls`).
 @(private = "file")
-_stitch_all_face_t_junctions :: proc(faces: ^[dynamic]CSG_Face_Poly) {
+_stitch_all_face_t_junctions :: proc(
+	faces:               ^[dynamic]CSG_Face_Poly,
+	hulls:               []CSG_Convex = nil,
+	extra_sibling_hulls: []CSG_Convex = nil,
+	alloc                := context.temp_allocator,
+) {
 	if faces == nil || len(faces) <= 1 do return
+
+	pt_near_any_aabb :: #force_inline proc(p: [3]f32, list: []CSG_Convex, eps: f32 = 0.01) -> bool {
+		for h in list {
+			if p.x >= h.aabb_min.x - eps && p.x <= h.aabb_max.x + eps &&
+			   p.y >= h.aabb_min.y - eps && p.y <= h.aabb_max.y + eps &&
+			   p.z >= h.aabb_min.z - eps && p.z <= h.aabb_max.z + eps {
+				return true
+			}
+		}
+		return false
+	}
+
+	insert_pt_if_on_edges :: proc(fa: ^CSG_Face_Poly, vk: [3]f32) -> bool {
+		for va in fa.verts {
+			if linalg.length2(vk - va) <= 2.5e-5 do return false
+		}
+		for e := 0; e < len(fa.verts); e += 1 {
+			va := fa.verts[e]
+			vb := fa.verts[(e + 1) % len(fa.verts)]
+			if linalg.length2(vk - va) <= 2.5e-5 || linalg.length2(vk - vb) <= 2.5e-5 do continue
+			ab := vb - va
+			ab_len2 := linalg.length2(ab)
+			if ab_len2 < 1e-4 do continue
+			t := linalg.dot(vk - va, ab) / ab_len2
+			if t <= 0.0 || t >= 1.0 do continue
+			proj := va + ab * t
+			if linalg.length2(vk - proj) <= 2.5e-5 {
+				inject_at(&fa.verts, e + 1, vk)
+				return true
+			}
+		}
+		return false
+	}
 
 	for i in 0 ..< len(faces) {
 		fa := &faces[i]
@@ -1419,28 +1458,67 @@ _stitch_all_face_t_junctions :: proc(faces: ^[dynamic]CSG_Face_Poly) {
 			if i == j do continue
 			fb := faces[j]
 			if len(fb.verts) < 3 do continue
-
 			for vk in fb.verts {
-				already := false
-				for va in fa.verts {
-					if linalg.length2(vk - va) <= 2.5e-5 {
-						already = true
+				_ = insert_pt_if_on_edges(fa, vk)
+			}
+		}
+	}
+
+	// Symmetric inter-chunk seam T-junction subdivision across Chunk A <-> Chunk B boundaries.
+	if len(hulls) > 0 && len(extra_sibling_hulls) > 0 {
+		raw_tmp := make([dynamic]CSG_Face_Poly, 0, (len(hulls) + len(extra_sibling_hulls)) * 6, alloc)
+		for h, hi in hulls {
+			convex_extract_faces(h, &raw_tmp, alloc, hi)
+		}
+		for h, hi in extra_sibling_hulls {
+			convex_extract_faces(h, &raw_tmp, alloc, hi)
+		}
+
+		seam_pts := make([dynamic][3]f32, 0, 64, alloc)
+		for rf in raw_tmp {
+			for v in rf.verts {
+				if !pt_near_any_aabb(v, hulls, 0.01) || !pt_near_any_aabb(v, extra_sibling_hulls, 0.01) {
+					continue
+				}
+				dup := false
+				for sp in seam_pts {
+					if linalg.length2(sp - v) <= 2.5e-5 {
+						dup = true
 						break
 					}
 				}
-				if already do continue
+				if !dup do append(&seam_pts, v)
+			}
+		}
 
-				for e := 0; e < len(fa.verts); e += 1 {
-					va := fa.verts[e]
-					vb := fa.verts[(e + 1) % len(fa.verts)]
+		for i in 0 ..< len(faces) {
+			fa := &faces[i]
+			if len(fa.verts) < 3 do continue
+			for e := 0; e < len(fa.verts); e += 1 {
+				va := fa.verts[e]
+				vb := fa.verts[(e + 1) % len(fa.verts)]
+				if !pt_near_any_aabb(va, extra_sibling_hulls, 0.01) || !pt_near_any_aabb(vb, extra_sibling_hulls, 0.01) {
+					continue
+				}
+				for vk in seam_pts {
+					already := false
+					for pv in fa.verts {
+						if linalg.length2(vk - pv) <= 2.5e-5 {
+							already = true
+							break
+						}
+					}
+					if already do continue
+					if linalg.length2(vk - va) <= 2.5e-5 || linalg.length2(vk - vb) <= 2.5e-5 do continue
 					ab := vb - va
 					ab_len2 := linalg.length2(ab)
 					if ab_len2 < 1e-4 do continue
 					t := linalg.dot(vk - va, ab) / ab_len2
-					if t <= 0.01 || t >= 0.99 do continue
+					if t <= 0.0 || t >= 1.0 do continue
 					proj := va + ab * t
 					if linalg.length2(vk - proj) <= 2.5e-5 {
 						inject_at(&fa.verts, e + 1, vk)
+						e -= 1
 						break
 					}
 				}
@@ -1465,7 +1543,7 @@ _split_faces_at_collinear_t_junctions :: proc(faces: ^[dynamic]CSG_Face_Poly, al
 		next := verts[(idx + 1) % n]
 		e1 := linalg.normalize0(curr - prev)
 		e2 := linalg.normalize0(next - curr)
-		if linalg.dot(e1, e2) > 0.999 {
+		if linalg.dot(e1, e2) > 0.996 {
 			return true, linalg.normalize0(next - prev)
 		}
 		return false, {}
@@ -1529,7 +1607,9 @@ _split_faces_at_collinear_t_junctions :: proc(faces: ^[dynamic]CSG_Face_Poly, al
 				if idx == col_k do break
 			}
 
-			if len(poly_a) >= 3 && len(poly_b) >= 3 && polygon_area(poly_a[:]) > 1e-4 && polygon_area(poly_b[:]) > 1e-4 {
+			if len(poly_a) >= 3 && len(poly_b) >= 3 &&
+			   csg_is_face_poly_convex(poly_a[:], f.normal) && csg_is_face_poly_convex(poly_b[:], f.normal) &&
+			   polygon_area(poly_a[:]) > 1e-4 && polygon_area(poly_b[:]) > 1e-4 {
 				faces[fi].verts = poly_a
 				fb_new := f
 				fb_new.verts = poly_b
@@ -1562,11 +1642,11 @@ csg_extract_clean_polygons_from_hulls :: proc(
 		_clip_face_poly_against_sibling_hulls(rf, hulls, out_faces, alloc, extra_sibling_hulls)
 	}
 	_merge_coplanar_csg_face_polys(out_faces, alloc)
-	if len(out_faces) <= 72 {
+	if len(out_faces) <= 256 {
 		_stitch_coplanar_t_junctions(out_faces)
 		_merge_coplanar_csg_face_polys(out_faces, alloc)
-		_dissolve_coplanar_seam_miter_vertices(out_faces, alloc)
-		_stitch_all_face_t_junctions(out_faces)
+		_dissolve_coplanar_seam_miter_vertices(out_faces, alloc, extra_sibling_hulls)
+		_stitch_all_face_t_junctions(out_faces, hulls, extra_sibling_hulls, alloc)
 		_split_faces_at_collinear_t_junctions(out_faces, alloc)
 	}
 }
@@ -1714,6 +1794,7 @@ csg_triangulate_hulls :: proc(
 	out_submeshes:       ^[dynamic]engine.Mesh_Submesh,
 	sun_dir:             [3]f32 = {0, 0, 0},
 	extra_sibling_hulls: []CSG_Convex = nil,
+	white_vcol:          bool = false,
 ) {
 	clear(out_verts)
 	clear(out_indices)
@@ -1724,7 +1805,7 @@ csg_triangulate_hulls :: proc(
 	csg_extract_clean_polygons_from_hulls(hulls, &faces, context.temp_allocator, extra_sibling_hulls)
 	if len(faces) == 0 do return
 
-	has_sun := linalg.length2(sun_dir) > 0.01
+	_ = sun_dir
 	max_slot: u8 = 0
 	for f in faces {
 		if len(f.verts) >= 3 && f.mat_slot > max_slot {
@@ -1741,15 +1822,18 @@ csg_triangulate_hulls :: proc(
 			uv_s := f.uv_scale if f.uv_scale > 0.001 else 0.5
 			base_v := u32(len(out_verts))
 
-			// Compute face center for soft self-shadowing supplement
 			face_center: [3]f32
 			for pos in f.verts do face_center += pos
 			face_center /= f32(len(f.verts))
 
-			for pos in f.verts {
-				// RealtimeCSG `TexGen` UV Projection:
-				// - World-Locked (default): seamless tiling across adjacent brushes/chunks (`uv_lock_brush == false`)
-				// - Brush-Locked (`uv_lock_brush == true`): anchors UVs to the hull centroid so moving/resizing does not swim textures!
+			make_face_vertex :: proc(
+				pos: [3]f32,
+				f: CSG_Face_Poly,
+				hulls: []CSG_Convex,
+				u_ax, v_ax: [3]f32,
+				uv_s: f32,
+				white_vcol: bool,
+			) -> gfx.Vertex {
 				uv_pos := pos
 				if f.uv_lock_brush && f.hull_idx >= 0 && f.hull_idx < len(hulls) {
 					uv_pos = pos - hulls[f.hull_idx].centroid
@@ -1767,63 +1851,63 @@ csg_triangulate_hulls :: proc(
 				}
 				uv := [2]f32{u_raw + f.uv_offset.x, v_raw + f.uv_offset.y}
 
-				// 1. Directional Sun Raycast Self-Shadowing against sibling hulls in chunk (only when an active shadow-casting Light is in the scene)
-				in_sun_shadow := false
-				if has_sun && linalg.dot(f.normal, sun_dir) > -0.05 {
-					sample_pt := linalg.lerp(pos, face_center, 0.22) + f.normal * 0.045
-					for h in hulls {
-						if _ray_hits_convex(sample_pt, sun_dir, h, 0.05, 28.0) {
-							in_sun_shadow = true
-							break
-						}
-					}
+				// Emit clean unbaked brush albedo (or pure white when custom PBR `.mat` is assigned);
+				// real-time shadow atlas, DFAO/GTAO, GI, and SSR handle all lighting dynamically without static mud.
+				v_col: [4]u8
+				if white_vcol && f.mat_slot == 0 {
+					v_col = {255, 255, 255, f.color.a > 0 ? f.color.a : 255}
+				} else {
+					v_col = {f.color.r, f.color.g, f.color.b, f.color.a > 0 ? f.color.a : 255}
 				}
-
-				// 2. Ground & Overhang Contact Cavity AO
-				ao_factor: f32 = 1.0
-				if f.normal.y < -0.5 {
-					// Underside of catwalks/archways/doorways
-					ao_factor *= 0.78
-				} else if abs(f.normal.y) < 0.35 && pos.y >= -0.05 && pos.y <= 0.35 {
-					// Base of vertical walls/pillars meeting the floor
-					ao_factor *= 0.88 + 0.12 * clamp(pos.y / 0.35, 0.0, 1.0)
-				}
-
-				shade_r := f32(f.color.r) * ao_factor
-				shade_g := f32(f.color.g) * ao_factor
-				shade_b := f32(f.color.b) * ao_factor
-				if in_sun_shadow {
-					// Cool sky-tinted shadow multiplier so self-shadowed floors/walls read with crisp 3D depth
-					shade_r *= 0.56
-					shade_g *= 0.59
-					shade_b *= 0.66
-				}
-
-				v_col := [4]u8{
-					u8(clamp(shade_r, 0.0, 255.0)),
-					u8(clamp(shade_g, 0.0, 255.0)),
-					u8(clamp(shade_b, 0.0, 255.0)),
-					f.color.a,
-				}
-
-				append(out_verts, gfx.Vertex{
+				return gfx.Vertex{
 					position = pos,
 					normal   = f.normal,
 					uv       = uv,
 					color    = v_col,
-				})
+				}
 			}
 
-			// Fan triangulation (guaranteed valid because every face is a convex polygon), skipping degenerate slivers!
-			tri_count := u32(len(f.verts) - 2)
-			p0 := f.verts[0]
-			for t in 0 ..< tri_count {
-				p1 := f.verts[t + 1]
-				p2 := f.verts[t + 2]
-				if linalg.length(linalg.cross(p1 - p0, p2 - p0)) * 0.5 <= 1e-5 do continue
-				append(out_indices, base_v)
-				append(out_indices, base_v + t + 1)
-				append(out_indices, base_v + t + 2)
+			for pos in f.verts {
+				append(out_verts, make_face_vertex(pos, f, hulls, u_ax, v_ax, uv_s, white_vcol))
+			}
+
+			// Maximize minimum fan triangle area over candidate anchor vertices; if a polygon still has
+			// collinear boundary runs along multiple edges, emit a centroid fan so zero boundary edges drop.
+			nf := len(f.verts)
+			fan_anchor := 0
+			best_min_area := f32(-1.0)
+			for k in 0 ..< nf {
+				pk := f.verts[k]
+				min_tri := f32(1e9)
+				for t in 0 ..< nf - 2 {
+					p1 := f.verts[(k + t + 1) % nf]
+					p2 := f.verts[(k + t + 2) % nf]
+					a := linalg.dot(linalg.cross(p1 - pk, p2 - pk), f.normal) * 0.5
+					if a < min_tri do min_tri = a
+				}
+				if min_tri > best_min_area {
+					best_min_area = min_tri
+					fan_anchor = k
+				}
+			}
+			if best_min_area <= 1e-7 {
+				center_idx := u32(len(out_verts))
+				append(out_verts, make_face_vertex(face_center, f, hulls, u_ax, v_ax, uv_s, white_vcol))
+				for k in 0 ..< nf {
+					append(out_indices, center_idx)
+					append(out_indices, base_v + u32(k))
+					append(out_indices, base_v + u32((k + 1) % nf))
+				}
+			} else {
+				tri_count := u32(nf - 2)
+				i0 := base_v + u32(fan_anchor)
+				for t in 0 ..< tri_count {
+					k1 := (fan_anchor + int(t) + 1) % nf
+					k2 := (fan_anchor + int(t) + 2) % nf
+					append(out_indices, i0)
+					append(out_indices, base_v + u32(k1))
+					append(out_indices, base_v + u32(k2))
+				}
 			}
 		}
 		idx_count := u32(len(out_indices)) - first_idx
@@ -1881,104 +1965,6 @@ convex_touches :: proc(a, b: CSG_Convex, touch_eps: f32 = 0.04) -> bool {
 		if inside_a do return true
 	}
 	return false
-}
-
-// Breadth-first search (BFS) on convex hull adjacency to separate any hulls
-// disconnected from the ground foundation (`aabb_min.y <= ground_y + 0.12`) — OR, for
-// elevated/dynamic CSG objects that do not touch the ground, any smaller piece split
-// off from the largest connected component — into `detached_hulls` so severed CSG
-// pieces become independent dynamic physics objects!
-csg_extract_detached_islands :: proc(
-	hulls:          ^[dynamic]CSG_Convex,
-	ground_y:       f32,
-	detached_hulls: ^[dynamic]CSG_Convex,
-) {
-	n := len(hulls)
-	if n <= 1 do return
-
-	visited := make([]bool, n, context.temp_allocator)
-	queue := make([dynamic]int, 0, n, context.temp_allocator)
-
-	// 1. Seed BFS with hulls resting on the ground plane (`aabb_min.y <= ground_y + 0.12`),
-	//    or foundation-anchored hulls near ground level.
-	//    (Elevated hulls at the top of a pillar/wall are only kept if connected through intact lower hulls!)
-	for i in 0 ..< n {
-		if hulls[i].aabb_min.y <= ground_y + 0.12 || (hulls[i].anchored && hulls[i].aabb_min.y <= ground_y + 0.35) {
-			visited[i] = true
-			append(&queue, i)
-		}
-	}
-
-	if len(queue) > 0 {
-		head := 0
-		for head < len(queue) {
-			curr := queue[head]
-			head += 1
-			for j in 0 ..< n {
-				if visited[j] do continue
-				if convex_touches(hulls[curr], hulls[j]) {
-					visited[j] = true
-					append(&queue, j)
-				}
-			}
-		}
-	} else {
-		// 2. No hull touches `ground_y` (e.g. an elevated/floating CSG brush or a dynamic CSG object).
-		//    Partition all hulls into connected components via `convex_touches`: if the object was
-		//    split into 2+ disconnected pieces, keep the largest connected component in `hulls`
-		//    and extract all other disconnected pieces into `detached_hulls`!
-		comp_id := make([]int, n, context.temp_allocator)
-		for i in 0 ..< n do comp_id[i] = -1
-		best_comp := 0
-		best_vol: f32 = -1.0
-		num_comps := 0
-
-		for start in 0 ..< n {
-			if comp_id[start] >= 0 do continue
-			cid := num_comps
-			num_comps += 1
-			clear(&queue)
-			comp_id[start] = cid
-			append(&queue, start)
-			c_vol: f32 = 0.0
-			head := 0
-			for head < len(queue) {
-				curr := queue[head]
-				head += 1
-				ext := hulls[curr].aabb_max - hulls[curr].aabb_min
-				c_vol += max(ext.x, 0.05) * max(ext.y, 0.05) * max(ext.z, 0.05)
-				for j in 0 ..< n {
-					if comp_id[j] >= 0 do continue
-					if convex_touches(hulls[curr], hulls[j]) {
-						comp_id[j] = cid
-						append(&queue, j)
-					}
-				}
-			}
-			if c_vol > best_vol {
-				best_vol = c_vol
-				best_comp = cid
-			}
-		}
-
-		// If the object is still a single connected piece, nothing detached
-		if num_comps <= 1 do return
-
-		for i in 0 ..< n {
-			visited[i] = (comp_id[i] == best_comp)
-		}
-	}
-
-	write_idx := 0
-	for i in 0 ..< n {
-		if visited[i] {
-			hulls[write_idx] = hulls[i]
-			write_idx += 1
-		} else {
-			append(detached_hulls, hulls[i])
-		}
-	}
-	resize(hulls, write_idx)
 }
 
 // Groups a flat list of detached `CSG_Convex` hulls into connected structural islands
@@ -2042,7 +2028,7 @@ csg_eval_profile_2d :: proc(
 		append(&out, points[0].uv)
 		return out
 	}
-	if n == 2 {
+	if n == 2 && !points[0].has_bezier && !points[1].has_bezier {
 		append(&out, points[0].uv)
 		append(&out, points[1].uv)
 		return out
@@ -2055,9 +2041,25 @@ csg_eval_profile_2d :: proc(
 		p1 := points[i]
 		p2 := points[(i + 1) % n]
 
-		// Straight line segment when both endpoints are Sharp Corners
-		if !p1.smooth && !p2.smooth {
+		// Straight line segment when both endpoints are Sharp Corners (and have no explicit Bezier handles)
+		if !p1.smooth && !p2.smooth && !p1.has_bezier && !p2.has_bezier {
 			append(&out, p1.uv)
+			continue
+		}
+
+		// Explicit Cubic Bezier evaluation when either endpoint has authored Bezier handles
+		if p1.has_bezier || p2.has_bezier {
+			chord := p2.uv - p1.uv
+			c0 := p1.uv
+			c1 := p1.uv + p1.tangent_out_uv if p1.has_bezier else (p1.uv + chord * (0.25 if p1.smooth else 0.0))
+			c2 := p2.uv + p2.tangent_in_uv  if p2.has_bezier else (p2.uv - chord * (0.25 if p2.smooth else 0.0))
+			c3 := p2.uv
+			for s in 0 ..< sub_n {
+				t := f32(s) / f32(sub_n)
+				u := 1.0 - t
+				pt := u * u * u * c0 + 3.0 * u * u * t * c1 + 3.0 * u * t * t * c2 + t * t * t * c3
+				append(&out, pt)
+			}
 			continue
 		}
 
@@ -2495,7 +2497,7 @@ csg_clip_convex_by_plane :: proc(
 			color         = eff_col,
 		})
 		append(&back_h.planes, cap_back)
-		if convex_rebuild_bounds_and_prune(&back_h, prune_redundant = true, min_extent = 0.015) {
+		if convex_rebuild_bounds_and_prune(&back_h, prune_redundant = true, min_extent = 0.004) {
 			append(out_list, back_h)
 			sliced = true
 		} else {
@@ -2516,7 +2518,7 @@ csg_clip_convex_by_plane :: proc(
 			color         = eff_col,
 		})
 		append(&front_h.planes, cap_front)
-		if convex_rebuild_bounds_and_prune(&front_h, prune_redundant = true, min_extent = 0.015) {
+		if convex_rebuild_bounds_and_prune(&front_h, prune_redundant = true, min_extent = 0.004) {
 			append(out_list, front_h)
 			sliced = true
 		} else {

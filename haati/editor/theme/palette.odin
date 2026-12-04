@@ -366,15 +366,16 @@ apply :: proc() {
 	}
 
 	s.WindowBorderSize         = 1
+	s.WindowBorderHoverPadding = 8
 	s.ChildBorderSize          = 1
 	s.PopupBorderSize          = 1
 	s.FrameBorderSize          = 1
 	s.TabBorderSize            = 0
 	s.TabBarOverlineSize       = 2
-	s.DockingSeparatorSize     = 1
+	s.DockingSeparatorSize     = 4
 	s.ScrollbarSize            = 10
 	s.ScrollbarRounding        = 8
-	s.GrabMinSize              = 9
+	s.GrabMinSize              = 11
 	s.IndentSpacing            = 14
 	s.DisabledAlpha            = 0.52
 	s.WindowTitleAlign         = {0.0, 0.5}

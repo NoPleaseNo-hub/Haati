@@ -12,6 +12,7 @@ package simulate
 import "base:runtime"
 import "core:bytes"
 import "core:strings"
+import "core:time"
 import "haati:engine"
 import crash_journal "haati:engine/crash_journal"
 import "haati:engine/log"
@@ -265,6 +266,8 @@ stop :: proc() {
     _state = .Stopped
     _sync_context()
     engine.fixed_reset()
+    engine.subsystem_rearm_all()
+    engine.debug_print_hud_clear()
     _fire(.EnteredEditMode)
 }
 
@@ -330,42 +333,58 @@ tick :: proc(dt: f32) {
         th.fn(th.dt)
     }
 
+    t_sim_0 := time.tick_now()
     for _ in 0 ..< steps {
         engine.fixed_tick_begin()
         input.fixed_latch()
         if host.fixed_update != nil {
             thunk := _Sim_Step_Thunk{parent_ctx = context, fn = host.fixed_update, dt = fdt}
-            fault, ok := crash_journal.sandbox_exec(_sim_step_thunk_proc, &thunk)
+            fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
             if !ok {
                 _last_play_fault = fault
                 _has_play_fault  = true
-                log.errorf("[Watchdog Hound] Caught fixed_update fault (%s:%d %s): %s — stopping Play and rolling back scene",
+                log.errorf("[WolfGuard] Caught fixed_update fault (%s:%d %s): %s — stopping Play and rolling back scene",
                     crash_journal.sandbox_fault_file(&fault), fault.line,
                     crash_journal.sandbox_fault_proc(&fault), crash_journal.sandbox_fault_reason(&fault))
                 stop()
                 return
             }
         }
-        engine.world_scrub_non_finite_transforms()
+        engine.wg_firewall_scrub_world()
         engine.fixed_tick_advance()
     }
     if host.update != nil {
         engine.sim_update_begin()
         step_update_dt := step_dt if step else engine.scaled_dt(dt)
         thunk := _Sim_Step_Thunk{parent_ctx = context, fn = host.update, dt = step_update_dt}
-        fault, ok := crash_journal.sandbox_exec(_sim_step_thunk_proc, &thunk)
+        fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
         if !ok {
             engine.sim_update_end()
             _last_play_fault = fault
             _has_play_fault  = true
-            log.errorf("[Watchdog Hound] Caught update fault (%s:%d %s): %s — stopping Play and rolling back scene",
+            log.errorf("[WolfGuard] Caught update fault (%s:%d %s): %s — stopping Play and rolling back scene",
                 crash_journal.sandbox_fault_file(&fault), fault.line,
                 crash_journal.sandbox_fault_proc(&fault), crash_journal.sandbox_fault_reason(&fault))
             stop()
             return
         }
-        engine.world_scrub_non_finite_transforms()
+        engine.wg_firewall_scrub_world()
         engine.sim_update_end()
+    }
+
+    sim_ms := f32(time.duration_milliseconds(time.tick_since(t_sim_0)))
+    _ = engine.wg_firewall_record_sim_frame(sim_ms, true)
+    pause_reason_buf: [160]u8
+    if req, rlen := engine.wg_firewall_take_soft_pause_request(pause_reason_buf[:]); req {
+        reason_str := rlen > 0 ? string(pause_reason_buf[:rlen]) : "WolfGuard firewall paused Play Mode"
+        _last_play_fault = crash_journal.Sandbox_Fault_Info{
+            occurred   = true,
+            reason_len = copy(_last_play_fault.reason[:], reason_str),
+        }
+        _has_play_fault = true
+        log.errorf("[WolfGuard Firewall] %s", reason_str)
+        stop()
+        return
     }
 }
 

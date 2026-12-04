@@ -31,7 +31,7 @@ Rect :: struct {
 @(component={menu="UI/RectTransform"})
 @(typ_guid={guid = "36e133bb-7979-48ba-8b1b-57385558f37d"})
 RectTransform :: struct {
-	using base:        CompData `inspect:"-"`,
+	using base:        CompData,
 	anchor_min:        [2]f32, // parent-relative 0..1, bottom-left anchor
 	anchor_max:        [2]f32, // parent-relative 0..1, top-right anchor
 	pivot:             [2]f32, // 0..1 inside the node's own rect
@@ -161,7 +161,7 @@ CANVAS_MODE_WORLD_SPACE             :: Canvas_Render_Mode.WorldSpace
 @(component={menu="UI/Canvas"})
 @(typ_guid={guid = "ba2db3cd-79be-4d26-9cab-be3fc317d685"})
 Canvas :: struct {
-	using base:            CompData `inspect:"-"`,
+	using base:            CompData,
 	render_mode:           Canvas_Render_Mode,
 	sort_order:            i32, // higher draws over lower canvases
 	render_camera:         Ref_Local `ref:"Transform"`, // ScreenSpaceCamera: the camera node; empty falls back to overlay
@@ -222,7 +222,7 @@ canvas_tracked_screen_offset :: proc(canvas: ^Canvas, view: Render_View, root: R
 @(component={menu="UI/GraphicRaycaster"})
 @(typ_guid={guid = "b625f6b5-e1fd-4590-9757-ffa073e23bef"})
 GraphicRaycaster :: struct {
-	using base:               CompData `inspect:"-"`,
+	using base:               CompData,
 	ignore_reversed_graphics: bool, // a graphic whose rect faces away from the viewer (flipped by a transform) is not hit
 }
 
@@ -237,7 +237,7 @@ reset_GraphicRaycaster :: proc(r: ^GraphicRaycaster) {
 @(component={menu="UI/CanvasRenderer"})
 @(typ_guid={guid = "56334c3e-5a5d-4a74-981f-3682e7c9dc9a"})
 CanvasRenderer :: struct {
-	using base: CompData `inspect:"-"`,
+	using base: CompData,
 	// A runtime tint over the graphic's color (Unity's CanvasRenderer.SetColor):
 	// what a Selectable's transition writes. Never saved; `tinted` says the
 	// tint is set, so a loaded (zeroed) renderer draws untinted.
@@ -266,7 +266,7 @@ Scale_Mode :: enum u8 {
 @(component={menu="UI/CanvasScaler"})
 @(typ_guid={guid = "39805feb-6d86-481c-bb1a-f662b7309f64"})
 CanvasScaler :: struct {
-	using base:           CompData `inspect:"-"`,
+	using base:           CompData,
 	mode:                 Scale_Mode,
 	scale_factor:         f32,    // Constant_Pixel_Size
 	reference_resolution: [2]f32, // Scale_With_Screen_Size: the authored canvas size

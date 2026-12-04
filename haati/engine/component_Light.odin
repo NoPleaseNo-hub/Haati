@@ -21,7 +21,7 @@ Light_Type :: enum u8 {
 @(component={max=64, menu="Rendering/Light"})
 @(typ_guid={guid = "9f36ee91-34b6-4636-a360-ee872af0436b"})
 Light :: struct {
-    using base: CompData `inspect:"-"`,
+    using base: CompData,
     type:             Light_Type,
     color:            [4]f32 `decor:color()`, // alpha unused
     intensity:        f32,
@@ -44,7 +44,7 @@ reset_Light :: proc(l: ^Light) {
     l.inner_spot_angle = 21.8
     l.ambient = 0.0
     l.cast_shadows = true
-    l.shadow_strength = 0.72
+    l.shadow_strength = clamp(graphics_settings.default_shadow_strength, 0.0, 1.0)
     l.shadow_ground_y = 0.0
     l.shadow_bias = 0.0015
 }

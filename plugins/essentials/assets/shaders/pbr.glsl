@@ -66,6 +66,10 @@ layout(location = 0) out vec4 out_color;
 const float PI = 3.14159265359;
 
 void main() {
+    if (ddgi_scroll_count[0].w > 0.5 && !gl_FrontFacing) {
+        out_color = vec4(-10.0, 0.0, 0.0, 1.0);
+        return;
+    }
     vec4 base_px = texture(tex, frag_uv) * frag_color;
     vec3 albedo = srgb_to_linear(base_px.rgb);
 
@@ -134,15 +138,20 @@ void main() {
 
     float ao = texture(ao_tex, frag_uv).r;
 
-    // Environment reflections: a sky/ground gradient by default, the
-    // equirect env_tex when env_tex_amount is up. Metals (and glossy glass)
-    // are almost entirely this term. The env texture has no mips, so
-    // roughness "blur" is faked by fading toward the gradient.
+    // Environment reflections: dynamic time-sliced cubemap probes where covered,
+    // falling back to the sky/ground gradient, and blended toward custom equirect
+    // env_tex when env_tex_amount is raised.
     float env_f = env_strength <= 0.0 ? 1.0 : env_strength;
     vec3 r = reflect(-v, n);
     vec3 sky = vec3(0.62, 0.68, 0.78);
     vec3 ground = vec3(0.22, 0.20, 0.18);
     vec3 env = mix(ground, sky, clamp(r.y * 0.5 + 0.5, 0.0, 1.0));
+    vec3 probe_spec = vec3(0.0);
+    vec3 probe_diff = vec3(0.0);
+    float probe_cov = eval_reflection_probes(frag_world_pos, n, r, rough, probe_spec, probe_diff);
+    if (probe_cov > 1e-4) {
+        env = mix(env, probe_spec * max(probe_info.y, 0.0), clamp(probe_cov, 0.0, 1.0));
+    }
     float tex_amt = clamp(env_tex_amount, 0.0, 1.0);
     if (tex_amt > 0.0) {
         vec2 euv = vec2(atan(r.z, r.x) / (2.0 * PI) + 0.5,
@@ -152,13 +161,16 @@ void main() {
     }
     vec3 f_amb = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - nov, 5.0);
     vec3 env_spec = env * f_amb * (1.0 - rough * rough) * ao * env_f;
-    if (light_n == 0 && ambient_count.x <= 0.001) {
+    if (light_n == 0 && ambient_count.x <= 0.001 && probe_cov <= 1e-4) {
         env_spec = vec3(0.0);
     }
 
-    // Diffuse ambient cedes energy to the reflection (1 - f_amb): smooth
-    // glass at glancing angles is mirror, not milk.
-    vec3 ambient = albedo * (1.0 - metal) * (1.0 - f_amb) * ambient_count.x * ao;
+    // Diffuse ambient + rayless probe bounce irradiance cedes energy to reflection.
+    vec3 diffuse_indirect = albedo * (1.0 - metal) * (1.0 - f_amb) * ao;
+    vec3 ambient = diffuse_indirect * ambient_count.x;
+    if (probe_cov > 1e-4) {
+        ambient += diffuse_indirect * probe_diff;
+    }
 
     vec3 emissive = srgb_to_linear(texture(emissive_tex, frag_uv).rgb)
                   * emissive_color.rgb * emissive_color.w;

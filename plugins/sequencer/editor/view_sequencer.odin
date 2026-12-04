@@ -739,9 +739,14 @@ sequencer_window_draw :: proc() {
 	// still reports itself hovered, so hover alone cannot tell the halves
 	// apart.
 	if im.IsWindowHovered(im.HoveredFlags_ChildWindows) {
-		if wheel := im.GetIO().MouseWheel; wheel != 0 &&
-		   im.GetMousePos().x < rows_origin.x + _sq.legend_w {
-			im.SetScrollY(im.GetScrollY() - wheel * im.GetTextLineHeightWithSpacing() * 3)
+		io_sq := im.GetIO()
+		if wheel := io_sq.MouseWheel; wheel != 0 && im.GetMousePos().x < rows_origin.x + _sq.legend_w {
+			if io_sq.KeyCtrl {
+				_sq.pps = clamp(_sq.pps * math.pow(f32(1.12), wheel), 15.0, 2000.0)
+				io_sq.MouseWheel = 0
+			} else {
+				im.SetScrollY(im.GetScrollY() - wheel * im.GetTextLineHeightWithSpacing() * 3)
+			}
 		}
 	}
 	} // ##sq_rows — its EndChild is deferred above

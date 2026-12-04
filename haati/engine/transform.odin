@@ -1,6 +1,5 @@
 package engine
 
-import "base:runtime"
 import "core:math"
 import "core:math/linalg"
 import "core:strings"
@@ -93,6 +92,7 @@ transform_new :: proc(name: string, parentH: Transform_Handle = {}) -> Transform
     }
 
     transform_set_parent(tH, actual_parentH)
+    wg_mark_transform_dirty(Handle(tH))
 
     return tH
 }
@@ -134,6 +134,7 @@ transform_destroy :: proc(tH: Transform_Handle) {
     delete(t.name)
     t^ = {}
     pool_destroy(&w.transforms, Handle(tH))
+    wg_mark_transform_dirty(Handle(tH))
 }
 
 transform_unlink_from_parent :: proc(tH: Transform_Handle) {
@@ -190,6 +191,18 @@ transform_set_parent :: proc(tH: Transform_Handle, new_parent: Transform_Handle,
     w := ctx_world()
     t := pool_get(&w.transforms, Handle(tH))
     if t == nil do return
+    if tH == new_parent do return
+    if pool_valid(&w.transforms, Handle(new_parent)) {
+        anc := new_parent
+        for _ in 0 ..< 4096 {
+            if anc == tH do return
+            ap := pool_get(&w.transforms, Handle(anc))
+            if ap == nil || !pool_valid(&w.transforms, ap.parent.handle) do break
+            next_anc := Transform_Handle(ap.parent.handle)
+            if next_anc == anc do break
+            anc = next_anc
+        }
+    }
 
     tw: Transform_World
     if keep_world do tw = transform_world(tH)
@@ -215,7 +228,9 @@ transform_set_parent :: proc(tH: Transform_Handle, new_parent: Transform_Handle,
     }
 
     t.parent = make_transform_ref(new_parent)
+    wg_mark_transform_dirty(Handle(tH))
     if pool_valid(&w.transforms, Handle(new_parent)) {
+        wg_mark_transform_dirty(Handle(new_parent))
         np := pool_get(&w.transforms, Handle(new_parent))
         child_ref := make_transform_ref(tH)
         if index >= 0 && index <= len(np.children) {
@@ -252,10 +267,14 @@ transform_set_parent :: proc(tH: Transform_Handle, new_parent: Transform_Handle,
 transform_active_in_hierarchy :: proc(tH: Transform_Handle) -> bool {
     w := ctx_world()
     current := tH
-    for pool_valid(&w.transforms, Handle(current)) {
+    for _ in 0 ..< 4096 {
+        if !pool_valid(&w.transforms, Handle(current)) do break
         t := pool_get(&w.transforms, Handle(current))
+        if t == nil do break
         if !t.is_active do return false
-        current = Transform_Handle(t.parent.handle)
+        next := Transform_Handle(t.parent.handle)
+        if next == current do break
+        current = next
     }
     return true
 }
@@ -266,21 +285,29 @@ Transform_World :: struct {
     scale:    [3]f32,
 }
 
+_is_finite_f32 :: #force_inline proc(x: f32) -> bool {
+    return (transmute(u32)x & 0x7F80_0000) != 0x7F80_0000
+}
+
 _vec3_safe :: proc(v: [3]f32) -> [3]f32 {
-    if v.x != v.x || v.y != v.y || v.z != v.z do return {0, 0, 0}
+    if !_is_finite_f32(v.x) || !_is_finite_f32(v.y) || !_is_finite_f32(v.z) do return {0, 0, 0}
     return v
 }
 
 _scale_safe :: proc(s: [3]f32) -> [3]f32 {
-    if s.x != s.x || s.y != s.y || s.z != s.z do return {1, 1, 1}
+    if !_is_finite_f32(s.x) || !_is_finite_f32(s.y) || !_is_finite_f32(s.z) do return {1, 1, 1}
     return s
 }
 
 _quat_safe :: proc(q: [4]f32) -> [4]f32 {
-    if q.x != q.x || q.y != q.y || q.z != q.z || q.w != q.w do return QUAT_IDENTITY
-    len2 := q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-    if len2 < 1e-6 do return QUAT_IDENTITY
-    return q
+    if !_is_finite_f32(q.x) || !_is_finite_f32(q.y) || !_is_finite_f32(q.z) || !_is_finite_f32(q.w) do return QUAT_IDENTITY
+    max_c := max(max(abs(q.x), abs(q.y)), max(abs(q.z), abs(q.w)))
+    if max_c < 1e-12 do return QUAT_IDENTITY
+    inv_m := 1.0 / max_c
+    scaled := [4]f32{q.x * inv_m, q.y * inv_m, q.z * inv_m, q.w * inv_m}
+    len2 := scaled.x * scaled.x + scaled.y * scaled.y + scaled.z * scaled.z + scaled.w * scaled.w
+    if !_is_finite_f32(len2) || len2 < 1e-12 do return QUAT_IDENTITY
+    return linalg.normalize(scaled)
 }
 
 _transform_store_cache :: proc(
@@ -307,7 +334,7 @@ _transform_store_cache :: proc(
     if t._world_ver == 0 do t._world_ver = 1
 }
 
-_transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle) -> (Transform_World, u32) {
+_transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle, depth := 0) -> (Transform_World, u32) {
     if w == nil do return {{}, QUAT_IDENTITY, {1, 1, 1}}, 0
     t := pool_get(&w.transforms, Handle(tH))
     if t == nil do return {{}, QUAT_IDENTITY, {1, 1, 1}}, 0
@@ -316,7 +343,7 @@ _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle) -> (Transform
     local_ignore := t._ignore_global_time_scale
 
     parent_h := t.parent.handle
-    has_parent := pool_valid(&w.transforms, parent_h)
+    has_parent := parent_h != Handle(tH) && pool_valid(&w.transforms, parent_h)
 
     if !has_parent {
         if t._world_ver != 0 &&
@@ -332,9 +359,12 @@ _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle) -> (Transform
         _transform_store_cache(t, tw, 0, 0, local_ts, local_ts, local_ignore, local_ignore)
         return tw, t._world_ver
     }
+    if depth >= 256 {
+        return Transform_World{_vec3_safe(t.position), _quat_safe(t.rotation), _scale_safe(t.scale)}, t._world_ver
+    }
 
     parent_raw := transmute(u64)parent_h
-    p, p_ver := _transform_world_with_ver(w, Transform_Handle(parent_h))
+    p, p_ver := _transform_world_with_ver(w, Transform_Handle(parent_h), depth + 1)
     if t._world_ver != 0 &&
        t._cached_parent_raw == parent_raw &&
        t._cached_parent_ver == p_ver &&
@@ -355,7 +385,7 @@ _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle) -> (Transform
     scl := _scale_safe(t.scale)
 
     p_quat := quat_to_native(p.rotation)
-    world_scale := p.scale * scl
+    world_scale := _scale_safe(p.scale * scl)
     world_rot   := _quat_safe(quat_from_native(p_quat * quat_to_native(rot)))
     world_pos   := _vec3_safe(p.position + linalg.quaternion128_mul_vector3(p_quat, pos * p.scale))
     tw := Transform_World{world_pos, world_rot, world_scale}
@@ -421,7 +451,7 @@ _transform_update_node_from_parent :: proc(w: ^World, h: Handle) {
     scl := _scale_safe(t.scale)
 
     p_quat := quat_to_native(p.rotation)
-    world_scale := p.scale * scl
+    world_scale := _scale_safe(p.scale * scl)
     world_rot   := _quat_safe(quat_from_native(p_quat * quat_to_native(rot)))
     world_pos   := _vec3_safe(p.position + linalg.quaternion128_mul_vector3(p_quat, pos * p.scale))
     tw := Transform_World{world_pos, world_rot, world_scale}
@@ -467,10 +497,8 @@ transform_update_world_parallel :: proc(w: ^World = nil) {
         return
     }
 
-    wave := make([dynamic]Handle, 0, min(world.transforms.count, 512), runtime.default_allocator())
-    defer delete(wave)
-    next_wave := make([dynamic]Handle, 0, 256, runtime.default_allocator())
-    defer delete(next_wave)
+    wave := make([dynamic]Handle, 0, min(world.transforms.count, 512), context.temp_allocator)
+    next_wave := make([dynamic]Handle, 0, 256, context.temp_allocator)
 
     it := pool_iterator(&world.transforms)
     for t, h in pool_next(&it) {
@@ -480,9 +508,15 @@ transform_update_world_parallel :: proc(w: ^World = nil) {
     }
 
     visited := 0
+    burst_started := false
+    defer if burst_started do job_burst_end()
     for depth := 0; len(wave) > 0 && depth < 256; depth += 1 {
         visited += len(wave)
         if len(wave) >= 32 {
+            if !burst_started {
+                job_burst_begin()
+                burst_started = true
+            }
             wctx := _Transform_Wave_Ctx{
                 world = world,
                 nodes = wave[:],
@@ -607,19 +641,48 @@ transform_ensure_unique_name :: proc(tH: Transform_Handle) {
         }
     }
 
-    name_exists :: proc(name: string, siblings: []Transform_Handle, w: ^World) -> bool {
-        for sH in siblings {
-            st := pool_get(&w.transforms, Handle(sH))
-            if st != nil && st.name == name do return true
+    if len(siblings) <= 16 {
+        name_exists_small :: proc(name: string, siblings: []Transform_Handle, w: ^World) -> bool {
+            for sH in siblings {
+                st := pool_get(&w.transforms, Handle(sH))
+                if st != nil && st.name == name do return true
+            }
+            return false
         }
-        return false
-    }
-
-    if !name_exists(t.name, siblings[:], w) {
+        if !name_exists_small(t.name, siblings[:], w) {
+            return
+        }
+        base := t.name
+        if idx := strings.last_index(base, " ("); idx >= 0 && strings.has_suffix(base, ")") {
+            base = base[:idx]
+        }
+        counter := 1
+        new_name := ""
+        for {
+            candidate := fmt.tprintf("%s (%d)", base, counter)
+            if !name_exists_small(candidate, siblings[:], w) {
+                new_name = strings.clone(candidate)
+                break
+            }
+            counter += 1
+        }
+        delete(t.name)
+        t.name = new_name
+        if t.scene != nil do t.scene.dirty = true
         return
     }
 
-    // Name already exists among siblings! Generate unique name: "Base (1)", "Base (2)", etc.
+    // O(N) hash-set lookup for large scenes (1,000+ sliced pieces) instead of O(N^2) linear rescans!
+    taken := make(map[string]struct{}, len(siblings) * 2, context.temp_allocator)
+    for sH in siblings {
+        if st := pool_get(&w.transforms, Handle(sH)); st != nil && len(st.name) > 0 {
+            taken[st.name] = {}
+        }
+    }
+    if _, exists := taken[t.name]; !exists {
+        return
+    }
+
     base := t.name
     if idx := strings.last_index(base, " ("); idx >= 0 && strings.has_suffix(base, ")") {
         base = base[:idx]
@@ -629,7 +692,7 @@ transform_ensure_unique_name :: proc(tH: Transform_Handle) {
     new_name := ""
     for {
         candidate := fmt.tprintf("%s (%d)", base, counter)
-        if !name_exists(candidate, siblings[:], w) {
+        if _, exists := taken[candidate]; !exists {
             new_name = strings.clone(candidate)
             break
         }
@@ -740,8 +803,12 @@ transform_find_descendant_by_name :: proc(root: Transform_Handle, name: string, 
 @(private = "file")
 _scrub_warned_count: int
 
+_is_non_finite_u32 :: #force_inline proc(v: f32) -> u32 {
+    return u32((transmute(u32)v & 0x7F80_0000) == 0x7F80_0000)
+}
+
 // Repairs any NaN / Inf TRS lanes (or zero/non-finite quaternions) across the active World
-// before physics stepping or serialization so user divide-by-zero / bad math cannot crash Jolt
+// before physics stepping or serialization so user divide-by-zero / bad math cannot poison physics
 // or silently corrupt saved scenes.
 world_scrub_non_finite_transforms :: proc(w: ^World = nil) -> int {
     world := w != nil ? w : ctx_world()
@@ -750,15 +817,25 @@ world_scrub_non_finite_transforms :: proc(w: ^World = nil) -> int {
     repaired := 0
     it := pool_iterator(&world.transforms)
     for t, _ in pool_next(&it) {
-        bad := false
         pos := t.position
+        rot := t.rotation
+        scl := t.scale
+        non_finite :=
+            _is_non_finite_u32(pos[0]) | _is_non_finite_u32(pos[1]) | _is_non_finite_u32(pos[2]) |
+            _is_non_finite_u32(rot[0]) | _is_non_finite_u32(rot[1]) | _is_non_finite_u32(rot[2]) | _is_non_finite_u32(rot[3]) |
+            _is_non_finite_u32(scl[0]) | _is_non_finite_u32(scl[1]) | _is_non_finite_u32(scl[2])
+        len2 := rot[0]*rot[0] + rot[1]*rot[1] + rot[2]*rot[2] + rot[3]*rot[3]
+        if non_finite == 0 && len2 >= 1e-8 {
+            continue
+        }
+
+        bad := false
         for i in 0 ..< 3 {
             if math.is_nan(pos[i]) || math.is_inf(pos[i]) {
                 pos[i] = 0
                 bad = true
             }
         }
-        rot := t.rotation
         rot_bad := false
         for i in 0 ..< 4 {
             if math.is_nan(rot[i]) || math.is_inf(rot[i]) {
@@ -766,12 +843,10 @@ world_scrub_non_finite_transforms :: proc(w: ^World = nil) -> int {
                 break
             }
         }
-        len2 := rot[0]*rot[0] + rot[1]*rot[1] + rot[2]*rot[2] + rot[3]*rot[3]
         if rot_bad || len2 < 1e-8 {
             rot = QUAT_IDENTITY
             bad = true
         }
-        scl := t.scale
         for i in 0 ..< 3 {
             if math.is_nan(scl[i]) || math.is_inf(scl[i]) {
                 scl[i] = 1
@@ -788,7 +863,7 @@ world_scrub_non_finite_transforms :: proc(w: ^World = nil) -> int {
     }
     if repaired > 0 && _scrub_warned_count < 8 {
         _scrub_warned_count += 1
-        fmt.printfln("[Watchdog Scrubber] Repaired non-finite TRS on %d transform(s)", repaired)
+        fmt.printfln("[Wolf Guard] Repaired non-finite TRS on %d transform(s)", repaired)
     }
     return repaired
 }

@@ -16,7 +16,7 @@ package engine
 @(component={menu="Mesh/MeshFilter"})
 @(typ_guid={guid = "32f52908-51a9-4f3b-819b-fc9d8cbc5972"})
 MeshFilter :: struct {
-    using base: CompData `inspect:"-"`,
+    using base: CompData,
     mesh: PPtr `inspect:"-"`,
 }
 

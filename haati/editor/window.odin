@@ -95,7 +95,11 @@ EditorSettings :: struct {
     scene_cam_pitch:          f32,                      // scene view camera pitch in radians
     scene_cam_dist:           f32,                      // scene view camera orbit distance
     scene_views:              map[string]SceneCameraView, // Persisted camera state per scene path
+    dock_drawers:             [4]Dock_Drawer_Edge_Setting, // Persistent Left/Right/Bottom/Top drawer compact & expanded sizes
+    bp_dock_drawers:          [4]Dock_Drawer_Edge_Setting, // Persistent Blueprint Studio nested dockspace drawer sizes
 }
+
+Dock_Drawer_Edge_Setting :: wnd.Dock_Drawer_Edge_Setting
 
 SceneCameraView :: struct {
     has_pos:  bool,
@@ -153,13 +157,6 @@ load_editor_settings :: proc() -> (w, h, x, y: i32) {
     editor_settings.x = NO_SAVED_WINDOW_POS
     editor_settings.y = NO_SAVED_WINDOW_POS
     data, read_err := os.read_entire_file(EDITOR_SETTINGS_FILE, context.temp_allocator)
-    if read_err != nil && engine.has_active_project() && !os.exists("haati.project") {
-        eng_path := strings.concatenate({engine.engine_haati_dir(context.temp_allocator), "/", EDITOR_SETTINGS_FILE}, context.temp_allocator)
-        data, read_err = os.read_entire_file(eng_path, context.temp_allocator)
-        if read_err == nil {
-            log.infof("[startup] adopting %q into %q", eng_path, EDITOR_SETTINGS_FILE)
-        }
-    }
     if read_err != nil {
         // Pre-split checkout: adopt the committed file's values once. The next
         // save writes UserSettings/ and this branch stops being taken.
@@ -225,6 +222,8 @@ load_editor_settings :: proc() -> (w, h, x, y: i32) {
             if len(editor_settings.window_scales) > 0 {
                 wnd.set_all_window_scales(editor_settings.window_scales)
             }
+            dock_apply_drawer_settings(editor_settings.dock_drawers)
+            wnd.dock_drawer_apply_settings(&wnd.bp_studio_dock_drawers, editor_settings.bp_dock_drawers)
             if len(editor_settings.scene_views) > 0 {
                 clean_views := make(map[string]SceneCameraView)
                 for k, v in editor_settings.scene_views {
@@ -281,13 +280,17 @@ save_editor_settings :: proc() {
         _settings_dir_ready = true
     }
     if w := gfx.window(); w != nil && .MINIMIZED not_in sdl.GetWindowFlags(w) && !engine.is_project_hub_startup() {
-        pos := gfx.window_position()
+        vd := sdl.GetCurrentVideoDriver()
+        is_wayland := vd != nil && string(vd) == "wayland"
         size := gfx.window_size()
         if size.x > 0 && size.y > 0 {
             editor_settings.width  = size.x
             editor_settings.height = size.y
-            editor_settings.x      = pos.x
-            editor_settings.y      = pos.y
+            if !is_wayland {
+                pos := gfx.window_position()
+                editor_settings.x = pos.x
+                editor_settings.y = pos.y
+            }
         }
     }
     editor_settings.theme  = thm.active()
@@ -336,6 +339,8 @@ save_editor_settings :: proc() {
     }
 
     overlays_capture_settings()
+    editor_settings.dock_drawers = dock_capture_drawer_settings()
+    editor_settings.bp_dock_drawers = wnd.dock_drawer_capture_settings(&wnd.bp_studio_dock_drawers)
     editor_settings.grid = grid_settings
     editor_settings.snap = snap_settings
     editor_settings.scene_ortho = _pre_2d_ortho if scene_2d_mode else scene_cam_ortho
@@ -390,32 +395,34 @@ save_editor_settings :: proc() {
         }
     }
 
-    for s in editor_settings.open_scene_guids do delete(s)
-    delete(editor_settings.open_scene_guids)
-    for s in editor_settings.open_scene_paths do delete(s)
-    delete(editor_settings.open_scene_paths)
-    editor_settings.open_scene_guids = make([dynamic]string)
-    editor_settings.open_scene_paths = make([dynamic]string)
-
     sm := engine.ctx_scene_manager()
-    seen_save_guids := make(map[uuid.Identifier]bool, context.temp_allocator)
-    seen_save_paths := make(map[string]bool, context.temp_allocator)
-    for i in 0..<sm.count {
-        scene := sm.loaded[i]
-        if scene == nil || !engine.sm_scene_is_valid(scene) || len(scene.path) == 0 do continue
-        save_path := scene.path
-        if guid, ok := engine.asset_db_get_guid(scene.path); ok && guid != {} {
-            if seen_save_guids[guid] do continue
-            seen_save_guids[guid] = true
-            if db_path, pok := engine.asset_db_get_path(guid); pok && len(db_path) > 0 {
-                save_path = db_path
+    if !(sm.count == 0 && len(_pending_scene_loads) > 0) {
+        for s in editor_settings.open_scene_guids do delete(s)
+        delete(editor_settings.open_scene_guids)
+        for s in editor_settings.open_scene_paths do delete(s)
+        delete(editor_settings.open_scene_paths)
+        editor_settings.open_scene_guids = make([dynamic]string)
+        editor_settings.open_scene_paths = make([dynamic]string)
+
+        seen_save_guids := make(map[uuid.Identifier]bool, context.temp_allocator)
+        seen_save_paths := make(map[string]bool, context.temp_allocator)
+        for i in 0..<sm.count {
+            scene := sm.loaded[i]
+            if scene == nil || !engine.sm_scene_is_valid(scene) || len(scene.path) == 0 do continue
+            save_path := scene.path
+            if guid, ok := engine.asset_db_get_guid(scene.path); ok && guid != {} {
+                if seen_save_guids[guid] do continue
+                seen_save_guids[guid] = true
+                if db_path, pok := engine.asset_db_get_path(guid); pok && len(db_path) > 0 {
+                    save_path = db_path
+                }
+                guid_str := uuid.to_string(guid, context.temp_allocator)
+                append(&editor_settings.open_scene_guids, strings.clone(guid_str))
             }
-            guid_str := uuid.to_string(guid, context.temp_allocator)
-            append(&editor_settings.open_scene_guids, strings.clone(guid_str))
-        }
-        if !seen_save_paths[save_path] {
-            seen_save_paths[save_path] = true
-            append(&editor_settings.open_scene_paths, strings.clone(save_path))
+            if !seen_save_paths[save_path] {
+                seen_save_paths[save_path] = true
+                append(&editor_settings.open_scene_paths, strings.clone(save_path))
+            }
         }
     }
 
@@ -431,7 +438,7 @@ save_editor_settings :: proc() {
             return
         }
         _last_settings_fnv = h
-        _ = os.write_entire_file(EDITOR_SETTINGS_FILE, data)
+        _ = engine.async_io_write_file(EDITOR_SETTINGS_FILE, data, ensure_dir = true, atomic = true)
     }
 }
 

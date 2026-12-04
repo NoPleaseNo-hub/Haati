@@ -12,7 +12,7 @@ import "haati:engine"
 @(component={menu="Rendering/SpriteSortingGroup"})
 @(typ_guid={guid = "2291f857-d2ff-409d-96df-1d87713fdcc2"})
 SpriteSortingGroup :: struct {
-	using base: engine.CompData `inspect:"-"`,
+	using base: engine.CompData,
 	sorting_layer:  i32,
 	order_in_layer: i32,
 }
