@@ -87,11 +87,19 @@ cmd_overwatch :: proc(args: []string) -> int {
 // build_root_launcher builds the tiny zero-lock root `Haati.exe` forwarder
 // that launches `builds/Haati.exe` with the repo root as working directory and exits immediately.
 build_root_launcher :: proc() -> bool {
-	src :: "tools/launcher/main.odin"
-	if !os.exists(src) do return true
+	srcs := [?]string{"tools/launcher/main_common.odin", "tools/launcher/main_windows.odin", "tools/launcher/main_unix.odin"}
+	has_any := false
+	srcs_fresh := true
+	for s in srcs {
+		if os.exists(s) {
+			has_any = true
+			if !newer_than(ROOT_LAUNCHER_BIN, s) do srcs_fresh = false
+		}
+	}
+	if !has_any do return true
 	ico_fresh := !os.exists("haati/editor/haati.ico") || newer_than(ROOT_LAUNCHER_BIN, "haati/editor/haati.ico")
 	rc_fresh  := !os.exists(WIN_ICON_RC) || newer_than(ROOT_LAUNCHER_BIN, WIN_ICON_RC)
-	if os.exists(ROOT_LAUNCHER_BIN) && newer_than(ROOT_LAUNCHER_BIN, src) && ico_fresh && rc_fresh do return true
+	if os.exists(ROOT_LAUNCHER_BIN) && srcs_fresh && ico_fresh && rc_fresh do return true
 	if file_is_write_locked(ROOT_LAUNCHER_BIN) do return true
 
 	cmd := make([dynamic]string, context.temp_allocator)

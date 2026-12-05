@@ -80,6 +80,7 @@ Checker_Snapshot :: struct {
 	compiler_ms:   f32,
 	diagnostics:   []Studio_Diagnostic,
 	summary_label: string,
+	checked_file:  string,
 }
 
 Dirty_File_Overlay :: struct {
@@ -537,24 +538,85 @@ lint_odin_keyword_typos :: proc(code, file_label: string, allocator := context.t
 	}
 
 	is_odin_decl_kw :: proc(txt: string) -> bool {
-		return txt == "struct" || txt == "proc" || txt == "enum" || txt == "union" || txt == "bit_set" || txt == "distinct"
+		return txt == "struct" || txt == "proc" || txt == "enum" || txt == "union" || txt == "distinct"
 	}
+
+	brace_depth   := 0
+	paren_depth   := 0
+	bracket_depth := 0
 
 	for i := 0; i < len(toks); i += 1 {
 		tk := toks[i]
+		#partial switch tk.kind {
+		case .Open_Brace:
+			brace_depth += 1
+			continue
+		case .Close_Brace:
+			brace_depth = max(brace_depth - 1, 0)
+			continue
+		case .Open_Paren:
+			paren_depth += 1
+			continue
+		case .Close_Paren:
+			paren_depth = max(paren_depth - 1, 0)
+			continue
+		case .Open_Bracket:
+			bracket_depth += 1
+			continue
+		case .Close_Bracket:
+			bracket_depth = max(bracket_depth - 1, 0)
+			continue
+		}
+
 		prev1 := i >= 1 ? toks[i - 1] : tokenizer.Token{}
 		prev2 := i >= 2 ? toks[i - 2] : tokenizer.Token{}
+		prev3 := i >= 3 ? toks[i - 3] : tokenizer.Token{}
 		next1 := i + 1 < len(toks) ? toks[i + 1] : tokenizer.Token{}
 
 		next2 := i + 2 < len(toks) ? toks[i + 2] : tokenizer.Token{}
 
-		// 1. `name : struct` / `name : proc` / `name : struck` (single `:` instead of `::`)
-		if prev2.kind == .Ident && prev1.kind == .Colon && prev2.pos.line == prev1.pos.line && prev1.pos.line == tk.pos.line {
+		// 1. Top-level `name : struct` / `name : proc { ... }` / `name : struck` (single `:` instead of `::`).
+		//    Skip nested `{}`/`()`/`[]` (struct/proc fields like `using _: struct #raw_union` or `cb: proc "c" (...)`)
+		//    as well as valid `using` statements and `bit_set[...]` / proc-pointer variable types without a body `{`.
+		if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && prev3.kind != .Using &&
+		   prev2.kind == .Ident && prev1.kind == .Colon && prev2.pos.line == prev1.pos.line && prev1.pos.line == tk.pos.line {
 			if tk.kind != .String && tk.kind != .Rune {
 				if is_odin_decl_kw(tk.text) {
-					msg := fmt.tprintf("Use `::` (constant declaration) instead of `:` to define `%s`: `%s :: %s { ... }`", tk.text, prev2.text, tk.text)
-					_emit(&out, &emitted_lines, file_label, prev1, msg, allocator)
-					continue
+					should_emit := true
+					if tk.text == "proc" {
+						should_emit = false
+						p_d := 0
+						b_d := 0
+						lim_j := min(i + 33, len(toks))
+						for j := i + 1; j < lim_j; j += 1 {
+							nt := toks[j]
+							if nt.kind == .Open_Paren {
+								p_d += 1
+							} else if nt.kind == .Close_Paren {
+								if p_d > 0 do p_d -= 1
+							} else if nt.kind == .Open_Bracket {
+								b_d += 1
+							} else if nt.kind == .Close_Bracket {
+								if b_d > 0 do b_d -= 1
+							} else if p_d == 0 && b_d == 0 {
+								if nt.kind == .Open_Brace {
+									should_emit = true
+									break
+								}
+								if nt.kind == .Semicolon || nt.kind == .Comma || nt.kind == .Close_Brace || nt.kind == .At {
+									break
+								}
+								if nt.pos.line > toks[j - 1].pos.line && j + 1 < len(toks) && toks[j + 1].kind == .Colon {
+									break
+								}
+							}
+						}
+					}
+					if should_emit {
+						msg := fmt.tprintf("Use `::` (constant declaration) instead of `:` to define `%s`: `%s :: %s { ... }`", tk.text, prev2.text, tk.text)
+						_emit(&out, &emitted_lines, file_label, prev1, msg, allocator)
+						continue
+					}
 				}
 				if tk.kind == .Ident {
 					if correct_kw, hint, ok := _match_decl_kw_typo(tk.text); ok {
@@ -939,44 +1001,108 @@ lint_odin_package_for_file :: proc(code: string, file_abs: string, allocator := 
 	return out[:]
 }
 
+@(private = "file")
+_attr_has_component :: proc(attrs: [dynamic]^ast.Attribute) -> bool {
+	for a in attrs {
+		if a == nil do continue
+		for el in a.elems {
+			if el == nil do continue
+			#partial switch ex in el.derived_expr {
+			case ^ast.Ident:
+				if ex.name == "component" do return true
+			case ^ast.Field_Value:
+				if ex.field != nil {
+					if fid, ok_f := ex.field.derived_expr.(^ast.Ident); ok_f && fid.name == "component" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_field_type_is_comp_data :: proc(expr: ^ast.Expr) -> bool {
+	if expr == nil do return false
+	#partial switch ex in expr.derived_expr {
+	case ^ast.Ident:
+		return ex.name == "CompData"
+	case ^ast.Selector_Expr:
+		return ex.field != nil && ex.field.name == "CompData"
+	}
+	return false
+}
+
+@(private = "file")
+_has_leading_package_token :: proc(code: string) -> bool {
+	t: tokenizer.Tokenizer
+	tokenizer.init(&t, code, "pkg_probe.odin", _silent_lint_tok_err)
+	for {
+		tk := tokenizer.scan(&t)
+		if tk.kind == .EOF do return false
+		if tk.kind == .Comment do continue
+		return tk.kind == .Package
+	}
+}
+
 // Emits a diagnostic on `@(component)` structs that omit `using base: [engine.]CompData` as their first field.
+// Uses real `core:odin/parser` AST inspection instead of line/substring scanning so words like
+// `"Destruction"` or `{` inside `@(component={...})` attribute strings never cause false positives.
 lint_missing_component_base :: proc(code, file_label: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
 	if code == "" || !strings.contains(code, "@(component") do return nil
 	out := make([dynamic]Studio_Diagnostic, 0, 2, allocator)
-	lines := strings.split_lines(code, context.temp_allocator)
-	for i := 0; i < len(lines); i += 1 {
-		tr := strings.trim_space(lines[i])
-		if tr == "" || strings.has_prefix(tr, "//") do continue
-		if !strings.contains(tr, "@(component") do continue
-		// Find struct declaration within next few lines
-		struct_line_idx := -1
-		for j := i; j < min(len(lines), i + 5); j += 1 {
-			jt := strings.trim_space(lines[j])
-			if strings.contains(jt, "struct") && strings.contains(jt, "{") {
-				struct_line_idx = j
-				break
-			}
-		}
-		if struct_line_idx < 0 do continue
+
+	line_offset := 0
+	parse_src := code
+	if !_has_leading_package_token(code) {
+		line_offset = 1
+		parse_src = strings.concatenate({"package _lint_tmp\n", code}, context.temp_allocator)
+	}
+
+	arena: mem.Dynamic_Arena
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	mem.dynamic_arena_init(&arena)
+	context.allocator = prev_a
+	defer {
+		pa := context.allocator
+		context.allocator = runtime.default_allocator()
+		mem.dynamic_arena_destroy(&arena)
+		context.allocator = pa
+	}
+
+	pf, _, _ := parse_odin_in_arena(parse_src, file_label != "" ? file_label : "component_lint.odin", false, &arena)
+	for decl in pf.decls {
+		if decl == nil do continue
+		vd, ok_v := decl.derived.(^ast.Value_Decl)
+		if !ok_v || len(vd.values) == 0 do continue
+		if !_attr_has_component(vd.attributes) do continue
+
+		st, is_st := vd.values[0].derived_expr.(^ast.Struct_Type)
+		if !is_st || st == nil do continue
+
 		has_comp_data := false
-		for k := struct_line_idx + 1; k < min(len(lines), struct_line_idx + 6); k += 1 {
-			kt := strings.trim_space(lines[k])
-			if kt == "" || strings.has_prefix(kt, "//") do continue
-			if strings.has_prefix(kt, "}") do break
-			if strings.contains(kt, "CompData") {
-				has_comp_data = true
+		if st.fields != nil && len(st.fields.list) > 0 {
+			f := st.fields.list[0]
+			if f != nil && (.Using in f.flags) {
+				if _field_type_is_comp_data(f.type) || (f.type == nil && len(f.names) > 0 && _field_type_is_comp_data(f.names[0])) {
+					has_comp_data = true
+				}
 			}
-			break
 		}
+
 		if !has_comp_data {
-			raw_line := lines[struct_line_idx]
+			raw_ln := st.tok_pos.line > 0 ? st.tok_pos.line : vd.pos.line
+			diag_line := max(raw_ln - line_offset, 1)
+			raw_line, _ := _line_slice_1based(code, diag_line)
 			col := 1
 			for col <= len(raw_line) && (raw_line[col - 1] == ' ' || raw_line[col - 1] == '\t') {
 				col += 1
 			}
 			append(&out, Studio_Diagnostic{
 				file       = strings.clone(file_label, allocator),
-				line       = struct_line_idx + 1,
+				line       = diag_line,
 				column     = col,
 				end_column = max(col + 6, len(strings.trim_right_space(raw_line)) + 1),
 				is_warning = false,
@@ -2663,6 +2789,7 @@ read_checker_snapshot :: proc(allocator := context.temp_allocator) -> Checker_Sn
 			compiler_ms   = _chk.pub_compiler_ms,
 			diagnostics   = stale_out,
 			summary_label = strings.clone("Typing... (waiting to check)", allocator),
+			checked_file  = _chk.req_file_abs != "" ? strings.clone(_chk.req_file_abs, allocator) : "",
 		}
 	}
 
@@ -2685,5 +2812,6 @@ read_checker_snapshot :: proc(allocator := context.temp_allocator) -> Checker_Sn
 		compiler_ms   = _chk.pub_compiler_ms,
 		diagnostics   = diags_out,
 		summary_label = strings.clone(_chk.pub_summary != "" ? _chk.pub_summary : "Ready", allocator),
+		checked_file  = _chk.req_file_abs != "" ? strings.clone(_chk.req_file_abs, allocator) : "",
 	}
 }

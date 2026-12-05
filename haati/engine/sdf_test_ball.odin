@@ -489,17 +489,19 @@ sdf_test_balls_render :: proc(view: Render_View) {
 			continue
 		}
 
+		base_lin := srgb_to_linear_rgb(comp.base_color.rgb)
+		em_lin   := srgb_to_linear_rgb(comp.emissive_color.rgb) * (max(comp.emissive_intensity, 0.0) * 2.0)
 		ubo := _Slime_Lens_UBO{
 			u_base_color = {
-				math.pow(max(comp.base_color.r, 0), f32(2.2)),
-				math.pow(max(comp.base_color.g, 0), f32(2.2)),
-				math.pow(max(comp.base_color.b, 0), f32(2.2)),
+				base_lin.x,
+				base_lin.y,
+				base_lin.z,
 				clamp(comp.lens_opacity, 0.05, 1.0),
 			},
 			u_emissive = {
-				math.pow(max(comp.emissive_color.r, 0), f32(2.2)) * max(comp.emissive_intensity, 0.0) * 2.0,
-				math.pow(max(comp.emissive_color.g, 0), f32(2.2)) * max(comp.emissive_intensity, 0.0) * 2.0,
-				math.pow(max(comp.emissive_color.b, 0), f32(2.2)) * max(comp.emissive_intensity, 0.0) * 2.0,
+				em_lin.x,
+				em_lin.y,
+				em_lin.z,
 				comp.emissive_enabled ? 1.0 : 0.0,
 			},
 			u_refl_params = {

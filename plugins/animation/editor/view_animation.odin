@@ -2023,6 +2023,7 @@ _pv_entry_tick :: proc(a: ^anim.Animation, dt: f32) {
 // loop after the window UI set the scrub state, right before the world renders.
 animation_preview_apply :: proc() {
 	if !_pv.active do return
+	preview.mark_frame_active()
 	w := engine.ctx_world()
 	if !engine.pool_valid(&w.transforms, engine.Handle(_pv.owner)) do _pv_preview_off()
 	if _pv.entry == 0 && _pv.clip == {} do _pv_preview_off()

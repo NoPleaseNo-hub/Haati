@@ -19,16 +19,16 @@ ROBOTO_FONT_DATA := #load("Roboto-Medium.ttf")
 // rows (e.g. the console's per-entry icon column, Unity-style).
 ICON_FONT_SIZE_LG :: 26
 
-// Standalone (non-merged) large Material icon font. Push it around a single
-// icon glyph, then pop back. Set by editor_fonts_init.
+// Base merged Roboto + Material Symbols font, set by editor_fonts_init.
+editor_base_font: ^im.Font
+
+// Alias to `editor_base_font` (scaled dynamically via PushFontFloat in ImGui 1.92).
 editor_icon_font_lg: ^im.Font
 
-// Composite Roboto + Phosphor icon font (`ICON_PH_*`), set by editor_fonts_init.
-// Push/pop with `widgets.push_phosphor_font()` / `widgets.pop_phosphor_font()` or
-// draw buttons via `widgets.phosphor_icon_button()`.
+// Standalone Phosphor icon font (`ICON_PH_*`), set by editor_fonts_init.
 editor_phosphor_font: ^im.Font
 
-// Scalable monospace vector font (ProggyVector + Material Symbols icons) for Code Studio.
+// Scalable monospace vector font for Code Studio.
 editor_mono_font: ^im.Font
 
 // Embedded Material Symbols & Phosphor glyph ranges; MUST outlive ImFontAtlas because ImGui v1.92
@@ -83,7 +83,7 @@ editor_fonts_init :: proc() {
 	// must be fully defaulted or text bakes invisible.
 	base_cfg := _font_config()
 	base_cfg.FontDataOwnedByAtlas = false // static (#load) data; imgui must not free
-	im.FontAtlas_AddFontFromMemoryTTF(
+	editor_base_font = im.FontAtlas_AddFontFromMemoryTTF(
 		fonts,
 		raw_data(ROBOTO_FONT_DATA),
 		i32(len(ROBOTO_FONT_DATA)),
@@ -91,9 +91,9 @@ editor_fonts_init :: proc() {
 		&base_cfg,
 	)
 
-	// Merge Material icons into the base font at the same explicit size.
-	// GlyphOffset nudges the icons down onto the text baseline (Material's em
-	// box is taller than Roboto's).
+	// Merge Material Symbols icons ONCE into the base font. ImGui 1.92 scales
+	// glyphs dynamically on demand via `PushFontFloat`, so large dialog/console
+	// icons and Code Studio gutter icons reuse `editor_base_font` directly.
 	icon_cfg := _font_config()
 	icon_cfg.MergeMode = true
 	icon_cfg.PixelSnapH = true
@@ -112,41 +112,17 @@ editor_fonts_init :: proc() {
 	// (editor/handles/icons.odin).
 	handles.icon_font_set(MATERIAL_FONT_DATA)
 
-	// Standalone large icon font (NOT merged) for the console's 2-row icon
-	// column. Same range, no GlyphOffset — it's drawn on its own, centered by
-	// the caller. FontDataOwnedByAtlas=false: shares the static #load buffer.
-	lg_cfg := _font_config(ICON_FONT_SIZE_LG)
-	lg_cfg.PixelSnapH = true
-	lg_cfg.GlyphMinAdvanceX = ICON_FONT_SIZE_LG
-	lg_cfg.FontDataOwnedByAtlas = false
-	editor_icon_font_lg = im.FontAtlas_AddFontFromMemoryTTF(
-		fonts,
-		raw_data(MATERIAL_FONT_DATA),
-		i32(len(MATERIAL_FONT_DATA)),
-		ICON_FONT_SIZE_LG,
-		&lg_cfg,
-		&_editor_icon_ranges[0],
-	)
-	widgets.dialog_icon_font = editor_icon_font_lg
+	widgets.base_font = editor_base_font
+	editor_icon_font_lg = editor_base_font
+	widgets.dialog_icon_font = editor_base_font
 
-	// Composite Roboto Medium + Phosphor Regular font (`ICON_PH_*` glyphs alongside readable text).
-	ph_base_cfg := _font_config()
-	ph_base_cfg.FontDataOwnedByAtlas = false
-	editor_phosphor_font = im.FontAtlas_AddFontFromMemoryTTF(
-		fonts,
-		raw_data(ROBOTO_FONT_DATA),
-		i32(len(ROBOTO_FONT_DATA)),
-		FONT_SIZE,
-		&ph_base_cfg,
-	)
-
+	// Standalone Phosphor Regular icon font (`ICON_PH_*`), loaded once (no duplicate Roboto).
 	ph_icon_cfg := _font_config()
-	ph_icon_cfg.MergeMode = true
 	ph_icon_cfg.PixelSnapH = true
 	ph_icon_cfg.GlyphMinAdvanceX = FONT_SIZE
 	ph_icon_cfg.GlyphOffset = im.Vec2{0, 2}
 	ph_icon_cfg.FontDataOwnedByAtlas = false
-	im.FontAtlas_AddFontFromMemoryTTF(
+	editor_phosphor_font = im.FontAtlas_AddFontFromMemoryTTF(
 		fonts,
 		raw_data(PHOSPHOR_FONT_DATA),
 		i32(len(PHOSPHOR_FONT_DATA)),
@@ -156,24 +132,10 @@ editor_fonts_init :: proc() {
 	)
 	widgets.phosphor_font = editor_phosphor_font
 
-	// Scalable vector monospace font (ProggyVector + Material Symbols icons) for Code Studio.
+	// Standalone scalable vector monospace font (ProggyVector) for Code Studio
+	// (gutter/lens Material glyphs are drawn explicitly with `widgets.base_font`).
 	mono_cfg := _font_config(FONT_SIZE)
 	mono_cfg.FontDataOwnedByAtlas = false
 	editor_mono_font = im.FontAtlas_AddFontDefaultVector(fonts, &mono_cfg)
-
-	mono_icon_cfg := _font_config(FONT_SIZE)
-	mono_icon_cfg.MergeMode = true
-	mono_icon_cfg.PixelSnapH = true
-	mono_icon_cfg.GlyphMinAdvanceX = FONT_SIZE
-	mono_icon_cfg.GlyphOffset = im.Vec2{0, 2}
-	mono_icon_cfg.FontDataOwnedByAtlas = false
-	im.FontAtlas_AddFontFromMemoryTTF(
-		fonts,
-		raw_data(MATERIAL_FONT_DATA),
-		i32(len(MATERIAL_FONT_DATA)),
-		FONT_SIZE,
-		&mono_icon_cfg,
-		&_editor_icon_ranges[0],
-	)
 	widgets.mono_font = editor_mono_font
 }

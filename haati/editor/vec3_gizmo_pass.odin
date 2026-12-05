@@ -45,6 +45,15 @@ _VEC3_COLOR_LOCAL :: [4]f32{0.22, 0.86, 1.0, 0.96}
 _VEC3_COLOR_WORLD :: [4]f32{1.0, 0.74, 0.22, 0.96}
 
 @(private = "file")
+_VEC3_COLOR_DIR :: [4]f32{0.35, 1.0, 0.56, 0.96}
+
+@(private = "file")
+_VEC3_COLOR_SCALE :: [4]f32{1.0, 0.52, 0.24, 0.96}
+
+@(private = "file")
+_VEC3_COLOR_ROT :: [4]f32{0.78, 0.52, 1.0, 0.96}
+
+@(private = "file")
 _octahedron_vertices :: proc(center: [3]f32, r: f32) -> (ring: [4][3]f32, top, bot: [3]f32) {
 	h := r * 1.38
 	ring = {
@@ -179,22 +188,8 @@ _vec3_pin_read_world :: proc(pin: ^inspector.Vec3_Gizmo_Pin) -> (world_pos, raw_
 }
 
 @(private = "file")
-_vec3_pin_write_world :: proc(pin: ^inspector.Vec3_Gizmo_Pin, new_world: [3]f32, commit_override: bool) {
+_vec3_pin_write_raw :: proc(pin: ^inspector.Vec3_Gizmo_Pin, new_val: [3]f32, commit_override: bool) {
 	if pin == nil do return
-	tw := engine.transform_world(pin.owner_tH)
-	new_val := new_world
-	if pin.local_space {
-		q := engine.quat_to_native(tw.rotation)
-		inv_q := linalg.quaternion_inverse(q)
-		unscaled := linalg.quaternion128_mul_vector3(inv_q, new_world - tw.position)
-		safe_scale := [3]f32{
-			abs(tw.scale.x) > 1e-6 ? tw.scale.x : 1,
-			abs(tw.scale.y) > 1e-6 ? tw.scale.y : 1,
-			abs(tw.scale.z) > 1e-6 ? tw.scale.z : 1,
-		}
-		new_val = unscaled / safe_scale
-	}
-
 	switch pin.kind {
 	case .Component_Field:
 		prop, vp, rok := inspector.vec3_gizmo_resolve_component_ptr(pin)
@@ -257,6 +252,25 @@ _vec3_pin_write_world :: proc(pin: ^inspector.Vec3_Gizmo_Pin, new_world: [3]f32,
 			}
 		}
 	}
+}
+
+@(private = "file")
+_vec3_pin_write_world :: proc(pin: ^inspector.Vec3_Gizmo_Pin, new_world: [3]f32, commit_override: bool) {
+	if pin == nil do return
+	tw := engine.transform_world(pin.owner_tH)
+	new_val := new_world
+	if pin.local_space {
+		q := engine.quat_to_native(tw.rotation)
+		inv_q := linalg.quaternion_inverse(q)
+		unscaled := linalg.quaternion128_mul_vector3(inv_q, new_world - tw.position)
+		safe_scale := [3]f32{
+			abs(tw.scale.x) > 1e-6 ? tw.scale.x : 1,
+			abs(tw.scale.y) > 1e-6 ? tw.scale.y : 1,
+			abs(tw.scale.z) > 1e-6 ? tw.scale.z : 1,
+		}
+		new_val = unscaled / safe_scale
+	}
+	_vec3_pin_write_raw(pin, new_val, commit_override)
 }
 
 @(private = "file")
@@ -354,8 +368,194 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 	for i := 0; i < len(pins); i += 1 {
 		pin := &pins[i]
 		if !engine.transform_active_in_hierarchy(pin.owner_tH) do continue
-		world_pos, _, owner_pos, ok := _vec3_pin_read_world(pin)
+		world_pos, raw_vec, owner_pos, ok := _vec3_pin_read_world(pin)
 		if !ok do continue
+
+		is_selected := selected_id == pin.id
+		locked := engine.node_is_locked_in_hierarchy(pin.owner_tH)
+		owner_rot := engine.quat_to_native(engine.transform_world_rotation(pin.owner_tH))
+
+		gizmo_size_at :: #force_inline proc(view: engine.Render_View, p: [3]f32) -> f32 {
+			d: f32
+			if abs(view.proj[3, 3]) > 0.5 && abs(view.proj[1, 1]) > 1e-6 {
+				half_h := 1.0 / abs(view.proj[1, 1])
+				d = half_h / math.tan(math.to_radians(SCENE_CAM_FOV_DEG) * 0.5)
+			} else {
+				d = max(linalg.length(p - view.cam_pos), 0.25)
+			}
+			return d * _GIZMO_SIZE_FACTOR
+		}
+
+		// Non-Position semantics: Direction / Scale / Rotation_Euler
+		if pin.semantic == .Direction || pin.semantic == .Scale || pin.semantic == .Rotation_Euler {
+			anchor_pos := owner_pos
+			cam_depth := linalg.dot(anchor_pos - v.cam_pos, cam_fwd)
+			if cam_depth <= SCENE_CAM_NEAR && !is_selected do continue
+
+			gizmos.in_world_space()
+			gizmos.with_depth_test(false)
+
+			if pin.semantic == .Direction {
+				dir_n := linalg.normalize0(raw_vec)
+				if linalg.length2(dir_n) < 1e-8 do dir_n = {0, 1, 0}
+				dir_world := pin.local_space ? linalg.normalize0(linalg.quaternion128_mul_vector3(owner_rot, dir_n)) : dir_n
+				arrow_len := max(handles.world_per_pixels(anchor_pos, 72.0), 0.75)
+				tip := anchor_pos + dir_world * arrow_len
+
+				rad := handles.world_per_pixels(tip, is_selected ? 10.0 : 8.0)
+				pick_d := _register_diamond_contour_handles(pin.id, tip, rad, cam_back, prio = 2)
+				if pick_d.started && !_vec3_gizmo_dragging {
+					inspector.vec3_gizmo_select(pin.id)
+					selected_id = pin.id
+					is_selected = true
+					if sel_scene_active() != pin.owner_tH {
+						sel_scene_only(pin.owner_tH)
+						engine.inspector_set_active_selection(pin.owner_tH)
+						engine.inspector_set_selection_all({pin.owner_tH})
+						_last_vec3_scene_active = pin.owner_tH
+					}
+				}
+				dcol := [4]f32{1.00, 0.95, 0.36, 1.00} if is_selected else (handles.COLOR_HOT if pick_d.hot else _VEC3_COLOR_DIR)
+				gizmos.with_color(dcol)
+				gizmos.line_arrow(anchor_pos, tip, arrow_len * 0.16)
+				_draw_octahedron_diamond(tip, rad * 0.85, dcol, is_selected, pick_d.hot)
+				gizmos.with_color(dcol)
+				gizmos.label(tip, fmt.tprintf("%s (Dir)", pin.label), align = {0.5, 1.0}, offset_px = {0, -16}, scale = 0.92)
+
+				if is_selected && !locked {
+					owns_active_gizmo = true
+					if !handles.dragging() do gizmo_end_drag_if_any()
+					g_sz := gizmo_size_at(v, tip)
+					if g_sz > 0 {
+						move_tip := tip
+						move_d := handles.position_handle(handles.id_of(pin.id, 2), &move_tip, owner_rot if (pin.local_space && gizmo_space == .Local) else quaternion128(1), g_sz, prio = 10)
+						if move_d.started {
+							_vec3_gizmo_dragging = true
+							if tgt, tok := _vec3_gizmo_undo_target(pin); tok {
+								tgts := [1]undo.Edit_Target{tgt}
+								handles.begin_drag_edit(&_vec3_gizmo_edit, tgts[:], fmt.tprintf("Aim %s", pin.label))
+							}
+						}
+						if _vec3_gizmo_dragging && (move_d.dragging || move_d.released) {
+							nd_world := linalg.normalize0(move_tip - anchor_pos)
+							if linalg.length2(nd_world) > 1e-8 {
+								nd_out := pin.local_space ? linalg.normalize0(linalg.quaternion128_mul_vector3(linalg.quaternion_inverse(owner_rot), nd_world)) : nd_world
+								_vec3_pin_write_raw(pin, nd_out, commit_override = move_d.released)
+							}
+						}
+						if move_d.released || (_vec3_gizmo_dragging && !move_d.dragging) {
+							_vec3_gizmo_dragging = false
+							undo.edit_session_end(&_vec3_gizmo_edit)
+						}
+					}
+				}
+			} else if pin.semantic == .Scale {
+				box_sz := [3]f32{max(abs(raw_vec.x), 0.05), max(abs(raw_vec.y), 0.05), max(abs(raw_vec.z), 0.05)}
+				rad := handles.world_per_pixels(anchor_pos, is_selected ? 10.0 : 8.0)
+				badge_pos := anchor_pos + {0, box_sz.y * 0.5 + handles.world_per_pixels(anchor_pos, 18.0), 0}
+				pick_d := _register_diamond_contour_handles(pin.id, badge_pos, rad, cam_back, prio = 2)
+				if pick_d.started && !_vec3_gizmo_dragging {
+					inspector.vec3_gizmo_select(pin.id)
+					selected_id = pin.id
+					is_selected = true
+					if sel_scene_active() != pin.owner_tH {
+						sel_scene_only(pin.owner_tH)
+						engine.inspector_set_active_selection(pin.owner_tH)
+						engine.inspector_set_selection_all({pin.owner_tH})
+						_last_vec3_scene_active = pin.owner_tH
+					}
+				}
+				scol := [4]f32{1.00, 0.95, 0.36, 1.00} if is_selected else (handles.COLOR_HOT if pick_d.hot else _VEC3_COLOR_SCALE)
+				{
+					_ = gizmos.with_matrix(linalg.matrix4_translate_f32(anchor_pos) * linalg.matrix4_from_quaternion_f32(owner_rot))
+					gizmos.with_color(scol)
+					gizmos.wire_box({}, box_sz)
+				}
+				_draw_octahedron_diamond(badge_pos, rad * 0.80, scol, is_selected, pick_d.hot)
+				gizmos.with_color(scol)
+				gizmos.label(badge_pos, fmt.tprintf("%s (Scale)", pin.label), align = {0.5, 1.0}, offset_px = {0, -16}, scale = 0.92)
+
+				if is_selected && !locked {
+					owns_active_gizmo = true
+					if !handles.dragging() do gizmo_end_drag_if_any()
+					g_sz := gizmo_size_at(v, anchor_pos)
+					if g_sz > 0 {
+						edit_sc := raw_vec
+						sc_d := handles.scale_handle(handles.id_of(pin.id, 3), &edit_sc, anchor_pos, owner_rot, g_sz, prio = 10)
+						if sc_d.started {
+							_vec3_gizmo_dragging = true
+							if tgt, tok := _vec3_gizmo_undo_target(pin); tok {
+								tgts := [1]undo.Edit_Target{tgt}
+								handles.begin_drag_edit(&_vec3_gizmo_edit, tgts[:], fmt.tprintf("Scale %s", pin.label))
+							}
+						}
+						if _vec3_gizmo_dragging && (sc_d.dragging || sc_d.released) {
+							_vec3_pin_write_raw(pin, edit_sc, commit_override = sc_d.released)
+						}
+						if sc_d.released || (_vec3_gizmo_dragging && !sc_d.dragging) {
+							_vec3_gizmo_dragging = false
+							undo.edit_session_end(&_vec3_gizmo_edit)
+						}
+					}
+				}
+			} else { // .Rotation_Euler
+				rad := handles.world_per_pixels(anchor_pos, is_selected ? 10.0 : 8.0)
+				q_local := engine.quat_to_native(engine.quat_from_euler_xyz(raw_vec.x, raw_vec.y, raw_vec.z))
+				q_draw := pin.local_space ? (owner_rot * q_local) : q_local
+				axis_len := max(handles.world_per_pixels(anchor_pos, 52.0), 0.55)
+				badge_pos := anchor_pos + linalg.quaternion128_mul_vector3(q_draw, [3]f32{0, axis_len * 0.75, 0})
+				pick_d := _register_diamond_contour_handles(pin.id, badge_pos, rad, cam_back, prio = 2)
+				if pick_d.started && !_vec3_gizmo_dragging {
+					inspector.vec3_gizmo_select(pin.id)
+					selected_id = pin.id
+					is_selected = true
+					if sel_scene_active() != pin.owner_tH {
+						sel_scene_only(pin.owner_tH)
+						engine.inspector_set_active_selection(pin.owner_tH)
+						engine.inspector_set_selection_all({pin.owner_tH})
+						_last_vec3_scene_active = pin.owner_tH
+					}
+				}
+				rcol := [4]f32{1.00, 0.95, 0.36, 1.00} if is_selected else (handles.COLOR_HOT if pick_d.hot else _VEC3_COLOR_ROT)
+				axis_cols := handles.COLOR_AXES
+				for ax_i in 0 ..< 3 {
+					e_v: [3]f32
+					e_v[ax_i] = axis_len
+					gizmos.with_color(axis_cols[ax_i])
+					gizmos.line(anchor_pos, anchor_pos + linalg.quaternion128_mul_vector3(q_draw, e_v))
+				}
+				_draw_octahedron_diamond(badge_pos, rad * 0.80, rcol, is_selected, pick_d.hot)
+				gizmos.with_color(rcol)
+				gizmos.label(badge_pos, fmt.tprintf("%s (Rot)", pin.label), align = {0.5, 1.0}, offset_px = {0, -16}, scale = 0.92)
+
+				if is_selected && !locked {
+					owns_active_gizmo = true
+					if !handles.dragging() do gizmo_end_drag_if_any()
+					g_sz := gizmo_size_at(v, anchor_pos)
+					if g_sz > 0 {
+						rot_q := q_draw
+						rot_d := handles.rotation_handle(handles.id_of(pin.id, 4), &rot_q, anchor_pos, g_sz, local = true, prio = 10)
+						if rot_d.started {
+							_vec3_gizmo_dragging = true
+							if tgt, tok := _vec3_gizmo_undo_target(pin); tok {
+								tgts := [1]undo.Edit_Target{tgt}
+								handles.begin_drag_edit(&_vec3_gizmo_edit, tgts[:], fmt.tprintf("Rotate %s", pin.label))
+							}
+						}
+						if _vec3_gizmo_dragging && (rot_d.dragging || rot_d.released) {
+							out_q := pin.local_space ? (linalg.quaternion_inverse(owner_rot) * rot_q) : rot_q
+							new_euler := engine.quat_to_euler_xyz(engine.quat_from_native(out_q))
+							_vec3_pin_write_raw(pin, new_euler, commit_override = rot_d.released)
+						}
+						if rot_d.released || (_vec3_gizmo_dragging && !rot_d.dragging) {
+							_vec3_gizmo_dragging = false
+							undo.edit_session_end(&_vec3_gizmo_edit)
+						}
+					}
+				}
+			}
+			continue
+		}
 
 		cam_depth := linalg.dot(world_pos - v.cam_pos, cam_fwd)
 		if cam_depth <= SCENE_CAM_NEAR && selected_id != pin.id do continue
@@ -363,8 +563,6 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 		gizmos.in_world_space()
 		gizmos.with_depth_test(false)
 
-		is_selected := selected_id == pin.id
-		locked := engine.node_is_locked_in_hierarchy(pin.owner_tH)
 		base_col := pin.local_space ? _VEC3_COLOR_LOCAL : _VEC3_COLOR_WORLD
 		radius := handles.world_per_pixels(world_pos, is_selected ? 11.0 : 9.0)
 

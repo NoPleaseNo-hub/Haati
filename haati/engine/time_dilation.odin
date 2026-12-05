@@ -68,6 +68,12 @@ reset_time_scale :: proc() {
 	time_settings.time_scale = 1.0
 }
 
+// Clears any runtime global time-scale override so authored `time_settings.time_scale` takes effect again.
+clear_time_scale_override :: proc() {
+	_time_dilation.has_global_override = false
+	_time_dilation.global_override     = 1.0
+}
+
 // Called at the start of a simulation frame (`simulate.tick` / `app.main`) to record the raw unscaled frame delta.
 begin_frame_time :: #force_inline proc(raw_dt: f32) {
 	if raw_dt > 0.0 {

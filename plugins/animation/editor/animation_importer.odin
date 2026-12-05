@@ -19,12 +19,15 @@ import "haati:engine/log"
 import anim "haati:packages/animation"
 import cgltf "vendor:cgltf"
 
+@(private = "file")
+_ANIM_IMPORTER_EXTS := [1]string{".anim"}
+
 @(phase={key=ImportersInit, order=1, mode=Editor})
 animation_importers_init :: proc() {
 	asset_pipeline.importer_register({
 		name         = "animation",
 		version      = 1,
-		extensions   = {".anim"},
+		extensions   = _ANIM_IMPORTER_EXTS[:],
 		settings_tid = typeid_of(anim.Animation_Clip_Settings),
 		run          = _import_animation,
 	})

@@ -420,18 +420,8 @@ editor_visuals_window_draw :: proc() {
 	im.Spacing()
 
 	// ─────────────────────────────────────────────────────────────
-	// 6. BUNDLED SHARED FONT (SEGOE UI)
+	// 6. LOADING SCREEN PREVIEW (same widget the startup/import overlay draws)
 	// ─────────────────────────────────────────────────────────────
-	if im.CollapsingHeader("Bundled Shared Font (TrueType)") {
-		im.TextColoredUnformatted(p.accent, fmt.ctprintf("Bundled Font: %s", ev.get_shared_font_name()))
-		im.TextDisabled("Location: haati/editor/editor_visuals/assets/fonts/segoeui.ttf")
-		im.TextDisabledUnformatted(fmt.ctprintf("File Size: %d bytes (~975 KB TrueType with full Unicode Latin & Greek coverage)", len(ev.get_shared_font_data())))
-		im.Spacing()
-		im.TextWrappedUnformatted("This font is bundled directly into the Editor Visuals plugin so other plugins can load it without requiring separate font files.")
-		im.TextDisabled("Plugin API usage: data := editor_visuals.get_shared_font_data()")
-	}
-
-	// 7. LOADING SCREEN PREVIEW (same widget the startup/import overlay draws)
 	if im.CollapsingHeader("Loading Screen Preview") {
 		im.SliderFloat("Ripple Strength", &_splash_ripple, 0.0, 3.0)
 		im.Checkbox("Ice Glow Halo", &_splash_glow)

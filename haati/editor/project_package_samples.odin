@@ -107,7 +107,7 @@ _sample_copy_recursive :: proc(src, dst: string) -> bool {
 
 @(private = "file")
 _sample_after_change :: proc(verb, name: string) {
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
 	// The shown package's Used by and installed marks change with the sample.
 	inspector.package_manifest_reload()

@@ -1,0 +1,902 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wunused-variable"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct ParticlesBuf
+{
+    GpuParticle particles[1];
+};
+
+struct GpuVfxCounters
+{
+    uint alive_count;
+    uint next_alive_count;
+    int dead_count;
+    uint alive_parity;
+    uint draw_sprite_add;
+    uint draw_sprite_alpha;
+    uint draw_smoke_alpha;
+    uint ribbon_add_count;
+    uint ribbon_alpha_count;
+    uint sub_spawn_count;
+    uint contact_count;
+    uint telemetry_collisions;
+    uint telemetry_p2p_pairs;
+    uint telemetry_hash_overflows;
+    uint telemetry_hash_inserts;
+    uint pad0;
+    uint ribbon_add_list[1024];
+    uint ribbon_alpha_list[1024];
+    uint ribbon_head[1024];
+    uint ribbon_len[1024];
+};
+
+struct CountersBuf
+{
+    GpuVfxCounters ctr;
+};
+
+struct SimUBO
+{
+    float4 dt_time;
+    float4 wind_sub;
+    float4 sdf_info;
+    float4 sdf_near_origin_step;
+    float4 sdf_far_origin_step;
+    uint4 flags;
+};
+
+struct DeadStackBuf
+{
+    uint dead_stack[1];
+};
+
+struct AliveInBuf
+{
+    uint alive_in[1];
+};
+
+struct GpuParticle_1
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct GpuVfxEmitter
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct GpuVfxEmitter_1
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct EmittersBuf
+{
+    GpuVfxEmitter_1 emitters[1];
+};
+
+struct HashCntBuf
+{
+    uint hash_counts[1];
+};
+
+struct HashSlotsBuf
+{
+    uint hash_slots[1];
+};
+
+struct GpuVfxContact
+{
+    float4 pos_speed;
+    float4 normal_meta;
+};
+
+struct ContactsBuf
+{
+    GpuVfxContact contacts[1];
+};
+
+struct GpuVfxSpawnReq
+{
+    float4 pos_speed;
+    float4 dir_count;
+    float4 col_override;
+    uint4 meta;
+};
+
+struct SubReqsBuf
+{
+    GpuVfxSpawnReq sub_reqs[1];
+};
+
+struct GpuVfxRibbonNode
+{
+    float4 pos_width;
+    float4 col_age;
+};
+
+struct GpuVfxRibbonNode_1
+{
+    float4 pos_width;
+    float4 col_age;
+};
+
+struct RibbonBuf
+{
+    GpuVfxRibbonNode_1 ribbon_nodes[1];
+};
+
+struct AliveOutBuf
+{
+    uint alive_out[1];
+};
+
+struct DrawListsBuf
+{
+    uint draw_lists[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(128u, 1u, 1u);
+
+static inline __attribute__((always_inline))
+void kill_particle(thread const uint& p_idx, device ParticlesBuf& v_523, device CountersBuf& v_537, constant SimUBO& v_552, device DeadStackBuf& v_563)
+{
+    ((device float*)&v_523.particles[p_idx].pos_age)[3u] = -1.0;
+    int _542 = atomic_fetch_add_explicit((device atomic_int*)&v_537.ctr.dead_count, 1, memory_order_relaxed);
+    int top = _542;
+    bool _544 = top >= 0;
+    bool _557;
+    if (_544)
+    {
+        _557 = uint(top) < uint(v_552.dt_time.w);
+    }
+    else
+    {
+        _557 = _544;
+    }
+    if (_557)
+    {
+        v_563.dead_stack[uint(top)] = p_idx;
+    }
+}
+
+static inline __attribute__((always_inline))
+uint vfx_meta_emitter(thread const uint& m)
+{
+    return m & 1023u;
+}
+
+static inline __attribute__((always_inline))
+float3 vfx_curl_noise(thread const float3& p, thread const float& t)
+{
+    float3 q = p + float3(t * 0.37000000476837158203125, (-t) * 0.23000000417232513427734375, t * 0.189999997615814208984375);
+    float sx = sin((q.y * 1.7000000476837158203125) + cos((q.z * 1.2999999523162841796875) + (t * 0.5))) - cos((q.z * 1.89999997615814208984375) + sin(q.x * 1.10000002384185791015625));
+    float sy = sin((q.z * 1.5) + cos((q.x * 1.60000002384185791015625) - (t * 0.4000000059604644775390625))) - cos((q.x * 1.39999997615814208984375) + sin(q.y * 1.7999999523162841796875));
+    float sz = sin((q.x * 1.7999999523162841796875) + cos((q.y * 1.2000000476837158203125) + (t * 0.60000002384185791015625))) - cos((q.y * 1.7000000476837158203125) + sin(q.z * 1.5));
+    float3 q2 = (q * 2.13000011444091796875) + float3(1.7000000476837158203125, 3.099999904632568359375, 5.30000019073486328125);
+    sx += (0.449999988079071044921875 * (sin(q2.y + cos(q2.z)) - cos(q2.x + sin(q2.y))));
+    sy += (0.449999988079071044921875 * (sin(q2.z + cos(q2.x)) - cos(q2.y + sin(q2.z))));
+    sz += (0.449999988079071044921875 * (sin(q2.x + cos(q2.y)) - cos(q2.z + sin(q2.x))));
+    return float3(sx, sy, sz) * 0.64999997615814208984375;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_spatial_cell_hash(thread const int3& c)
+{
+    uint h = ((uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u)) ^ (uint(c.z) * 83492791u);
+    return h & 65535u;
+}
+
+static inline __attribute__((always_inline))
+float vfx_sample_sdf(thread const texture3d<float> sdf_near, thread const sampler sdf_nearSmplr, thread const texture3d<float> sdf_far, thread const sampler sdf_farSmplr, thread const float4& sdf_info, thread const float4& near_origin_step, thread const float4& far_origin_step, thread const float3& world_pos)
+{
+    if (sdf_info.x <= 0.5)
+    {
+        return 100.0;
+    }
+    float3 nuvw = (world_pos - near_origin_step.xyz) * sdf_info.z;
+    bool _317 = all(nuvw > float3(0.0199999995529651641845703125));
+    bool _325;
+    if (_317)
+    {
+        _325 = all(nuvw < float3(0.980000019073486328125));
+    }
+    else
+    {
+        _325 = _317;
+    }
+    if (_325)
+    {
+        float dn = sdf_near.sample(sdf_nearSmplr, nuvw, level(0.0)).x;
+        float margin = fast::min(fast::min(nuvw.x, 1.0 - nuvw.x), fast::min(fast::min(nuvw.y, 1.0 - nuvw.y), fast::min(nuvw.z, 1.0 - nuvw.z)));
+        if (margin < 0.07999999821186065673828125)
+        {
+            float3 fuvw = (world_pos - far_origin_step.xyz) * sdf_info.w;
+            bool _373 = all(fuvw > float3(0.00999999977648258209228515625));
+            bool _381;
+            if (_373)
+            {
+                _381 = all(fuvw < float3(0.9900000095367431640625));
+            }
+            else
+            {
+                _381 = _373;
+            }
+            if (_381)
+            {
+                float df = sdf_far.sample(sdf_farSmplr, fuvw, level(0.0)).x;
+                return mix(df, dn, smoothstep(0.0199999995529651641845703125, 0.07999999821186065673828125, margin));
+            }
+        }
+        return dn;
+    }
+    float3 fuvw_1 = (world_pos - far_origin_step.xyz) * sdf_info.w;
+    bool _407 = all(fuvw_1 > float3(0.00999999977648258209228515625));
+    bool _413;
+    if (_407)
+    {
+        _413 = all(fuvw_1 < float3(0.9900000095367431640625));
+    }
+    else
+    {
+        _413 = _407;
+    }
+    if (_413)
+    {
+        return sdf_far.sample(sdf_farSmplr, fuvw_1, level(0.0)).x;
+    }
+    return 100.0;
+}
+
+static inline __attribute__((always_inline))
+float3 vfx_sdf_normal(thread const texture3d<float> sdf_near, thread const sampler sdf_nearSmplr, thread const texture3d<float> sdf_far, thread const sampler sdf_farSmplr, thread const float4& sdf_info, thread const float4& near_origin_step, thread const float4& far_origin_step, thread const float3& p)
+{
+    float h = fast::max(near_origin_step.w * 0.64999997615814208984375, 0.07999999821186065673828125);
+    float3 k0 = float3(1.0, -1.0, -1.0);
+    float3 k1 = float3(-1.0, -1.0, 1.0);
+    float3 k2 = float3(-1.0, 1.0, -1.0);
+    float3 k3 = float3(1.0);
+    float4 param = sdf_info;
+    float4 param_1 = near_origin_step;
+    float4 param_2 = far_origin_step;
+    float3 param_3 = p + (k0 * h);
+    float4 param_4 = sdf_info;
+    float4 param_5 = near_origin_step;
+    float4 param_6 = far_origin_step;
+    float3 param_7 = p + (k1 * h);
+    float4 param_8 = sdf_info;
+    float4 param_9 = near_origin_step;
+    float4 param_10 = far_origin_step;
+    float3 param_11 = p + (k2 * h);
+    float4 param_12 = sdf_info;
+    float4 param_13 = near_origin_step;
+    float4 param_14 = far_origin_step;
+    float3 param_15 = p + (k3 * h);
+    float3 g = (((k0 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param, param_1, param_2, param_3)) + (k1 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param_4, param_5, param_6, param_7))) + (k2 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param_8, param_9, param_10, param_11))) + (k3 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param_12, param_13, param_14, param_15));
+    float len = length(g);
+    float3 _507;
+    if (len > 9.9999997473787516355514526367188e-06)
+    {
+        _507 = g / float3(len);
+    }
+    else
+    {
+        _507 = float3(0.0, 1.0, 0.0);
+    }
+    return _507;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_meta_bounces(thread const uint& m)
+{
+    return (m >> 16u) & 255u;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_meta_with_bounces(thread const uint& m, thread const uint& b)
+{
+    return (m & 4278255615u) | ((b & 255u) << 16u);
+}
+
+static inline __attribute__((always_inline))
+uint vfx_meta_render_mode(thread const uint& m)
+{
+    return (m >> 10u) & 3u;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_meta_blend_mode(thread const uint& m)
+{
+    return (m >> 12u) & 1u;
+}
+
+kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_552 [[buffer(0)]], device CountersBuf& v_537 [[buffer(1)]], device AliveOutBuf& _1857 [[buffer(2)]], device DeadStackBuf& v_563 [[buffer(3)]], const device AliveInBuf& _616 [[buffer(4)]], device DrawListsBuf& _1877 [[buffer(4)]], const device EmittersBuf& _689 [[buffer(5)]], device ContactsBuf& _1376 [[buffer(5)]], const device HashCntBuf& _930 [[buffer(6)]], device SubReqsBuf& _1444 [[buffer(6)]], const device HashSlotsBuf& _961 [[buffer(7)]], device RibbonBuf& _1719 [[buffer(7)]], texture3d<float> u_sdf_near [[texture(0)]], texture3d<float> u_sdf_far [[texture(1)]], sampler u_sdf_nearSmplr [[sampler(0)]], sampler u_sdf_farSmplr [[sampler(1)]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    threadgroup uint wg_alive;
+    threadgroup uint wg_s_add;
+    threadgroup uint wg_s_alpha;
+    threadgroup uint wg_smoke;
+    threadgroup uint wg_p2p;
+    threadgroup uint wg_coll;
+    threadgroup uint base_alive;
+    threadgroup uint base_s_add;
+    threadgroup uint base_s_alpha;
+    threadgroup uint base_smoke;
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        wg_alive = 0u;
+        wg_s_add = 0u;
+        wg_s_alpha = 0u;
+        wg_smoke = 0u;
+        wg_p2p = 0u;
+        wg_coll = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint max_p = uint(v_552.dt_time.w);
+    uint thread_i = gl_GlobalInvocationID.x;
+    uint alive_n = v_537.ctr.alive_count;
+    bool survived = false;
+    uint p_idx = 0u;
+    uint local_alive_off = 0u;
+    uint draw_kind = 0u;
+    uint local_draw_off = 0u;
+    GpuParticle_1 p;
+    GpuVfxEmitter em;
+    uint _1677;
+    GpuVfxRibbonNode node;
+    do
+    {
+        if (thread_i >= alive_n)
+        {
+            break;
+        }
+        p_idx = _616.alive_in[thread_i];
+        if (p_idx >= max_p)
+        {
+            break;
+        }
+        p.pos_age = v_523.particles[p_idx].pos_age;
+        p.vel_life = v_523.particles[p_idx].vel_life;
+        p.col = v_523.particles[p_idx].col;
+        p.aux = v_523.particles[p_idx].aux;
+        float age = p.pos_age.w;
+        float max_life = p.vel_life.w;
+        if ((age < 0.0) || (max_life <= 0.0))
+        {
+            break;
+        }
+        float dt = fast::clamp(v_552.dt_time.x, 0.0, 0.0500000007450580596923828125);
+        age += dt;
+        if (age >= max_life)
+        {
+            uint param = p_idx;
+            kill_particle(param, v_523, v_537, v_552, v_563);
+            break;
+        }
+        uint meta = as_type<uint>(p.aux.w);
+        uint param_1 = meta;
+        uint e_idx = min(vfx_meta_emitter(param_1), 255u);
+        em.pos_radius = _689.emitters[e_idx].pos_radius;
+        em.dir_spread = _689.emitters[e_idx].dir_spread;
+        em.vel_life = _689.emitters[e_idx].vel_life;
+        em.size_rot = _689.emitters[e_idx].size_rot;
+        em.color_start = _689.emitters[e_idx].color_start;
+        em.color_end = _689.emitters[e_idx].color_end;
+        em.physics = _689.emitters[e_idx].physics;
+        em.turbulence = _689.emitters[e_idx].turbulence;
+        em.sdf_params = _689.emitters[e_idx].sdf_params;
+        em.p2p_params = _689.emitters[e_idx].p2p_params;
+        em.p2p_extra = _689.emitters[e_idx].p2p_extra;
+        em.render_params = _689.emitters[e_idx].render_params;
+        em.attractor_pos = _689.emitters[e_idx].attractor_pos;
+        em.flags = _689.emitters[e_idx].flags;
+        float3 pos = p.pos_age.xyz;
+        float3 vel = p.vel_life.xyz;
+        float heat = p.aux.z;
+        float life_frac = fast::clamp(age / max_life, 0.0, 1.0);
+        vel.y -= (em.physics.x * dt);
+        vel += (v_552.wind_sub.xyz * (em.turbulence.z * dt));
+        if (em.turbulence.x > 9.9999997473787516355514526367188e-05)
+        {
+            float3 param_2 = pos * fast::max(em.turbulence.y, 0.100000001490116119384765625);
+            float param_3 = v_552.dt_time.y;
+            float3 curl = vfx_curl_noise(param_2, param_3);
+            vel += (curl * (em.turbulence.x * dt));
+        }
+        if (abs(em.attractor_pos.w) > 9.9999997473787516355514526367188e-05)
+        {
+            float3 to_att = em.attractor_pos.xyz - pos;
+            float dist_sq = dot(to_att, to_att) + 0.25;
+            float3 dir_att = to_att * rsqrt(dist_sq);
+            vel += (dir_att * ((em.attractor_pos.w / (1.0 + (dist_sq * 0.0500000007450580596923828125))) * dt));
+        }
+        int p2p_mode = int(em.p2p_params.x + 0.5);
+        bool _835 = p2p_mode != 0;
+        bool _842;
+        if (_835)
+        {
+            _842 = (v_552.flags.w & 1u) != 0u;
+        }
+        else
+        {
+            _842 = _835;
+        }
+        if (_842)
+        {
+            float nbr_r = fast::max(em.p2p_params.y, 0.100000001490116119384765625);
+            float nbr_r2 = nbr_r * nbr_r;
+            uint max_nbr = clamp(uint(em.p2p_extra.y), 4u, 24u);
+            float3 sep_sum = float3(0.0);
+            float3 align_sum = float3(0.0);
+            float3 coh_sum = float3(0.0);
+            float3 fluid_f = float3(0.0);
+            float heat_in = 0.0;
+            float3 best_chain = float3(0.0);
+            float best_chain_score = -1.0;
+            uint nbr_count = 0u;
+            uint pair_checks = 0u;
+            float3 scaled = (pos * v_552.dt_time.z) - float3(0.5);
+            int3 base_c = int3(floor(scaled));
+            for (int dz = 0; (dz <= 1) && (nbr_count < max_nbr); dz++)
+            {
+                for (int dy = 0; (dy <= 1) && (nbr_count < max_nbr); dy++)
+                {
+                    for (int dx = 0; (dx <= 1) && (nbr_count < max_nbr); dx++)
+                    {
+                        int3 param_4 = base_c + int3(dx, dy, dz);
+                        uint bucket = vfx_spatial_cell_hash(param_4);
+                        uint cnt = _930.hash_counts[bucket];
+                        if (cnt == 0u)
+                        {
+                            continue;
+                        }
+                        cnt = min(cnt, 16u);
+                        uint base_slot = bucket * 16u;
+                        for (uint s = 0u; (s < cnt) && (nbr_count < max_nbr); s++)
+                        {
+                            uint j = _961.hash_slots[base_slot + s];
+                            if (j == p_idx)
+                            {
+                                continue;
+                            }
+                            pair_checks++;
+                            float3 q_pos = v_523.particles[j].pos_age.xyz;
+                            float3 diff = pos - q_pos;
+                            float d2 = dot(diff, diff);
+                            if ((d2 >= nbr_r2) || (d2 < 9.9999999747524270787835121154785e-07))
+                            {
+                                continue;
+                            }
+                            float d = sqrt(d2);
+                            float w = 1.0 - (d / nbr_r);
+                            nbr_count++;
+                            if (p2p_mode == 1)
+                            {
+                                float3 q_vel = v_523.particles[j].vel_life.xyz;
+                                sep_sum += ((diff / float3(d)) * w);
+                                align_sum += q_vel;
+                                coh_sum += q_pos;
+                            }
+                            else
+                            {
+                                if (p2p_mode == 2)
+                                {
+                                    float3 q_vel_1 = v_523.particles[j].vel_life.xyz;
+                                    fluid_f += ((diff / float3(d)) * (w * w));
+                                    align_sum += ((q_vel_1 - vel) * w);
+                                }
+                                else
+                                {
+                                    if (p2p_mode == 3)
+                                    {
+                                        float q_heat = ((device float*)&v_523.particles[j].aux)[2u];
+                                        if (q_heat > heat)
+                                        {
+                                            heat_in += ((q_heat - heat) * w);
+                                        }
+                                        fluid_f += ((diff / float3(d)) * (w * 0.25));
+                                    }
+                                    else
+                                    {
+                                        if (p2p_mode == 4)
+                                        {
+                                            float score = ((device float*)&v_523.particles[j].aux)[2u] + w;
+                                            if ((score > best_chain_score) && (d > 0.0500000007450580596923828125))
+                                            {
+                                                best_chain_score = score;
+                                                best_chain = (q_pos - pos) / float3(d);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pair_checks > 0u)
+            {
+                uint _1127 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_p2p, pair_checks, memory_order_relaxed);
+            }
+            if (nbr_count > 0u)
+            {
+                float inv_n = 1.0 / float(nbr_count);
+                if (p2p_mode == 1)
+                {
+                    float3 steer = ((sep_sum * em.p2p_params.z) + (((align_sum * inv_n) - vel) * em.p2p_params.w)) + (((coh_sum * inv_n) - pos) * em.p2p_extra.x);
+                    vel += (steer * dt);
+                }
+                else
+                {
+                    if (p2p_mode == 2)
+                    {
+                        vel += (((fluid_f * em.p2p_params.z) + (align_sum * em.p2p_params.w)) * dt);
+                    }
+                    else
+                    {
+                        if (p2p_mode == 3)
+                        {
+                            heat = fast::clamp(heat + ((heat_in * em.p2p_params.w) * dt), 0.0, 5.0);
+                            vel.y += ((heat * em.p2p_extra.x) * dt);
+                            vel += (fluid_f * (em.p2p_params.z * dt));
+                        }
+                        else
+                        {
+                            if ((p2p_mode == 4) && (best_chain_score > 0.0))
+                            {
+                                vel += (best_chain * (em.p2p_params.z * dt));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (heat > 0.00999999977648258209228515625)
+        {
+            heat = fast::max(heat - (0.550000011920928955078125 * dt), 0.0);
+            if (int(em.render_params.x + 0.5) == 1)
+            {
+                vel.y += ((heat * 1.14999997615814208984375) * dt);
+            }
+        }
+        if (em.physics.y > 0.0)
+        {
+            vel *= exp((-em.physics.y) * dt);
+        }
+        float3 next_pos = pos + (vel * dt);
+        int sdf_mode = int(em.sdf_params.x + 0.5);
+        float pradius = fast::max(em.sdf_params.y, 0.0199999995529651641845703125);
+        bool killed_by_sdf = false;
+        bool _1291 = sdf_mode != 0;
+        bool _1297;
+        if (_1291)
+        {
+            _1297 = v_552.sdf_info.x > 0.5;
+        }
+        else
+        {
+            _1297 = _1291;
+        }
+        if (_1297)
+        {
+            float4 param_5 = v_552.sdf_info;
+            float4 param_6 = v_552.sdf_near_origin_step;
+            float4 param_7 = v_552.sdf_far_origin_step;
+            float3 param_8 = next_pos;
+            float sd = vfx_sample_sdf(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_5, param_6, param_7, param_8);
+            if (sd < pradius)
+            {
+                float4 param_9 = v_552.sdf_info;
+                float4 param_10 = v_552.sdf_near_origin_step;
+                float4 param_11 = v_552.sdf_far_origin_step;
+                float3 param_12 = next_pos;
+                float3 n = vfx_sdf_normal(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_9, param_10, param_11, param_12);
+                float push = pradius - sd;
+                next_pos += (n * push);
+                float impact_speed = length(vel);
+                uint _1345 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_coll, 1u, memory_order_relaxed);
+                uint param_13 = meta;
+                uint bounces = vfx_meta_bounces(param_13);
+                if (((em.sdf_params.z > 0.5) && (impact_speed > 1.25)) && (bounces == 0u))
+                {
+                    uint _1364 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.contact_count, 1u, memory_order_relaxed);
+                    uint c_idx = _1364;
+                    if (c_idx < min(v_552.flags.y, 1024u))
+                    {
+                        _1376.contacts[c_idx].pos_speed = float4(next_pos, impact_speed);
+                        _1376.contacts[c_idx].normal_meta = float4(n, as_type<float>(e_idx));
+                    }
+                }
+                int sub_idx = int(em.p2p_extra.z);
+                uint sub_cnt = uint(fast::max(em.p2p_extra.w, 0.0));
+                if (((((v_552.wind_sub.w > 0.5) && (sub_idx >= 0)) && (sub_cnt > 0u)) && (bounces < 2u)) && (impact_speed > 2.0))
+                {
+                    uint _1423 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.sub_spawn_count, 1u, memory_order_relaxed);
+                    uint s_idx = _1423;
+                    if (s_idx < min(v_552.flags.z, 4096u))
+                    {
+                        float3 refl = reflect(vel / float3(fast::max(impact_speed, 9.9999997473787516355514526367188e-05)), n);
+                        _1444.sub_reqs[s_idx].pos_speed = float4(next_pos + (n * 0.02999999932944774627685546875), impact_speed * 0.550000011920928955078125);
+                        _1444.sub_reqs[s_idx].dir_count = float4(normalize(mix(n, refl, float3(0.64999997615814208984375))), as_type<float>(min(sub_cnt, 64u)));
+                        _1444.sub_reqs[s_idx].col_override = float4(0.0, 0.0, 0.0, -1.0);
+                        _1444.sub_reqs[s_idx].meta = uint4(uint(sub_idx), p_idx ^ v_552.flags.x, as_type<uint>(heat * 0.800000011920928955078125), 1u);
+                    }
+                }
+                uint param_14 = meta;
+                uint param_15 = min((bounces + 1u), 250u);
+                meta = vfx_meta_with_bounces(param_14, param_15);
+                if (sdf_mode == 4)
+                {
+                    uint param_16 = p_idx;
+                    kill_particle(param_16, v_523, v_537, v_552, v_563);
+                    killed_by_sdf = true;
+                }
+                else
+                {
+                    if (sdf_mode == 3)
+                    {
+                        vel = float3(0.0);
+                    }
+                    else
+                    {
+                        if (sdf_mode == 2)
+                        {
+                            float vn = dot(vel, n);
+                            if (vn < 0.0)
+                            {
+                                vel -= (n * vn);
+                            }
+                            vel *= fast::max(1.0 - em.physics.w, 0.0);
+                        }
+                        else
+                        {
+                            float vn_1 = dot(vel, n);
+                            if (vn_1 < 0.0)
+                            {
+                                float3 vt = vel - (n * vn_1);
+                                vel = (vt * fast::max(1.0 - em.physics.w, 0.0)) - (n * (vn_1 * fast::clamp(em.physics.z, 0.0, 1.2000000476837158203125)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (killed_by_sdf)
+        {
+            break;
+        }
+        float cur_size = mix(em.size_rot.x, em.size_rot.y, life_frac);
+        float cur_rot = p.aux.y + (em.size_rot.w * dt);
+        float4 cur_col = mix(em.color_start, em.color_end, float4(life_frac));
+        if (heat > 0.1500000059604644775390625)
+        {
+            float3 fire_glow = float3(2.7999999523162841796875, 0.949999988079071044921875, 0.25) * fast::clamp((heat - 0.1500000059604644775390625) * 0.800000011920928955078125, 0.0, 1.5);
+            float4 _1605 = cur_col;
+            float4 _1607 = cur_col;
+            float3 _1612 = mix(_1605.xyz, _1607.xyz + fire_glow, float3(0.64999997615814208984375));
+            cur_col.x = _1612.x;
+            cur_col.y = _1612.y;
+            cur_col.z = _1612.z;
+        }
+        p.pos_age = float4(next_pos, age);
+        p.vel_life = float4(vel, max_life);
+        p.col = cur_col;
+        p.aux = float4(cur_size, cur_rot, heat, as_type<float>(meta));
+        v_523.particles[p_idx].pos_age = p.pos_age;
+        v_523.particles[p_idx].vel_life = p.vel_life;
+        v_523.particles[p_idx].col = p.col;
+        v_523.particles[p_idx].aux = p.aux;
+        survived = true;
+        uint _1653 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_alive, 1u, memory_order_relaxed);
+        local_alive_off = _1653;
+        uint param_17 = meta;
+        uint render_mode = vfx_meta_render_mode(param_17);
+        uint param_18 = meta;
+        uint blend_mode = vfx_meta_blend_mode(param_18);
+        if (render_mode == 2u)
+        {
+            uint r_slot = p_idx % 1024u;
+            uint prev_len = v_537.ctr.ribbon_len[r_slot];
+            if (prev_len == 0u)
+            {
+                _1677 = 0u;
+            }
+            else
+            {
+                _1677 = (v_537.ctr.ribbon_head[r_slot] + 1u) % 64u;
+            }
+            uint head = _1677;
+            v_537.ctr.ribbon_head[r_slot] = head;
+            node.pos_width = float4(next_pos, fast::max(cur_size * 0.5, 0.0199999995529651641845703125));
+            node.col_age = float4(cur_col.xyz * cur_col.w, v_552.dt_time.y);
+            uint _1723 = (r_slot * 64u) + head;
+            _1719.ribbon_nodes[_1723].pos_width = node.pos_width;
+            _1719.ribbon_nodes[_1723].col_age = node.col_age;
+            if (prev_len < 64u)
+            {
+                v_537.ctr.ribbon_len[r_slot] = prev_len + 1u;
+            }
+            if (blend_mode == 1u)
+            {
+                uint _1745 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.ribbon_alpha_count, 1u, memory_order_relaxed);
+                uint ri = _1745;
+                if (ri < 1024u)
+                {
+                    v_537.ctr.ribbon_alpha_list[ri] = r_slot;
+                }
+            }
+            else
+            {
+                uint _1757 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.ribbon_add_count, 1u, memory_order_relaxed);
+                uint ri_1 = _1757;
+                if (ri_1 < 1024u)
+                {
+                    v_537.ctr.ribbon_add_list[ri_1] = r_slot;
+                }
+            }
+        }
+        else
+        {
+            if (render_mode == 1u)
+            {
+                draw_kind = 3u;
+                uint _1771 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_smoke, 1u, memory_order_relaxed);
+                local_draw_off = _1771;
+            }
+            else
+            {
+                if (blend_mode == 1u)
+                {
+                    draw_kind = 2u;
+                    uint _1777 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_s_alpha, 1u, memory_order_relaxed);
+                    local_draw_off = _1777;
+                }
+                else
+                {
+                    draw_kind = 1u;
+                    uint _1779 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_s_add, 1u, memory_order_relaxed);
+                    local_draw_off = _1779;
+                }
+            }
+        }
+    } while (false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        uint _1787;
+        if (wg_alive > 0u)
+        {
+            uint _1792 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.next_alive_count, wg_alive, memory_order_relaxed);
+            _1787 = _1792;
+        }
+        else
+        {
+            _1787 = 0u;
+        }
+        base_alive = _1787;
+        uint _1798;
+        if (wg_s_add > 0u)
+        {
+            uint _1803 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.draw_sprite_add, wg_s_add, memory_order_relaxed);
+            _1798 = _1803;
+        }
+        else
+        {
+            _1798 = 0u;
+        }
+        base_s_add = _1798;
+        uint _1809;
+        if (wg_s_alpha > 0u)
+        {
+            uint _1814 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.draw_sprite_alpha, wg_s_alpha, memory_order_relaxed);
+            _1809 = _1814;
+        }
+        else
+        {
+            _1809 = 0u;
+        }
+        base_s_alpha = _1809;
+        uint _1820;
+        if (wg_smoke > 0u)
+        {
+            uint _1825 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.draw_smoke_alpha, wg_smoke, memory_order_relaxed);
+            _1820 = _1825;
+        }
+        else
+        {
+            _1820 = 0u;
+        }
+        base_smoke = _1820;
+        if (wg_p2p > 0u)
+        {
+            uint _1834 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.telemetry_p2p_pairs, wg_p2p, memory_order_relaxed);
+        }
+        if (wg_coll > 0u)
+        {
+            uint _1841 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.telemetry_collisions, wg_coll, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (survived)
+    {
+        uint a_out = base_alive + local_alive_off;
+        if (a_out < max_p)
+        {
+            _1857.alive_out[a_out] = p_idx;
+        }
+        if (draw_kind == 1u)
+        {
+            uint d_1 = base_s_add + local_draw_off;
+            if (d_1 < max_p)
+            {
+                _1877.draw_lists[d_1] = p_idx;
+            }
+        }
+        else
+        {
+            if (draw_kind == 2u)
+            {
+                uint d_2 = base_s_alpha + local_draw_off;
+                if (d_2 < max_p)
+                {
+                    _1877.draw_lists[max_p + d_2] = p_idx;
+                }
+            }
+            else
+            {
+                if (draw_kind == 3u)
+                {
+                    uint d_3 = base_smoke + local_draw_off;
+                    if (d_3 < max_p)
+                    {
+                        _1877.draw_lists[(2u * max_p) + d_3] = p_idx;
+                    }
+                }
+            }
+        }
+    }
+}
+

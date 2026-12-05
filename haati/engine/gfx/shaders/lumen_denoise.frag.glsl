@@ -74,7 +74,7 @@ void main() {
     float center_key = c_center.a;
     vec2 step_uv = params.xy * max(params.z, 1.0);
     float facing_z = clamp(abs(N_center.z), 0.0, 1.0);
-    float depth_sig = max(params.w, 10.0) * mix(0.22, 1.0, facing_z);
+    float depth_sig = max(params.w, 10.0) * mix(0.06, 1.0, facing_z);
     float plane_sigma = max(abs(P_center.z) * 0.032, 0.045);
     float inv_plane_sig2 = 1.0 / (plane_sigma * plane_sigma);
 

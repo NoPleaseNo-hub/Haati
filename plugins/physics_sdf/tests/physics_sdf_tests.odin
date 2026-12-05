@@ -317,3 +317,63 @@ test_cable_si_throughput_and_zero_leaks :: proc(t: ^testing.T) {
 	testing.expect(t, len(sw.cables) == 16 && len(sw.particles) == 0,
 		"cables must remain independent of particles so rigid bodies stay on SIMD SI solver")
 }
+
+@(test)
+test_rotated_cube_array_collides_with_floor_and_sibling :: proc(t: ^testing.T) {
+	alloc := runtime.default_allocator()
+	cfg := physics_sdf.sdf_fast_config()
+	cfg.use_multithreading = false
+	sw := physics_sdf.sdf_world_create(cfg, alloc)
+	defer physics_sdf.sdf_world_destroy(sw, alloc)
+
+	idq: quaternion128 = quaternion(x = f32(0), y = f32(0), z = f32(0), w = f32(1))
+	physics_sdf.sdf_add_plane(sw, {0, 1, 0}, 0.0)
+	// Static floor slab underneath as well so both Plane and Box-vs-Cube_Array paths are exercised
+	physics_sdf.sdf_add_box(sw, {0, -0.25, 0}, {10, 0.25, 10}, idq, .Static, 1.0)
+
+	make_sub_box :: proc(pos, he: [3]f32) -> physics_sdf.SDF_Sub_Shape {
+		return physics_sdf.SDF_Sub_Shape{
+			local_pos = pos,
+			local_rot = quaternion(x = f32(0), y = f32(0), z = f32(0), w = f32(1)),
+			density   = 1.0,
+			shape     = physics_sdf.SDF_Shape{
+				kind           = .Box,
+				half_extents   = he,
+				radius         = 0.0,
+				local_aabb_min = -he,
+				local_aabb_max = he,
+			},
+		}
+	}
+
+	subs := [3]physics_sdf.SDF_Sub_Shape{
+		make_sub_box({-0.22, -0.15, 0.0}, {0.18, 0.15, 0.25}),
+		make_sub_box({ 0.22, -0.15, 0.0}, {0.18, 0.15, 0.25}),
+		make_sub_box({ 0.0,   0.18, 0.0}, {0.25, 0.18, 0.22}),
+	}
+
+	// Rotate 45 deg around X and 60 deg around Z (exercises Z-row rotation in _cube_array_overlap_mask8!)
+	ax := f32(math.PI * 0.25)
+	az := f32(math.PI / 3.0)
+	qx := quaternion(x = math.sin(ax * 0.5), y = f32(0), z = f32(0), w = math.cos(ax * 0.5))
+	qz := quaternion(x = f32(0), y = f32(0), z = math.sin(az * 0.5), w = math.cos(az * 0.5))
+	rot_a := qz * qx
+	rot_b := qx * qz
+
+	ba := physics_sdf.sdf_add_compound(sw, subs[:], {0.0, 0.65, 0.0}, rot_a, .Dynamic, 1.0)
+	bb := physics_sdf.sdf_add_compound(sw, subs[:], {0.05, 1.45, 0.0}, rot_b, .Dynamic, 1.0)
+	testing.expect(t, sw.bodies[ba].shape.compound != nil && sw.bodies[ba].shape.compound.is_cube_array,
+		"Dynamic L-compound must qualify for SIMD Cube_Array")
+
+	for _ in 0 ..< 120 {
+		physics_sdf.sdf_world_step(sw, 1.0 / 60.0)
+		free_all(context.temp_allocator)
+	}
+
+	pa := sw.bodies[ba].pos
+	pb := sw.bodies[bb].pos
+	testing.expectf(t, !math.is_nan(pa.y) && pa.y >= 0.08 && pa.y < 1.0,
+		"Rotated Cube_Array A must rest atop static slab/floor instead of sinking via broken Z-row (y=%.4f)", pa.y)
+	testing.expectf(t, !math.is_nan(pb.y) && pb.y >= 0.08 && pb.y < 2.0,
+		"Rotated Cube_Array B must collide cleanly with sibling & floor (y=%.4f)", pb.y)
+}

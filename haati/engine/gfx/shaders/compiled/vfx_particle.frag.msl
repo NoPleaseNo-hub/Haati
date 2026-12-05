@@ -1,0 +1,234 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct VfxFragUBO
+{
+    float4 cam_pos;
+    float4 sun_dir_amb;
+    float4 sun_col_count;
+    float4 sdf_info;
+    float4 sdf_near_origin_step;
+    float4 sdf_far_origin_step;
+    float4 vol_params;
+    float4 point_pos_rad[8];
+    float4 point_col[8];
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+    float4 out_albedo [[color(1)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+    float4 frag_color [[user(locn1)]];
+    float3 frag_world_pos [[user(locn2)]];
+    float4 frag_params [[user(locn3)]];
+};
+
+static inline __attribute__((always_inline))
+float vfx_fbm3(thread const float3& p)
+{
+    float n = 0.0;
+    n += (0.5 * (0.5 + (0.5 * sin((p.x * 3.099999904632568359375) + sin((p.y * 2.7000000476837158203125) + (p.z * 2.2999999523162841796875))))));
+    n += (0.300000011920928955078125 * (0.5 + (0.5 * sin((p.y * 5.900000095367431640625) + cos((p.z * 5.30000019073486328125) - (p.x * 4.69999980926513671875))))));
+    n += (0.20000000298023223876953125 * (0.5 + (0.5 * sin((p.z * 11.30000019073486328125) + sin((p.x * 10.69999980926513671875) + (p.y * 9.8999996185302734375))))));
+    return n;
+}
+
+static inline __attribute__((always_inline))
+float vfx_sample_sdf(thread const texture3d<float> sdf_near, thread const sampler sdf_nearSmplr, thread const texture3d<float> sdf_far, thread const sampler sdf_farSmplr, thread const float4& sdf_info, thread const float4& near_origin_step, thread const float4& far_origin_step, thread const float3& world_pos)
+{
+    if (sdf_info.x <= 0.5)
+    {
+        return 100.0;
+    }
+    float3 nuvw = (world_pos - near_origin_step.xyz) * sdf_info.z;
+    bool _62 = all(nuvw > float3(0.0199999995529651641845703125));
+    bool _70;
+    if (_62)
+    {
+        _70 = all(nuvw < float3(0.980000019073486328125));
+    }
+    else
+    {
+        _70 = _62;
+    }
+    if (_70)
+    {
+        float dn = sdf_near.sample(sdf_nearSmplr, nuvw, level(0.0)).x;
+        float margin = fast::min(fast::min(nuvw.x, 1.0 - nuvw.x), fast::min(fast::min(nuvw.y, 1.0 - nuvw.y), fast::min(nuvw.z, 1.0 - nuvw.z)));
+        if (margin < 0.07999999821186065673828125)
+        {
+            float3 fuvw = (world_pos - far_origin_step.xyz) * sdf_info.w;
+            bool _120 = all(fuvw > float3(0.00999999977648258209228515625));
+            bool _128;
+            if (_120)
+            {
+                _128 = all(fuvw < float3(0.9900000095367431640625));
+            }
+            else
+            {
+                _128 = _120;
+            }
+            if (_128)
+            {
+                float df = sdf_far.sample(sdf_farSmplr, fuvw, level(0.0)).x;
+                return mix(df, dn, smoothstep(0.0199999995529651641845703125, 0.07999999821186065673828125, margin));
+            }
+        }
+        return dn;
+    }
+    float3 fuvw_1 = (world_pos - far_origin_step.xyz) * sdf_info.w;
+    bool _154 = all(fuvw_1 > float3(0.00999999977648258209228515625));
+    bool _160;
+    if (_154)
+    {
+        _160 = all(fuvw_1 < float3(0.9900000095367431640625));
+    }
+    else
+    {
+        _160 = _154;
+    }
+    if (_160)
+    {
+        return sdf_far.sample(sdf_farSmplr, fuvw_1, level(0.0)).x;
+    }
+    return 100.0;
+}
+
+static inline __attribute__((always_inline))
+float3 vfx_sample_radiance(thread const texture3d<float> rad_near, thread const sampler rad_nearSmplr, thread const texture3d<float> rad_far, thread const sampler rad_farSmplr, thread const float4& sdf_info, thread const float4& near_origin_step, thread const float4& far_origin_step, thread const float3& world_pos)
+{
+    if (sdf_info.x <= 0.5)
+    {
+        return float3(0.0);
+    }
+    float3 nuvw = (world_pos - near_origin_step.xyz) * sdf_info.z;
+    bool _187 = all(nuvw > float3(0.0199999995529651641845703125));
+    bool _193;
+    if (_187)
+    {
+        _193 = all(nuvw < float3(0.980000019073486328125));
+    }
+    else
+    {
+        _193 = _187;
+    }
+    if (_193)
+    {
+        return rad_near.sample(rad_nearSmplr, nuvw, level(0.0)).xyz;
+    }
+    float3 fuvw = (world_pos - far_origin_step.xyz) * sdf_info.w;
+    bool _211 = all(fuvw > float3(0.00999999977648258209228515625));
+    bool _217;
+    if (_211)
+    {
+        _217 = all(fuvw < float3(0.9900000095367431640625));
+    }
+    else
+    {
+        _217 = _211;
+    }
+    if (_217)
+    {
+        return rad_far.sample(rad_farSmplr, fuvw, level(0.0)).xyz;
+    }
+    return float3(0.0);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant VfxFragUBO& _418 [[buffer(0)]], texture3d<float> u_sdf_near [[texture(0)]], texture3d<float> u_sdf_far [[texture(1)]], texture3d<float> u_rad_near [[texture(2)]], texture3d<float> u_rad_far [[texture(3)]], sampler u_sdf_nearSmplr [[sampler(0)]], sampler u_sdf_farSmplr [[sampler(1)]], sampler u_rad_nearSmplr [[sampler(2)]], sampler u_rad_farSmplr [[sampler(3)]])
+{
+    main0_out out = {};
+    float2 p = (in.frag_uv * 2.0) - float2(1.0);
+    float r2 = dot(p, p);
+    if (r2 > 1.0)
+    {
+        discard_fragment();
+    }
+    float life_fade = sin(fast::clamp(in.frag_params.w, 0.0, 1.0) * 3.1415927410125732421875);
+    life_fade = smoothstep(0.0, 0.25, in.frag_params.w) * (1.0 - smoothstep(0.699999988079071044921875, 1.0, in.frag_params.w));
+    if (in.frag_params.x < 0.5)
+    {
+        float core = exp((-r2) * 5.19999980926513671875);
+        float halo = pow(fast::max(1.0 - r2, 0.0), 2.2000000476837158203125) * 0.449999988079071044921875;
+        float mask = (core + halo) * fast::clamp(life_fade + 0.1500000059604644775390625, 0.0, 1.0);
+        float3 col = in.frag_color.xyz * (1.0 + (core * (1.39999997615814208984375 + (in.frag_params.y * 0.89999997615814208984375))));
+        float a = fast::clamp(in.frag_color.w * mask, 0.0, 1.0);
+        out.out_color = float4(col * a, a);
+        out.out_albedo = float4(0.0);
+        return out;
+    }
+    float r = sqrt(r2);
+    float base_disk = pow(1.0 - r2, 1.4500000476837158203125);
+    float3 noise_p = (in.frag_world_pos * 1.4500000476837158203125) + float3(in.frag_params.z * 17.299999237060546875, (-_418.vol_params.x) * 0.550000011920928955078125, in.frag_params.z * 9.1000003814697265625);
+    float3 param = noise_p;
+    float fbm = vfx_fbm3(param);
+    float edge_erode = smoothstep(0.180000007152557373046875 + (r * 0.519999980926513671875), 0.920000016689300537109375, fbm);
+    float density = ((base_disk * edge_erode) * fast::clamp(life_fade + 0.119999997317790985107421875, 0.0, 1.0)) * _418.vol_params.y;
+    if (density < 0.00999999977648258209228515625)
+    {
+        discard_fragment();
+    }
+    if (_418.sdf_info.x > 0.5)
+    {
+        float4 param_1 = _418.sdf_info;
+        float4 param_2 = _418.sdf_near_origin_step;
+        float4 param_3 = _418.sdf_far_origin_step;
+        float3 param_4 = in.frag_world_pos;
+        float sd = vfx_sample_sdf(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_1, param_2, param_3, param_4);
+        density *= smoothstep(-0.07999999821186065673828125, 0.23999999463558197021484375, sd);
+        if (density < 0.00999999977648258209228515625)
+        {
+            discard_fragment();
+        }
+    }
+    float3 view_dir = normalize(_418.cam_pos.xyz - in.frag_world_pos);
+    float z = sqrt(fast::max(1.0 - r2, 0.0));
+    float3 n_macro = normalize(float3(p.x, p.y, z));
+    float3 param_5 = noise_p + float3(0.0, 0.119999997317790985107421875, 0.0);
+    float3 grad = float3(fbm - 0.5, (vfx_fbm3(param_5) - fbm) * 3.0, 0.3499999940395355224609375);
+    float3 n_vol = normalize(n_macro + (grad * 0.449999988079071044921875));
+    float3 L = normalize(_418.sun_dir_amb.xyz);
+    float ndl_wrap = fast::clamp((dot(n_vol, L) + 0.449999988079071044921875) / 1.4500000476837158203125, 0.0, 1.0);
+    float cos_theta = dot(-view_dir, L);
+    float g = fast::clamp(_418.vol_params.w, -0.699999988079071044921875, 0.800000011920928955078125);
+    float hg = (1.0 - (g * g)) / (12.56637096405029296875 * pow(fast::max((1.0 + (g * g)) - ((2.0 * g) * cos_theta), 0.0500000007450580596923828125), 1.5));
+    float3 lit = (_418.sun_col_count.xyz * ((ndl_wrap * 0.7200000286102294921875) + (hg * 0.85000002384185791015625))) + float3(_418.sun_dir_amb.w * 0.550000011920928955078125);
+    float4 param_6 = _418.sdf_info;
+    float4 param_7 = _418.sdf_near_origin_step;
+    float4 param_8 = _418.sdf_far_origin_step;
+    float3 param_9 = in.frag_world_pos;
+    lit += (vfx_sample_radiance(u_rad_near, u_rad_nearSmplr, u_rad_far, u_rad_farSmplr, param_6, param_7, param_8, param_9) * _418.vol_params.z);
+    int pcnt = min(int(_418.sun_col_count.w + 0.5), 8);
+    for (int i = 0; i < pcnt; i++)
+    {
+        float3 to_l = _418.point_pos_rad[i].xyz - in.frag_world_pos;
+        float dist = length(to_l);
+        float rng = fast::max(_418.point_pos_rad[i].w, 0.100000001490116119384765625);
+        if (dist < rng)
+        {
+            float att = fast::clamp(1.0 - ((dist / rng) * (dist / rng)), 0.0, 1.0);
+            att *= att;
+            float wdiff = fast::clamp((dot(n_vol, to_l / float3(fast::max(dist, 9.9999997473787516355514526367188e-05))) + 0.550000011920928955078125) / 1.5499999523162841796875, 0.0, 1.0);
+            lit += (_418.point_col[i].xyz * (att * (0.449999988079071044921875 + (0.75 * wdiff))));
+        }
+    }
+    float3 smoke_rgb = in.frag_color.xyz * lit;
+    if (in.frag_params.y > 0.0500000007450580596923828125)
+    {
+        float fire_mask = (exp((-r2) * 3.0) * fbm) * fast::clamp(in.frag_params.y, 0.0, 3.0);
+        smoke_rgb += (float3(3.2000000476837158203125, 1.0499999523162841796875, 0.2199999988079071044921875) * fire_mask);
+    }
+    float out_a = fast::clamp(in.frag_color.w * density, 0.0, 0.959999978542327880859375);
+    out.out_color = float4(smoke_rgb * out_a, out_a);
+    out.out_albedo = float4(0.0);
+    return out;
+}
+

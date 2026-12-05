@@ -39,27 +39,34 @@ _Bin_JSON_Tag :: enum u8 {
 	Object  = 6,
 }
 
-@(private = "file")
+@(private)
 _Bin_Writer :: struct {
 	buf: [dynamic]u8,
 }
 
-@(private = "file")
+@(private)
 _bw_u8 :: proc(w: ^_Bin_Writer, v: u8) {
 	append(&w.buf, v)
 }
 
-@(private = "file")
+@(private)
 _bw_u32 :: proc(w: ^_Bin_Writer, v: u32) {
 	b: [4]u8
 	endian.put_u32(b[:], .Little, v)
 	append(&w.buf, ..b[:])
 }
 
-@(private = "file")
+@(private)
 _bw_i64 :: proc(w: ^_Bin_Writer, v: i64) {
 	b: [8]u8
 	endian.put_i64(b[:], .Little, v)
+	append(&w.buf, ..b[:])
+}
+
+@(private)
+_bw_u64 :: proc(w: ^_Bin_Writer, v: u64) {
+	b: [8]u8
+	endian.put_u64(b[:], .Little, v)
 	append(&w.buf, ..b[:])
 }
 
@@ -79,13 +86,13 @@ _bw_f64 :: proc(w: ^_Bin_Writer, v: f64) {
 	append(&w.buf, ..b[:])
 }
 
-@(private = "file")
+@(private)
 _bw_guid :: proc(w: ^_Bin_Writer, g: Asset_GUID) {
 	raw := ([16]u8)(g)
 	append(&w.buf, ..raw[:])
 }
 
-@(private = "file")
+@(private)
 _bw_str :: proc(w: ^_Bin_Writer, s: string) {
 	_bw_u32(w, u32(len(s)))
 	if len(s) > 0 {
@@ -93,7 +100,7 @@ _bw_str :: proc(w: ^_Bin_Writer, s: string) {
 	}
 }
 
-@(private = "file")
+@(private)
 _bw_pptr :: proc(w: ^_Bin_Writer, p: PPtr) {
 	_bw_i64(w, i64(p.local_id))
 	_bw_guid(w, p.guid)
@@ -158,19 +165,19 @@ _bw_json_value :: proc(w: ^_Bin_Writer, v: json.Value) {
 	}
 }
 
-@(private = "file")
+@(private)
 _Bin_Reader :: struct {
 	buf: []byte,
 	pos: int,
 }
 
-@(private = "file")
+@(private)
 _br_rem :: proc(r: ^_Bin_Reader) -> int {
 	if r.pos < 0 || r.pos > len(r.buf) do return 0
 	return len(r.buf) - r.pos
 }
 
-@(private = "file")
+@(private)
 _br_u8 :: proc(r: ^_Bin_Reader) -> (u8, bool) {
 	if _br_rem(r) < 1 do return 0, false
 	v := r.buf[r.pos]
@@ -178,7 +185,7 @@ _br_u8 :: proc(r: ^_Bin_Reader) -> (u8, bool) {
 	return v, true
 }
 
-@(private = "file")
+@(private)
 _br_u32 :: proc(r: ^_Bin_Reader) -> (u32, bool) {
 	if _br_rem(r) < 4 do return 0, false
 	v, ok := endian.get_u32(r.buf[r.pos:r.pos + 4], .Little)
@@ -187,7 +194,7 @@ _br_u32 :: proc(r: ^_Bin_Reader) -> (u32, bool) {
 	return v, true
 }
 
-@(private = "file")
+@(private)
 _br_i64 :: proc(r: ^_Bin_Reader) -> (i64, bool) {
 	if _br_rem(r) < 8 do return 0, false
 	v, ok := endian.get_i64(r.buf[r.pos:r.pos + 8], .Little)
@@ -196,7 +203,16 @@ _br_i64 :: proc(r: ^_Bin_Reader) -> (i64, bool) {
 	return v, true
 }
 
-@(private = "file")
+@(private)
+_br_u64 :: proc(r: ^_Bin_Reader) -> (u64, bool) {
+	if _br_rem(r) < 8 do return 0, false
+	v, ok := endian.get_u64(r.buf[r.pos:r.pos + 8], .Little)
+	if !ok do return 0, false
+	r.pos += 8
+	return v, true
+}
+
+@(private)
 _br_f32 :: proc(r: ^_Bin_Reader) -> (f32, bool) {
 	if _br_rem(r) < 4 do return 0, false
 	v, ok := endian.get_f32(r.buf[r.pos:r.pos + 4], .Little)
@@ -214,7 +230,7 @@ _br_f64 :: proc(r: ^_Bin_Reader) -> (f64, bool) {
 	return v, true
 }
 
-@(private = "file")
+@(private)
 _br_guid :: proc(r: ^_Bin_Reader) -> (Asset_GUID, bool) {
 	if _br_rem(r) < 16 do return {}, false
 	raw: [16]u8
@@ -223,7 +239,7 @@ _br_guid :: proc(r: ^_Bin_Reader) -> (Asset_GUID, bool) {
 	return Asset_GUID(raw), true
 }
 
-@(private = "file")
+@(private)
 _br_str :: proc(r: ^_Bin_Reader, allocator := context.allocator) -> (string, bool) {
 	n, ok := _br_u32(r)
 	if !ok do return "", false
@@ -235,7 +251,7 @@ _br_str :: proc(r: ^_Bin_Reader, allocator := context.allocator) -> (string, boo
 	return s, true
 }
 
-@(private = "file")
+@(private)
 _br_pptr :: proc(r: ^_Bin_Reader) -> (PPtr, bool) {
 	lid, ok1 := _br_i64(r)
 	if !ok1 do return {}, false

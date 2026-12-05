@@ -330,7 +330,7 @@ _format_remote_stack :: proc(
 		return "", "", false, false
 	}
 	sym_storage: _Sym_Buffer
-	line_info: win32.IMAGEHLP_LINE64
+	line_info: win32.IMAGEHLP_LINEW64
 	for addr, i in pcs {
 		sym_name := ""
 		file_loc := ""
@@ -347,7 +347,7 @@ _format_remote_stack :: proc(
 				}
 			}
 			line_info = {}
-			line_info.SizeOfStruct = size_of(win32.IMAGEHLP_LINE64)
+			line_info.SizeOfStruct = size_of(win32.IMAGEHLP_LINEW64)
 			disp32: win32.DWORD = 0
 			if win32.SymGetLineFromAddrW64(h_proc, win32.DWORD64(addr), &disp32, &line_info) != win32.FALSE && line_info.FileName != nil {
 				if df, derr := win32.wstring_to_utf8(line_info.FileName, -1, context.temp_allocator); derr == nil && df != "" {

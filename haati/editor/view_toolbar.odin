@@ -261,7 +261,7 @@ _toolbar_draw_items :: proc(items: []Toolbar_Item) {
     }
 }
 
-@(private = "file")
+@(private = "package")
 _toolbar_measuring: bool
 
 // Width of a zone, by drawing it once off-screen. Its own id scope, or every
@@ -303,7 +303,7 @@ draw_tool_bar :: proc() {
         dl := im.GetWindowDrawList()
         wpos := im.GetWindowPos()
         wsz  := im.GetWindowSize()
-        seam_col := sim_is_active() ? p.sim_running : p.border_subtle
+        seam_col := sim_is_paused() ? p.status_warning : (sim_is_active() ? p.sim_running : p.border_subtle)
         seam_h: f32 = sim_is_active() ? 2.0 : 1.0
         im.DrawList_AddLine(dl, {wpos.x, wpos.y + wsz.y - 1}, {wpos.x + wsz.x, wpos.y + wsz.y - 1}, im.GetColorU32ImVec4(seam_col), seam_h)
         im.End()
@@ -975,7 +975,7 @@ start_standalone_package_build :: proc(launch_after := true) {
                     }
                 }
                 engine.scene_save(scene, save_target)
-                asset_pipeline.asset_db_refresh()
+                asset_pipeline.asset_db_refresh_async()
                 if widgets.buf_str(_pkg_scene_buf[:]) == "" || scene.path == save_target {
                     norm_s, _ := strings.replace_all(save_target, "\\", "/", context.temp_allocator)
                     scene_rel = norm_s

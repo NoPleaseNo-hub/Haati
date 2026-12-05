@@ -18,6 +18,11 @@ import stbi "vendor:stb/image"
 @(private = "file")
 _SPLASH_PNG := #load("../../../EditorIcon.png")
 
+// Shared embedded EditorIcon.png bytes so OS dock/window icon setup does not #load a second copy.
+editor_icon_png_bytes :: proc() -> []u8 {
+	return _SPLASH_PNG
+}
+
 @(private = "file")
 _SPLASH_GRID :: 40
 

@@ -206,6 +206,12 @@ debug_print_hud_clear :: proc() {
 	_debug_print_hud.count_3d = 0
 }
 
+debug_print_hud_total_count :: proc() -> int {
+	sync.mutex_lock(&_debug_print_hud.mu)
+	defer sync.mutex_unlock(&_debug_print_hud.mu)
+	return _debug_print_hud.count + _debug_print_hud.count_3d
+}
+
 debug_print_hud_snapshot :: proc(out: []Debug_Print_Entry) -> int {
 	if len(out) == 0 do return 0
 	sync.mutex_lock(&_debug_print_hud.mu)

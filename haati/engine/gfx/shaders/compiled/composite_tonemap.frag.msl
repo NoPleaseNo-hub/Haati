@@ -506,29 +506,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                 sil_edge = param_4;
                 float3 N_full = _1418;
                 float full_key = fast::clamp(fast::max(-P_full.z, 0.1500000059604644775390625) / 100.0, 0.0, 1.0);
+                float up_depth_sig = mix(3.2000000476837158203125, 40.0, fast::clamp(abs(N_full.z), 0.0, 1.0));
                 float plane_sig = fast::max(abs(P_full.z) * 0.0320000015199184417724609375, 0.039999999105930328369140625);
                 float inv_plane_sig2 = 1.0 / (plane_sig * plane_sig);
                 float3 surf_albedo = pow(fast::max(alb_rough.xyz, float3(0.0)), float3(2.2000000476837158203125));
                 if (pixel_ssr && (!sil_edge))
                 {
-                    float3 _1459;
+                    float3 _1467;
                     if (abs(v_53.u_proj[3].w) > 0.5)
                     {
-                        _1459 = float3(0.0, 0.0, -1.0);
+                        _1467 = float3(0.0, 0.0, -1.0);
                     }
                     else
                     {
-                        _1459 = normalize(P_full);
+                        _1467 = normalize(P_full);
                     }
-                    float3 V_inc = _1459;
+                    float3 V_inc = _1467;
                     float3 param_5 = P_full;
                     float3 param_6 = N_full;
                     float3 param_7 = V_inc;
                     float param_8 = rough;
                     float3 param_9;
-                    float _1478 = trace_ssr_comp(param_5, param_6, param_7, param_8, param_9, v_53, u_depth, u_depthSmplr, gl_FragCoord, u_hdr, u_hdrSmplr);
+                    float _1486 = trace_ssr_comp(param_5, param_6, param_7, param_8, param_9, v_53, u_depth, u_depthSmplr, gl_FragCoord, u_hdr, u_hdrSmplr);
                     float3 ssr_rad = param_9;
-                    float ssr_alpha = _1478;
+                    float ssr_alpha = _1486;
                     if (ssr_alpha > 0.00200000009499490261077880859375)
                     {
                         float nov_vs = fast::clamp(dot(N_full, -V_inc), 0.0, 1.0);
@@ -550,30 +551,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                 float4 tap_acc = float4(0.0);
                 if (need_ao)
                 {
-                    float _1594;
-                    float _1615;
+                    float _1602;
+                    float _1623;
                     for (int oy = 0; oy <= 1; oy++)
                     {
                         if (oy == 0)
                         {
-                            _1594 = 1.0 - f.y;
+                            _1602 = 1.0 - f.y;
                         }
                         else
                         {
-                            _1594 = f.y;
+                            _1602 = f.y;
                         }
-                        float wy = _1594;
+                        float wy = _1602;
                         for (int ox = 0; ox <= 1; ox++)
                         {
                             if (ox == 0)
                             {
-                                _1615 = 1.0 - f.x;
+                                _1623 = 1.0 - f.x;
                             }
                             else
                             {
-                                _1615 = f.x;
+                                _1623 = f.x;
                             }
-                            float wx = _1615;
+                            float wx = _1623;
                             float2 tc = fast::clamp(i0 + float2(float(ox), float(oy)), float2(0.0), max_c);
                             float2 suv = (tc + float2(0.5)) * v_53.depth_params.xy;
                             float4 s = u_ao.sample(u_aoSmplr, suv);
@@ -584,7 +585,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                             float plane_dist = abs(dot(P_tap - P_full, N_full));
                             float w_plane = exp((-(plane_dist * plane_dist)) * inv_plane_sig2);
                             float rel_dz = abs(s.y - full_key) / fast::max(full_key, 0.014999999664723873138427734375);
-                            float w = (fast::max(wx * wy, 9.9999997473787516355514526367188e-05) * exp(((-rel_dz) * rel_dz) * 40.0)) * w_plane;
+                            float w = (fast::max(wx * wy, 9.9999997473787516355514526367188e-05) * exp(((-rel_dz) * rel_dz) * up_depth_sig)) * w_plane;
                             tap_acc.x += (s.x * w);
                             tap_acc.y += (s.z * w);
                             tap_acc.z += w;
@@ -598,30 +599,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                     float2 gi_i0 = floor(gi_coord);
                     float2 gi_f = fast::clamp(gi_coord - gi_i0, float2(0.0), float2(1.0));
                     float2 gi_max_c = fast::max(v_53.gi_depth_params.zw - float2(1.0), float2(0.0));
-                    float _1759;
-                    float _1780;
+                    float _1767;
+                    float _1788;
                     for (int oy_1 = 0; oy_1 <= 1; oy_1++)
                     {
                         if (oy_1 == 0)
                         {
-                            _1759 = 1.0 - gi_f.y;
+                            _1767 = 1.0 - gi_f.y;
                         }
                         else
                         {
-                            _1759 = gi_f.y;
+                            _1767 = gi_f.y;
                         }
-                        float wy_1 = _1759;
+                        float wy_1 = _1767;
                         for (int ox_1 = 0; ox_1 <= 1; ox_1++)
                         {
                             if (ox_1 == 0)
                             {
-                                _1780 = 1.0 - gi_f.x;
+                                _1788 = 1.0 - gi_f.x;
                             }
                             else
                             {
-                                _1780 = gi_f.x;
+                                _1788 = gi_f.x;
                             }
-                            float wx_1 = _1780;
+                            float wx_1 = _1788;
                             float2 tc_1 = fast::clamp(gi_i0 + float2(float(ox_1), float(oy_1)), float2(0.0), gi_max_c);
                             float2 suv_1 = (tc_1 + float2(0.5)) * v_53.gi_depth_params.xy;
                             float4 sg = u_ssgi.sample(u_ssgiSmplr, suv_1);
@@ -632,12 +633,12 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                             float plane_dist_1 = abs(dot(P_tap_1 - P_full, N_full));
                             float w_plane_1 = exp((-(plane_dist_1 * plane_dist_1)) * inv_plane_sig2);
                             float rel_dz_1 = abs(sg.w - full_key) / fast::max(full_key, 0.014999999664723873138427734375);
-                            float w_1 = (fast::max(wx_1 * wy_1, 9.9999997473787516355514526367188e-05) * exp(((-rel_dz_1) * rel_dz_1) * 40.0)) * w_plane_1;
-                            float4 _1866 = ssgi_acc;
-                            float3 _1868 = _1866.xyz + (fast::max(sg.xyz, float3(0.0)) * w_1);
-                            ssgi_acc.x = _1868.x;
-                            ssgi_acc.y = _1868.y;
-                            ssgi_acc.z = _1868.z;
+                            float w_1 = (fast::max(wx_1 * wy_1, 9.9999997473787516355514526367188e-05) * exp(((-rel_dz_1) * rel_dz_1) * up_depth_sig)) * w_plane_1;
+                            float4 _1875 = ssgi_acc;
+                            float3 _1877 = _1875.xyz + (fast::max(sg.xyz, float3(0.0)) * w_1);
+                            ssgi_acc.x = _1877.x;
+                            ssgi_acc.y = _1877.y;
+                            ssgi_acc.z = _1877.z;
                             ssgi_acc.w += w_1;
                         }
                     }
@@ -649,16 +650,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                 float gi_luma = 0.0;
                 if (need_ssgi)
                 {
-                    float3 _1911;
+                    float3 _1920;
                     if (ssgi_acc.w > 9.9999997473787516355514526367188e-06)
                     {
-                        _1911 = ssgi_acc.xyz / float3(ssgi_acc.w);
+                        _1920 = ssgi_acc.xyz / float3(ssgi_acc.w);
                     }
                     else
                     {
-                        _1911 = fast::max(u_ssgi.sample(u_ssgiSmplr, in.frag_uv).xyz, float3(0.0));
+                        _1920 = fast::max(u_ssgi.sample(u_ssgiSmplr, in.frag_uv).xyz, float3(0.0));
                     }
-                    ssgi_rgb = _1911;
+                    ssgi_rgb = _1920;
                     gi_luma = dot(ssgi_rgb, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) * v_53.ssgi_params.y;
                 }
                 float total_luma = luma + gi_luma;
@@ -666,28 +667,28 @@ fragment main0_out main0(main0_in in [[stage_in]], constant CompositeUBO& v_53 [
                 float gi_ao_mod = 1.0;
                 if (need_ao)
                 {
-                    float2 _1948;
+                    float2 _1957;
                     if (tap_acc.z > 9.9999997473787516355514526367188e-06)
                     {
-                        _1948 = tap_acc.xy / float2(tap_acc.z);
+                        _1957 = tap_acc.xy / float2(tap_acc.z);
                     }
                     else
                     {
-                        _1948 = u_ao.sample(u_aoSmplr, in.frag_uv).xz;
+                        _1957 = u_ao.sample(u_aoSmplr, in.frag_uv).xz;
                     }
-                    float2 up_vals = _1948;
+                    float2 up_vals = _1957;
                     float eff_ao_pow = mix(1.0, fast::max(v_53.ao_params.z, 0.25), dark_calm);
                     float ao = pow(fast::clamp(up_vals.x, 0.0, 1.0), eff_ao_pow);
-                    float _1979;
+                    float _1988;
                     if (v_53.ao_params.w > 0.5)
                     {
-                        _1979 = fast::clamp(up_vals.y, 0.25, 1.0);
+                        _1988 = fast::clamp(up_vals.y, 0.25, 1.0);
                     }
                     else
                     {
-                        _1979 = 1.0;
+                        _1988 = 1.0;
                     }
-                    float sscs = _1979;
+                    float sscs = _1988;
                     float indir_weight = mix(1.0, 0.3499999940395355224609375, fast::clamp(luma / (luma + 0.5), 0.0, 1.0)) * mix(0.449999988079071044921875, 1.0, dark_calm);
                     float ao_factor = mix(1.0, ao, fast::clamp(v_53.ao_params.y * indir_weight, 0.0, 1.0));
                     float direct_lit_gate = smoothstep(0.017999999225139617919921875, 0.10999999940395355224609375, luma);

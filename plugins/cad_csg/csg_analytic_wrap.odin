@@ -578,10 +578,91 @@ csg_analytic_prim_to_sdf_sub :: proc(prim: CSG_Analytic_Prim, scale: [3]f32) -> 
 	return {}
 }
 
+// Conservative bounding radius around `prim.local_pos` for cut-plane partitioning.
+csg_analytic_prim_bound_radius :: proc "contextless" (prim: CSG_Analytic_Prim) -> f32 {
+	switch prim.kind {
+	case .Sphere:   return max(prim.radius, 0.01)
+	case .Capsule:  return max(prim.half_height, 0.0) + max(prim.radius, 0.01)
+	case .Cylinder: return math.sqrt(prim.radius * prim.radius + prim.half_height * prim.half_height)
+	case .Box:      return linalg.length(prim.half_extents) + max(prim.radius, 0.0)
+	}
+	return 0.01
+}
+
+// Returns true when local point `p_local` lies inside (or within `margin` of) any primitive in `prims`.
+csg_point_inside_analytic_prims :: proc(prims: []CSG_Analytic_Prim, p_local: [3]f32, margin: f32 = 0.008) -> bool {
+	for pr in prims {
+		if _eval_prim_signed_dist(pr, p_local) <= margin {
+			return true
+		}
+	}
+	return false
+}
+
+// Partitions untouched analytical primitives strictly on the Back or Front side of a volume-local
+// cut plane `(local_normal, local_dist)`. Straddling primitives are omitted so the cut zone is
+// modeled by an exact `CSG_Convex` (CSG SDF) proxy while untouched dense/curved ends stay O(1) primitives.
+csg_partition_analytic_prims_by_plane :: proc(
+	orig_prims:         []CSG_Analytic_Prim,
+	is_faker_mesh:      bool,
+	orig_faker_offset:  [3]f32,
+	faker_mesh_scale:   [3]f32,
+	faker_mesh_rot_deg: [3]f32,
+	local_normal:       [3]f32,
+	local_dist:         f32,
+	half_gap:           f32,
+	back_pivot:         [3]f32,
+	front_pivot:        [3]f32,
+	out_back:           ^[dynamic]CSG_Analytic_Prim,
+	out_front:          ^[dynamic]CSG_Analytic_Prim,
+) {
+	if len(orig_prims) == 0 do return
+	n := linalg.normalize0(local_normal)
+	if linalg.length2(n) < 0.5 do return
+
+	fscale := faker_mesh_scale
+	if linalg.length2(fscale) < 1e-4 do fscale = {1, 1, 1}
+	fscale = {max(abs(fscale.x), f32(1e-3)), max(abs(fscale.y), f32(1e-3)), max(abs(fscale.z), f32(1e-3))}
+	max_fs := max(fscale.x, max(fscale.y, fscale.z))
+
+	rot_q: quaternion128 = quaternion(x = f32(0), y = f32(0), z = f32(0), w = f32(1))
+	if is_faker_mesh {
+		rx := math.to_radians(faker_mesh_rot_deg.x)
+		ry := math.to_radians(faker_mesh_rot_deg.y)
+		rz := math.to_radians(faker_mesh_rot_deg.z)
+		rot_q = linalg.normalize(linalg.quaternion_from_euler_angles_f32(ry, rx, rz, .YXZ))
+	}
+
+	MARGIN :: f32(0.005)
+	for pr in orig_prims {
+		p_vol := pr.local_pos
+		r_vol := csg_analytic_prim_bound_radius(pr)
+		if is_faker_mesh {
+			p_vol = linalg.quaternion128_mul_vector3(rot_q, pr.local_pos * fscale) + orig_faker_offset
+			r_vol *= max_fs
+		}
+		sd := linalg.dot(n, p_vol) - local_dist
+		if sd + r_vol <= -half_gap - MARGIN {
+			if out_back != nil {
+				pb := pr
+				if !is_faker_mesh do pb.local_pos -= back_pivot
+				append(out_back, pb)
+			}
+		} else if sd - r_vol >= half_gap + MARGIN {
+			if out_front != nil {
+				pf := pr
+				if !is_faker_mesh do pf.local_pos -= front_pivot
+				append(out_front, pf)
+			}
+		}
+	}
+}
+
 // Returns true when `vol` has untouched analytical SDF primitives ready to drive `SDF_World` directly
 // (automatically yields to sliced `.fmesh` / blasted CSG colliders once runtime cuts occur!).
 csg_volume_uses_analytic_prims :: proc(vol: ^CSGVolume) -> bool {
 	if vol == nil || len(vol.analytic_prims) == 0 do return false
+	if vol.has_been_sliced do return false
 	if len(vol.faker_slice_planes) > 0 || len(vol.recorded_blasts) > 0 do return false
 	if vol.faker_cut_grid64 != nil && vol.faker_cut_grid64.has_cuts do return false
 	return true

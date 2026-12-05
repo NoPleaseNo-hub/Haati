@@ -1101,6 +1101,8 @@ _draw_project_hub_contents :: proc(is_modal: bool) {
 
 	im.Separator()
 
+	draw_odin_toolchain_first_run_banner(is_in_hub = true)
+
 	// Active compile / swap progress banner
 	if relaunch_pending() {
 		im.PushStyleColorImVec4(.ChildBg, thm.with_alpha(p.status_warning, 0.14))
@@ -1188,6 +1190,9 @@ _draw_project_hub_contents :: proc(is_modal: bool) {
 				im.PopStyleColor(act ? 2 : 1)
 			}
 
+			im.Spacing()
+			im.Separator()
+			draw_odin_toolchain_settings_card()
 			im.Spacing()
 			im.Separator()
 			im.Spacing()
@@ -1312,6 +1317,9 @@ _draw_project_hub_contents :: proc(is_modal: bool) {
 				_refresh_launcher_and_workspace()
 			}
 
+			im.Spacing()
+			im.Separator()
+			draw_odin_toolchain_settings_card()
 			im.Spacing()
 			im.Separator()
 			im.Spacing()

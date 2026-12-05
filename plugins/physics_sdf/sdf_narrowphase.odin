@@ -2982,7 +2982,7 @@ _cube_array_overlap_mask8 :: #force_inline proc(
 ) -> u32 #no_bounds_check {
 	cx := simd.f32x8(rel_pos.x) + cd.cube_cx * simd.f32x8(ux.x) + cd.cube_cy * simd.f32x8(uy.x) + cd.cube_cz * simd.f32x8(uz.x)
 	cy := simd.f32x8(rel_pos.y) + cd.cube_cx * simd.f32x8(ux.y) + cd.cube_cy * simd.f32x8(uy.y) + cd.cube_cz * simd.f32x8(uz.y)
-	cz := simd.f32x8(rel_pos.z) + cd.cube_cx * simd.f32x8(uz.x) + cd.cube_cy * simd.f32x8(uz.y) + cd.cube_cz * simd.f32x8(uz.z)
+	cz := simd.f32x8(rel_pos.z) + cd.cube_cx * simd.f32x8(ux.z) + cd.cube_cy * simd.f32x8(uy.z) + cd.cube_cz * simd.f32x8(uz.z)
 
 	ex := cd.cube_raw_hx * simd.f32x8(abs(ux.x)) + cd.cube_raw_hy * simd.f32x8(abs(uy.x)) + cd.cube_raw_hz * simd.f32x8(abs(uz.x))
 	ey := cd.cube_raw_hx * simd.f32x8(abs(ux.y)) + cd.cube_raw_hy * simd.f32x8(abs(uy.y)) + cd.cube_raw_hz * simd.f32x8(abs(uz.y))

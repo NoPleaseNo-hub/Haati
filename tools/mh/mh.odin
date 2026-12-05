@@ -77,7 +77,7 @@ main :: proc() {
 }
 
 cmd_help :: proc(args: []string) -> int {
-	fmt.println("haati — Haati Engine build tool (built on MoonHug)")
+	fmt.println("haati — Haati Engine build tool")
 	fmt.println()
 	fmt.println("  odin run tools/haati -- <command>  (or tools/mh, no dependencies)")
 	fmt.println("  make <command>                     (same, if you have make)")

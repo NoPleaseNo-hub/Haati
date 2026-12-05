@@ -33,6 +33,15 @@ View_Hook :: struct {
 
 @(private) _hooks: [dynamic]Hook
 @(private) _views: [dynamic]View_Hook
+@(private) _frame_active: bool
+
+mark_frame_active :: proc() {
+	_frame_active = true
+}
+
+is_frame_active :: proc() -> bool {
+	return _frame_active
+}
 
 // Registered once per window, at EditorInit. Process-global: never borrows
 // the caller's allocator.
@@ -54,6 +63,7 @@ draw_views :: proc() {
 }
 
 apply_all :: proc() {
+	_frame_active = false
 	for h in _hooks {
 		if h.apply != nil do h.apply()
 	}

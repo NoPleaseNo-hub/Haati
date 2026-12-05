@@ -95,7 +95,8 @@ draw_orientation_overlay :: proc(vertical: bool) {
 
 	label_pos := im.Vec2{center.x - label_size.x * 0.5, center.y + _ORIENT_RADIUS + 4}
 	mouse := im.GetMousePos()
-	over_ball := linalg.length(mouse - center) <= _ORIENT_RADIUS
+	center_d2 := linalg.length2(mouse - center)
+	over_ball := center_d2 <= _ORIENT_RADIUS * _ORIENT_RADIUS
 	over_label := im.IsMouseHoveringRect({box_min.x, label_pos.y}, {box_min.x + 2 * _ORIENT_RADIUS, label_pos.y + label_size.y})
 
 	// Nearest tip under the pointer, near-to-far so an aligned pair picks the
@@ -112,7 +113,7 @@ draw_orientation_overlay :: proc(vertical: bool) {
 			}
 		}
 	}
-	over_center := over_ball && hot < 0 && linalg.length(mouse - center) <= _ORIENT_TIP + 2
+	over_center := over_ball && hot < 0 && center_d2 <= (_ORIENT_TIP + 2) * (_ORIENT_TIP + 2)
 
 	hot_col := im.GetColorU32ImVec4({1, 1, 0.85, 1})
 	for oi in 0 ..< 6 {

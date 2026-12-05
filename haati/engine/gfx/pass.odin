@@ -8,6 +8,7 @@ import "base:runtime"
 import "core:math"
 import "core:slice"
 import sdl "vendor:sdl3"
+import "../core"
 import "../crash_journal"
 
 Render_Target :: struct {
@@ -1049,9 +1050,12 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	_flush_pending_mesh_uploads(_gfx.cmd)
 	_flush_pending_deform(_gfx.cmd)
 	_flush_pending_skinning(_gfx.cmd)
+	_gpu_particles_flush_compute(_gfx.cmd)
 	_upload_batch()
 
-	if !_probe_gpu.capture_active && !_probe_gpu.atlas_cleared {
+	_shadow_ensure_fallback_cleared(_gfx.cmd)
+	_sdf_clear_1x1_fallbacks(_gfx.cmd)
+	if _probe_gpu.atlas != nil && !_probe_gpu.capture_active && !_probe_gpu.atlas_cleared {
 		_probe_ensure_atlas_cleared_raw(_gfx.cmd)
 	}
 
@@ -1063,12 +1067,8 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	if clear, ok := _pass.clear.?; ok {
 		color_info.load_op = .CLEAR
 		if _pass.target_rt != nil && _gfx.hdr_format != _gfx.swapchain_format {
-			color_info.clear_color = {
-				math.pow(max(clear.r, f32(0)), f32(2.2)),
-				math.pow(max(clear.g, f32(0)), f32(2.2)),
-				math.pow(max(clear.b, f32(0)), f32(2.2)),
-				clear.a,
-			}
+			lin := core.srgb_to_linear_rgb({clear.r, clear.g, clear.b})
+			color_info.clear_color = {lin.x, lin.y, lin.z, clear.a}
 		} else {
 			color_info.clear_color = {clear.r, clear.g, clear.b, clear.a}
 		}
@@ -1193,7 +1193,8 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	probe_binding_quad := sdl.GPUTextureSamplerBinding{texture = probe_tex, sampler = (!capturing_probe && _probe_gpu.atlas != nil) ? _gfx.sampler_linear : quad_default_smp}
 
 	use_probe_dir_tex := capturing_probe && _probe_gpu.capture_use_shadows && _shadow.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
-	shadow_tex := use_probe_dir_tex ? _shadow.probe_dir_atlas : (_shadow.atlas != nil ? _shadow.atlas : white_gpu)
+	shadow_fallback := _shadow.fallback_depth != nil ? _shadow.fallback_depth : white_gpu
+	shadow_tex := use_probe_dir_tex ? _shadow.probe_dir_atlas : (_shadow.atlas != nil ? _shadow.atlas : shadow_fallback)
 	shadow_smp := _shadow.sampler != nil ? _shadow.sampler : _gfx.sampler_nearest
 	shadow_binding := sdl.GPUTextureSamplerBinding{texture = shadow_tex, sampler = shadow_smp}
 
@@ -1221,6 +1222,7 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	bound_samplers: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
 	bound_num_samplers: u32
 	last_shader_name: string
+	last_shader_id: int
 	last_shader_entry: _Shader_Entry
 	has_last_shader := false
 	last_tex: ^Texture
@@ -1244,11 +1246,12 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 		}
 		eff_kind := d.kind
 		if !has_last_shader || d.shader != last_shader_name {
-			last_shader_entry = _lookup_shader_entry(d.shader)
+			last_shader_id, last_shader_entry = _lookup_shader_id(d.shader)
 			last_shader_name = d.shader
 			has_last_shader = true
 		}
-		pipeline := last_shader_entry.set[eff_kind]
+		pipeline := _shader_get_pipeline(last_shader_id, eff_kind)
+		if pipeline == nil do continue
 		if pipeline != bound {
 			sdl.BindGPUGraphicsPipeline(rp, pipeline)
 			bound = pipeline
@@ -1383,6 +1386,10 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 		}
 	}
 
+	if _pass.target_depth != nil && _pass.post_fx.has_world_xform && !_probe_gpu.capture_active && len(_pass.vps) > 0 {
+		light_u := _pass.light.? or_else _LIGHT_DEFAULT
+		_gpu_particles_draw_in_pass(_gfx.cmd, rp, _pass.target_rt != nil, _pass.vps[0].vp, _pass.vps[0].cam_pos, _pass.post_fx.inv_view, light_u)
+	}
 	if before_end != nil do before_end(_gfx.cmd, rp)
 	sdl.EndGPURenderPass(rp)
 	_gfx.in_gpu_render_pass = false

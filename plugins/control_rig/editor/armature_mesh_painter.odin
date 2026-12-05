@@ -196,9 +196,10 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 	smooth_count := 0
 	if mode == .Smooth {
 		sum_w: f32 = 0.0
+		r2 := R * R
 		for i in 0 ..< len(adm.posed) {
 			v_pos := adm.posed[i].position
-			if linalg.distance(v_pos, brush_pos) <= R {
+			if linalg.length2(v_pos - brush_pos) <= r2 {
 				sv := &adm.custom_skin[i]
 				for k in 0 ..< 4 {
 					if int(sv.joints[k]) == joint_idx {

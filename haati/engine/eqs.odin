@@ -171,7 +171,7 @@ _eqs_generate_candidates :: proc(job: ^_EQS_Job, out: ^[dynamic][3]f32) {
 					if !ok || pi < 0 do continue
 					ex := cp.x - probe.x
 					ez := cp.z - probe.z
-					if math.sqrt(ex * ex + ez * ez) > snap_tol do continue
+					if ex * ex + ez * ez > snap_tol * snap_tol do continue
 					append(out, cp)
 				} else {
 					append(out, probe)

@@ -18,12 +18,15 @@ package tests
 import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
+import "core:math"
+import "core:math/linalg"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "core:time"
 import "../engine"
+import gfx "../engine/gfx"
 import hot "../engine/hot_api"
 import ow "haati:engine/overwatch_ipc"
 import wnd "haati:editor/window"
@@ -403,7 +406,201 @@ test_headless_frame_loop_overwatch_zero_spikes_and_zero_transient_allocs :: proc
 			)
 			testing.expect_value(t, last_sample.culprit_phase, ow.Overwatch_Phase.Sim_Tick)
 		}
-	} else {
-		testing.expect(t, false, "ow.shm_open must attach to active Overwatch SHM ring")
+		} else {
+			testing.expect(t, false, "ow.shm_open must attach to active Overwatch SHM ring")
+		}
+}
+
+// 6. Verifies `gpu_vfx_has_active_work()` is false on an empty world and true once a playing emitter exists.
+@(test)
+test_gpu_vfx_has_active_work_and_idle_fast_path :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(TestCtx)
+	defer free(tc)
+	setup(tc)
+	context.user_ptr = &tc.uc
+	defer teardown(tc)
+
+	testing.expect(t, !engine.gpu_vfx_has_active_work(), "empty world without VFX emitters must report zero active GPU VFX work")
+	engine.gpu_vfx_tick(1.0 / 60.0)
+	testing.expect(t, !engine.gpu_vfx_has_active_work(), "gpu_vfx_tick on empty world must stay idle")
+
+	h := engine.transform_new("VfxEmitter", engine.Transform_Handle(tc.scene.root.handle))
+	_, em_raw := engine.transform_add_comp(h, .GPU_VFX_Emitter)
+	em := (^engine.GPU_VFX_Emitter)(em_raw)
+	testing.expect(t, em != nil, "GPU_VFX_Emitter component must attach cleanly")
+	if em != nil {
+		em.playing = false
+		em.spawn_rate = 0
+		em.burst_on_start = 0
+		testing.expect(t, !engine.gpu_vfx_has_active_work(), "paused emitter with zero rate/burst must report idle")
+
+		em.playing = true
+		em.spawn_rate = 32.0
+		testing.expect(t, engine.gpu_vfx_has_active_work(), "playing emitter with positive spawn_rate must report active work")
 	}
+}
+
+// 7. Verifies `transform_mutation_generation()` stays constant across idle reads and increments on transform writes.
+@(test)
+test_transform_mutation_generation_tracks_edits :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(TestCtx)
+	defer free(tc)
+	setup(tc)
+	context.user_ptr = &tc.uc
+	defer teardown(tc)
+
+	h := engine.transform_new("Tracked", engine.Transform_Handle(tc.scene.root.handle))
+	_ = engine.transform_world(h)
+
+	g0 := engine.transform_mutation_generation()
+	_ = engine.transform_world(h)
+	engine.transform_update_world_parallel(&tc.world)
+	g1 := engine.transform_mutation_generation()
+	testing.expect_value(t, g1, g0)
+
+	if tr := engine.pool_get(&tc.world.transforms, engine.Handle(h)); tr != nil {
+		tr.position.x += 3.5
+	}
+	_ = engine.transform_world(h)
+	g2 := engine.transform_mutation_generation()
+	testing.expect(t, g2 > g1, "transform_mutation_generation must advance after a transform position change")
+}
+
+// 8. Verifies IronLane parallel `render_filter_probe_commands` (>= 24) and `render_sort_commands` (>= 48) parity.
+@(test)
+test_render_filter_and_sort_parallel_parity :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	engine.job_system_init()
+
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_a
+
+	mesh_guid := engine.Asset_GUID{11, 22, 33, 44, 55, 66, 77, 88, 99, 10, 11, 12, 13, 14, 15, 16}
+	mkey := engine.Mesh_Key{guid = mesh_guid, part = 0}
+	had_prev := mkey in engine.mesh_cache
+	prev_mesh := engine.mesh_cache[mkey]
+	engine.mesh_cache[mkey] = engine.Mesh{
+		guid     = mesh_guid,
+		aabb_min = {-0.5, -0.5, -0.5},
+		aabb_max = {0.5, 0.5, 0.5},
+	}
+	defer {
+		if had_prev {
+			engine.mesh_cache[mkey] = prev_mesh
+		} else {
+			delete_key(&engine.mesh_cache, mkey)
+		}
+	}
+
+	view_mat := linalg.matrix4_look_at_f32([3]f32{0, 0, 10}, [3]f32{0, 0, 0}, [3]f32{0, 1, 0})
+	proj_mat := gfx.matrix4_perspective_z01(math.to_radians(f32(60.0)), 1.0, 0.1, 100.0)
+	rv := engine.render_view_make(view_mat, proj_mat, 128, 128, ~u32(0), .SceneView)
+	testing.expect(t, rv.has_frustum, "render_view_make must extract frustum planes")
+
+	all_cmds := make([dynamic]engine.Render_Command, 0, 56, context.temp_allocator)
+	expected_vis := 0
+	for i in 0 ..< 56 {
+		in_front := (i % 2) == 0
+		pos := in_front ? [3]f32{0, 0, f32(i % 7) - 3.0} : [3]f32{500.0, 500.0, 500.0}
+		if in_front do expected_vis += 1
+		model := engine.trs_matrix(pos, {0, 0, 0, 1}, {1, 1, 1})
+		mat_slice := make([]engine.Asset_GUID, 1, context.temp_allocator)
+		mat_slice[0] = engine.Asset_GUID{u8(i % 3 + 1), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+		append(&all_cmds, engine.Render_Command{
+			owner = engine.Transform_Handle(engine.Handle{index = u32(i + 1), generation = 1, type_key = .Transform}),
+			variant = engine.Draw_Mesh{
+				mesh      = mesh_guid,
+				part      = 0,
+				materials = mat_slice,
+				model     = model,
+			},
+		})
+	}
+
+	filtered := make([dynamic]engine.Render_Command, 0, 56, context.temp_allocator)
+	engine.render_filter_probe_commands(rv, all_cmds[:], &filtered)
+	testing.expect_value(t, len(filtered), expected_vis)
+
+	engine.render_sort_commands(all_cmds[:], [3]f32{0, 0, 10})
+	for i in 1 ..< len(all_cmds) {
+		a := all_cmds[i - 1].variant.(engine.Draw_Mesh)
+		b := all_cmds[i].variant.(engine.Draw_Mesh)
+		am := len(a.materials) > 0 ? transmute(u128)a.materials[0] : 0
+		bm := len(b.materials) > 0 ? transmute(u128)b.materials[0] : 0
+		testing.expect(t, am <= bm, "parallel render_sort_commands must keep material GUIDs sorted")
+		if am == bm {
+			ap := [3]f32{a.model[0, 3], a.model[1, 3], a.model[2, 3]} - [3]f32{0, 0, 10}
+			bp := [3]f32{b.model[0, 3], b.model[1, 3], b.model[2, 3]} - [3]f32{0, 0, 10}
+			ad2 := ap.x*ap.x + ap.y*ap.y + ap.z*ap.z
+			bd2 := bp.x*bp.x + bp.y*bp.y + bp.z*bp.z
+			testing.expect(t, ad2 <= bd2 + 1e-4, "parallel render_sort_commands must preserve front-to-back order within same material")
+		}
+	}
+}
+
+// 9. Verifies `world_sdf_update` fast-skip stabilizes on idle and invalidates cleanly on transform movement.
+@(test)
+test_world_sdf_fast_skip_invalidates_on_transform_move :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(TestCtx)
+	defer free(tc)
+	setup(tc)
+	context.user_ptr = &tc.uc
+	defer teardown(tc)
+
+	prev_gfx_s := engine.graphics_settings
+	engine.graphics_settings.world_sdf_enabled = true
+	engine.graphics_settings.dfao_intensity = 0.5
+	defer {
+		engine.graphics_settings = prev_gfx_s
+		engine.world_sdf_reset()
+	}
+
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	mesh_guid := engine.Asset_GUID{21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}
+	mkey := engine.Mesh_Key{guid = mesh_guid, part = 0}
+	had_prev := mkey in engine.mesh_cache
+	prev_mesh := engine.mesh_cache[mkey]
+	engine.mesh_cache[mkey] = engine.Mesh{
+		guid     = mesh_guid,
+		aabb_min = {-1, -1, -1},
+		aabb_max = {1, 1, 1},
+	}
+	context.allocator = prev_a
+	defer {
+		pa := context.allocator
+		context.allocator = runtime.default_allocator()
+		if had_prev {
+			engine.mesh_cache[mkey] = prev_mesh
+		} else {
+			delete_key(&engine.mesh_cache, mkey)
+		}
+		context.allocator = pa
+	}
+
+	h := engine.transform_new("StaticBox", engine.Transform_Handle(tc.scene.root.handle))
+	_, mf_raw := engine.transform_add_comp(h, .MeshFilter)
+	_, mr_raw := engine.transform_add_comp(h, .MeshRenderer)
+	mf := (^engine.MeshFilter)(mf_raw)
+	mr := (^engine.MeshRenderer)(mr_raw)
+	if mf != nil do mf.mesh = engine.PPtr{guid = mesh_guid}
+	if mr != nil {
+		mr.enabled = true
+		mr.mobility = .Static
+	}
+	engine.world_sdf_reset()
+
+	engine.world_sdf_update({0, 0, 0}, .Game)
+	testing.expect(t, !engine.world_sdf_has_pending_work(), "after initial world_sdf_update, no pending SDF rebuild should remain")
+
+	if tr := engine.pool_get(&tc.world.transforms, engine.Handle(h)); tr != nil {
+		tr.position = {4.0, 2.0, -3.0}
+	}
+	_ = engine.transform_world(h)
+	engine.world_sdf_update({0, 0, 0}, .Game)
+	testing.expect(t, !engine.world_sdf_has_pending_work(), "transform move must trigger clean immediate rebuild leaving no stale dirty flag")
 }

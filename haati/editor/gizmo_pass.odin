@@ -24,21 +24,46 @@ import "haati:editor/handles"
 import "haati:engine/gizmos"
 import cad_csg_editor "haati:packages/cad_csg/editor"
 
-// The gfx frame the scene view last rendered in, and its image size then.
+// The gfx frame the scene/game views last rendered/were visible in, and their image sizes then.
 _scene_rendered_frame: u64
-_scene_view_size: [2]f32
+_scene_visible_frame:  u64
+_scene_view_size:      [2]f32
+_game_visible_frame:   u64
+_game_view_size:       [2]f32
+
+editor_any_3d_viewport_visible :: proc() -> bool {
+	scene_vis := menu.show_scene && _scene_visible_frame > 0 && _scene_visible_frame + 1 >= gfx.frame_index && _scene_view_size.x > 0 && _scene_view_size.y > 0
+	game_vis  := menu.show_game && _game_visible_frame > 0 && _game_visible_frame + 1 >= gfx.frame_index && _game_view_size.x > 0 && _game_view_size.y > 0
+	return scene_vis || game_vis
+}
+
+editor_any_3d_viewport_focused :: proc() -> bool {
+	scene_foc := menu.show_scene && (scene_view_focused || scene_view_hovered)
+	game_foc  := menu.show_game && (game_view_focused || game_window_focused || _game_view_hovered)
+	return scene_foc || game_foc
+}
 
 gizmo_pass :: proc() {
 	sel_scene_prune()
-	scene_live := menu.show_scene && _scene_rendered_frame + 1 == gfx.frame_index && _scene_view_size.x > 0 && _scene_view_size.y > 0
-	game_live := menu.show_game && game_gizmos
+	scene_live := menu.show_scene && _scene_visible_frame > 0 && _scene_visible_frame + 1 == gfx.frame_index && _scene_view_size.x > 0 && _scene_view_size.y > 0
+	game_live  := menu.show_game && game_gizmos && _game_visible_frame > 0 && _game_visible_frame + 1 == gfx.frame_index && _game_view_size.x > 0 && _game_view_size.y > 0
 	if !scene_live && !game_live do return
 
-	gizmo_marks_rebuild()
 	if scene_live {
 		// The camera's focus animation (F) steps first, so the handles and
 		// the render see the same camera.
 		_update_frame_tween(im.GetIO().DeltaTime)
+		if !scene_view_should_render_rt(i32(_scene_view_size.x), i32(_scene_view_size.y)) {
+			scene_live = false
+		}
+	}
+	if game_live && !game_view_should_render_rt(i32(_game_view_size.x), i32(_game_view_size.y)) {
+		game_live = false
+	}
+	if !scene_live && !game_live do return
+
+	gizmo_marks_rebuild()
+	if scene_live {
 		view := scene_render_view(_scene_view_size.x, _scene_view_size.y, unclipped_ortho = true)
 		// The pointer in scene-image pixels, from the image's place last frame.
 		mp := im.GetMousePos()

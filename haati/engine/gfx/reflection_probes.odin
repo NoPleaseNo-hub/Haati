@@ -180,6 +180,12 @@ probe_atlas_face_rect :: proc(slot, face, mip: int) -> (x, y, size: u32) {
 }
 
 @(private)
+_probe_gpu_ensure_init :: proc() -> bool {
+	if _probe_gpu.atlas != nil && _probe_gpu.accum_pipe != nil do return true
+	return _probe_gpu_init()
+}
+
+@(private)
 _probe_gpu_init :: proc() -> bool {
 	if _gfx.device == nil do return false
 
@@ -326,6 +332,7 @@ _probe_ensure_atlas_cleared :: proc(cmd: ^sdl.GPUCommandBuffer) {
 // Caller supplies already-linear RGB clear_color and ends with `pass_end()`.
 pass_begin_probe_face :: proc(clear_color: [4]f32) -> bool {
 	assert(!_pass.active, "gfx pass already active")
+	if !_probe_gpu_ensure_init() do return false
 	if _gfx.device == nil || _gfx.cmd == nil || _probe_gpu.face_color == nil || _probe_gpu.face_albedo == nil || _probe_gpu.face_depth == nil {
 		return false
 	}
@@ -345,6 +352,7 @@ pass_begin_probe_face :: proc(clear_color: [4]f32) -> bool {
 // Temporally accumulates & downsamples the 128x128 face capture into Mip 0 (64x64) of `slot`'s atlas region.
 probe_commit_face :: proc(slot, face: int, blend_alpha: f32 = 1.0) {
 	assert(!_pass.active, "probe_commit_face must run between passes")
+	if !_probe_gpu_ensure_init() do return
 	if _gfx.cmd == nil || _probe_gpu.atlas == nil || _probe_gpu.face_color == nil || _probe_gpu.face_accum_scratch == nil || _probe_gpu.accum_pipe == nil {
 		return
 	}
@@ -391,6 +399,7 @@ probe_commit_face :: proc(slot, face: int, blend_alpha: f32 = 1.0) {
 //   Mip 0 (64x64) -> Mip 1 (32x32 glossy specular) -> Mip 2 (16x16 diffuse irradiance).
 probe_prefilter_slot :: proc(slot: int) {
 	assert(!_pass.active, "probe_prefilter_slot must run between passes")
+	if !_probe_gpu_ensure_init() do return
 	if _gfx.cmd == nil || _probe_gpu.atlas == nil || _probe_gpu.prefilter_pipe == nil do return
 	if _probe_gpu.prefilter_mip1 == nil || _probe_gpu.prefilter_mip2 == nil || _gfx.sampler_linear == nil do return
 	if slot < 0 || slot >= PROBE_MAX_SLOTS do return

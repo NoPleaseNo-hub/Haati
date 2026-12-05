@@ -412,7 +412,7 @@ test_adv_human_blueprint_v2_broken_wip_save_anyway_and_vault_reopen :: proc(t: ^
 
 	orig_odin_bytes, orig_o_err := os.read_entire_file(odin_abs, context.temp_allocator)
 	orig_bodin_bytes, orig_b_err := os.read_entire_file(bodin_abs, context.temp_allocator)
-	testing.expect(t, orig_o_err == nil && orig_b_err == nil && engine.vg_is_bodin_v2_bytes(orig_bodin_bytes), "saved pair must be V2 layout")
+	testing.expect(t, orig_o_err == nil && orig_b_err == nil && engine.vg_is_bodin_sidecar_bytes(orig_bodin_bytes), "saved pair must be valid .bodin sidecar layout")
 
 	// Open both in Blueprint Studio + Code Studio
 	testing.expect(t, vs.open_blueprint_in_studio(bodin_abs), "open_blueprint_in_studio must load V2 pair")
@@ -422,7 +422,7 @@ test_adv_human_blueprint_v2_broken_wip_save_anyway_and_vault_reopen :: proc(t: ^
 	ensured_path := vs.ensure_active_blueprint_script_path()
 	testing.expect(t, strings.has_suffix(strings.to_lower(ensured_path, context.temp_allocator), ".odin"), "V2 ensure path must resolve to sibling .odin")
 	check_b2, _ := os.read_entire_file(bodin_abs, context.temp_allocator)
-	testing.expect(t, engine.vg_is_bodin_v2_bytes(check_b2), "ensure_active_blueprint_script_path must NEVER clobber V2 `.bodin` with V1 Chimera")
+	testing.expect(t, engine.vg_is_bodin_sidecar_bytes(check_b2), "ensure_active_blueprint_script_path must NEVER clobber `.bodin` sidecar with V1 Chimera")
 
 	// 2. Human introduces partial typo inside `on_tick` + fatal top-level syntax error & hits F7 / Ctrl+S!
 	//    Verify:
@@ -484,7 +484,7 @@ test_adv_human_blueprint_v2_broken_wip_save_anyway_and_vault_reopen :: proc(t: ^
 	saved_wip_bytes, rerr_wip := os.read_entire_file(odin_abs, context.temp_allocator)
 	saved_b2_bytes,  rerr_b2  := os.read_entire_file(bodin_abs, context.temp_allocator)
 	testing.expect(t, rerr_wip == nil && string(saved_wip_bytes) == fatal_broken_wip, "Save Anyway MUST preserve broken WIP Odin verbatim on disk instead of overwriting with stale graph!")
-	testing.expect(t, rerr_b2 == nil && engine.vg_is_bodin_v2_bytes(saved_b2_bytes), "Save Anyway must keep valid `.bodin` V2 layout on disk")
+	testing.expect(t, rerr_b2 == nil && engine.vg_is_bodin_sidecar_bytes(saved_b2_bytes), "Save Anyway must keep valid `.bodin` sidecar layout on disk")
 
 	// 4. Reopen cleanly next day from disk ONLY (fresh studio), verify broken `.odin` + `.bodin` loads without crash, then fix typos!
 	vs.shutdown_visual_script_studio()

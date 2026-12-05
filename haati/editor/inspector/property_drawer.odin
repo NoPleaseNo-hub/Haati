@@ -138,7 +138,8 @@ draw_vec3_row :: proc(ptr: rawptr, tid: typeid, label: cstring) {
 @(property_drawer={type=[3]f32, priority = 0})
 draw_vec3_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
     v := cast(^[3]f32)(ptr)
-    if is_col, _ := field_is_color_mode(ptr, current_field_raw_name, current_field_tag); is_col {
+    sem, _ := field_semantic_for_id(u64(uintptr(ptr)), current_field_raw_name, .Vec3, current_field_tag)
+    if sem == .Color_RGB {
         row := field_row(label)
         if im.ColorEdit3(row, v) {
             mark_inspector_changed()
@@ -146,7 +147,18 @@ draw_vec3_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
         _color_popup_hold(row)
         return
     }
-    if drag_float3(field_row(label), v, 0.1) {
+    speed := f32(0.1)
+    format: cstring = "%g"
+    #partial switch sem {
+    case .Rotation_Euler:
+        speed = 0.5
+        format = "%.1f°"
+    case .Direction:
+        speed = 0.02
+    case .Scale:
+        speed = 0.05
+    }
+    if drag_float3(field_row(label), v, speed, format = format) {
         mark_inspector_changed()
     }
 }
@@ -162,12 +174,21 @@ draw_vec2_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
 @(property_drawer={type=[4]f32, priority = 0})
 draw_vec4_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
     v := cast(^[4]f32)(ptr)
-    if is_col, _ := field_is_color_mode(ptr, current_field_raw_name, current_field_tag); is_col {
+    sem, _ := field_semantic_for_id(u64(uintptr(ptr)), current_field_raw_name, .Vec4, current_field_tag)
+    if sem == .Color_RGBA {
         row := field_row(label)
         if im.ColorEdit4(row, v, {.AlphaBar}) {
             mark_inspector_changed()
         }
         _color_popup_hold(row)
+        return
+    }
+    if sem == .Rotation_Quat {
+        euler := engine.quat_to_euler_xyz(v^)
+        if drag_float3(field_row(label), &euler, 0.5, format = "%.1f°") {
+            v^ = engine.quat_from_euler_xyz(euler.x, euler.y, euler.z)
+            mark_inspector_changed()
+        }
         return
     }
     if drag_float4(field_row(label), v, 0.1) {

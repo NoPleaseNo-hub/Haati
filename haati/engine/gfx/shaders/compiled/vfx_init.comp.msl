@@ -1,0 +1,153 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct InitUBO
+{
+    uint4 params;
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct ParticlesBuf
+{
+    GpuParticle particles[1];
+};
+
+struct DeadStackBuf
+{
+    uint dead_stack[1];
+};
+
+struct HashCntBuf
+{
+    uint hash_counts[1];
+};
+
+struct GpuVfxRibbonNode
+{
+    float4 pos_width;
+    float4 col_age;
+};
+
+struct RibbonBuf
+{
+    GpuVfxRibbonNode ribbon_nodes[1];
+};
+
+struct GpuVfxCounters
+{
+    uint alive_count;
+    uint next_alive_count;
+    int dead_count;
+    uint alive_parity;
+    uint draw_sprite_add;
+    uint draw_sprite_alpha;
+    uint draw_smoke_alpha;
+    uint ribbon_add_count;
+    uint ribbon_alpha_count;
+    uint sub_spawn_count;
+    uint contact_count;
+    uint telemetry_collisions;
+    uint telemetry_p2p_pairs;
+    uint telemetry_hash_overflows;
+    uint telemetry_hash_inserts;
+    uint pad0;
+    uint ribbon_add_list[1024];
+    uint ribbon_alpha_list[1024];
+    uint ribbon_head[1024];
+    uint ribbon_len[1024];
+};
+
+struct CountersBuf
+{
+    GpuVfxCounters ctr;
+};
+
+struct GpuVfxIndirect
+{
+    uint disp_sim[4];
+    uint disp_sub[4];
+    uint draw_sprite_add[4];
+    uint draw_sprite_alpha[4];
+    uint draw_smoke_alpha[4];
+    uint draw_ribbon_add[4];
+    uint draw_ribbon_alpha[4];
+};
+
+struct IndirectBuf
+{
+    GpuVfxIndirect indirect;
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(256u, 1u, 1u);
+
+kernel void main0(constant InitUBO& _20 [[buffer(0)]], device ParticlesBuf& _36 [[buffer(0)]], device CountersBuf& _107 [[buffer(1)]], device DeadStackBuf& _57 [[buffer(2)]], device HashCntBuf& _75 [[buffer(3)]], device IndirectBuf& _181 [[buffer(4)]], device RibbonBuf& _89 [[buffer(5)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < _20.params.x)
+    {
+        _36.particles[idx].pos_age = float4(0.0, -1000.0, 0.0, -1.0);
+        _36.particles[idx].vel_life = float4(0.0);
+        _36.particles[idx].col = float4(0.0);
+        _36.particles[idx].aux = float4(0.0);
+        _57.dead_stack[idx] = (_20.params.x - 1u) - idx;
+    }
+    if (idx < _20.params.y)
+    {
+        _75.hash_counts[idx] = 0u;
+    }
+    if (idx < _20.params.z)
+    {
+        _89.ribbon_nodes[idx].pos_width = float4(0.0);
+        _89.ribbon_nodes[idx].col_age = float4(0.0, 0.0, 0.0, -1.0);
+    }
+    if (idx == 0u)
+    {
+        _107.ctr.alive_count = 0u;
+        _107.ctr.next_alive_count = 0u;
+        _107.ctr.dead_count = int(_20.params.x);
+        _107.ctr.alive_parity = 0u;
+        _107.ctr.draw_sprite_add = 0u;
+        _107.ctr.draw_sprite_alpha = 0u;
+        _107.ctr.draw_smoke_alpha = 0u;
+        _107.ctr.ribbon_add_count = 0u;
+        _107.ctr.ribbon_alpha_count = 0u;
+        _107.ctr.sub_spawn_count = 0u;
+        _107.ctr.contact_count = 0u;
+        _107.ctr.telemetry_collisions = 0u;
+        _107.ctr.telemetry_p2p_pairs = 0u;
+        _107.ctr.telemetry_hash_overflows = 0u;
+        _107.ctr.telemetry_hash_inserts = 0u;
+        _107.ctr.pad0 = 0u;
+        for (uint r = 0u; r < 1024u; r++)
+        {
+            _107.ctr.ribbon_add_list[r] = 0u;
+            _107.ctr.ribbon_alpha_list[r] = 0u;
+            _107.ctr.ribbon_head[r] = 0u;
+            _107.ctr.ribbon_len[r] = 0u;
+        }
+        for (uint k = 0u; k < 4u; k++)
+        {
+            _181.indirect.disp_sim[k] = 0u;
+            _181.indirect.disp_sub[k] = 0u;
+            _181.indirect.draw_sprite_add[k] = 0u;
+            _181.indirect.draw_sprite_alpha[k] = 0u;
+            _181.indirect.draw_smoke_alpha[k] = 0u;
+            _181.indirect.draw_ribbon_add[k] = 0u;
+            _181.indirect.draw_ribbon_alpha[k] = 0u;
+        }
+        _181.indirect.disp_sim[1] = 1u;
+        _181.indirect.disp_sim[2] = 1u;
+        _181.indirect.disp_sub[1] = 1u;
+        _181.indirect.disp_sub[2] = 1u;
+    }
+}
+

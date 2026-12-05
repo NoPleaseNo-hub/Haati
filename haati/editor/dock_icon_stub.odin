@@ -6,12 +6,10 @@ import "core:strings"
 import sdl "vendor:sdl3"
 import stbi "vendor:stb/image"
 import gfx "haati:engine/gfx"
-
-@(private = "file")
-_EMBEDDED_ICON_PNG := #load("../../EditorIcon.png")
+import widgets "haati:editor/widgets"
 
 // Sets the native OS window and taskbar icon on Windows and Linux/SteamOS via SDL3,
-// falling back to the embedded `EditorIcon.png` bytes when launched outside the repo root.
+// falling back to the shared embedded `EditorIcon.png` bytes when launched outside the repo root.
 set_dock_icon :: proc(image_path: string) {
 	win := gfx.window()
 	if win == nil do return
@@ -21,8 +19,11 @@ set_dock_icon :: proc(image_path: string) {
 		cpath := strings.clone_to_cstring(image_path, context.temp_allocator)
 		pixels = stbi.load(cpath, &w, &h, &channels, 4)
 	}
-	if pixels == nil && len(_EMBEDDED_ICON_PNG) > 0 {
-		pixels = stbi.load_from_memory(raw_data(_EMBEDDED_ICON_PNG), i32(len(_EMBEDDED_ICON_PNG)), &w, &h, &channels, 4)
+	if pixels == nil {
+		icon_png := widgets.editor_icon_png_bytes()
+		if len(icon_png) > 0 {
+			pixels = stbi.load_from_memory(raw_data(icon_png), i32(len(icon_png)), &w, &h, &channels, 4)
+		}
 	}
 	if pixels == nil do return
 	defer stbi.image_free(pixels)

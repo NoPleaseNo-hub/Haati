@@ -18,15 +18,12 @@ editor_window.json
 /library/
 haati/library/
 /haati/packages/
-moonhug/library/
-/moonhug/packages/
 .zed
 *.dSYM
 *_generated.odin
 builds/
 /logs/
 haati/logs/
-moonhug/logs/
 
 /mh
 /mh.exe
@@ -47,7 +44,6 @@ overwatch_recordings/
 
 /UserSettings/
 haati/UserSettings/
-moonhug/UserSettings/
 haati/ProjectSettings/editor_settings.json
 haati/ProjectSettings/campawn_settings.json
 

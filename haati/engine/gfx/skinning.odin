@@ -27,8 +27,13 @@ Skin_Vertex :: struct #packed {
 #assert(size_of(Vertex) == 36)
 #assert(size_of(Skin_Vertex) == 24)
 
-@(private) _SKIN_COMP_SPV := #load("shaders/compiled/skin.comp.spv")
-@(private) _SKIN_COMP_MSL := #load("shaders/compiled/skin.comp.msl")
+when ODIN_OS == .Darwin {
+	@(private) _SKIN_COMP_SPV : []u8 = nil
+	@(private) _SKIN_COMP_MSL := #load("shaders/compiled/skin.comp.msl")
+} else {
+	@(private) _SKIN_COMP_SPV := #load("shaders/compiled/skin.comp.spv")
+	@(private) _SKIN_COMP_MSL : []u8 = nil
+}
 
 @(private) _SKIN_THREADS :: 64 // local_size_x in the shader
 
@@ -66,6 +71,13 @@ _Pending_Skin_Dispatch :: struct {
 
 @(private)
 _pending_skin_dispatches: [dynamic]_Pending_Skin_Dispatch
+
+@(private)
+_skinning_ensure_init :: proc() -> bool {
+	if _gfx.skin_pipeline != nil do return true
+	if _gfx.device == nil do return false
+	return _skinning_init()
+}
 
 @(private)
 _skinning_init :: proc() -> bool {
@@ -188,7 +200,7 @@ skinned_mesh_create :: proc(vertex_count, joint_count: int, ibuf: ^sdl.GPUBuffer
 // palette and the posed buffer cycle, so a draw still reading the previous
 // pose is never overwritten.
 skinned_mesh_pose :: proc(m: ^Skinned_Mesh, src: Skin_Source, palette: []matrix[4, 4]f32) {
-	if m.vbuf == nil || src.bind == nil || _gfx.skin_pipeline == nil do return
+	if m.vbuf == nil || src.bind == nil || !_skinning_ensure_init() do return
 	n := min(u32(len(palette)), m.joint_count)
 	if n == 0 || src.vertex_count != m.vertex_count do return
 	psize := n * size_of(matrix[4, 4]f32)
@@ -242,7 +254,7 @@ skinned_mesh_pose :: proc(m: ^Skinned_Mesh, src: Skin_Source, palette: []matrix[
 // encodes their compute skinning dispatches on `cmd` before the render pass begins.
 @(private)
 _flush_pending_skinning :: proc(cmd: ^sdl.GPUCommandBuffer) {
-	if _gfx.device == nil || cmd == nil || len(_pending_skin_dispatches) == 0 || _gfx.skin_pipeline == nil {
+	if _gfx.device == nil || cmd == nil || len(_pending_skin_dispatches) == 0 || !_skinning_ensure_init() {
 		clear(&_pending_skin_dispatches)
 		return
 	}

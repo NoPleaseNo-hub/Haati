@@ -173,6 +173,7 @@ tick_pending :: proc() {
 
 @(private) _pending_start: bool
 @(private) _pending_paused: bool
+@(private = "file") _saved_time_scale: f32 = 1.0
 
 // Capture the open scene, then start ticking it. `paused` starts on frame zero
 // without advancing, so the transition phases fire in the state callers observe.
@@ -218,6 +219,15 @@ start :: proc(paused := false) -> bool {
         if _hooks.selection_ids != nil {
             for id in _hooks.selection_ids() do append(&_selection, id)
         }
+    }
+
+    engine.wg_firewall_reset()
+    engine.clear_time_scale_override()
+    _saved_time_scale = engine.time_scale()
+    if _saved_time_scale <= 0.0 {
+        log.warning("Simulate: time_scale was 0.0 on Play start; resetting to 1.0 so simulation is not frozen")
+        engine.reset_time_scale()
+        _saved_time_scale = 1.0
     }
 
     _fire(.ExitingEditMode)
@@ -266,6 +276,9 @@ stop :: proc() {
     _state = .Stopped
     _sync_context()
     engine.fixed_reset()
+    engine.clear_time_scale_override()
+    engine.time_settings.time_scale = _saved_time_scale > 0.0 ? _saved_time_scale : 1.0
+    engine.wg_firewall_reset()
     engine.subsystem_rearm_all()
     engine.debug_print_hud_clear()
     _fire(.EnteredEditMode)

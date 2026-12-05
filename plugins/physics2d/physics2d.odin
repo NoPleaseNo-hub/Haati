@@ -130,7 +130,7 @@ _sync_bodies :: proc(w: ^engine.World, fixed_dt: f32) {
 			def.gravityScale = rb.gravity_scale
 			def.linearDamping = rb.linear_damping
 			def.angularDamping = rb.angular_damping
-			def.fixedRotation = rb.fixed_rotation
+			def.motionLocks.angularZ = rb.fixed_rotation
 			def.isBullet = rb.continuous
 			rb.body = b2.CreateBody(_state.world, def)
 			continue
@@ -276,7 +276,7 @@ _sync_colliders :: proc(w: ^engine.World) {
 			if !ok do continue
 			def := _shape_def(c.density, c.friction, c.bounciness, c.is_trigger)
 			box := b2.MakeOffsetBox(size.x * 0.5, size.y * 0.5, target.center, b2.MakeRot(target.angle))
-			c.shape = b2.CreatePolygonShape(target.body, def, &box)
+			c.shape = b2.CreatePolygonShape(target.body, def, box)
 			_register_shape(c.shape, c.owner)
 		}
 	}
@@ -290,7 +290,7 @@ _sync_colliders :: proc(w: ^engine.World) {
 			if !ok do continue
 			def := _shape_def(c.density, c.friction, c.bounciness, c.is_trigger)
 			circle := b2.Circle{center = target.center, radius = radius}
-			c.shape = b2.CreateCircleShape(target.body, def, &circle)
+			c.shape = b2.CreateCircleShape(target.body, def, circle)
 			_register_shape(c.shape, c.owner)
 		}
 	}
@@ -320,7 +320,7 @@ _sync_colliders :: proc(w: ^engine.World) {
 				center2 = target.center + axis * half,
 				radius  = radius,
 			}
-			c.shape = b2.CreateCapsuleShape(target.body, def, &capsule)
+			c.shape = b2.CreateCapsuleShape(target.body, def, capsule)
 			_register_shape(c.shape, c.owner)
 		}
 	}

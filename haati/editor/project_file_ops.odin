@@ -120,7 +120,7 @@ project_ops_new_folder :: proc() {
 		fmt.printf("[Editor] New Folder: failed to create %s\n", dst)
 		return
 	}
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
 	_project_set_selected(dst)
 	_project_begin_rename(dst, false)
@@ -187,7 +187,7 @@ project_ops_paste :: proc() {
 	}
 	// A cut clipboard is one-shot (Finder/Explorer semantics).
 	if cut do clip.clear_files()
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
 	_project_select_paths(pasted[:])
 }
@@ -204,7 +204,7 @@ project_ops_duplicate :: proc() {
 		dst := _project_unique_dest(filepath.dir(src), filepath.base(src))
 		if engine.asset_fs_copy_recursive(src, dst) do append(&dups, dst)
 	}
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
 	_project_select_paths(dups[:])
 }
@@ -282,7 +282,7 @@ _project_delete_confirmed :: proc() {
 	}
 	sel_proj_clear()
 	_project_set_active("")
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
 }
 

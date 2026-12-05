@@ -14,6 +14,7 @@ package editor
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:path/filepath"
 import "core:strings"
 import "haati:editor/icons"
@@ -177,13 +178,19 @@ _draw_bp_trailing_buttons :: proc(
 	struct_sz:     int,
 	humanized:     string,
 	is_ov:         bool,
+	sem:           widgets.Field_Semantic,
+	auto_sem:      widgets.Field_Semantic,
 	show_col_btn:  bool,
-	is_col_mode:   bool,
 	show_vec3_pin: bool,
-) -> (reset_clicked: bool) {
+) -> (reset_clicked: bool, normalize_clicked: bool) {
 	p := thm.palette()
 	fh := im.GetFrameHeight()
 	sz := im.Vec2{fh, fh}
+	is_col_mode := widgets.field_semantic_is_color(sem)
+	is_vec4 := pin_type == .Vec4
+	key := field_name != "" ? fmt.tprintf("%s.%s", var_name, field_name) : var_name
+	pin_id := inspector.vec3_gizmo_make_id(r.owner, runner_handle, key)
+	sem_popup := fmt.ctprintf("##BpSemPop_%x", col_id)
 
 	if show_col_btn {
 		im.SameLine(0, 2)
@@ -195,15 +202,16 @@ _draw_bp_trailing_buttons :: proc(
 			im.PushStyleColorImVec4(.Text, p.text_muted)
 		}
 		if im.Button(fmt.ctprintf("%s##BpCol_%x", icons.ICON_MD_PALETTE, col_id), sz) {
-			inspector.field_toggle_color_mode_id(col_id, is_col_mode)
+			inspector.field_toggle_color_mode_id(col_id, is_col_mode, is_vec4)
 		}
 		im.PopStyleColor(2)
-		widgets.tooltip(is_col_mode ? "Switch to Raw XYZ/XYZW Vector Floats" : "Switch to Color Swatch Picker")
+		if im.IsItemClicked(.Right) {
+			im.OpenPopup(sem_popup)
+		}
+		widgets.tooltip(is_col_mode ? "Switch to Raw Vector Floats (Right-click for mode menu)" : "Switch to Color Swatch Picker (Right-click for mode menu)")
 	}
 
 	if show_vec3_pin && runner_ok {
-		key := field_name != "" ? fmt.tprintf("%s.%s", var_name, field_name) : var_name
-		pin_id := inspector.vec3_gizmo_make_id(r.owner, runner_handle, key)
 		pinned := inspector.vec3_gizmo_is_pinned(pin_id)
 		active_pin := pinned && inspector.vec3_gizmo_selected() == pin_id
 		im.SameLine(0, 2)
@@ -221,7 +229,12 @@ _draw_bp_trailing_buttons :: proc(
 			im.PushStyleColorImVec4(.Text, p.text_muted)
 		}
 		nm_src := field_name != "" ? field_name : var_name
-		if im.Button(fmt.ctprintf("%s##BpVec_%x", icons.ICON_MD_DIAMOND, col_id), sz) {
+		btn_icon := inspector.vec3_gizmo_icon_for_semantic(sem)
+		if im.Button(fmt.ctprintf("%s##BpVec_%x", btn_icon, col_id), sz) {
+			giz_sem := widgets.field_semantic_is_gizmoable(sem) ? sem : widgets.Field_Semantic.Position
+			if !widgets.field_semantic_is_gizmoable(sem) {
+				inspector.field_set_semantic_override_id(col_id, .Position)
+			}
 			inspector.vec3_gizmo_toggle_blueprint(
 				r.owner,
 				runner_handle,
@@ -230,20 +243,24 @@ _draw_bp_trailing_buttons :: proc(
 				var_idx,
 				humanized,
 				inspector.vec3_gizmo_default_local_space(nm_src),
+				giz_sem,
 			)
 		}
 		im.PopStyleColor(3)
-		if pinned && im.IsItemClicked(.Right) {
-			inspector.vec3_gizmo_toggle_space(pin_id)
+		if im.IsItemClicked(.Right) {
+			im.OpenPopup(sem_popup)
 		}
 		if pin := inspector.vec3_gizmo_find(pin_id); pin != nil {
-			sp_lbl := pin.local_space ? "Local Offset" : "World Position"
+			sp_lbl := pin.local_space ? "Local Space" : "World Space"
 			state_lbl := active_pin ? "ACTIVE" : "PINNED"
-			widgets.tooltip(fmt.ctprintf("3D Vector Gizmo %s (%s)\nClick or drag diamond in Scene 3D.\nClick entity, empty space, or Esc to move other objects while keeping diamond visible.\nClick here: Hide | Right-click: Toggle Local/World", state_lbl, sp_lbl))
+			widgets.tooltip(fmt.ctprintf("3D %s Gizmo %s (%s)\nClick: Hide | Right-click: Change Mode / Space", widgets.field_semantic_label(pin.semantic), state_lbl, sp_lbl))
 		} else {
-			widgets.tooltip("Toggle 3D Vector Gizmo in Scene Viewport\nPlaces a clickable 3D diamond handle so you can position this vector directly in 3D space.")
+			widgets.tooltip(fmt.ctprintf("Toggle 3D %s Gizmo in Scene Viewport\nClick: Pin 3D Gizmo | Right-click: Switch Mode (Pos / Dir / Scale / Rot / Color / Raw)", widgets.field_semantic_label(sem)))
 		}
 	}
+
+	_, _, norm_req := inspector.draw_vec_semantic_popup(sem_popup, col_id, is_vec4, sem, auto_sem, pin_id)
+	normalize_clicked = norm_req
 
 	if is_ov {
 		im.SameLine(0, 2)
@@ -251,7 +268,6 @@ _draw_bp_trailing_buttons :: proc(
 		im.PushStyleColorImVec4(.ButtonHovered, p.accent_soft)
 		im.PushStyleColorImVec4(.Text, p.accent)
 		if im.Button(fmt.ctprintf("%s##BpRes_%x", icons.ICON_MD_REFRESH, col_id), sz) {
-			key := field_name != "" ? fmt.tprintf("%s.%s", var_name, field_name) : var_name
 			_push_runner_override_with_undo(ctx, r, key, "")
 			if field_name != "" {
 				_sync_runner_struct_to_live_bb(r, g, var_name, struct_sz)
@@ -291,7 +307,13 @@ _draw_bp_unified_field_row :: proc(
 	humanized := widgets.humanize_label(raw_name, context.temp_allocator)
 	if humanized == "" do humanized = raw_name
 	col_id := inspector.vec3_gizmo_make_id(r.owner, runner_handle, fmt.tprintf("%s.%s", var_name, field_name))
-	is_col_mode, auto_col := inspector.field_is_color_mode_id(col_id, raw_name)
+	val_kind := widgets.Field_Value_Kind.Other
+	if pin_type == .Vec3 do val_kind = .Vec3
+	else if pin_type == .Vec4 do val_kind = .Vec4
+	else if pin_type == .Quat do val_kind = .Quat
+	sem, auto_sem := inspector.field_semantic_for_id(col_id, raw_name, val_kind)
+	is_col_mode := widgets.field_semantic_is_color(sem)
+	auto_col := widgets.field_semantic_is_color(auto_sem)
 	show_col_btn := (pin_type == .Vec3 || pin_type == .Vec4) && (auto_col || is_col_mode)
 	show_vec3_pin := pin_type == .Vec3 && !is_col_mode && runner_ok
 
@@ -318,15 +340,30 @@ _draw_bp_unified_field_row :: proc(
 		}
 		new_str = in_str
 	case .Vec3:
-		if is_col_mode {
+		if sem == .Color_RGB {
 			if im.ColorEdit3(row_lbl, &slot.val_vec3) do changed = true
 		} else {
-			if inspector.drag_float3(row_lbl, &slot.val_vec3, 0.05) do changed = true
+			speed := f32(0.05)
+			format: cstring = "%g"
+			#partial switch sem {
+			case .Rotation_Euler:
+				speed = 0.5
+				format = "%.1f°"
+			case .Direction:
+				speed = 0.02
+			}
+			if inspector.drag_float3(row_lbl, &slot.val_vec3, speed, format = format) do changed = true
 		}
 		new_str = in_str
 	case .Vec4:
-		if is_col_mode {
+		if sem == .Color_RGBA {
 			if im.ColorEdit4(row_lbl, &slot.val_vec4, {.AlphaBar}) do changed = true
+		} else if sem == .Rotation_Quat {
+			euler := engine.quat_to_euler_xyz(slot.val_vec4)
+			if inspector.drag_float3(row_lbl, &euler, 0.5, format = "%.1f°") {
+				slot.val_vec4 = engine.quat_from_euler_xyz(euler.x, euler.y, euler.z)
+				changed = true
+			}
 		} else {
 			if inspector.drag_float4(row_lbl, &slot.val_vec4, 0.05) do changed = true
 		}
@@ -356,11 +393,19 @@ _draw_bp_unified_field_row :: proc(
 		widgets.tooltip(fmt.ctprintf("%s\n(%s : %s)", tooltip_text, raw_name, type_label))
 	}
 
-	_draw_bp_trailing_buttons(
+	_, norm_clicked := _draw_bp_trailing_buttons(
 		ctx, r, g, runner_handle, runner_ok, col_id, pin_type,
 		var_name, field_name, var_idx, struct_sz, humanized, is_ov,
-		show_col_btn, is_col_mode, show_vec3_pin,
+		sem, auto_sem, show_col_btn, show_vec3_pin,
 	)
+	if norm_clicked && pin_type == .Vec3 {
+		v := slot.val_vec3
+		l := math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+		if l > 1e-6 {
+			slot.val_vec3 = {v.x / l, v.y / l, v.z / l}
+			changed = true
+		}
+	}
 	return changed, new_str
 }
 

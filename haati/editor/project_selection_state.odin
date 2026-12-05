@@ -125,7 +125,7 @@ create_scene_variant :: proc(base_path: string) {
 		fmt.printf("[Editor] Failed to create scene variant from %s\n", base_path)
 		return
 	}
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 
 	undo.purge_scenes(undo.get())
 	hierarchy_edit_stack_clear()

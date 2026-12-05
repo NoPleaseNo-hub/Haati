@@ -11,6 +11,10 @@ import "core:encoding/json"
 import "core:encoding/uuid"
 import "log"
 
+ASSET_DB_BIN_PATH    :: "library/asset_db.bin"
+_ASSET_DB_BIN_MAGIC  :: "HTADB001"
+_ASSET_DB_BIN_VER    :: u32(1)
+
 // Which pipeline feeds the AssetDB (docs/AssetPipeline.md "Asset catalog and
 // builds"). Both end at the same loaders — they differ in where content
 // comes from.
@@ -156,6 +160,25 @@ asset_db_package_roots :: proc() -> []Asset_Package_Root {
 // editor-side (engine_editor/pipeline) — with no refresh proc installed (a
 // binary without the pipeline) the maps just start empty.
 asset_db_init :: proc(root: string) {
+    _asset_db_init_storage(root)
+    asset_db_request_refresh()
+}
+
+// Fast cached editor boot: hydrates `asset_db` directly from `library/asset_db.bin`
+// (`HTADB001`) with zero blocking disk scan or JSON parse when available. Falls back
+// to a full parallel scan on cold boot and saves `library/asset_db.bin` for next launch.
+asset_db_init_cached :: proc(root: string, bin_path: string = ASSET_DB_BIN_PATH) -> (warm_hit: bool) {
+    _asset_db_init_storage(root)
+    if asset_db_load_binary_cache(root, bin_path) {
+        return true
+    }
+    asset_db_request_refresh()
+    _ = asset_db_save_binary_cache(bin_path)
+    return false
+}
+
+@(private = "file")
+_asset_db_init_storage :: proc(root: string) {
     asset_db.root_path = strings.clone(root)
     asset_db.guid_to_path = make(map[uuid.Identifier]string)
     asset_db.path_to_guid = make(map[string]uuid.Identifier)
@@ -163,7 +186,204 @@ asset_db_init :: proc(root: string) {
     asset_db.assets_by_type = make(map[TypeKey][dynamic]PPtr)
     asset_db.file_state = make(map[string]Asset_File_Stamp)
     asset_db.missing_guids = make(map[uuid.Identifier]bool, runtime.default_allocator())
-    asset_db_request_refresh()
+}
+
+asset_db_save_binary_cache :: proc(bin_path: string = ASSET_DB_BIN_PATH) -> bool {
+    if asset_db.pipeline != .Import || len(asset_db.root_path) == 0 {
+        return false
+    }
+    alloc := context.temp_allocator
+    w := _Bin_Writer{buf = make([dynamic]u8, 0, max(1024, len(asset_db.file_state) * 96), alloc)}
+    append(&w.buf, ..transmute([]u8)string(_ASSET_DB_BIN_MAGIC))
+    _bw_u32(&w, _ASSET_DB_BIN_VER)
+    _bw_str(&w, asset_db.root_path)
+
+    // 1. file_state + associated path<->guid mappings
+    _bw_u32(&w, u32(len(asset_db.file_state)))
+    for path, stamp in asset_db.file_state {
+        _bw_str(&w, path)
+        _bw_i64(&w, stamp.mtime._nsec)
+        _bw_i64(&w, stamp.size)
+        _bw_i64(&w, stamp.meta_mtime._nsec)
+        _bw_i64(&w, stamp.meta_size)
+        if g, has_g := asset_db.path_to_guid[path]; has_g {
+            _bw_u8(&w, 1)
+            _bw_guid(&w, Asset_GUID(g))
+        } else {
+            _bw_u8(&w, 0)
+        }
+    }
+
+    // 2. Any extra path_to_guid entries not in file_state (e.g. lazy scene dir scans)
+    extra_paths := make([dynamic]string, 0, 16, alloc)
+    for path in asset_db.path_to_guid {
+        if path not_in asset_db.file_state {
+            append(&extra_paths, path)
+        }
+    }
+    _bw_u32(&w, u32(len(extra_paths)))
+    for path in extra_paths {
+        _bw_str(&w, path)
+        _bw_guid(&w, Asset_GUID(asset_db.path_to_guid[path]))
+    }
+
+    // 3. Sub-assets
+    _bw_u32(&w, u32(len(asset_db.subs)))
+    for sub_id, ref in asset_db.subs {
+        _bw_guid(&w, Asset_GUID(sub_id))
+        _bw_guid(&w, ref.owner)
+        _bw_i64(&w, i64(ref.id))
+        _bw_str(&w, ref.kind)
+        owner_path := asset_db.guid_to_path[sub_id]
+        _bw_str(&w, owner_path)
+    }
+
+    // 4. Scene root_info
+    _bw_u32(&w, u32(len(asset_db.root_info)))
+    for guid, info in asset_db.root_info {
+        _bw_guid(&w, guid)
+        _bw_i64(&w, i64(info.root_local_id))
+        _bw_str(&w, info.root_name)
+        _bw_u8(&w, info.is_variant ? 1 : 0)
+        _bw_guid(&w, info.base_prefab)
+    }
+
+    // 5. assets_by_type keyed by stable component TypeGUID
+    type_buckets := 0
+    for _, arr in asset_db.assets_by_type {
+        if len(arr) > 0 do type_buckets += 1
+    }
+    _bw_u32(&w, u32(type_buckets))
+    for tk, arr in asset_db.assets_by_type {
+        if len(arr) == 0 do continue
+        tguid := Asset_GUID(get_guid_by_type_key(tk))
+        _bw_guid(&w, tguid)
+        _bw_u32(&w, u32(len(arr)))
+        for p in arr {
+            _bw_pptr(&w, p)
+        }
+    }
+
+    if bin_path == ASSET_DB_BIN_PATH {
+        os.make_directory(LIBRARY_DIR)
+    } else if dir := filepath.dir(bin_path); dir != "" && dir != "." {
+        _ = os.make_directory_all(dir)
+    }
+    return os.write_entire_file(bin_path, w.buf[:]) == nil
+}
+
+asset_db_load_binary_cache :: proc(expected_root: string, bin_path: string = ASSET_DB_BIN_PATH) -> bool {
+    if len(asset_db.root_path) == 0 || !type_keys_registered() do return false
+    data, rerr := os.read_entire_file(bin_path, context.temp_allocator)
+    if rerr != nil || len(data) < 16 || string(data[:8]) != _ASSET_DB_BIN_MAGIC do return false
+
+    r := _Bin_Reader{buf = data, pos = 8}
+    ver, ok_v := _br_u32(&r)
+    if !ok_v || ver != _ASSET_DB_BIN_VER do return false
+    saved_root, ok_root := _br_str(&r, context.temp_allocator)
+    if !ok_root || saved_root != expected_root do return false
+
+    file_cnt, ok_fc := _br_u32(&r)
+    if !ok_fc do return false
+
+    prev_alloc := context.allocator
+    map_alloc := asset_db.file_state.allocator if asset_db.file_state.allocator.procedure != nil else runtime.default_allocator()
+    context.allocator = map_alloc
+    defer context.allocator = prev_alloc
+
+    for _ in 0 ..< file_cnt {
+        path_tmp, ok_p := _br_str(&r, context.temp_allocator)
+        mt, ok_mt := _br_i64(&r)
+        sz, ok_sz := _br_i64(&r)
+        mmt, ok_mmt := _br_i64(&r)
+        msz, ok_msz := _br_i64(&r)
+        has_g, ok_hg := _br_u8(&r)
+        if !ok_p || !ok_mt || !ok_sz || !ok_mmt || !ok_msz || !ok_hg do return false
+
+        stamp := Asset_File_Stamp{
+            mtime      = time.Time{_nsec = mt},
+            size       = sz,
+            meta_mtime = time.Time{_nsec = mmt},
+            meta_size  = msz,
+        }
+        if has_g != 0 {
+            g, ok_g := _br_guid(&r)
+            if !ok_g do return false
+            _register_asset(path_tmp, uuid.Identifier(g))
+        }
+        if path_tmp not_in asset_db.file_state {
+            asset_db.file_state[strings.clone(path_tmp, map_alloc)] = stamp
+        } else {
+            asset_db.file_state[path_tmp] = stamp
+        }
+    }
+
+    extra_cnt, ok_ec := _br_u32(&r)
+    if !ok_ec do return false
+    for _ in 0 ..< extra_cnt {
+        epath, ok_ep := _br_str(&r, context.temp_allocator)
+        eg, ok_eg := _br_guid(&r)
+        if !ok_ep || !ok_eg do return false
+        _register_asset(epath, uuid.Identifier(eg))
+    }
+
+    sub_cnt, ok_sc := _br_u32(&r)
+    if !ok_sc do return false
+    for _ in 0 ..< sub_cnt {
+        sub_g, ok_sg := _br_guid(&r)
+        own_g, ok_og := _br_guid(&r)
+        lid, ok_lid := _br_i64(&r)
+        kind_tmp, ok_kt := _br_str(&r, context.temp_allocator)
+        opath_tmp, ok_op := _br_str(&r, context.temp_allocator)
+        if !ok_sg || !ok_og || !ok_lid || !ok_kt || !ok_op do return false
+        kind_lit := kind_tmp == "anim" ? "anim" : ""
+        _register_sub(opath_tmp, own_g, sub_g, Local_ID(lid), kind_lit)
+    }
+
+    root_cnt, ok_rc := _br_u32(&r)
+    if !ok_rc do return false
+    for _ in 0 ..< root_cnt {
+        rg, ok_rg := _br_guid(&r)
+        rlid, ok_rlid := _br_i64(&r)
+        rname, ok_rn := _br_str(&r, map_alloc)
+        is_v, ok_iv := _br_u8(&r)
+        base_p, ok_bp := _br_guid(&r)
+        if !ok_rg || !ok_rlid || !ok_rn || !ok_iv || !ok_bp {
+            if ok_rn do delete(rname, map_alloc)
+            return false
+        }
+        if prev_info, had := asset_db.root_info[rg]; had {
+            delete(prev_info.root_name, map_alloc)
+        }
+        asset_db.root_info[rg] = Asset_Root_Info{
+            root_local_id = Local_ID(rlid),
+            root_name     = rname,
+            is_variant    = is_v != 0,
+            base_prefab   = base_p,
+        }
+    }
+
+    tb_cnt, ok_tc := _br_u32(&r)
+    if !ok_tc do return false
+    for _ in 0 ..< tb_cnt {
+        tguid, ok_tg := _br_guid(&r)
+        pcnt, ok_pc := _br_u32(&r)
+        if !ok_tg || !ok_pc do return false
+        tk := INVALID_TYPE_KEY
+        if tid, has_tid := get_typeid_by_guid_ok(uuid.Identifier(tguid)); has_tid {
+            if k, has_k := get_type_key_by_typeid(tid); has_k {
+                tk = k
+            }
+        }
+        for _ in 0 ..< pcnt {
+            pp, ok_pp := _br_pptr(&r)
+            if !ok_pp do return false
+            if tk != INVALID_TYPE_KEY {
+                _index_add(tk, pp.guid, pp.local_id)
+            }
+        }
+    }
+    return true
 }
 
 asset_db_shutdown :: proc() {

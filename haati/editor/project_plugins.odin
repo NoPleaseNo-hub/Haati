@@ -44,7 +44,6 @@ is_core_engine_module :: proc(name: string) -> bool {
 		"audio",
 		"animation",
 		"sequencer",
-		"particles",
 		"tween":
 		return true
 	}
@@ -76,7 +75,7 @@ plugins_list :: proc() -> []Plugin_Entry {
 
 @(private = "file")
 _plugin_after_change :: proc(verb, name: string) {
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
 	fmt.printfln("[Editor] %s plugin %s - code changes apply after Relaunch", verb, name)
 }

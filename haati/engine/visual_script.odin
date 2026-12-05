@@ -1,7 +1,7 @@
 package engine
 
 // =============================================================================
-// MOONHUG NIAGARA & BLUEPRINT VISUAL SCRIPTING MODEL + ODIN DELEGATE RUNTIME
+// HAATI NIAGARA & BLUEPRINT VISUAL SCRIPTING MODEL + ODIN DELEGATE RUNTIME
 // =============================================================================
 // Supports:
 //   1. Pseudo-OOP Blueprint Component (`VisualScriptRunner` + `using self` transpilation):
@@ -129,6 +129,7 @@ VG_Node_Kind :: enum u8 {
 	Character_Move           = 76, // Sends horizontal velocity to CharacterController3D
 	Character_Jump           = 77, // Attempts grounded jump on CharacterController3D -> Jumped bool
 	Character_Get_State      = 78, // Reads Is Grounded, Velocity, and Ground Normal from CharacterController3D
+	Call_Proc                = 79, // Universal Odin / Haati / Plugin / Project procedure call backed by Proc_Catalog
 }
 
 VG_Graph_Domain :: enum u8 {
@@ -191,11 +192,14 @@ VG_Enum_Decl :: struct {
 	bitset_name:   string,
 	code_authored: bool `json:"-"`,
 	source_line:   int `json:"-"`,
+	lifted_hash:   u64 `json:"-"`,
 }
 
 VG_Struct_Field :: struct {
 	name:           string,
 	pin_type:       hot.Hot_Pin_Type,
+	container_kind: VG_Container_Kind,
+	fixed_len:      i32,
 	custom_type:    string,
 	default_f32:    f32,
 	default_int:    i32,
@@ -210,11 +214,13 @@ VG_Struct_Field :: struct {
 }
 
 VG_Struct_Decl :: struct {
-	name:              string,
-	using_parent_name: string,
-	fields:            [dynamic]VG_Struct_Field,
-	code_authored:     bool `json:"-"`,
-	source_line:       int `json:"-"`,
+	name:                 string,
+	using_parent_name:    string,
+	fields:               [dynamic]VG_Struct_Field,
+	code_authored:        bool `json:"-"`,
+	source_line:          int `json:"-"`,
+	lifted_hash:          u64 `json:"-"`,
+	has_rich_odin_syntax: bool `json:"-"`,
 }
 
 VG_Pin_Def :: struct {
@@ -238,6 +244,7 @@ VG_Pin_Def :: struct {
 	split_expanded:    bool,   // Original pin expanded inline into sub-pins
 	split_parent_name: string, // Non-empty on child sub-pins created by splitting `split_parent_name`
 	split_field_name:  string, // Component (`x`,`y`,`z`,`w`) or struct field name on split child pins
+	enum_variants:     string, // Comma-separated enum variants for catalog enums (e.g. "Pressed,Released,Both")
 }
 
 VG_Var_Decl :: struct {
@@ -280,7 +287,9 @@ VG_Node :: struct {
 	var_as_ref:         bool,                 // `Get_Variable`: `true` -> `◆ ^Ref` output, `false` -> `● Copy` output
 	math_op:            VG_Math_Op,           // `Math_Float`
 	per_object_ts:      bool,                 // `Set_Time_Scale`: `true` = entity hierarchy, `false` = global world
-	hot_proc_target:    string,               // `Call_Hot_Proc` / `Odin_Function_Node` / `Custom_Proc_Entry` / fallback target
+	hot_proc_target:    string,               // `Call_Hot_Proc` / `Call_Proc` / `Odin_Function_Node` / `Custom_Proc_Entry` / fallback target
+	call_import_path:   string,               // `Call_Proc`: Odin import path (e.g. "haati:engine/hot_api" or "core:math/linalg")
+	call_import_alias:  string,               // `Call_Proc`: qualifier alias in generated Odin (e.g. "hot", "linalg", "math", "" if local)
 	odin_body:          string,               // `Odin_Function_Node` / `Custom_Proc_Entry`: scoped Odin body statements!
 	is_pure:            bool,                 // `Odin_Function_Node`: true = exec-less Unreal-style Pure Function!
 	math_expr:          string,               // `Math_Expr`: inline Odin scalar expression (`x * 2 + sin(t)`)
@@ -299,6 +308,12 @@ VG_Node :: struct {
 	is_look_vector:    bool,                 // `Bind_Input_Vector`: `false` = Move `[2]f32`, `true` = Look `[2]f32`
 	debug_key_code:    i32,                  // `Bind_Debug_Key`: `i32(input.Key)` scancode
 	delegate_name:     string,               // `Delegate_Bind` / `Delegate_Unbind` / `Delegate_Broadcast`
+
+	// AST Lifter & Doc-Comment metadata (not serialized to .bodin JSON)
+	code_authored:        bool `json:"-"`,
+	has_rich_odin_syntax: bool `json:"-"`,
+	lifted_hash:          u64 `json:"-"`,
+	doc_comment:          string `json:"-"`,
 
 	inputs:            [dynamic]VG_Pin_Def,
 	outputs:           [dynamic]VG_Pin_Def,
@@ -319,10 +334,12 @@ VG_Comment_Box :: struct {
 }
 
 Visual_Graph :: struct {
-	name:           string,
-	domain:         VG_Graph_Domain, // Content filter domain (`Gameplay_Ability`, `Anim_Motion`, `Particle_VFX`, `Material_Shader`)
-	package_target: string,          // defaults to `"haati/hot_scripts"`
-	next_uid:       int,
+	name:                 string,
+	domain:               VG_Graph_Domain, // Content filter domain (`Gameplay_Ability`, `Anim_Motion`, `Particle_VFX`, `Material_Shader`)
+	package_target:       string,          // defaults to `"haati/hot_scripts"`
+	next_uid:             int,
+	code_authored_source: bool `json:"-"`,
+	lifted_state_hash:    u64 `json:"-"`,
 	using_spaces:   [dynamic]string, // Active `Using / Import` spaces (`"self"`, `"hot"`, `"math"`, `"linalg"`, ...)
 	delegates:      [dynamic]string, // User-declared Odin Delegate slots in *My Blueprint*
 	enums:          [dynamic]VG_Enum_Decl,
@@ -2231,7 +2248,8 @@ visual_script_ai_arrived_runtime :: proc(tH: Transform_Handle, accept_radius: f3
 	if nav_agent_has_arrived(w, tH) do return true
 	if _, ag := transform_get_comp(tH, NavMeshAgent); ag != nil && ag.has_destination {
 		tw := transform_world(tH)
-		return linalg.distance(tw.position, ag.target_position) <= max(accept_radius, ag.stopping_distance)
+		r := max(accept_radius, ag.stopping_distance)
+		return linalg.length2(tw.position - ag.target_position) <= r * r
 	}
 	return false
 }
@@ -2292,6 +2310,14 @@ visual_script_audio_bus_send_runtime :: proc(bus_name: string, send_level: f32, 
 visual_script_vfx_spawn_runtime :: proc(tH: Transform_Handle, vfx_str: string, spawn_rate: f32, burst_count: i32) {
 	if _vs_vfx_bridge.emitter_spawn != nil {
 		_vs_vfx_bridge.emitter_spawn(tH, vfx_str, spawn_rate, burst_count)
+		return
+	}
+	_ = vfx_str
+	if spawn_rate >= 0 {
+		gpu_vfx_set_rate(tH, spawn_rate)
+	}
+	if burst_count > 0 {
+		gpu_vfx_emit_burst(tH, burst_count)
 	}
 }
 
@@ -3194,12 +3220,25 @@ vg_find_struct_decl :: proc(g: ^Visual_Graph, name: string) -> ^VG_Struct_Decl {
 }
 
 VG_Struct_Field_Layout :: struct {
-	name:        string,
-	pin_type:    hot.Hot_Pin_Type,
-	custom_type: string,
-	offset:      int,
-	size:        int,
-	align:       int,
+	name:           string,
+	pin_type:       hot.Hot_Pin_Type,
+	container_kind: VG_Container_Kind,
+	fixed_len:      i32,
+	custom_type:    string,
+	offset:         int,
+	size:           int,
+	align:          int,
+}
+
+vg_struct_field_odin_type :: proc(g: ^Visual_Graph, f: VG_Struct_Field, allocator := context.temp_allocator) -> string {
+	v_tmp := VG_Var_Decl{
+		pin_type         = f.pin_type,
+		is_array         = f.container_kind != .Single,
+		container_kind   = f.container_kind,
+		array_count      = int(f.fixed_len),
+		custom_type_name = f.pin_type == .String && f.is_odin_string ? "string" : f.custom_type,
+	}
+	return vg_var_odin_type_ex(g, v_tmp, allocator)
 }
 
 vg_scalar_type_size :: proc(g: ^Visual_Graph, pt: hot.Hot_Pin_Type, custom_type: string = "", depth: int = 0) -> (size: int, align: int) {
@@ -3253,15 +3292,31 @@ vg_struct_layout :: proc(
 		if f.pin_type == .String && f.is_odin_string {
 			f_sz, f_al = size_of(string), align_of(string)
 		}
+		switch f.container_kind {
+		case .Single:
+		case .Fixed_Array:
+			f_sz = max(f_sz, 1) * max(int(f.fixed_len), 1)
+		case .Slice:
+			f_sz, f_al = 16, 8
+		case .Dynamic_Array:
+			f_sz, f_al = 32, 8
+		case .Bounded_Array:
+			cnt := max(int(f.fixed_len), 8)
+			data_b := (cnt * max(f_sz, 1) + 3) &~ 3
+			f_sz = ((data_b + 4) + max(f_al, 4) - 1) &~ (max(f_al, 4) - 1)
+			f_al = max(f_al, 4)
+		}
 		f_al = max(f_al, 1)
 		cur_off = (cur_off + f_al - 1) &~ (f_al - 1)
 		append(&out, VG_Struct_Field_Layout{
-			name        = f.name,
-			pin_type    = f.pin_type,
-			custom_type = f.custom_type,
-			offset      = cur_off,
-			size        = f_sz,
-			align       = f_al,
+			name           = f.name,
+			pin_type       = f.pin_type,
+			container_kind = f.container_kind,
+			fixed_len      = f.fixed_len,
+			custom_type    = f.custom_type,
+			offset         = cur_off,
+			size           = f_sz,
+			align          = f_al,
 		})
 		cur_off += f_sz
 		max_align = max(max_align, f_al)
@@ -3388,6 +3443,7 @@ _vg_destroy_pin_strings :: proc(p: ^VG_Pin_Def) {
 	delete(p.custom_type_name)
 	delete(p.split_parent_name)
 	delete(p.split_field_name)
+	delete(p.enum_variants)
 }
 
 vg_destroy_node :: proc(n: ^VG_Node) {
@@ -3395,11 +3451,14 @@ vg_destroy_node :: proc(n: ^VG_Node) {
 	delete(n.owner_proc)
 	delete(n.var_name)
 	delete(n.hot_proc_target)
+	delete(n.call_import_path)
+	delete(n.call_import_alias)
 	delete(n.odin_body)
 	delete(n.math_expr)
 	delete(n.action_name)
 	delete(n.delegate_name)
 	delete(n.target_var_or_type)
+	delete(n.doc_comment)
 	for &p in n.inputs  do _vg_destroy_pin_strings(&p)
 	for &p in n.outputs do _vg_destroy_pin_strings(&p)
 	delete(n.inputs)
@@ -3452,7 +3511,6 @@ vg_destroy_graph :: proc(g: ^Visual_Graph) {
 	g^ = {}
 }
 
-@(private = "file")
 _vg_clone_pin :: proc(p: ^VG_Pin_Def, allocator: runtime.Allocator) -> VG_Pin_Def {
 	out := p^
 	out.name              = p.name != "" ? strings.clone(p.name, allocator) : ""
@@ -3460,6 +3518,7 @@ _vg_clone_pin :: proc(p: ^VG_Pin_Def, allocator: runtime.Allocator) -> VG_Pin_De
 	out.custom_type_name  = p.custom_type_name != "" ? strings.clone(p.custom_type_name, allocator) : ""
 	out.split_parent_name = p.split_parent_name != "" ? strings.clone(p.split_parent_name, allocator) : ""
 	out.split_field_name  = p.split_field_name != "" ? strings.clone(p.split_field_name, allocator) : ""
+	out.enum_variants     = p.enum_variants != "" ? strings.clone(p.enum_variants, allocator) : ""
 	return out
 }
 
@@ -3477,7 +3536,7 @@ _vg_pins_equal :: proc(a, b: []VG_Pin_Def) -> bool {
 		if pa.default_vec2 != pb.default_vec2 || pa.default_vec3 != pb.default_vec3 || pa.default_vec4 != pb.default_vec4 || pa.split_expanded != pb.split_expanded {
 			return false
 		}
-		if pa.name != pb.name || pa.default_str != pb.default_str || pa.custom_type_name != pb.custom_type_name || pa.split_parent_name != pb.split_parent_name || pa.split_field_name != pb.split_field_name {
+		if pa.name != pb.name || pa.default_str != pb.default_str || pa.custom_type_name != pb.custom_type_name || pa.split_parent_name != pb.split_parent_name || pa.split_field_name != pb.split_field_name || pa.enum_variants != pb.enum_variants {
 			return false
 		}
 	}
@@ -3487,11 +3546,13 @@ _vg_pins_equal :: proc(a, b: []VG_Pin_Def) -> bool {
 vg_clone_graph :: proc(src: ^Visual_Graph, allocator := context.allocator) -> Visual_Graph {
 	if src == nil do return {}
 	dst := Visual_Graph{
-		name           = src.name != "" ? strings.clone(src.name, allocator) : "",
-		domain         = src.domain,
-		package_target = src.package_target != "" ? strings.clone(src.package_target, allocator) : "",
-		next_uid       = src.next_uid,
-		using_spaces   = make([dynamic]string, len(src.using_spaces), allocator),
+		name                 = src.name != "" ? strings.clone(src.name, allocator) : "",
+		domain               = src.domain,
+		package_target       = src.package_target != "" ? strings.clone(src.package_target, allocator) : "",
+		next_uid             = src.next_uid,
+		code_authored_source = src.code_authored_source,
+		lifted_state_hash    = src.lifted_state_hash,
+		using_spaces         = make([dynamic]string, len(src.using_spaces), allocator),
 		delegates      = make([dynamic]string, len(src.delegates), allocator),
 		enums          = make([dynamic]VG_Enum_Decl, len(src.enums), allocator),
 		structs        = make([dynamic]VG_Struct_Decl, len(src.structs), allocator),
@@ -3508,10 +3569,13 @@ vg_clone_graph :: proc(src: ^Visual_Graph, allocator := context.allocator) -> Vi
 	}
 	for &e, ei in src.enums {
 		ce := VG_Enum_Decl{
-			name        = e.name != "" ? strings.clone(e.name, allocator) : "",
-			variants    = make([dynamic]string, len(e.variants), allocator),
-			has_bitset  = e.has_bitset,
-			bitset_name = e.bitset_name != "" ? strings.clone(e.bitset_name, allocator) : "",
+			name          = e.name != "" ? strings.clone(e.name, allocator) : "",
+			variants      = make([dynamic]string, len(e.variants), allocator),
+			has_bitset    = e.has_bitset,
+			bitset_name   = e.bitset_name != "" ? strings.clone(e.bitset_name, allocator) : "",
+			code_authored = e.code_authored,
+			source_line   = e.source_line,
+			lifted_hash   = e.lifted_hash,
 		}
 		for v, vi in e.variants {
 			ce.variants[vi] = v != "" ? strings.clone(v, allocator) : ""
@@ -3520,9 +3584,13 @@ vg_clone_graph :: proc(src: ^Visual_Graph, allocator := context.allocator) -> Vi
 	}
 	for &s, si in src.structs {
 		cs := VG_Struct_Decl{
-			name              = s.name != "" ? strings.clone(s.name, allocator) : "",
-			using_parent_name = s.using_parent_name != "" ? strings.clone(s.using_parent_name, allocator) : "",
-			fields            = make([dynamic]VG_Struct_Field, len(s.fields), allocator),
+			name                 = s.name != "" ? strings.clone(s.name, allocator) : "",
+			using_parent_name    = s.using_parent_name != "" ? strings.clone(s.using_parent_name, allocator) : "",
+			fields               = make([dynamic]VG_Struct_Field, len(s.fields), allocator),
+			code_authored        = s.code_authored,
+			source_line          = s.source_line,
+			lifted_hash          = s.lifted_hash,
+			has_rich_odin_syntax = s.has_rich_odin_syntax,
 		}
 		for &f, fi in s.fields {
 			cf := f
@@ -3553,11 +3621,14 @@ vg_clone_graph :: proc(src: ^Visual_Graph, allocator := context.allocator) -> Vi
 		cn.owner_proc         = n.owner_proc != "" ? strings.clone(n.owner_proc, allocator) : ""
 		cn.var_name           = n.var_name != "" ? strings.clone(n.var_name, allocator) : ""
 		cn.hot_proc_target    = n.hot_proc_target != "" ? strings.clone(n.hot_proc_target, allocator) : ""
+		cn.call_import_path   = n.call_import_path != "" ? strings.clone(n.call_import_path, allocator) : ""
+		cn.call_import_alias  = n.call_import_alias != "" ? strings.clone(n.call_import_alias, allocator) : ""
 		cn.odin_body          = n.odin_body != "" ? strings.clone(n.odin_body, allocator) : ""
 		cn.math_expr          = n.math_expr != "" ? strings.clone(n.math_expr, allocator) : ""
 		cn.action_name        = n.action_name != "" ? strings.clone(n.action_name, allocator) : ""
 		cn.delegate_name      = n.delegate_name != "" ? strings.clone(n.delegate_name, allocator) : ""
 		cn.target_var_or_type = n.target_var_or_type != "" ? strings.clone(n.target_var_or_type, allocator) : ""
+		cn.doc_comment        = n.doc_comment != "" ? strings.clone(n.doc_comment, allocator) : ""
 		cn.inputs             = make([dynamic]VG_Pin_Def, len(n.inputs), allocator)
 		cn.outputs            = make([dynamic]VG_Pin_Def, len(n.outputs), allocator)
 		for &p, pi in n.inputs  do cn.inputs[pi] = _vg_clone_pin(&p, allocator)
@@ -3593,7 +3664,7 @@ vg_graphs_equal :: proc(a, b: ^Visual_Graph) -> bool {
 		if sa.name != sb.name || sa.using_parent_name != sb.using_parent_name || len(sa.fields) != len(sb.fields) do return false
 		for fi in 0 ..< len(sa.fields) {
 			fa, fb := sa.fields[fi], sb.fields[fi]
-			if fa.name != fb.name || fa.pin_type != fb.pin_type || fa.custom_type != fb.custom_type || fa.default_f32 != fb.default_f32 || fa.default_int != fb.default_int || fa.default_u64 != fb.default_u64 || fa.default_f64 != fb.default_f64 || fa.default_bool != fb.default_bool || fa.default_vec2 != fb.default_vec2 || fa.default_vec3 != fb.default_vec3 || fa.default_vec4 != fb.default_vec4 {
+			if fa.name != fb.name || fa.pin_type != fb.pin_type || fa.container_kind != fb.container_kind || fa.fixed_len != fb.fixed_len || fa.custom_type != fb.custom_type || fa.is_hidden != fb.is_hidden || fa.is_odin_string != fb.is_odin_string || fa.default_f32 != fb.default_f32 || fa.default_int != fb.default_int || fa.default_u64 != fb.default_u64 || fa.default_f64 != fb.default_f64 || fa.default_bool != fb.default_bool || fa.default_vec2 != fb.default_vec2 || fa.default_vec3 != fb.default_vec3 || fa.default_vec4 != fb.default_vec4 {
 				return false
 			}
 		}
@@ -3617,7 +3688,7 @@ vg_graphs_equal :: proc(a, b: ^Visual_Graph) -> bool {
 		if na.uid != nb.uid || na.kind != nb.kind || na.pos != nb.pos || na.enabled != nb.enabled || na.proc_use_odin_body != nb.proc_use_odin_body || na.is_pure != nb.is_pure || na.var_as_ref != nb.var_as_ref || na.math_op != nb.math_op || na.per_object_ts != nb.per_object_ts || na.for_mode != nb.for_mode || na.loop_reverse != nb.loop_reverse || na.sub_op != nb.sub_op || na.trigger_edge != nb.trigger_edge || na.input_priority != nb.input_priority || na.consume_input != nb.consume_input || na.is_look_vector != nb.is_look_vector || na.debug_key_code != nb.debug_key_code {
 			return false
 		}
-		if na.title != nb.title || na.owner_proc != nb.owner_proc || na.var_name != nb.var_name || na.hot_proc_target != nb.hot_proc_target || na.odin_body != nb.odin_body || na.math_expr != nb.math_expr || na.action_name != nb.action_name || na.delegate_name != nb.delegate_name || na.target_var_or_type != nb.target_var_or_type {
+		if na.title != nb.title || na.owner_proc != nb.owner_proc || na.var_name != nb.var_name || na.hot_proc_target != nb.hot_proc_target || na.call_import_path != nb.call_import_path || na.call_import_alias != nb.call_import_alias || na.odin_body != nb.odin_body || na.math_expr != nb.math_expr || na.action_name != nb.action_name || na.delegate_name != nb.delegate_name || na.target_var_or_type != nb.target_var_or_type {
 			return false
 		}
 		if !_vg_pins_equal(na.inputs[:], nb.inputs[:]) || !_vg_pins_equal(na.outputs[:], nb.outputs[:]) {
@@ -4644,6 +4715,13 @@ vg_add_node :: proc(g: ^Visual_Graph, kind: VG_Node_Kind, pos: [2]f32, custom_na
 		n.title     = strings.clone("Math Expression")
 		n.math_expr = strings.clone(expr_init)
 		vg_sync_math_expr_pins(nil, &n)
+
+	case .Call_Proc:
+		pname := strings.trim_space(custom_name) != "" ? strings.trim_space(custom_name) : "proc"
+		n.title           = strings.clone(pname)
+		n.hot_proc_target = strings.clone(pname)
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"), pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"), pin_type = .Exec})
 	}
 
 	append(&g.nodes, n)
@@ -4885,6 +4963,8 @@ vg_sync_struct_node_pins :: proc(g: ^Visual_Graph, n: ^VG_Node, struct_name: str
 			append(&n.inputs, VG_Pin_Def{
 				name             = strings.clone(f.name),
 				pin_type         = f.pin_type,
+				container_kind   = f.container_kind,
+				is_array         = f.container_kind != .Single,
 				custom_type_name = f.custom_type != "" ? strings.clone(f.custom_type) : "",
 			})
 		}
@@ -4896,6 +4976,8 @@ vg_sync_struct_node_pins :: proc(g: ^Visual_Graph, n: ^VG_Node, struct_name: str
 			append(&n.outputs, VG_Pin_Def{
 				name             = strings.clone(f.name),
 				pin_type         = f.pin_type,
+				container_kind   = f.container_kind,
+				is_array         = f.container_kind != .Single,
 				custom_type_name = f.custom_type != "" ? strings.clone(f.custom_type) : "",
 			})
 		}
@@ -5259,9 +5341,9 @@ vg_save_to_file :: proc(g: ^Visual_Graph, path: string) -> bool {
 
 vg_load_from_bytes :: proc(g: ^Visual_Graph, data: []u8) -> bool {
 	if g == nil || len(data) == 0 do return false
-	if vg_is_bodin_v2_bytes(data) {
-		_, _, _, ok_v2 := vg_parse_bodin_v2(g, string(data))
-		return ok_v2
+	if vg_is_bodin_sidecar_bytes(data) {
+		_, _, _, ok_sc := vg_parse_bodin_sidecar(g, data)
+		return ok_sc
 	}
 	payload := data
 	raw_str := string(data)
@@ -5342,7 +5424,7 @@ vg_load_from_file :: proc(g: ^Visual_Graph, path: string) -> bool {
 		_, ok := vg_lift_odin_source_to_graph(g, string(data), strings.trim_suffix(filepath.base(path), ".odin"))
 		if ok {
 			sib_b2 := vg_odin_sibling_bodin_path(path, context.temp_allocator)
-			if bdata, berr := vfs_read_entire_file(sib_b2, context.temp_allocator); berr == nil && vg_is_bodin_v2_bytes(bdata) {
+			if bdata, berr := vfs_read_entire_file(sib_b2, context.temp_allocator); berr == nil && vg_is_bodin_sidecar_bytes(bdata) {
 				_, _, _, _ = vg_apply_bodin_v2_layout_overlay(g, string(bdata))
 			}
 		}

@@ -7,8 +7,13 @@ package gfx
 import "base:runtime"
 import sdl "vendor:sdl3"
 
-@(private) _DEFORM_COMP_SPV := #load("shaders/compiled/deform.comp.spv")
-@(private) _DEFORM_COMP_MSL := #load("shaders/compiled/deform.comp.msl")
+when ODIN_OS == .Darwin {
+	@(private) _DEFORM_COMP_SPV : []u8 = nil
+	@(private) _DEFORM_COMP_MSL := #load("shaders/compiled/deform.comp.msl")
+} else {
+	@(private) _DEFORM_COMP_SPV := #load("shaders/compiled/deform.comp.spv")
+	@(private) _DEFORM_COMP_MSL : []u8 = nil
+}
 
 @(private) _DEFORM_THREADS :: 64
 DEFORM_MAX_STAMPS :: 16
@@ -47,6 +52,13 @@ _Pending_Deform_Dispatch :: struct {
 
 @(private)
 _pending_deform_dispatches: [dynamic]_Pending_Deform_Dispatch
+
+@(private)
+_deform_ensure_init :: proc() -> bool {
+	if _gfx.deform_pipeline != nil do return true
+	if _gfx.device == nil do return false
+	return _deform_init()
+}
 
 @(private)
 _deform_init :: proc() -> bool {
@@ -157,7 +169,7 @@ deform_mesh_create :: proc(rest_vertices: []Vertex, indices: []u32) -> Deform_Me
 }
 
 deform_mesh_dispatch :: proc(dm: ^Deform_Mesh_GPU, stamps: []Deform_Stamp_GPU, heatmap: bool) {
-	if _gfx.device == nil || dm == nil || dm.vbuf == nil || dm.rest_vbuf == nil || dm.transfer == nil || _gfx.deform_pipeline == nil {
+	if _gfx.device == nil || dm == nil || dm.vbuf == nil || dm.rest_vbuf == nil || dm.transfer == nil || !_deform_ensure_init() {
 		return
 	}
 	cnt := min(u32(len(stamps)), u32(DEFORM_MAX_STAMPS))
@@ -209,7 +221,7 @@ deform_mesh_dispatch :: proc(dm: ^Deform_Mesh_GPU, stamps: []Deform_Stamp_GPU, h
 
 @(private)
 _flush_pending_deform :: proc(cmd: ^sdl.GPUCommandBuffer) {
-	if _gfx.device == nil || cmd == nil || len(_pending_deform_dispatches) == 0 || _gfx.deform_pipeline == nil {
+	if _gfx.device == nil || cmd == nil || len(_pending_deform_dispatches) == 0 || !_deform_ensure_init() {
 		clear(&_pending_deform_dispatches)
 		return
 	}

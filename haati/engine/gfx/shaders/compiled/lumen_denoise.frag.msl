@@ -177,7 +177,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LumenDenoiseUBO& v_4
     float center_key = c_center.w;
     float2 step_uv = v_46.params.xy * fast::max(v_46.params.z, 1.0);
     float facing_z = fast::clamp(abs(N_center.z), 0.0, 1.0);
-    float depth_sig = fast::max(v_46.params.w, 10.0) * mix(0.2199999988079071044921875, 1.0, facing_z);
+    float depth_sig = fast::max(v_46.params.w, 10.0) * mix(0.0599999986588954925537109375, 1.0, facing_z);
     float plane_sigma = fast::max(abs(P_center.z) * 0.0320000015199184417724609375, 0.04500000178813934326171875);
     float inv_plane_sig2 = 1.0 / (plane_sigma * plane_sigma);
     float3 center_rgb = fast::max(c_center.xyz, float3(0.0));

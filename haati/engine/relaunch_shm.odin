@@ -16,7 +16,7 @@ import ow "overwatch_ipc"
 RELAUNCH_SHM_MAGIC   :: u64(0x4D48_5348_4D30_3031) // "MHSHM001"
 RELAUNCH_SHM_MAX_SEL :: 64
 
-Relaunch_SHM_Header :: struct #packed {
+Relaunch_SHM_Header :: struct {
 	magic:            u64,
 	total_bytes:      u32,
 	bridged:          u32,
@@ -40,6 +40,14 @@ Relaunch_SHM_Header :: struct #packed {
 	scene_path_len:   u32,
 	scene_bytes_len:  u32,
 }
+
+#assert(offset_of(Relaunch_SHM_Header, magic) == 0)
+#assert(offset_of(Relaunch_SHM_Header, total_bytes) == 8)
+#assert(offset_of(Relaunch_SHM_Header, bridged) == 12)
+#assert(offset_of(Relaunch_SHM_Header, consumed) == 16)
+#assert(offset_of(Relaunch_SHM_Header, selected_lids) == 88)
+#assert(size_of(Relaunch_SHM_Header) == 608)
+#assert(align_of(Relaunch_SHM_Header) >= 8)
 
 Relaunch_SHM_Snapshot :: struct {
 	has_scene_bytes: bool,

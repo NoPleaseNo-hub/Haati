@@ -220,7 +220,7 @@ extract_gltf_assets :: proc(model_path: string) {
 			fmt.printf("[Editor] Extract: failed to write %s\n", scene_out)
 		}
 	}
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 
 	fmt.printf("[Editor] Extract %s: %d texture(s) written, %d already existed, %d material(s), %d animation clip(s), %d scene(s) created\n",
 		model_path, written, skipped, mats_written, anims_written, scenes_written)

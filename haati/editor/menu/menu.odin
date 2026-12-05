@@ -670,9 +670,15 @@ _draw_menu_child :: proc(child: ^MenuNode) {
 	}
 }
 
+@(private = "file")
+_shortcuts_processed_frame: i32 = -1
+
 // Processes top-level menu keyboard shortcuts once per frame even when no menu popup is open.
 process_shortcuts :: proc() {
 	if _menu_root == nil do return
+	f := im.GetFrameCount()
+	if _shortcuts_processed_frame == f do return
+	_shortcuts_processed_frame = f
 	if im.GetTopMostPopupModal() == nil do _process_menu_shortcuts(_menu_root)
 }
 
@@ -874,7 +880,11 @@ draw_inline_menus :: proc(measuring: bool = false) {
 draw_menu_bar :: proc() -> bool {
 	// A modal (a confirmation dialog) owns the keyboard: a global shortcut
 	// behind it (Delete, Undo, Save) would act on what the modal asks about.
-	if im.GetTopMostPopupModal() == nil do _process_menu_shortcuts(_menu_root)
+	f := im.GetFrameCount()
+	if _shortcuts_processed_frame != f {
+		_shortcuts_processed_frame = f
+		if im.GetTopMostPopupModal() == nil do _process_menu_shortcuts(_menu_root)
+	}
 	if !im.BeginMainMenuBar() do return false
 	defer im.EndMainMenuBar()
 	for child in _menu_root.children {

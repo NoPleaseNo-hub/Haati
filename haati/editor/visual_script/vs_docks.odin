@@ -9,6 +9,7 @@ package visual_script
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:reflect"
 import "core:strings"
 import "haati:editor/icons"
@@ -17,6 +18,18 @@ import "haati:editor/widgets"
 import "haati:engine"
 import hot "haati:engine/hot_api"
 import im "haati:external/odin-imgui"
+
+@(private = "file")
+_container_creator_label :: #force_inline proc(ck: engine.VG_Container_Kind) -> cstring {
+	switch ck {
+	case .Single:        return "Single"
+	case .Slice:         return "[] Slice"
+	case .Dynamic_Array: return "[+] Dyn"
+	case .Fixed_Array:   return "[N] Fixed"
+	case .Bounded_Array: return "[<=N] Bounded"
+	}
+	return "Single"
+}
 
 @(private = "file")
 _container_short_badge :: #force_inline proc(ck: engine.VG_Container_Kind) -> cstring {
@@ -427,24 +440,46 @@ _draw_left_my_blueprint_dock :: proc(width, height: f32) {
 				_delete_blueprint_variable(delete_var_idx)
 			}
 
-			im.SetNextItemWidth(104)
+			// Row 1: Field Name (full width)
+			im.SetNextItemWidth(-1)
 			im.InputTextWithHint("##new_vname", "field_name", cstring(raw_data(_vs.new_var_buf[:])), len(_vs.new_var_buf))
-			im.SameLine(0, 4)
-			_draw_pin_type_combo("##new_vtype", &_vs.new_var_type, 72.0)
+
+			// Row 2: Type (55%) + Container Kind (45%) with readable label
+			row2_avail := max(im.GetContentRegionAvail().x, 120.0)
+			type_w := max(row2_avail * 0.54, 68.0)
+			ck_w   := max(row2_avail - type_w - 4.0, 62.0)
+			_draw_pin_type_combo("##new_vtype", &_vs.new_var_type, type_w)
 			im.SameLine(0, 4)
 			new_vpt := hot.Hot_Pin_Type(clamp(_vs.new_var_type, 0, i32(len(hot.Hot_Pin_Type) - 1)))
-			im.SetNextItemWidth(max(im.GetContentRegionAvail().x, 48.0))
-			if im.BeginCombo("##new_vck", _container_short_badge(_vs.new_var_container)) {
+			im.SetNextItemWidth(ck_w)
+			if im.BeginCombo("##new_vck", _container_creator_label(_vs.new_var_container)) {
 				if next_ck, ck_ch := _draw_container_kind_menu_items(_vs.new_var_container, new_vpt); ck_ch {
 					_vs.new_var_container = next_ck
 					_vs.new_var_is_array  = next_ck != .Single
+					if (next_ck == .Fixed_Array || next_ck == .Bounded_Array) && _vs.new_var_array_len <= 0 {
+						_vs.new_var_array_len = 8
+					}
 				}
 				im.EndCombo()
 			}
 			widgets.tooltip_unsafe(
-				"Container kind: Single, [] Slice (all types), [+] Dynamic Array (all types), [N] Fixed Stack Array, [<=] Bounded Array",
+				"Container kind: Single, [] Slice (all types), [+] Dynamic Array (all types), [N] Fixed Stack Array, [<=N] Bounded Array",
 				bp_unsafe_tooltip_warning(new_vpt, _vs.new_var_container, false),
 			)
+
+			// Conditional Row 3: Fixed/Bounded stack array element count
+			if _vs.new_var_container == .Fixed_Array || _vs.new_var_container == .Bounded_Array {
+				if _vs.new_var_array_len <= 0 do _vs.new_var_array_len = 8
+				im.AlignTextToFramePadding()
+				im.TextDisabled("Count:")
+				im.SameLine(0, 6)
+				im.SetNextItemWidth(max(im.GetContentRegionAvail().x, 72.0))
+				if im.InputInt("##new_var_cnt", &_vs.new_var_array_len, 1, 8) {
+					if _vs.new_var_array_len < 1 do _vs.new_var_array_len = 1
+					if _vs.new_var_array_len > 4096 do _vs.new_var_array_len = 4096
+				}
+			}
+
 			if im.Button("+ Add Field (Self State)", {-1, 0}) {
 				vn := sanitize_odin_ident(strings.trim_space(_c_str(_vs.new_var_buf[:])), context.temp_allocator)
 				if vn != "" && engine.vg_find_var_index(&_vs.graph, vn) < 0 {
@@ -460,12 +495,14 @@ _draw_left_my_blueprint_dock :: proc(width, height: f32) {
 						default_custom = strings.clone(_vs.graph.structs[0].name)
 					}
 					ck_add := _vs.new_var_container
+					arr_cnt := (ck_add == .Fixed_Array || ck_add == .Bounded_Array) ? int(max(_vs.new_var_array_len, 1)) : 0
 					append(&_vs.graph.variables, engine.VG_Var_Decl{
 						name              = strings.clone(vn),
 						pin_type          = vpt,
 						is_array          = ck_add != .Single,
 						container_kind    = ck_add,
 						array_is_bounded  = ck_add == .Bounded_Array,
+						array_count       = arr_cnt,
 						custom_type_name  = default_custom,
 						instance_editable = true,
 						category          = strings.clone("Default"),
@@ -813,15 +850,6 @@ _draw_left_my_blueprint_dock :: proc(width, height: f32) {
 		}
 		widgets.tooltip("Declare an Odin `enum u8` + optional `bit_set[Enum; u8]`")
 	}
-
-	im.Separator()
-
-	// --- Section 3: Pin Discipline Legend ---
-	if im.CollapsingHeader("Pin Discipline Legend") {
-		im.TextColored(thm.studio_pin_color(.Exec), "%s", fmt.ctprintf("  %s  Exec Flow", icons.ICON_MD_PLAY_ARROW))
-		im.TextColored(thm.studio_pin_color(.Float), "%s", fmt.ctprintf("  %s  Copy Value (T)", icons.ICON_MD_CIRCLE))
-		im.TextColored(thm.studio_pin_color(.Float, true), "%s", fmt.ctprintf("  %s  Mutable Ref (^T)", icons.ICON_MD_DIAMOND))
-	}
 }
 
 // =============================================================================
@@ -1004,9 +1032,13 @@ draw_hot_slot_value_editor :: proc(
 	compact:          bool = false,
 	record_vs_undo:   bool = false,
 	is_color:         bool = false,
+	pin_name:         string = "",
+	enum_variants:    string = "",
+	create_event_clicked: ^bool = nil,
 ) -> (changed: bool, new_str: string) {
 	if slot == nil do return false, in_str
 	lbl := display_lbl != "" ? fmt.ctprintf("%s##%s", display_lbl, id_tag) : fmt.ctprintf("##%s", id_tag)
+	sem_name := pin_name != "" ? pin_name : display_lbl
 	#partial switch pin_type {
 	case .Bool:
 		bt := slot.val_bool
@@ -1079,6 +1111,27 @@ draw_hot_slot_value_editor :: proc(
 		if record_vs_undo do _record_undo_on_widget_activate()
 		if ch { slot.val_f64 = dv; return true, in_str }
 	case .Enum_U8:
+		if enum_variants != "" {
+			vars := strings.split(enum_variants, ",", context.temp_allocator)
+			if len(vars) > 0 {
+				cur_i := clamp(int(slot.val_u8), 0, len(vars) - 1)
+				if width != 0 do im.SetNextItemWidth(width)
+				enum_ch := false
+				if im.BeginCombo(lbl, fmt.ctprintf("%s", strings.trim_space(vars[cur_i]))) {
+					for vr, evi in vars {
+						vtr := strings.trim_space(vr)
+						if im.Selectable(fmt.ctprintf("%s##cat_ev_%s_%d", vtr, id_tag, evi), cur_i == evi) {
+							if record_vs_undo do vs_push_undo()
+							slot.val_u8 = u8(evi)
+							enum_ch     = true
+						}
+					}
+					im.EndCombo()
+				}
+				if enum_ch do return true, in_str
+				return false, in_str
+			}
+		}
 		if ed := g != nil ? engine.vg_find_enum_decl(g, custom_type_name) : nil; ed != nil && len(ed.variants) > 0 {
 			cur_i := clamp(int(slot.val_u8), 0, len(ed.variants) - 1)
 			if width != 0 do im.SetNextItemWidth(width)
@@ -1136,20 +1189,73 @@ draw_hot_slot_value_editor :: proc(
 		if ch { slot.val_vec2 = v2; return true, in_str }
 	case .Vec3:
 		v3 := slot.val_vec3
-		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragFloat3(lbl, &v3, 0.02)
-		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_vec3 = v3; return true, in_str }
+		sem := widgets.infer_field_semantic(sem_name, .Vec3)
+		if is_color do sem = .Color_RGB
+		#partial switch sem {
+		case .Color_RGB:
+			cflags: im.ColorEditFlags = compact ? {.NoInputs} : {}
+			if !compact && width != 0 do im.SetNextItemWidth(width)
+			ch := im.ColorEdit3(lbl, &v3, cflags)
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if ch { slot.val_vec3 = v3; return true, in_str }
+		case .Rotation_Euler:
+			if width != 0 do im.SetNextItemWidth(width)
+			ch := im.DragFloat3(lbl, &v3, 0.5, -360.0, 360.0, "%.1f°")
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if ch { slot.val_vec3 = v3; return true, in_str }
+		case .Direction:
+			drag_w := width
+			if !compact && width > 28 {
+				drag_w = width - 26
+			} else if !compact && width < 0 {
+				drag_w = -26
+			}
+			if drag_w != 0 do im.SetNextItemWidth(drag_w)
+			ch := im.DragFloat3(lbl, &v3, 0.02, 0, 0, "%.3f")
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if !compact {
+				im.SameLine(0, 2)
+				if im.SmallButton(fmt.ctprintf("N##nrm_%s", id_tag)) {
+					lsq := v3.x * v3.x + v3.y * v3.y + v3.z * v3.z
+					if lsq > 1e-12 {
+						if record_vs_undo do vs_push_undo()
+						v3 /= math.sqrt(lsq)
+						ch = true
+					}
+				}
+				widgets.tooltip("Normalize direction vector to unit length")
+			}
+			if ch { slot.val_vec3 = v3; return true, in_str }
+		case:
+			spd: f32 = sem == .Scale ? 0.01 : 0.02
+			if width != 0 do im.SetNextItemWidth(width)
+			ch := im.DragFloat3(lbl, &v3, spd)
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if ch { slot.val_vec3 = v3; return true, in_str }
+		}
 	case .Vec4:
 		v4 := slot.val_vec4
-		use_color := is_color || widgets.is_color_field_name(display_lbl)
-		if use_color {
+		sem := widgets.infer_field_semantic(sem_name, .Vec4)
+		if is_color do sem = .Color_RGBA
+		#partial switch sem {
+		case .Color_RGBA:
 			cflags: im.ColorEditFlags = compact ? {.NoInputs, .AlphaBar} : {.AlphaBar}
 			if !compact && width != 0 do im.SetNextItemWidth(width)
 			ch := im.ColorEdit4(lbl, &v4, cflags)
 			if record_vs_undo do _record_undo_on_widget_activate()
 			if ch { slot.val_vec4 = v4; return true, in_str }
-		} else {
+		case .Rotation_Quat:
+			q := v4
+			if q == {} do q = {0, 0, 0, 1}
+			deg := engine.quat_to_euler_xyz(q)
+			if width != 0 do im.SetNextItemWidth(width)
+			ch := im.DragFloat3(lbl, &deg, 0.5, -360.0, 360.0, "%.1f°")
+			if record_vs_undo do _record_undo_on_widget_activate()
+			if ch {
+				slot.val_vec4 = engine.quat_from_euler_xyz(deg.x, deg.y, deg.z)
+				return true, in_str
+			}
+		case:
 			if width != 0 do im.SetNextItemWidth(width)
 			ch := im.DragFloat4(lbl, &v4, 0.02)
 			if record_vs_undo do _record_undo_on_widget_activate()
@@ -1157,14 +1263,84 @@ draw_hot_slot_value_editor :: proc(
 		}
 	case .Quat:
 		q4 := slot.val_quat
+		if q4 == {} do q4 = {0, 0, 0, 1}
+		deg := engine.quat_to_euler_xyz(q4)
 		if width != 0 do im.SetNextItemWidth(width)
-		ch := im.DragFloat4(lbl, &q4, 0.02)
+		ch := im.DragFloat3(lbl, &deg, 0.5, -360.0, 360.0, "%.1f°")
 		if record_vs_undo do _record_undo_on_widget_activate()
-		if ch { slot.val_quat = q4; return true, in_str }
+		if ch {
+			slot.val_quat = engine.quat_from_euler_xyz(deg.x, deg.y, deg.z)
+			return true, in_str
+		}
 	case .String, .Asset:
-		sbuf: [256]byte
 		src_s := in_str
 		if src_s == "" && slot.val_cstr != nil do src_s = string(slot.val_cstr)
+		if pin_type == .String {
+			sem := widgets.infer_field_semantic(sem_name, .String)
+			if sem == .Input_Action {
+				acts := _merged_input_actions(context.temp_allocator)
+				if width != 0 do im.SetNextItemWidth(width)
+				disp_act := src_s != "" ? fmt.ctprintf("%s", src_s) : cstring("<Action>")
+				if im.BeginCombo(lbl, disp_act) {
+					for act, ai in acts {
+						if im.Selectable(fmt.ctprintf("%s##act_p_%s_%d", act, id_tag, ai), act == src_s) {
+							if record_vs_undo do vs_push_undo()
+							im.EndCombo()
+							return true, strings.clone(act, context.temp_allocator)
+						}
+					}
+					im.Separator()
+					abuf: [128]byte
+					_set_c_buf(abuf[:], src_s)
+					im.SetNextItemWidth(-1)
+					if im.InputTextWithHint(fmt.ctprintf("##act_cust_%s", id_tag), "Custom action...", cstring(raw_data(abuf[:])), len(abuf), {.EnterReturnsTrue}) {
+						if record_vs_undo do vs_push_undo()
+						im.EndCombo()
+						return true, strings.clone(_c_str(abuf[:]), context.temp_allocator)
+					}
+					im.EndCombo()
+				}
+				return false, in_str
+			} else if sem == .Event_Proc && g != nil {
+				if width != 0 do im.SetNextItemWidth(width)
+				disp_ev := src_s != "" ? fmt.ctprintf("%s", src_s) : cstring("<Event Proc>")
+				if im.BeginCombo(lbl, disp_ev) {
+					for &cn, cni in g.nodes {
+						if cn.kind != .Custom_Proc_Entry do continue
+						enm := cn.hot_proc_target != "" ? cn.hot_proc_target : cn.title
+						if enm == "" do continue
+						if im.Selectable(fmt.ctprintf("%s %s##ev_pick_%s_%d", icons.ICON_MD_DIAMOND, enm, id_tag, cni), enm == src_s) {
+							if record_vs_undo do vs_push_undo()
+							im.EndCombo()
+							return true, strings.clone(enm, context.temp_allocator)
+						}
+					}
+					if create_event_clicked != nil {
+						im.Separator()
+						if widgets.menu_item_colored(
+							fmt.ctprintf("%s + Create New Event##ev_new_%s", icons.ICON_MD_ADD, id_tag),
+							thm.studio_pin_color(.Delegate),
+						) {
+							create_event_clicked^ = true
+							im.EndCombo()
+							return false, in_str
+						}
+					}
+					im.Separator()
+					ebuf: [128]byte
+					_set_c_buf(ebuf[:], src_s)
+					im.SetNextItemWidth(-1)
+					if im.InputTextWithHint(fmt.ctprintf("##ev_cust_%s", id_tag), "Proc name...", cstring(raw_data(ebuf[:])), len(ebuf), {.EnterReturnsTrue}) {
+						if record_vs_undo do vs_push_undo()
+						im.EndCombo()
+						return true, strings.clone(_c_str(ebuf[:]), context.temp_allocator)
+					}
+					im.EndCombo()
+				}
+				return false, in_str
+			}
+		}
+		sbuf: [256]byte
 		_set_c_buf(sbuf[:], src_s)
 		if width != 0 do im.SetNextItemWidth(width)
 		hint: cstring = pin_type == .Asset ? "assets/..." : "default string..."
@@ -1247,6 +1423,9 @@ _draw_default_value_widgets :: proc(
 	width: f32 = -1.0,
 	compact: bool = false,
 	is_color: bool = false,
+	pin_name: string = "",
+	enum_variants: string = "",
+	create_event_clicked: ^bool = nil,
 ) -> bool {
 	slot := hot.Hot_Slot{pin_type = pin_type}
 	#partial switch pin_type {
@@ -1270,6 +1449,7 @@ _draw_default_value_widgets :: proc(
 	ch, ed_s := draw_hot_slot_value_editor(
 		g, id_tag, pin_type, custom_type_name, &slot, p_str^, display_lbl,
 		0, 0, width, compact, record_vs_undo = true, is_color = is_color,
+		pin_name = pin_name, enum_variants = enum_variants, create_event_clicked = create_event_clicked,
 	)
 	if !ch do return false
 	#partial switch pin_type {
@@ -2055,6 +2235,55 @@ _draw_right_details_inspector :: proc(width, height: f32) {
 					_vs.dirty_unbaked  = true
 				}
 			}
+		case .Call_Proc:
+			im.TextDisabled("Universal Catalog Procedure:")
+			qual_disp := n.call_import_alias != "" ? fmt.tprintf("%s.%s()", n.call_import_alias, n.hot_proc_target) : fmt.tprintf("%s()", n.hot_proc_target)
+			im.TextColored(thm.palette().accent, "%s", fmt.ctprintf("%s", qual_disp))
+			if n.call_import_path != "" {
+				im.TextDisabled("Import: %s", fmt.ctprintf("%s", n.call_import_path))
+			}
+			if ce, has_ce := engine.proc_catalog_find_entry(n.call_import_path, n.hot_proc_target, context.temp_allocator); has_ce {
+				im.TextWrapped("%s", fmt.ctprintf("%s", ce.sig))
+				if ce.doc != "" {
+					im.TextDisabled("%s", fmt.ctprintf("%s", ce.doc))
+				}
+			}
+			has_ret := false
+			for op in n.outputs {
+				if op.pin_type != .Exec { has_ret = true; break }
+			}
+			if has_ret {
+				pure_tmp := n.is_pure
+				if im.Checkbox("Pure (No Exec Pins)##det_cp_pure", &pure_tmp) {
+					vs_push_undo()
+					prev_alloc := context.allocator
+					context.allocator = runtime.default_allocator()
+					n.is_pure = pure_tmp
+					has_in_ex := len(n.inputs) > 0 && n.inputs[0].pin_type == .Exec
+					if pure_tmp && has_in_ex {
+						ordered_remove(&n.inputs, 0)
+						for &w in _vs.graph.wires {
+							if w.to_uid == n.uid && w.to_pin > 0 do w.to_pin -= 1
+						}
+					} else if !pure_tmp && !has_in_ex {
+						inject_at(&n.inputs, 0, engine.VG_Pin_Def{name = strings.clone("Exec"), pin_type = .Exec})
+						for &w in _vs.graph.wires do if w.to_uid == n.uid do w.to_pin += 1
+					}
+					has_out_ex := len(n.outputs) > 0 && n.outputs[0].pin_type == .Exec
+					if pure_tmp && has_out_ex {
+						ordered_remove(&n.outputs, 0)
+						for &w in _vs.graph.wires {
+							if w.from_uid == n.uid && w.from_pin > 0 do w.from_pin -= 1
+						}
+					} else if !pure_tmp && !has_out_ex {
+						inject_at(&n.outputs, 0, engine.VG_Pin_Def{name = strings.clone("Exec"), pin_type = .Exec})
+						for &w in _vs.graph.wires do if w.from_uid == n.uid do w.from_pin += 1
+					}
+					context.allocator = prev_alloc
+					_prune_oob_wires_for_node(n.uid)
+					_vs.dirty_unbaked = true
+				}
+			}
 		}
 
 		// _draw_target_proc_selector above can append to _vs.graph.nodes and invalidate `n`.
@@ -2063,6 +2292,8 @@ _draw_right_details_inspector :: proc(width, height: f32) {
 
 		// Unwired Input Pin Defaults
 		has_unwired := false
+		create_ev_pin_idx := -1
+		node_pos_snap := n.pos
 		for &ip, ipi in n.inputs {
 			if ip.pin_type == .Exec || ip.pin_type == .Delegate || ip.pass_mode == .By_Reference do continue
 			wired := false
@@ -2073,14 +2304,29 @@ _draw_right_details_inspector :: proc(width, height: f32) {
 					im.TextDisabled("Unwired Input Defaults:")
 					has_unwired = true
 				}
+				ce_clicked := false
 				if _draw_default_value_widgets(
 					&_vs.graph, fmt.tprintf("uwd_%d", ipi), ip.pin_type, ip.custom_type_name,
 					&ip.default_bool, &ip.default_int, &ip.default_i64, &ip.default_u64,
 					&ip.default_f32, &ip.default_f64, &ip.default_vec2, &ip.default_vec3, &ip.default_vec4,
-					&ip.default_str, ip.name, is_color = widgets.is_color_field_name(ip.name),
+					&ip.default_str, ip.name,
+					pin_name = ip.name, enum_variants = ip.enum_variants, create_event_clicked = &ce_clicked,
 				) {
 					_vs.dirty_unbaked = true
 				}
+				if ce_clicked do create_ev_pin_idx = ipi
+			}
+		}
+		if create_ev_pin_idx >= 0 {
+			ev_nm := _next_unique_custom_event_name("On_Custom_Event", context.temp_allocator)
+			_ = _spawn_graph_node(.Custom_Proc_Entry, {max(node_pos_snap.x - 320.0, 20.0), node_pos_snap.y + 180.0}, ev_nm)
+			if rn := engine.vg_find_node(&_vs.graph, sel_uid); rn != nil && create_ev_pin_idx < len(rn.inputs) {
+				prev_alloc := context.allocator
+				context.allocator = runtime.default_allocator()
+				if rn.inputs[create_ev_pin_idx].default_str != "" do delete(rn.inputs[create_ev_pin_idx].default_str)
+				rn.inputs[create_ev_pin_idx].default_str = strings.clone(ev_nm)
+				context.allocator = prev_alloc
+				_vs.dirty_unbaked = true
 			}
 		}
 

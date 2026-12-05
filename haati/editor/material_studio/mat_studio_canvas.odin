@@ -1,7 +1,6 @@
 package material_studio
 
 import "core:fmt"
-import "core:math"
 import "core:path/filepath"
 import "core:strings"
 import im "haati:external/odin-imgui"
@@ -829,7 +828,9 @@ _draw_visual_material_node_graph_tab :: proc() {
 				}
 			}
 		} else {
-			dist2 := math.pow(io.MousePos.x - _mat_graph.wire_drag_start_pos.x, 2) + math.pow(io.MousePos.y - _mat_graph.wire_drag_start_pos.y, 2)
+			dx := io.MousePos.x - _mat_graph.wire_drag_start_pos.x
+			dy := io.MousePos.y - _mat_graph.wire_drag_start_pos.y
+			dist2 := dx * dx + dy * dy
 			if dist2 >= 64.0 && canvas_hovered {
 				_mat_graph.pin_drop_active     = true
 				_mat_graph.pin_drop_from_input = _mat_graph.wire_drag_from_input

@@ -119,6 +119,12 @@ brickmap_set_lighting :: proc(sun_dir, sun_col: [3]f32, has_sun: bool, ambient: 
 }
 
 @(private)
+_brickmap_ensure_init :: proc() -> bool {
+	if _brickmap_gpu.initialized do return true
+	return _brickmap_init()
+}
+
+@(private)
 _brickmap_init :: proc() -> bool {
 	if _gfx.device == nil do return false
 
@@ -222,7 +228,10 @@ brickmap_upload :: proc(origin: [3]f32, super_grid: []u64, brick_grid: []u16, br
 	}
 	_brickmap_gpu.gpu_dirty = true
 
-	if _pass.active || _gfx.cmd == nil || _gfx.device == nil || !_brickmap_gpu.initialized {
+	if _pass.active || _gfx.cmd == nil || _gfx.device == nil {
+		return
+	}
+	if !_brickmap_ensure_init() {
 		return
 	}
 	if len(super_grid) < BRICKMAP_SUPER_COUNT || len(brick_grid) < BRICKMAP_GRID_COUNT {
@@ -273,7 +282,8 @@ _brickmap_hash_state :: proc(cfg: Post_FX_Config, n_emit: int) -> u64 {
 
 @(private)
 _brickmap_shade_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
-	if cmd == nil || !_brickmap_gpu.initialized || _brickmap_gpu.shade_pipe == nil || _brickmap_gpu.brick_count == 0 {
+	if cmd == nil || _brickmap_gpu.brick_count == 0 do return
+	if !_brickmap_ensure_init() || _brickmap_gpu.shade_pipe == nil {
 		return
 	}
 	n_emit := int(clamp(cfg.emitter_count, 0, LUMEN_MAX_EMITTERS))

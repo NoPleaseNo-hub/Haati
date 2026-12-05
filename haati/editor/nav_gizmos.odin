@@ -437,7 +437,7 @@ _draw_eqs_debug_overlay :: proc() {
 				labeled := 0
 				for c in rec.candidates {
 					if !c.kept do continue
-					if linalg.distance(c.pos, rec.best_pos) < 0.05 do continue
+					if linalg.length2(c.pos - rec.best_pos) < 0.05 * 0.05 do continue
 					if labeled >= 7 do break
 					t := span > 1e-4 ? clamp((c.score - min_s) / span, f32(0.0), f32(1.0)) : clamp(c.score, f32(0.0), f32(1.0))
 					gizmos.with_color(_eqs_score_color(t))

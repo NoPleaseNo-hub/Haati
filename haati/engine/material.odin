@@ -12,7 +12,6 @@ import gfx "gfx"
 import "base:runtime"
 import "core:encoding/json"
 import "core:encoding/uuid"
-import "core:math"
 import "core:os"
 import "core:strings"
 
@@ -102,12 +101,8 @@ on_validate_Material :: proc(m: ^Material) {
 // Converts sRGB emission tint into pre-multiplied linear HDR vec4 for LitMaterialUBO (set=3 binding=1).
 material_pack_lit_emission :: proc(emission_color: [3]f32, emission_intensity: f32) -> [4]f32 {
 	i := max(emission_intensity, f32(0.0))
-	return {
-		math.pow(max(emission_color.x, f32(0.0)), f32(2.2)) * i,
-		math.pow(max(emission_color.y, f32(0.0)), f32(2.2)) * i,
-		math.pow(max(emission_color.z, f32(0.0)), f32(2.2)) * i,
-		i,
-	}
+	lin := srgb_to_linear_rgb(emission_color) * i
+	return {lin.x, lin.y, lin.z, i}
 }
 
 // Packs the full 48-byte PBR + HDR emission UBO for the built-in "lit" shader.

@@ -23,6 +23,8 @@ import "undo"
 import wnd "haati:editor/window"
 import "haati:editor/widgets"
 import "haati:editor/preview"
+import editor_visuals "haati:editor/editor_visuals"
+import "haati:editor/handles"
 import "../engine/registration"
 import "core:os"
 import "../engine"
@@ -32,6 +34,18 @@ import crash_journal "../engine/crash_journal"
 import "core:path/filepath"
 import "../engine/log"
 import "core:encoding/uuid"
+import "core:time"
+
+@(private = "file")
+_wants_alloc_tracking :: proc() -> bool {
+    for arg in os.args[1:] {
+        if arg == "--track-allocs" do return true
+    }
+    if v, ok := os.lookup_env("HAATI_TRACK_ALLOCS", context.temp_allocator); ok && v == "1" {
+        return true
+    }
+    return false
+}
 
 main :: proc() {
     if wolf_guard_check_guardian_cli() do return
@@ -41,21 +55,26 @@ main :: proc() {
 
 @(private = "file")
 _run_editor_session :: proc() {
+    boot_t0 := time.tick_now()
+    track_enabled := false
     when ODIN_DEBUG {
         track: mem.Tracking_Allocator
-        mem.tracking_allocator_init(&track, context.allocator)
-        // Never panic inside `tracking_allocator_proc` while `track.mutex` is locked:
-        // sandboxed UI panels unwind via `longjmp`, which would skip `defer mutex_unlock`
-        // and deadlock every allocator call on the next frame.
-        track.bad_free_callback = proc(t: ^mem.Tracking_Allocator, memory: rawptr, location: runtime.Source_Code_Location) {
-            mem.tracking_allocator_bad_free_callback_add_to_array(t, memory, location)
-            runtime.print_string("[Tracking_Allocator] bad free @ ")
-            runtime.print_caller_location(location)
-            runtime.print_byte('\n')
+        if _wants_alloc_tracking() {
+            track_enabled = true
+            mem.tracking_allocator_init(&track, context.allocator)
+            // Never panic inside `tracking_allocator_proc` while `track.mutex` is locked:
+            // sandboxed UI panels unwind via `longjmp`, which would skip `defer mutex_unlock`
+            // and deadlock every allocator call on the next frame.
+            track.bad_free_callback = proc(t: ^mem.Tracking_Allocator, memory: rawptr, location: runtime.Source_Code_Location) {
+                mem.tracking_allocator_bad_free_callback_add_to_array(t, memory, location)
+                runtime.print_string("[Tracking_Allocator] bad free @ ")
+                runtime.print_caller_location(location)
+                runtime.print_byte('\n')
+            }
+            context.allocator = mem.tracking_allocator(&track)
         }
-        context.allocator = mem.tracking_allocator(&track)
 
-        defer {
+        defer if track_enabled {
             for _, entry in track.allocation_map {
                 fmt.eprintf("leak %v bytes @ %v\n", entry.size, entry.location)
             }
@@ -65,6 +84,7 @@ _run_editor_session :: proc() {
             mem.tracking_allocator_destroy(&track)
         }
     }
+    _ = track_enabled
 
     // Resolve Haati_Engine/ vs external active game project root (or Project Hub
     // startup mode when no last_project_path exists / --project-hub is passed).
@@ -72,6 +92,7 @@ _run_editor_session :: proc() {
     defer engine.project_roots_shutdown()
     engine.async_io_init()
     defer engine.async_io_shutdown()
+    t_roots := time.tick_now()
 
     // Before anything that can fault: from here on a crash lands in
     // logs/crash_<pid>.log with a stack (docs/CrashJournal.md).
@@ -96,6 +117,7 @@ _run_editor_session :: proc() {
         fmt.eprintln("gfx init failed (is SDL3 installed? brew install sdl3)")
         return
     }
+    t_gfx := time.tick_now()
     defer gfx.shutdown()
     defer engine.reflection_probes_reset()
     defer engine.world_sdf_reset()
@@ -187,6 +209,7 @@ _run_editor_session :: proc() {
     progress_overlay_install()
     defer widgets.splash_logo_shutdown()
     gfx.show_window()
+    t_imgui := time.tick_now()
 
     // Init user context and world
     uc := new(engine.UserContext)
@@ -212,9 +235,11 @@ _run_editor_session :: proc() {
     defer { engine.world_destroy_all(w); free(w) }
     defer free(uc)
 
+    engine.odin_toolchain_load_from_launcher()
     progress.begin("Starting Haati")
     phase_editor_run(.EditorInit)
     progress.end()
+    t_ed_init := time.tick_now()
     defer engine.job_flush_commits()
     defer phase_editor_run(.EditorShutdown)
 
@@ -270,6 +295,9 @@ _run_editor_session :: proc() {
     studio_windows_init()
     menu.window_icon_lookup = wnd.icon_by_plain_title
     progress_overlay_uninstall()
+    t_post := time.tick_now()
+    boot_logged := false
+    proc_catalog_kicked := false
     if auto_rebuild_on_boot {
         relaunch_request_project(engine.active_project_root(), skip_shm_snapshot = true)
     }
@@ -292,6 +320,10 @@ _run_editor_session :: proc() {
         if !engine.is_project_hub_startup() && !auto_rebuild_on_boot {
             if frames_presented >= SCENE_LOAD_WARMUP_FRAMES do load_next_pending_scene()
             relaunch_shm_tick_restore(frames_presented)
+            if !proc_catalog_kicked && frames_presented >= SCENE_LOAD_WARMUP_FRAMES + 1 {
+                proc_catalog_kicked = true
+                engine.proc_catalog_refresh_async()
+            }
         }
 
         // Events feed both the editor input snapshot and imgui (the SDL3
@@ -332,8 +364,12 @@ _run_editor_session :: proc() {
         }
 
         if !gfx.frame_begin() do continue
-        engine.texture_flush_pending_upserts()
-        engine.material_flush_pending_commits()
+        tex_flushed := engine.texture_flush_pending_upserts()
+        mat_flushed := engine.material_flush_pending_commits()
+        if tex_flushed > 0 || mat_flushed > 0 {
+            scene_view_invalidate_rt()
+            game_view_invalidate_rt()
+        }
         progress_overlay_frame_scope(true)
 
         // Apply any pending selection operations from other windows or plugins
@@ -379,7 +415,6 @@ _run_editor_session :: proc() {
 
             _process_undo_shortcuts()
             _process_duplicate_shortcut()
-            _process_simulate_shortcuts()
             _process_hotswap_shortcut()
             // Ctrl+Shift+T: Reopen most recently closed editor tab (LIFO stack)
             if !im.GetIO().WantTextInput && im.GetIO().KeyCtrl && im.GetIO().KeyShift && im.IsKeyPressed(.T, false) {
@@ -415,6 +450,9 @@ _run_editor_session :: proc() {
             sim_tick(gfx.delta_time())
             if sim_is_active() {
                 engine.debug_print_hud_tick(gfx.delta_time())
+            } else {
+                // Live Edit-Mode GPU SDF particle preview so VFX rigs simulate in Scene View immediately.
+                engine.gpu_vfx_tick(gfx.delta_time())
             }
             engine.overwatch_phase_end(.Sim_Tick)
             input.set_game_scope(false)
@@ -488,6 +526,7 @@ _run_editor_session :: proc() {
             widgets.code_jump_popup_draw()
             wolf_guard_draw_recovery_banner()
             relaunch_draw_error_banner()
+            draw_odin_toolchain_first_run_banner(is_in_hub = false)
             draw_status_bar()
             draw_pending_scene_overlay()
             draw_boot_project_rebuild_overlay(auto_rebuild_on_boot)
@@ -529,37 +568,81 @@ _run_editor_session :: proc() {
         editor_defaults_sync_live_frame_pacing()
         cur_flags := sdl.GetWindowFlags(gfx.window())
         any_focused := viewport_any_editor_window_has_focus()
+        hot_st_pace, _, _, _, _ := engine.hot_cartridge_status()
+        any_3d_vis := editor_any_3d_viewport_visible()
+        any_3d_foc := editor_any_3d_viewport_focused()
+        vp_mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
+        allow_3d_continuous := any_3d_vis && (any_3d_foc || vp_mode == .Always_Live)
+        editor_interactive := (sim_is_active() && (any_3d_foc || (any_3d_vis && vp_mode == .Always_Live))) ||
+            viewport_is_mouse_dragging() ||
+            handles.dragging() ||
+            scene_flythrough_active ||
+            _frame_tween_active ||
+            _band_active ||
+            (im.IsAnyItemActive() && (im.IsMouseDown(.Left) || im.IsMouseDown(.Right) || im.IsMouseDown(.Middle))) ||
+            (allow_3d_continuous && (preview.is_frame_active() ||
+                engine.gpu_vfx_has_active_work() ||
+                engine.reflection_probes_has_pending_work() ||
+                engine.world_sdf_has_pending_work())) ||
+            hot_st_pace == .Compiling ||
+            relaunch_pending() ||
+            thumbnails_has_pending_work() ||
+            mcp_bridge_has_pending_work() ||
+            !boot_logged ||
+            len(_pending_scene_loads) > 0
+
+        idle_slept := false
         if (.MINIMIZED in cur_flags || .HIDDEN in cur_flags) && !has_secondary_lifeline && !viewport_is_mouse_dragging() {
             if (!swapped || viewport_any_secondary_window()) && !gfx.swapchain_waited_this_frame {
                 _ = sdl.WaitEventTimeout(nil, i32(editor_defaults_background_delay_ms()))
+                idle_slept = true
             }
-        } else if !any_focused && !viewport_is_mouse_dragging() {
+        } else if !any_focused && !viewport_is_mouse_dragging() && !sim_is_active() {
             if (!swapped || viewport_any_secondary_window()) && !gfx.swapchain_waited_this_frame {
                 _ = sdl.WaitEventTimeout(nil, i32(editor_defaults_background_delay_ms()))
+                idle_slept = true
             }
+        } else if !editor_interactive && viewport_idle_ms(t_pres_plat) >= 250.0 {
+            // Idle Edit Mode: sleep cleanly on OS event queue (0% busy-spin CPU, < 0.5 ms input wakeup).
+            _ = sdl.WaitEventTimeout(nil, 33)
+            idle_slept = true
         } else if !gfx.swapchain_waited_this_frame {
+            target_ns: u64 = 0
             if editor_defaults.present_mode == 0 {
                 if !swapped || viewport_any_secondary_window() {
                     hz := f64(viewport_target_refresh_hz())
-                    target_ns := u64(1_000_000_000.0 / max(hz, 30.0))
-                    elapsed_ns := sdl.GetTicksNS() - frame_start_ns
-                    if elapsed_ns < target_ns {
-                        sdl.DelayPrecise(target_ns - elapsed_ns)
-                    }
+                    target_ns = u64(1_000_000_000.0 / max(hz, 30.0))
                 }
             } else {
                 cap_hz := editor_defaults_foreground_cap_hz()
                 if cap_hz > 0.0 {
-                    target_ns := u64(1_000_000_000.0 / cap_hz)
-                    elapsed_ns := sdl.GetTicksNS() - frame_start_ns
-                    if elapsed_ns < target_ns {
-                        sdl.DelayPrecise(target_ns - elapsed_ns)
+                    target_ns = u64(1_000_000_000.0 / cap_hz)
+                }
+            }
+            if target_ns > 0 {
+                elapsed_ns := sdl.GetTicksNS() - frame_start_ns
+                if elapsed_ns < target_ns {
+                    rem_ns := target_ns - elapsed_ns
+                    if sim_is_active() {
+                        rem_ms := rem_ns / 1_000_000
+                        if rem_ms > 2 {
+                            sdl.Delay(u32(rem_ms - 1))
+                        }
+                        rem2_ns := target_ns - (sdl.GetTicksNS() - frame_start_ns)
+                        if rem2_ns > 0 && rem2_ns <= 2_500_000 {
+                            sdl.DelayPrecise(rem2_ns)
+                        }
+                    } else {
+                        rem_ms := rem_ns / 1_000_000
+                        if rem_ms >= 1 {
+                            sdl.Delay(u32(rem_ms))
+                        }
                     }
                 }
             }
         }
         t_pres_end := sdl.GetTicksNS()
-        if t_pres_end > t_pres_0 + 16_700_000 {
+        if !idle_slept && t_pres_end > t_pres_0 + 16_700_000 {
             acq_ms   := f32(f64(t_pres_acq  - t_pres_0)    / 1_000_000.0)
             sub_ms   := f32(f64(t_pres_sub  - t_pres_acq)  / 1_000_000.0)
             plat_ms  := f32(f64(t_pres_plat - t_pres_sub)  / 1_000_000.0)
@@ -589,6 +672,25 @@ _run_editor_session :: proc() {
 
         engine.overwatch_frame_end(gfx.delta_time(), sim_is_active())
         progress_overlay_frame_scope(false)
+        if !boot_logged {
+            boot_logged = true
+            t_first := time.tick_now()
+            ms :: #force_inline proc(a, b: time.Tick) -> f64 {
+                return time.duration_milliseconds(time.tick_diff(a, b))
+            }
+            msg := fmt.tprintf(
+                "[Boot] ready in %.1f ms (roots=%.1f gfx=%.1f imgui+fonts=%.1f EditorInit=%.1f post=%.1f frame0=%.1f)",
+                ms(boot_t0, t_first),
+                ms(boot_t0, t_roots),
+                ms(t_roots, t_gfx),
+                ms(t_gfx, t_imgui),
+                ms(t_imgui, t_ed_init),
+                ms(t_ed_init, t_post),
+                ms(t_post, t_first),
+            )
+            log.info(msg)
+            fmt.println(msg)
+        }
         frames_presented += 1
 
         free_all(context.temp_allocator)
@@ -627,17 +729,28 @@ editor_init :: proc() {
     _register_asset_previews()
     init_project_view()
     progress.report("Scanning assets")
-    engine.asset_catalog_auto = true         // editor maintains library/catalog.json
-    engine.asset_catalog_defer_writes = true // coalesce scan + import pass writes into one
-    asset_pipeline.asset_pipeline_init()
-    engine.asset_db_init("assets")
-    asset_pipeline.asset_pipeline_import_all()
-    engine.asset_catalog_flush_deferred()
+    if !engine.is_project_hub_startup() {
+        engine.asset_catalog_auto = true         // editor maintains library/catalog.json
+        engine.asset_catalog_defer_writes = true // coalesce scan + import pass writes into one
+        asset_pipeline.asset_pipeline_init()
+        if engine.asset_db_init_cached("assets") {
+            // Warm cache hit (`library/asset_db.bin`): kick async multi-core delta check
+            // in the background so startup never blocks on synchronous disk/meta scanning.
+            asset_pipeline.asset_db_refresh_async()
+        } else {
+            asset_pipeline.asset_pipeline_import_all()
+            engine.asset_catalog_flush_deferred()
+            _ = engine.asset_db_save_binary_cache()
+        }
+    }
     progress.report("Initializing caches")
     engine.texture_cache_init()
     engine.mesh_cache_init()
     engine.material_cache_init()
     engine.shader_cache_init()
+    if !engine.is_project_hub_startup() {
+        engine.proc_catalog_init_deferred()
+    }
 
     init_scene_view()
     init_scene_2d_view()
@@ -764,6 +877,8 @@ load_next_pending_scene :: proc() {
     if sc != nil && engine.sm_scene_get_active() == nil {
         engine.sm_scene_set_active(sc)
     }
+    scene_view_invalidate_rt()
+    game_view_invalidate_rt()
 }
 
 // Drawn as part of the NORMAL frame while scene loads are pending — the
@@ -810,6 +925,12 @@ draw_boot_project_rebuild_overlay :: proc(active: bool) {
 editor_shutdown :: proc() {
     join_play_thread()
     asset_pipeline.asset_db_refresh_shutdown()
+    if !engine.is_project_hub_startup() && engine.asset_db.root_path == "assets" && engine.asset_db.pipeline == .Import {
+        _ = engine.asset_db_save_binary_cache()
+        engine._artifact_index_save()
+    }
+    engine.proc_catalog_shutdown()
+    odin_toolchain_ui_shutdown()
     shutdown_game_view()
     shutdown_scene_2d_view()
     shutdown_scene_view()

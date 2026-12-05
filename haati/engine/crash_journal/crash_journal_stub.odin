@@ -62,7 +62,7 @@ _dbghelp_mutex: sync.Mutex
 @(private = "file")
 _sym_buf: [size_of(win32.SYMBOL_INFOW) + 256 * size_of(u16)]byte
 @(private = "file")
-_line_info: win32.IMAGEHLP_LINE64
+_line_info: win32.IMAGEHLP_LINEW64
 
 @(private = "file")
 _copy_ascii_w :: proc(dst: []u16, src: []byte) {
@@ -125,7 +125,7 @@ _resolve_sandbox_fault_symbols :: proc(f: ^Sandbox_Fault_Info) {
 			f.proc_len = _copy_utf8_from_utf16(f.proc_name[:], &sym.Name[0], int(sym.NameLen))
 		}
 		_line_info = {}
-		_line_info.SizeOfStruct = size_of(win32.IMAGEHLP_LINE64)
+		_line_info.SizeOfStruct = size_of(win32.IMAGEHLP_LINEW64)
 		disp32: win32.DWORD = 0
 		if f.file_len == 0 && win32.SymGetLineFromAddrW64(proc_h, win32.DWORD64(f.fault_pc), &disp32, &_line_info) != win32.FALSE && _line_info.FileName != nil {
 			f.file_len = _copy_utf8_from_utf16(f.file[:], ([^]u16)(_line_info.FileName), -1)
@@ -255,13 +255,13 @@ when ODIN_OS == .Windows {
 				f_ptr    := intrinsics.atomic_load_explicit(&_wg_hang_state.target_fault, .Acquire)
 				if t_handle == nil || f_ptr == nil do break
 
-				intrinsics.atomic_store_explicit(&_wg_hang_state.in_suspend, 1, .Release)
+				intrinsics.atomic_store_explicit(&_wg_hang_state.in_suspend, 1, .Seq_Cst)
 				prev_susp := win32.SuspendThread(t_handle)
 				if prev_susp == 0xFFFFFFFF {
-					intrinsics.atomic_store_explicit(&_wg_hang_state.in_suspend, 0, .Release)
+					intrinsics.atomic_store_explicit(&_wg_hang_state.in_suspend, 0, .Seq_Cst)
 					break
 				}
-				if intrinsics.atomic_load_explicit(&_wg_hang_state.armed_gen, .Acquire) != gen || in_unrecoverable_zone() {
+				if intrinsics.atomic_load_explicit(&_wg_hang_state.armed_gen, .Seq_Cst) != gen || in_unrecoverable_zone() {
 					_ = win32.ResumeThread(t_handle)
 					intrinsics.atomic_store_explicit(&_wg_hang_state.in_suspend, 0, .Release)
 					if in_unrecoverable_zone() {
@@ -375,12 +375,12 @@ _os_wolf_guard_hang_disarm :: proc(tok: _OS_Wolf_Guard_Hang_Token) {
 			intrinsics.atomic_store_explicit(&_wg_hang_state.target_thread, tok.prev_thread, .Release)
 			intrinsics.atomic_store_explicit(&_wg_hang_state.target_fault, tok.prev_fault, .Release)
 			intrinsics.atomic_store_explicit(&_wg_hang_state.deadline_qpc, tok.prev_deadline, .Release)
-			intrinsics.atomic_store_explicit(&_wg_hang_state.armed_gen, tok.prev_gen, .Release)
+			intrinsics.atomic_store_explicit(&_wg_hang_state.armed_gen, tok.prev_gen, .Seq_Cst)
 		} else {
-			intrinsics.atomic_store_explicit(&_wg_hang_state.armed_gen, 0, .Release)
+			intrinsics.atomic_store_explicit(&_wg_hang_state.armed_gen, 0, .Seq_Cst)
 		}
 		// Spin briefly if WolfGuard hang thread is mid-SuspendThread so it never hijacks a returned frame.
-		for intrinsics.atomic_load_explicit(&_wg_hang_state.in_suspend, .Acquire) != 0 {
+		for intrinsics.atomic_load_explicit(&_wg_hang_state.in_suspend, .Seq_Cst) != 0 {
 			win32.Sleep(0)
 		}
 	}
@@ -650,7 +650,7 @@ _os_flush_and_stack :: proc "contextless" (fault_pc: rawptr, _fault_lr: rawptr) 
 						}
 					}
 					_line_info = {}
-					_line_info.SizeOfStruct = size_of(win32.IMAGEHLP_LINE64)
+					_line_info.SizeOfStruct = size_of(win32.IMAGEHLP_LINEW64)
 					disp32: win32.DWORD = 0
 					if win32.SymGetLineFromAddrW64(proc_h, win32.DWORD64(addr), &disp32, &_line_info) != win32.FALSE && _line_info.FileName != nil {
 						_w(" (")

@@ -101,7 +101,9 @@ _Gtao_UBO :: struct {
 
 @(private = "file")
 _Gtao_Blur_UBO :: struct {
-	params: [4]f32, // x = step_dx, y = step_dy, z = edge_sharpness, w = unused
+	inv_proj:  matrix[4, 4]f32,
+	params:    [4]f32, // x = step_dx, y = step_dy, z = edge_sharpness, w = unused
+	full_size: [4]f32, // x = full_w, y = full_h, z = 1/full_w, w = 1/full_h
 }
 
 @(private = "file")
@@ -230,6 +232,7 @@ _Composite_UBO :: struct {
 
 @(private = "file")
 _post_fx: struct {
+	vert_shader:          ^sdl.GPUShader,
 	down_pipe:            ^sdl.GPUGraphicsPipeline,
 	up_pipe:              ^sdl.GPUGraphicsPipeline,
 	gtao_pipe:            ^sdl.GPUGraphicsPipeline,
@@ -322,37 +325,109 @@ _create_fullscreen_pipeline :: proc(
 	return sdl.CreateGPUGraphicsPipeline(_gfx.device, info)
 }
 
-_post_fx_init :: proc() -> bool {
-	if _gfx.device == nil do return false
-	vert := _create_shader(.VERTEX, 0, 0, _POSTFX_VERT_SPV, _POSTFX_VERT_MSL)
-	if vert == nil do return false
-	defer sdl.ReleaseGPUShader(_gfx.device, vert)
-
-	_post_fx.down_pipe            = _create_fullscreen_pipeline(vert, 1, 1, _BLOOM_DOWN_SPV, _BLOOM_DOWN_MSL, _gfx.hdr_format, false)
-	_post_fx.up_pipe              = _create_fullscreen_pipeline(vert, 1, 1, _BLOOM_UP_SPV, _BLOOM_UP_MSL, _gfx.hdr_format, true)
-	_post_fx.gtao_pipe            = _create_fullscreen_pipeline(vert, 1, 1, _GTAO_SPV, _GTAO_MSL, _gfx.hdr_format, false, 2)
-	_post_fx.gtao_blur_pipe       = _create_fullscreen_pipeline(vert, 3, 1, _GTAO_BLUR_SPV, _GTAO_BLUR_MSL, _gfx.hdr_format, false, 2)
-	_post_fx.sdfgi_apply_pipe     = _create_fullscreen_pipeline(vert, 6, 1, _SDFGI_APPLY_FRAG_SPV, _SDFGI_APPLY_FRAG_MSL, _gfx.hdr_format, false, 1, 4)
-	_post_fx.lumen_sp_trace_pipe  = _create_postfx_compute_pipeline(13, 3, 1, _LUMEN_SP_TRACE_SPV, _LUMEN_SP_TRACE_MSL, 4)
-	_post_fx.lumen_sp_filter_pipe = _create_postfx_compute_pipeline(3, 1, 1, _LUMEN_SP_FILTER_SPV, _LUMEN_SP_FILTER_MSL)
-	_post_fx.lumen_sp_gather_pipe = _create_fullscreen_pipeline(vert, 10, 1, _LUMEN_SP_GATHER_SPV, _LUMEN_SP_GATHER_MSL, _gfx.hdr_format, false, 1, 3)
-	_post_fx.lumen_temporal_pipe  = _create_fullscreen_pipeline(vert, 3, 1, _LUMEN_TEMPORAL_SPV, _LUMEN_TEMPORAL_MSL, _gfx.hdr_format, false)
-	_post_fx.lumen_denoise_pipe   = _create_fullscreen_pipeline(vert, 2, 1, _LUMEN_DENOISE_SPV, _LUMEN_DENOISE_MSL, _gfx.hdr_format, false)
-	_post_fx.rc_cascade_pipe      = _create_postfx_compute_pipeline(11, 1, 1, _RC_CASCADE_SPV, _RC_CASCADE_MSL, 4)
-	_post_fx.rc_resolve_pipe      = _create_fullscreen_pipeline(vert, 7, 1, _RC_RESOLVE_SPV, _RC_RESOLVE_MSL, _gfx.hdr_format, false, 1, 3)
-	_post_fx.comp_pipe            = _create_fullscreen_pipeline(vert, 6, 1, _COMP_TONEMAP_SPV, _COMP_TONEMAP_MSL, _gfx.swapchain_format, false)
-	if _post_fx.down_pipe == nil || _post_fx.up_pipe == nil || _post_fx.gtao_pipe == nil || _post_fx.gtao_blur_pipe == nil ||
-	   _post_fx.sdfgi_apply_pipe == nil || _post_fx.lumen_sp_trace_pipe == nil || _post_fx.lumen_sp_filter_pipe == nil ||
-	   _post_fx.lumen_sp_gather_pipe == nil || _post_fx.lumen_temporal_pipe == nil || _post_fx.lumen_denoise_pipe == nil ||
-	   _post_fx.rc_cascade_pipe == nil || _post_fx.rc_resolve_pipe == nil || _post_fx.comp_pipe == nil {
-		_post_fx_shutdown()
-		return false
+@(private = "file")
+_post_fx_ensure_vert :: proc() -> ^sdl.GPUShader {
+	if _post_fx.vert_shader == nil && _gfx.device != nil {
+		_post_fx.vert_shader = _create_shader(.VERTEX, 0, 0, _POSTFX_VERT_SPV, _POSTFX_VERT_MSL)
 	}
-	return true
+	return _post_fx.vert_shader
+}
+
+@(private = "file")
+_post_fx_ensure_tonemap :: proc() -> bool {
+	if _post_fx.comp_pipe != nil do return true
+	vert := _post_fx_ensure_vert()
+	if vert == nil do return false
+	_post_fx.comp_pipe = _create_fullscreen_pipeline(vert, 6, 1, _COMP_TONEMAP_SPV, _COMP_TONEMAP_MSL, _gfx.swapchain_format, false)
+	return _post_fx.comp_pipe != nil
+}
+
+@(private = "file")
+_post_fx_ensure_bloom :: proc() -> bool {
+	if _post_fx.down_pipe != nil && _post_fx.up_pipe != nil do return true
+	vert := _post_fx_ensure_vert()
+	if vert == nil do return false
+	if _post_fx.down_pipe == nil {
+		_post_fx.down_pipe = _create_fullscreen_pipeline(vert, 1, 1, _BLOOM_DOWN_SPV, _BLOOM_DOWN_MSL, _gfx.hdr_format, false)
+	}
+	if _post_fx.up_pipe == nil {
+		_post_fx.up_pipe = _create_fullscreen_pipeline(vert, 1, 1, _BLOOM_UP_SPV, _BLOOM_UP_MSL, _gfx.hdr_format, true)
+	}
+	return _post_fx.down_pipe != nil && _post_fx.up_pipe != nil
+}
+
+@(private = "file")
+_post_fx_ensure_gtao :: proc() -> bool {
+	if _post_fx.gtao_pipe != nil && _post_fx.gtao_blur_pipe != nil do return true
+	vert := _post_fx_ensure_vert()
+	if vert == nil do return false
+	if _post_fx.gtao_pipe == nil {
+		_post_fx.gtao_pipe = _create_fullscreen_pipeline(vert, 1, 1, _GTAO_SPV, _GTAO_MSL, _gfx.hdr_format, false, 2)
+	}
+	if _post_fx.gtao_blur_pipe == nil {
+		_post_fx.gtao_blur_pipe = _create_fullscreen_pipeline(vert, 3, 1, _GTAO_BLUR_SPV, _GTAO_BLUR_MSL, _gfx.hdr_format, false, 2)
+	}
+	return _post_fx.gtao_pipe != nil && _post_fx.gtao_blur_pipe != nil
+}
+
+@(private = "file")
+_post_fx_ensure_lumen_denoise :: proc() -> bool {
+	if _post_fx.lumen_denoise_pipe != nil do return true
+	vert := _post_fx_ensure_vert()
+	if vert == nil do return false
+	_post_fx.lumen_denoise_pipe = _create_fullscreen_pipeline(vert, 2, 1, _LUMEN_DENOISE_SPV, _LUMEN_DENOISE_MSL, _gfx.hdr_format, false)
+	return _post_fx.lumen_denoise_pipe != nil
+}
+
+@(private = "file")
+_post_fx_ensure_lumen_sp :: proc() -> bool {
+	vert := _post_fx_ensure_vert()
+	if vert == nil do return false
+	if _post_fx.lumen_sp_trace_pipe == nil {
+		_post_fx.lumen_sp_trace_pipe = _create_postfx_compute_pipeline(13, 3, 1, _LUMEN_SP_TRACE_SPV, _LUMEN_SP_TRACE_MSL, 4)
+	}
+	if _post_fx.lumen_sp_filter_pipe == nil {
+		_post_fx.lumen_sp_filter_pipe = _create_postfx_compute_pipeline(3, 1, 1, _LUMEN_SP_FILTER_SPV, _LUMEN_SP_FILTER_MSL)
+	}
+	if _post_fx.lumen_sp_gather_pipe == nil {
+		_post_fx.lumen_sp_gather_pipe = _create_fullscreen_pipeline(vert, 10, 1, _LUMEN_SP_GATHER_SPV, _LUMEN_SP_GATHER_MSL, _gfx.hdr_format, false, 1, 3)
+	}
+	if _post_fx.lumen_temporal_pipe == nil {
+		_post_fx.lumen_temporal_pipe = _create_fullscreen_pipeline(vert, 3, 1, _LUMEN_TEMPORAL_SPV, _LUMEN_TEMPORAL_MSL, _gfx.hdr_format, false)
+	}
+	_ = _post_fx_ensure_lumen_denoise()
+	return _post_fx.lumen_sp_trace_pipe != nil && _post_fx.lumen_sp_filter_pipe != nil &&
+	       _post_fx.lumen_sp_gather_pipe != nil && _post_fx.lumen_temporal_pipe != nil
+}
+
+@(private = "file")
+_post_fx_ensure_sdfgi_apply :: proc() -> bool {
+	if _post_fx.sdfgi_apply_pipe == nil {
+		vert := _post_fx_ensure_vert()
+		if vert == nil do return false
+		_post_fx.sdfgi_apply_pipe = _create_fullscreen_pipeline(vert, 6, 1, _SDFGI_APPLY_FRAG_SPV, _SDFGI_APPLY_FRAG_MSL, _gfx.hdr_format, false, 1, 4)
+	}
+	_ = _post_fx_ensure_lumen_denoise()
+	return _post_fx.sdfgi_apply_pipe != nil
+}
+
+@(private = "file")
+_post_fx_ensure_rc :: proc() -> bool {
+	if _post_fx.rc_cascade_pipe == nil {
+		_post_fx.rc_cascade_pipe = _create_postfx_compute_pipeline(11, 1, 1, _RC_CASCADE_SPV, _RC_CASCADE_MSL, 4)
+	}
+	if _post_fx.rc_resolve_pipe == nil {
+		vert := _post_fx_ensure_vert()
+		if vert == nil do return false
+		_post_fx.rc_resolve_pipe = _create_fullscreen_pipeline(vert, 7, 1, _RC_RESOLVE_SPV, _RC_RESOLVE_MSL, _gfx.hdr_format, false, 1, 3)
+	}
+	_ = _post_fx_ensure_lumen_denoise()
+	return _post_fx.rc_cascade_pipe != nil && _post_fx.rc_resolve_pipe != nil
 }
 
 _post_fx_shutdown :: proc() {
 	if _gfx.device != nil {
+		if _post_fx.vert_shader          != nil do sdl.ReleaseGPUShader(_gfx.device, _post_fx.vert_shader)
 		if _post_fx.down_pipe            != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.down_pipe)
 		if _post_fx.up_pipe              != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.up_pipe)
 		if _post_fx.gtao_pipe            != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.gtao_pipe)
@@ -435,7 +510,7 @@ _post_fx_resolve :: proc(
 	if cmd == nil || _gfx.device == nil || rt == nil || rt.hdr_color == nil || dst_color == nil || dst_w == 0 || dst_h == 0 {
 		return
 	}
-	if _post_fx.comp_pipe == nil do return
+	if !_post_fx_ensure_tonemap() do return
 
 	mip_count := 0
 	for i in 0 ..< BLOOM_MIP_COUNT {
@@ -445,7 +520,8 @@ _post_fx_resolve :: proc(
 		mip_count += 1
 	}
 
-	bloom_active := cfg.bloom_enabled && cfg.bloom_intensity > 1e-4 && mip_count > 0 && _post_fx.down_pipe != nil && _post_fx.up_pipe != nil
+	bloom_wanted := cfg.bloom_enabled && cfg.bloom_intensity > 1e-4 && mip_count > 0
+	bloom_active := bloom_wanted && _post_fx_ensure_bloom()
 	if bloom_active {
 		thresh := max(cfg.bloom_threshold, f32(0.0))
 		knee := thresh * 0.5
@@ -503,15 +579,17 @@ _post_fx_resolve :: proc(
 	}
 
 	// 2b. Half-res Horizon-Based GTAO + Bent Normal + 8-step SSCS + 2-Pass Separable Cross-Bilateral Blur
-	ao_active := cfg.ao_enabled && cfg.ao_intensity > 1e-4 && cfg.has_inv_proj &&
+	ao_wanted := cfg.ao_enabled && cfg.ao_intensity > 1e-4 && cfg.has_inv_proj &&
 		rt.depth != nil && rt.ao_tex != nil && rt.ao_blur_tex != nil &&
 		rt.bent_norm_tex != nil && rt.bent_norm_blur_tex != nil &&
-		rt.ao_w > 0 && rt.ao_h > 0 && _post_fx.gtao_pipe != nil && _post_fx.gtao_blur_pipe != nil &&
-		_gfx.sampler_nearest != nil
+		rt.ao_w > 0 && rt.ao_h > 0 && _gfx.sampler_nearest != nil
+	ao_active := ao_wanted && _post_fx_ensure_gtao()
 	sscs_on := ao_active && cfg.sscs_enabled && cfg.has_key_light
 	if ao_active {
 		inv_ao_w := 1.0 / f32(rt.ao_w)
 		inv_ao_h := 1.0 / f32(rt.ao_h)
+		full_w := f32(max(rt.width, 1))
+		full_h := f32(max(rt.height, 1))
 		ct_raw := [2]sdl.GPUColorTargetInfo{
 			{texture = rt.ao_tex,        load_op = .DONT_CARE, store_op = .STORE},
 			{texture = rt.bent_norm_tex, load_op = .DONT_CARE, store_op = .STORE},
@@ -520,8 +598,6 @@ _post_fx_resolve :: proc(
 			sdl.BindGPUGraphicsPipeline(rp, _post_fx.gtao_pipe)
 			smp := sdl.GPUTextureSamplerBinding{texture = rt.depth, sampler = _gfx.sampler_nearest}
 			sdl.BindGPUFragmentSamplers(rp, 0, &smp, 1)
-			full_w := f32(max(rt.width, 1))
-			full_h := f32(max(rt.height, 1))
 			ubo := _Gtao_UBO{
 				inv_proj       = cfg.inv_proj,
 				proj           = cfg.proj,
@@ -547,7 +623,11 @@ _post_fx_resolve :: proc(
 				{texture = rt.bent_norm_tex, sampler = _gfx.sampler_nearest},
 			}
 			sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 3)
-			ubo := _Gtao_Blur_UBO{params = {inv_ao_w, 0.0, 4.0, 0.0}}
+			ubo := _Gtao_Blur_UBO{
+				inv_proj  = cfg.inv_proj,
+				params    = {inv_ao_w, 0.0, 4.0, 0.0},
+				full_size = {full_w, full_h, 1.0 / full_w, 1.0 / full_h},
+			}
 			sdl.PushGPUFragmentUniformData(cmd, 0, &ubo, size_of(_Gtao_Blur_UBO))
 			sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)
 			sdl.EndGPURenderPass(rp)
@@ -566,7 +646,11 @@ _post_fx_resolve :: proc(
 				{texture = rt.bent_norm_blur_tex, sampler = _gfx.sampler_nearest},
 			}
 			sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 3)
-			ubo := _Gtao_Blur_UBO{params = {0.0, inv_ao_h, 4.0, 0.0}}
+			ubo := _Gtao_Blur_UBO{
+				inv_proj  = cfg.inv_proj,
+				params    = {0.0, inv_ao_h, 4.0, 0.0},
+				full_size = {full_w, full_h, 1.0 / full_w, 1.0 / full_h},
+			}
 			sdl.PushGPUFragmentUniformData(cmd, 0, &ubo, size_of(_Gtao_Blur_UBO))
 			sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)
 			sdl.EndGPURenderPass(rp)
@@ -584,6 +668,11 @@ _post_fx_resolve :: proc(
 
 	gi_active := false
 	if gi_wanted {
+		switch cfg.lumen_mode {
+		case 1: _ = _post_fx_ensure_lumen_sp()
+		case 2: _ = _post_fx_ensure_sdfgi_apply()
+		case 3: _ = _post_fx_ensure_rc()
+		}
 		_sdf_ensure_fallback_initialized(cmd)
 		_brickmap_shade_step(cmd, cfg)
 		_sdfgi_step(cmd, cfg)

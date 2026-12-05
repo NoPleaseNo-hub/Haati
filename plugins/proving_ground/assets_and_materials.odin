@@ -611,3 +611,164 @@ proving_ground_export_mat_files :: proc(base_dir: string = "assets/materials/pro
 	}
 	return written
 }
+
+// Exports 5 standalone, copy-paste-ready Odin SDF VFX example scripts under `assets/scripts/vfx_examples/`.
+proving_ground_export_vfx_odin_examples :: proc(base_dir: string = "assets/scripts/vfx_examples") -> int {
+	_ = os.make_directory_all(base_dir)
+	written := 0
+
+	examples := [5][2]string{
+		{"01_sdf_plasma_cascade.odin", `package vfx_examples
+
+// Showcase 1: Sweeping HDR Plasma Cascade + Async GPU -> CPU SDF Impact Callback.
+// Attach to any entity with a GPU_VFX_Emitter set to .SDF_Sparks & sdf_mode = .Bounce.
+
+import "core:math"
+import hot "haati:engine/hot_api"
+
+@(hot_proc)
+example_plasma_cascade_tick :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32, frame: ^hot.Hot_Call_Frame) {
+	if frame == nil do return
+	phase := hot.slot_ref_f32(&frame.inputs[2])
+	home  := hot.slot_ref_vec3(&frame.inputs[3])
+	if phase == nil || home == nil do return
+	if phase^ <= 0.00001 do home^ = hot.get_world_pos(api, self)
+	prev_t := phase^
+	phase^ += dt
+
+	if pos := hot.pos_ref(api, self); pos != nil {
+		pos.x = home.x + math.sin(phase^ * 2.4) * 2.0
+	}
+	mix_k := 0.5 + 0.5 * math.sin(phase^ * 0.9)
+	hot.vfx_set_color(
+		api,
+		self,
+		{math.lerp(f32(3.6), f32(0.45), mix_k), math.lerp(f32(1.45), f32(2.35), mix_k), math.lerp(f32(0.28), f32(3.85), mix_k), 1.0},
+		{1.0, 0.25, 0.85, 0.0},
+	)
+	if math.floor(phase^ / 2.0) > math.floor(prev_t / 2.0) {
+		hot.vfx_emit_burst(api, self, 160, {}, false)
+	}
+}
+
+@(hot_proc)
+example_on_sdf_impact :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, _dt: f32, frame: ^hot.Hot_Call_Frame) {
+	if frame == nil || api == nil do return
+	hit_pos   := hot.slot_read_vec3(&frame.inputs[0])
+	hit_nrm   := hot.slot_read_vec3(&frame.inputs[1])
+	impact_sp := hot.slot_read_f32(&frame.inputs[2])
+	if impact_sp > 4.0 {
+		hot.vfx_emit_burst(api, self, 12, hit_pos + hit_nrm * 0.08, true)
+	}
+}
+`},
+		{"02_sdf_thermal_chimney.odin", `package vfx_examples
+
+// Showcase 2: Thermal Chimney — Rising embers couple thermal heat into spatial-hash smoke.
+// Pair an .SDF_Sparks ember emitter (heat_emission = 4.2) with a .Volumetric_Smoke
+// emitter using p2p_mode = .Heat_Smoke and sdf_mode = .Slide.
+
+import "core:math"
+import hot "haati:engine/hot_api"
+
+@(hot_proc)
+example_thermal_hearth_tick :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32, frame: ^hot.Hot_Call_Frame) {
+	if frame == nil do return
+	phase := hot.slot_ref_f32(&frame.inputs[2])
+	if phase == nil do return
+	prev_t := phase^
+	phase^ += dt
+
+	surge := 0.5 + 0.5 * math.sin(phase^ * 1.4)
+	hot.vfx_set_rate(api, self, 400.0 + surge * 260.0)
+	hot.vfx_set_wind(api, {math.sin(phase^ * 0.4) * 0.5, 0.15, math.cos(phase^ * 0.3) * 0.3})
+	if math.floor(phase^ / 3.0) > math.floor(prev_t / 3.0) {
+		hot.vfx_emit_burst(api, self, 96, {}, false)
+	}
+}
+`},
+		{"03_sdf_helix_ribbons.odin", `package vfx_examples
+
+// Showcase 3: Helical 64-Node HDR Energy Ribbons colliding with World SDF architecture.
+// Attach to a GPU_VFX_Emitter configured with .Energy_Ribbon and sdf_mode = .Bounce.
+
+import "core:math"
+import hot "haati:engine/hot_api"
+
+@(hot_proc)
+example_helix_ribbons_tick :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32, frame: ^hot.Hot_Call_Frame) {
+	if frame == nil do return
+	phase := hot.slot_ref_f32(&frame.inputs[2])
+	home  := hot.slot_ref_vec3(&frame.inputs[3])
+	if phase == nil || home == nil do return
+	if phase^ <= 0.00001 do home^ = hot.get_world_pos(api, self)
+	phase^ += dt
+
+	ang := phase^ * 1.9
+	att := [3]f32{
+		home.x + math.cos(ang) * 2.6,
+		home.y + 1.85 + math.sin(phase^ * 2.6) * 1.3,
+		home.z + math.sin(ang) * 2.6,
+	}
+	hot.vfx_set_attractor(api, self, att, 10.5)
+}
+`},
+		{"04_sdf_boids_aviary.odin", `package vfx_examples
+
+// Showcase 4: Zero-CPU GPU Spatial-Hash Boids Swarm chasing an orbital figure-8 lure
+// while automatically banking around pillars via World SDF.
+
+import "core:math"
+import hot "haati:engine/hot_api"
+
+@(hot_proc)
+example_boids_flock_tick :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32, frame: ^hot.Hot_Call_Frame) {
+	if frame == nil do return
+	phase := hot.slot_ref_f32(&frame.inputs[2])
+	home  := hot.slot_ref_vec3(&frame.inputs[3])
+	if phase == nil || home == nil do return
+	if phase^ <= 0.00001 do home^ = hot.get_world_pos(api, self)
+	phase^ += dt
+
+	lure := [3]f32{
+		home.x + math.sin(phase^ * 1.15) * 2.45,
+		home.y + 0.45 + math.sin(phase^ * 2.30) * 0.65,
+		home.z + math.sin(phase^ * 0.575) * 2.15,
+	}
+	hot.vfx_set_attractor(api, self, lure, 7.5)
+}
+`},
+		{"05_sdf_fluid_aqueduct.odin", `package vfx_examples
+
+// Showcase 5: Hydro-SDF Aqueduct — P2P fluid pressure parting cleanly around a CSG wedge.
+// Attach to a GPU_VFX_Emitter with .Fluid_Splash, sdf_mode = .Slide, p2p_mode = .Fluid.
+
+import "core:math"
+import hot "haati:engine/hot_api"
+
+@(hot_proc)
+example_fluid_fountain_tick :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, dt: f32, frame: ^hot.Hot_Call_Frame) {
+	if frame == nil do return
+	phase := hot.slot_ref_f32(&frame.inputs[2])
+	home  := hot.slot_ref_vec3(&frame.inputs[3])
+	if phase == nil || home == nil do return
+	if phase^ <= 0.00001 do home^ = hot.get_world_pos(api, self)
+	phase^ += dt
+
+	if pos := hot.pos_ref(api, self); pos != nil {
+		pos.x = home.x + math.sin(phase^ * 1.35) * 0.65
+	}
+	wave := 0.5 + 0.5 * math.sin(phase^ * 1.8)
+	hot.vfx_set_rate(api, self, 1250.0 + wave * 550.0)
+}
+`},
+	}
+
+	for ex in examples {
+		path := fmt.tprintf("%s/%s", base_dir, ex[0])
+		if os.write_entire_file(path, transmute([]u8)ex[1]) == nil {
+			written += 1
+		}
+	}
+	return written
+}

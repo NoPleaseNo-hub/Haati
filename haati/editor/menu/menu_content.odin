@@ -125,7 +125,7 @@ file_quit_menu :: proc() { quit_requested = true }
 
 @(menu_item={path="Tools/Refresh AssetDB", order=20, shortcut=""})
 refresh_asset_db_menu :: proc() {
-	asset_pipeline.asset_db_refresh()
+	asset_pipeline.asset_db_refresh_async()
 }
 
 show_about := false

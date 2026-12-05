@@ -1,11 +1,11 @@
 package overwatch_app
 
 // =============================================================================
-// MoonHug Overwatch — Out-of-Process Flight Recorder & Crash/Spike Autopsy
+// Haati Overwatch — Out-of-Process Flight Recorder & Crash/Spike Autopsy
 // =============================================================================
-// Runs as a completely separate OS process (`builds/MoonHug_Overwatch.exe`).
-// Reads lock-free OS Shared Memory (`moonhug:engine/overwatch_ipc`) written by
-// `MoonHug.exe` only while engine hooks are EXTENDED.
+// Runs as a completely separate OS process (`builds/Haati_Overwatch.exe`).
+// Reads lock-free OS Shared Memory (`haati:engine/overwatch_ipc`) written by
+// `Haati.exe` only while engine hooks are EXTENDED.
 //
 // Why out-of-process?
 // - Zero GPU contention (uses lightweight Win32 GDI or `--headless`, 0% GPU).

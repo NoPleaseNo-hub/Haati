@@ -21,11 +21,12 @@ ProvingGroundDirector :: struct {
 	enable_light_bunker:        bool `decor:tooltip(desc="District 1: Sealed 0.25m thin-wall dark bunker, sunlit slits, isolated Spot/Point bays, CSM ruler.")`,
 	enable_destruction_outpost: bool `decor:tooltip(desc="District 2: CSG64 destructible compound, live PhysicsRope3D chain gantry, sliceable .fmesh metals & emissive cores.")`,
 	enable_open_battlefield:    bool `decor:tooltip(desc="District 3: Parallel 16-sector 360m battlefield, NavInvoker streaming & patrolling NavMeshAgents.")`,
+	enable_vfx_sanctuary:       bool `decor:tooltip(desc="District 4: SDF GPU VFX Sanctuary — Plasma Staircase, Heat-Smoke Chimney, Helix Ribbons, Boids Aviary & Hydro-SDF Basin.")`,
 	enable_sky_sun:             bool `decor:tooltip(desc="Spawn calibrated directional Sun light for outdoor shadows and sky IBL.")`,
 	auto_build_on_play:         bool `decor:tooltip(desc="Automatically generate missing districts via Jobs V2 when Entering Play Mode.")`,
 	spawn_budget_per_frame:     i32  `decor:range(4, 256) decor:tooltip(desc="Max staged ECS entities committed per frame during async Jobs V2 streaming.")`,
 	tour_speed_mps:             f32  `decor:range(2, 60) decor:tooltip(desc="Camera flythrough speed (meters/sec) along the Overwatch benchmark tour spline.")`,
-	tour_active:                bool `decor:tooltip(desc="Enable automated Catmull-Rom Overwatch camera flythrough across all 4 districts.")`,
+	tour_active:                bool `decor:tooltip(desc="Enable automated Catmull-Rom Overwatch camera flythrough across all 5 districts.")`,
 
 	build_in_flight:            bool `json:"-" inspect:"-"`,
 	has_built:                  bool `json:"-" inspect:"-"`,
@@ -37,6 +38,7 @@ ProvingGroundDirector :: struct {
 	stats_lights:               i32  `json:"-" inspect:"-"`,
 	stats_probes:               i32  `json:"-" inspect:"-"`,
 	stats_agents:               i32  `json:"-" inspect:"-"`,
+	stats_vfx:                  i32  `json:"-" inspect:"-"`,
 }
 
 reset_ProvingGroundDirector :: proc(comp: ^ProvingGroundDirector) {
@@ -47,6 +49,7 @@ reset_ProvingGroundDirector :: proc(comp: ^ProvingGroundDirector) {
 	comp.enable_light_bunker        = true
 	comp.enable_destruction_outpost = true
 	comp.enable_open_battlefield    = true
+	comp.enable_vfx_sanctuary       = true
 	comp.enable_sky_sun             = true
 	comp.auto_build_on_play         = true
 	comp.spawn_budget_per_frame     = 24
@@ -152,6 +155,27 @@ cleanup_BattlefieldStressArena :: proc(comp: ^BattlefieldStressArena) {
 	if comp != nil do engine.comp_zero(comp)
 }
 
+@(component={max=16, menu="Testing/District: SDF GPU VFX Sanctuary"})
+@(typ_guid={guid = "b1f2d3c4-5a6b-4789-9c0d-1e2f3a4b5c05"})
+SDFVFXSanctuary :: struct {
+	using base:         engine.CompData,
+	seed:               u32,
+	include_sun:        bool,
+	auto_build_on_play: bool,
+	has_built:          bool `json:"-" inspect:"-"`,
+}
+
+reset_SDFVFXSanctuary :: proc(comp: ^SDFVFXSanctuary) {
+	engine.comp_zero(comp)
+	comp.seed               = 505
+	comp.include_sun        = false
+	comp.auto_build_on_play = true
+}
+
+cleanup_SDFVFXSanctuary :: proc(comp: ^SDFVFXSanctuary) {
+	if comp != nil do engine.comp_zero(comp)
+}
+
 // =============================================================================
 // INSPECTOR BUTTONS
 // =============================================================================
@@ -185,6 +209,12 @@ pg_btn_export_mats :: proc(dir: ^ProvingGroundDirector) {
 	_ = dir
 	proving_ground_ensure_assets()
 	_ = proving_ground_export_mat_files()
+}
+
+@(inspector_button={label="Export VFX .odin Examples", row=2})
+pg_btn_export_vfx_examples :: proc(dir: ^ProvingGroundDirector) {
+	_ = dir
+	_ = proving_ground_export_vfx_odin_examples()
 }
 
 @(inspector_button={label="Build District", row=0})
@@ -247,24 +277,46 @@ pg_btn_battle_clear :: proc(c: ^BattlefieldStressArena) {
 	c.has_built = false
 }
 
+@(inspector_button={label="Build District", row=0})
+pg_btn_vfx_build :: proc(c: ^SDFVFXSanctuary) {
+	if c == nil do return
+	req := _PG_Build_Request{seed = c.seed, enable_vfx_sanctuary = true, enable_sky_sun = c.include_sun}
+	_pg_build_owner_sync(c.owner, req)
+	c.has_built = true
+}
+
+@(inspector_button={label="Clear", row=0})
+pg_btn_vfx_clear :: proc(c: ^SDFVFXSanctuary) {
+	if c == nil do return
+	proving_ground_clear(c.owner)
+	c.has_built = false
+}
+
+@(inspector_button={label="Export VFX .odin Examples", row=1})
+pg_btn_vfx_export_examples :: proc(c: ^SDFVFXSanctuary) {
+	_ = c
+	_ = proving_ground_export_vfx_odin_examples()
+}
+
 // =============================================================================
 // STREAMING COMMIT QUEUE, JOBS V2 COORDINATION, PATROL & OVERWATCH TOUR
 // =============================================================================
 
 _PG_Commit_Cursor :: struct {
-	job:          ^_PG_Build_Job,
-	group_idx:    int, // 0..3 = districts, 4..19 = sectors
-	csg_idx:      int,
-	mesh_idx:     int,
-	light_idx:    int,
-	probe_idx:    int,
-	inv_idx:      int,
-	agent_idx:    int,
-	chain_idx:    int,
-	root_parent:  engine.Transform_Handle,
-	district_roots: [4]engine.Transform_Handle,
-	emitted_dist: [4]bool,
-	total_spawned: i32,
+	job:            ^_PG_Build_Job,
+	group_idx:      int, // 0..4 = districts, 5..20 = sectors
+	csg_idx:        int,
+	mesh_idx:       int,
+	light_idx:      int,
+	probe_idx:      int,
+	inv_idx:        int,
+	agent_idx:      int,
+	chain_idx:      int,
+	vfx_idx:        int,
+	root_parent:    engine.Transform_Handle,
+	district_roots: [5]engine.Transform_Handle,
+	emitted_dist:   [5]bool,
+	total_spawned:  i32,
 }
 
 _PG_Patrol_Entry :: struct {
@@ -350,8 +402,28 @@ _pg_district_root_name :: proc(d: PG_District_Kind) -> string {
 	case .Light_Respect_Bunker: return "District1_Light_Respect_Bunker"
 	case .Destruction_Outpost:  return "District2_Destruction_Slicing_Outpost"
 	case .Open_Battlefield:     return "District3_Helldivers_Battlefield"
+	case .SDF_VFX_Sanctuary:    return "District4_SDF_VFX_Sanctuary"
 	}
 	return "District"
+}
+
+_pg_attach_runner_script :: proc(h: engine.Transform_Handle, proc_name: string, param_a, param_b: f32) {
+	if h == {} || proc_name == "" do return
+	if _, r_raw := engine.transform_add_comp(h, .VisualScriptRunner); r_raw != nil {
+		r := cast(^engine.VisualScriptRunner)r_raw
+		engine.reset_VisualScriptRunner(r)
+		if r.graph_path != "" {
+			delete(r.graph_path)
+			r.graph_path = ""
+		}
+		if r.compiled_proc_name != "" {
+			delete(r.compiled_proc_name)
+		}
+		r.compiled_proc_name = strings.clone(proc_name)
+		r.live_preview       = false
+		r.param_a            = param_a
+		r.param_b            = param_b
+	}
 }
 
 _pg_get_or_spawn_district_root :: proc(c: ^_PG_Commit_Cursor, d: PG_District_Kind) -> engine.Transform_Handle {
@@ -450,6 +522,63 @@ _pg_spawn_mesh_spec :: proc(parent: engine.Transform_Handle, spec: _PG_Mesh_Spec
 			sc := cast(^physics3d.SphereCollider)sc_raw
 			sc.radius = spec.col_radius
 		}
+	}
+	if spec.script_proc != "" {
+		_pg_attach_runner_script(h, spec.script_proc, spec.script_param_a, spec.script_param_b)
+	}
+	return h
+}
+
+_pg_spawn_vfx_spec :: proc(parent: engine.Transform_Handle, spec: _PG_VFX_Spec) -> engine.Transform_Handle {
+	h := engine.transform_new(spec.name, parent)
+	if h == {} do return {}
+	engine.transform_set_world_position(h, spec.pos)
+	if _, vraw := engine.transform_add_comp(h, .GPU_VFX_Emitter); vraw != nil {
+		em := cast(^engine.GPU_VFX_Emitter)vraw
+		engine.reset_GPU_VFX_Emitter(em)
+		engine.gpu_vfx_apply_preset(em, spec.preset)
+		if spec.use_custom_tuning {
+			em.spawn_rate               = spec.spawn_rate
+			em.burst_on_start           = spec.burst_on_start
+			em.spawn_radius             = spec.spawn_radius
+			em.life_min                 = spec.life_min
+			em.life_max                 = spec.life_max
+			em.world_direction          = spec.world_direction
+			em.cone_spread_deg          = spec.cone_spread_deg
+			em.speed_min                = spec.speed_min
+			em.speed_max                = spec.speed_max
+			em.size_start               = spec.size_start
+			em.size_end                 = spec.size_end
+			em.velocity_stretch         = spec.velocity_stretch
+			em.color_start              = spec.color_start
+			em.color_end                = spec.color_end
+			em.gravity                  = spec.gravity
+			em.drag                     = spec.drag
+			em.curl_amp                 = spec.curl_amp
+			em.curl_freq                = spec.curl_freq
+			em.wind_multiplier          = spec.wind_multiplier
+			em.heat_emission            = spec.heat_emission
+			em.attractor_position       = spec.attractor_pos
+			em.attractor_strength       = spec.attractor_strength
+			em.sdf_mode                 = spec.sdf_mode
+			em.particle_radius          = spec.particle_radius
+			em.bounce_restitution       = spec.bounce_restitution
+			em.slide_friction           = spec.slide_friction
+			em.sub_emit_preset          = spec.sub_emit_preset
+			em.sub_emit_count           = spec.sub_emit_count
+			em.p2p_mode                 = spec.p2p_mode
+			em.neighbor_radius          = spec.neighbor_radius
+			em.separation_strength      = spec.separation_strength
+			em.alignment_or_heat_absorb = spec.alignment_or_heat_absorb
+			em.cohesion_or_buoyancy     = spec.cohesion_or_buoyancy
+			em.max_neighbors            = spec.max_neighbors > 0 ? spec.max_neighbors : 12
+		}
+		em.report_contacts    = spec.report_contacts
+		em.contact_event_proc = spec.contact_event_proc
+		em._last_preset       = em.preset
+	}
+	if spec.script_proc != "" {
+		_pg_attach_runner_script(h, spec.script_proc, spec.script_param_a, spec.script_param_b)
 	}
 	return h
 }
@@ -602,18 +731,18 @@ _pg_advance_commit_cursor :: proc(c: ^_PG_Commit_Cursor, budget: i32) -> bool {
 
 	left := budget > 0 ? int(budget) : int(1000000)
 
-	for c.group_idx < 20 && left > 0 {
+	for c.group_idx < 21 && left > 0 {
 		stage: ^_PG_District_Stage
 		dk: PG_District_Kind
-		if c.group_idx < 4 {
+		if c.group_idx < 5 {
 			stage = &c.job.stages[c.group_idx]
 			dk    = PG_District_Kind(c.group_idx)
 		} else {
-			stage = &c.job.sectors[c.group_idx - 4]
+			stage = &c.job.sectors[c.group_idx - 5]
 			dk    = .Open_Battlefield
 		}
 
-		total_items := len(stage.csg) + len(stage.meshes) + len(stage.lights) + len(stage.probes) + len(stage.invokers) + len(stage.agents) + len(stage.chains)
+		total_items := len(stage.csg) + len(stage.meshes) + len(stage.lights) + len(stage.probes) + len(stage.invokers) + len(stage.agents) + len(stage.chains) + len(stage.vfx)
 		if total_items == 0 {
 			c.group_idx += 1
 			continue
@@ -668,12 +797,19 @@ _pg_advance_commit_cursor :: proc(c: ^_PG_Commit_Cursor, budget: i32) -> bool {
 			c.total_spawned += 1
 			left -= 1
 		}
+		for stage.vfx != nil && c.vfx_idx < len(stage.vfx) && left > 0 {
+			_ = _pg_spawn_vfx_spec(parent, stage.vfx[c.vfx_idx])
+			c.vfx_idx += 1
+			c.total_spawned += 1
+			if dir != nil do dir.stats_vfx += 1
+			left -= 1
+		}
 
 		if c.csg_idx >= len(stage.csg) && c.mesh_idx >= len(stage.meshes) &&
 		   c.light_idx >= len(stage.lights) && c.probe_idx >= len(stage.probes) &&
 		   c.inv_idx >= len(stage.invokers) && c.agent_idx >= len(stage.agents) &&
-		   c.chain_idx >= len(stage.chains) {
-			if c.group_idx < 4 && !c.emitted_dist[c.group_idx] {
+		   c.chain_idx >= len(stage.chains) && c.vfx_idx >= len(stage.vfx) {
+			if c.group_idx < 5 && !c.emitted_dist[c.group_idx] {
 				c.emitted_dist[c.group_idx] = true
 				engine.visual_script_broadcast_custom_delegate_runtime(c.root_parent, "On_District_Ready", f32(c.group_idx))
 			}
@@ -685,10 +821,11 @@ _pg_advance_commit_cursor :: proc(c: ^_PG_Commit_Cursor, budget: i32) -> bool {
 			c.inv_idx = 0
 			c.agent_idx = 0
 			c.chain_idx = 0
+			c.vfx_idx = 0
 		}
 	}
 
-	if c.group_idx >= 20 {
+	if c.group_idx >= 21 {
 		if dir != nil {
 			dir.build_in_flight = false
 			dir.has_built       = true
@@ -724,6 +861,7 @@ proving_ground_clear :: proc(owner: engine.Transform_Handle) {
 			     "District1_Light_Respect_Bunker",
 			     "District2_Destruction_Slicing_Outpost",
 			     "District3_Helldivers_Battlefield",
+			     "District4_SDF_VFX_Sanctuary",
 			     "ProvingGround_TourCamera":
 				append(&to_kill, engine.Transform_Handle(ch.handle))
 			}
@@ -732,6 +870,7 @@ proving_ground_clear :: proc(owner: engine.Transform_Handle) {
 			engine.transform_destroy(kh)
 		}
 	}
+	engine.gpu_vfx_clear_all()
 
 	// Prune patrol entries pointing to destroyed owners
 	for i := len(_pg_patrols) - 1; i >= 0; i -= 1 {
@@ -749,6 +888,7 @@ proving_ground_clear :: proc(owner: engine.Transform_Handle) {
 		dir.stats_lights = 0
 		dir.stats_probes = 0
 		dir.stats_agents = 0
+		dir.stats_vfx    = 0
 	}
 	if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true
 	engine.world_sdf_mark_dirty()
@@ -757,13 +897,14 @@ proving_ground_clear :: proc(owner: engine.Transform_Handle) {
 
 _pg_req_from_director :: proc(dir: ^ProvingGroundDirector) -> _PG_Build_Request {
 	return _PG_Build_Request{
-		seed               = dir.seed,
-		map_half_extent    = clamp(dir.map_half_extent, 80.0, 300.0),
-		enable_pbr         = dir.enable_pbr_pavilion,
-		enable_bunker      = dir.enable_light_bunker,
-		enable_destruction = dir.enable_destruction_outpost,
-		enable_battlefield = dir.enable_open_battlefield,
-		enable_sky_sun     = dir.enable_sky_sun,
+		seed                 = dir.seed,
+		map_half_extent      = clamp(dir.map_half_extent, 80.0, 300.0),
+		enable_pbr           = dir.enable_pbr_pavilion,
+		enable_bunker        = dir.enable_light_bunker,
+		enable_destruction   = dir.enable_destruction_outpost,
+		enable_battlefield   = dir.enable_open_battlefield,
+		enable_vfx_sanctuary = dir.enable_vfx_sanctuary,
+		enable_sky_sun       = dir.enable_sky_sun,
 	}
 }
 
@@ -860,15 +1001,17 @@ _pg_tick_tour :: proc(dir: ^ProvingGroundDirector, dt: f32) {
 		pos:  [3]f32,
 		look: [3]f32,
 	}
-	wps := [8]_Tour_WP{
+	wps := [10]_Tour_WP{
 		{{0.0, 5.0, -14.0},   {0.0, 2.0, -28.0}},   // 0: Central Landing overview -> PBR Pavilion
 		{{-9.0, 3.2, -21.5},  {-9.0, 2.5, -29.0}},  // 1: 5x5 Metallic x Roughness Matrix + CSG columns
 		{{8.0, 2.4, -22.5},   {8.0, 1.6, -29.5}},   // 2: Enclosed Chrome/Gold/Car-Paint Probe Alcove
 		{{50.0, 2.0, -10.0},  {50.0, 1.8, -22.0}},  // 3: Sealed Dark Bunker + S-Bend Airlock
 		{{61.0, 2.3, -8.5},   {61.0, 1.8, -21.0}},  // 4: 3 Color-Isolated Spot/Point Bays
 		{{-56.0, 4.0, -4.0},  {-56.0, 1.2, -16.0}}, // 5: CSG64 Outpost, Glass & Sliceable .fmesh Emissive Cores
-		{{0.0, 16.0, 45.0},   {0.0, 3.0, 115.0}},   // 6: Helldivers Battlefield Patrols -> Extraction Beacon
-		{{66.0, 6.5, 42.0},   {71.5, 2.0, 12.0}},   // 7: CSM Cascade Ruler Colonnade sweep back to Pavilion
+		{{-11.0, 5.2, 11.5},  {-2.0, 2.2, 20.0}},   // 6: SDF VFX Sanctuary — Plasma Staircase & Thermal Chimney
+		{{11.5, 5.0, 11.5},   {3.5, 2.2, 20.0}},    // 7: SDF VFX Sanctuary — Helix Monolith, Boids Aviary & Hydro-SDF Basin
+		{{0.0, 16.0, 45.0},   {0.0, 3.0, 115.0}},   // 8: Helldivers Battlefield Patrols -> Extraction Beacon
+		{{66.0, 6.5, 42.0},   {71.5, 2.0, 12.0}},   // 9: CSM Cascade Ruler Colonnade sweep back to Pavilion
 	}
 
 	speed := clamp(dir.tour_speed_mps, 2.0, 60.0)
@@ -937,7 +1080,8 @@ _pg_owner_has_built_children :: proc(owner: engine.Transform_Handle) -> bool {
 		if strings.has_prefix(ct.name, "District0_") ||
 		   strings.has_prefix(ct.name, "District1_") ||
 		   strings.has_prefix(ct.name, "District2_") ||
-		   strings.has_prefix(ct.name, "District3_") {
+		   strings.has_prefix(ct.name, "District3_") ||
+		   strings.has_prefix(ct.name, "District4_") {
 			return true
 		}
 	}
@@ -1001,6 +1145,14 @@ proving_ground_tick :: proc(dt: f32) {
 			for c, _ in engine.pool_next(&it) {
 				if c.enabled && c.auto_build_on_play && !c.has_built {
 					if _pg_owner_has_built_children(c.owner) { c.has_built = true } else { pg_btn_battle_build(c) }
+				}
+			}
+		}
+		if p := s_d_f_v_f_x_sanctuaries(w); p != nil {
+			it := engine.pool_iterator(p)
+			for c, _ in engine.pool_next(&it) {
+				if c.enabled && c.auto_build_on_play && !c.has_built {
+					if _pg_owner_has_built_children(c.owner) { c.has_built = true } else { pg_btn_vfx_build(c) }
 				}
 			}
 		}

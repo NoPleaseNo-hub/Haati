@@ -145,6 +145,10 @@ _thumb_lookup :: proc(path: string, sub: engine.Local_ID) -> (id: rawptr, ok: bo
 	return nil, false
 }
 
+thumbnails_has_pending_work :: proc() -> bool {
+	return len(_thumb_queue) > 0 || len(_thumb_saves) > 0 || len(_thumb_downloads) > 0
+}
+
 // Budgeted generation, called once per frame before any view draws (the frame
 // command buffer must be live, no pass active).
 thumbnails_tick :: proc() {

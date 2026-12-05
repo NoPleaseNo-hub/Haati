@@ -235,11 +235,7 @@ _probe_mgr: struct {
 
 @(private)
 _srgb_to_linear_rgb :: #force_inline proc(c: [4]f32) -> [3]f32 {
-	return {
-		math.pow(max(c.r, f32(0.0)), f32(2.2)),
-		math.pow(max(c.g, f32(0.0)), f32(2.2)),
-		math.pow(max(c.b, f32(0.0)), f32(2.2)),
-	}
+	return srgb_to_linear_rgb(c.rgb)
 }
 
 @(private = "file")
@@ -333,7 +329,7 @@ _probe_eqs_on_complete :: proc(res: ^hot.Hot_EQS_Result, user_data: rawptr) {
 		// Mark matching slot dirty if it had a placeholder Grid position before EQS completed.
 		for &slot in _probe_mgr.slots {
 			if slot.active && (slot.tier == .EQS_Auto || slot.tier == .Fixed_Grid) && slot.cell_key == req.cell_key {
-				if linalg.length(slot.pos - res.best_pos) > 0.25 {
+				if linalg.length2(slot.pos - res.best_pos) > 0.25 * 0.25 {
 					slot.valid = false
 					slot.dirty = true
 					slot.captured_mask = 0
@@ -831,8 +827,9 @@ _probe_schedule_slots :: proc(w: ^World, cam_pos, predicted_pos: [3]f32, anchor_
 			covered_manual := false
 			for &d in desired {
 				if d.tier == .Manual {
+					r75 := d.radius * 0.75
 					if _probe_point_inside_aabb(cc.center, d.box_min, d.box_max) ||
-					   linalg.length(cc.center - d.pos) < d.radius * 0.75 {
+					   linalg.length2(cc.center - d.pos) < r75 * r75 {
 						covered_manual = true
 						break
 					}
@@ -976,8 +973,9 @@ _probe_schedule_slots :: proc(w: ^World, cam_pos, predicted_pos: [3]f32, anchor_
 		s := matched_slot[di]
 		if s < 0 do continue
 		sl := &_probe_mgr.slots[s]
-		moved := sl.active && linalg.length(sl.pos - d.pos) > 0.15
-		big_jump := sl.active && linalg.length(sl.pos - d.pos) > 2.0
+		pos_d2   := sl.active ? linalg.length2(sl.pos - d.pos) : f32(0.0)
+		moved    := sl.active && pos_d2 > 0.15 * 0.15
+		big_jump := sl.active && pos_d2 > 2.0 * 2.0
 		was_new := !sl.active
 
 		sl.active         = true
@@ -1082,6 +1080,35 @@ _probe_upload_uniforms :: proc(has_lighting: bool) {
 		out_n += 1
 	}
 
+	// Keep warm valid LRU-cached probes in remaining UBO slots so moving across anchor cells never pops reflections!
+	if out_n < gfx.PROBE_UBO_MAX {
+		_Warm_Probe :: struct {
+			slot:  int,
+			dist2: f32,
+		}
+		warm := make([dynamic]_Warm_Probe, 0, gfx.PROBE_RESIDENT_SLOTS, context.temp_allocator)
+		for s in 0 ..< gfx.PROBE_RESIDENT_SLOTS {
+			sl := &_probe_mgr.slots[s]
+			if !sl.active || sl.in_active_set || !sl.valid || sl.radius <= 0.01 || sl.intensity <= 1e-4 do continue
+			delta := sl.pos - _probe_mgr.prev_cam_pos
+			append(&warm, _Warm_Probe{slot = s, dist2 = linalg.dot(delta, delta)})
+		}
+		slice.sort_by(warm[:], proc(a, b: _Warm_Probe) -> bool {
+			return a.dist2 < b.dist2
+		})
+		for wp in warm {
+			if out_n >= gfx.PROBE_UBO_MAX do break
+			sl := &_probe_mgr.slots[wp.slot]
+			eff_int := sl.intensity * clamp(sl.valid_fade, 0.0, 1.0)
+			u.probes[out_n] = gfx.Gpu_Probe{
+				pos_radius   = {sl.pos.x, sl.pos.y, sl.pos.z, sl.radius},
+				box_min_int  = {sl.box_min.x, sl.box_min.y, sl.box_min.z, eff_int},
+				box_max_slot = {sl.box_max.x, sl.box_max.y, sl.box_max.z, probe_pack_slot_and_flags(wp.slot, sl.box_projection, sl.diffuse_boost)},
+			}
+			out_n += 1
+		}
+	}
+
 	diff_gi := max(gi_probe_settings.diffuse_gi_intensity, 0.0)
 	if gi_any_sdf_gi_is_active() || graphics_settings.gi_solver_mode == .Off {
 		// Mini-Lumen / VXGI (or Off) owns indirect diffuse GI; keep specular probes without double-adding diffuse cubemaps.
@@ -1094,6 +1121,27 @@ _probe_upload_uniforms :: proc(has_lighting: bool) {
 		out_n > 0 ? 1.0 : 0.0,
 	}
 	gfx.set_reflection_probes(&u)
+}
+
+// True when any active reflection probe has dirty faces, progressive refinement, or fade transitions pending.
+reflection_probes_has_pending_work :: proc() -> bool {
+	if !gi_probe_settings.enabled || render_effective_scene_lighting_mode() == .Unlit {
+		return false
+	}
+	for s in 0 ..< gfx.PROBE_RESIDENT_SLOTS {
+		sl := &_probe_mgr.slots[s]
+		if !sl.active || !sl.in_active_set || sl.intensity <= 1e-4 do continue
+		if sl.dirty {
+			return true
+		}
+		if sl.valid && sl.valid_fade < 1.0 {
+			return true
+		}
+		if sl.valid && sl.accum_passes < 6 && sl.update_mode == .Dynamic_Time_Sliced {
+			return true
+		}
+	}
+	return false
 }
 
 // Updates the 3-tier hybrid probe scheduler (with predictive look-ahead, 64-slot

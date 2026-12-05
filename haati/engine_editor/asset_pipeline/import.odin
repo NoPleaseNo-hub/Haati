@@ -112,17 +112,20 @@ asset_pipeline_import_all :: proc() {
 			append(&paths, path)
 		}
 		slice.sort(paths[:])
+
+		_Import_Check_Slot :: struct {
+			path:       string,
+			need_import: bool,
+		}
+		checks := make([dynamic]_Import_Check_Slot, 0, len(paths), context.temp_allocator)
 		for path in paths {
 			if skip_engine_pkgs && is_engine_package_asset_path(path, eng_pkgs_prefix) do continue
 			stamp := engine.asset_db.file_state[path]
 			if stamp.mtime == {} && stamp.size == 0 do continue // folder entry
 			ext := strings.to_lower(filepath.ext(path), context.temp_allocator)
 			if !is_importable_extension(ext) do continue
-			progress.report(path)
 
-			// Zero-IO warm-boot fast path: if scan timestamps for BOTH the source file
-			// AND its .meta match the persisted artifact index (with importer/format
-			// versions intact and the artifact file on disk), skip stat & .meta JSON IO.
+			// Zero-IO warm-boot fast path: check persisted artifact index stamps before hitting disk.
 			imp_name := importer_for_extension(ext)
 			expected_ver := fmt.tprintf("|v%d|f%d", _importer_version(imp_name), _ARTIFACT_FORMAT_VERSION)
 			if guid, gok := engine.asset_db.path_to_guid[path]; gok {
@@ -132,12 +135,57 @@ asset_pipeline_import_all :: proc() {
 				   e.meta_mtime != 0 &&
 				   e.meta_mtime == stamp.meta_mtime._nsec &&
 				   e.meta_size == stamp.meta_size &&
-				   strings.has_suffix(e.settings, expected_ver) &&
-				   os.exists(engine._artifact_key_path(e.artifact, context.temp_allocator)) {
+				   strings.has_suffix(e.settings, expected_ver) {
+					append(&checks, _Import_Check_Slot{path = path, need_import = false})
 					continue
 				}
 			}
-			asset_pipeline_import_asset(path)
+			append(&checks, _Import_Check_Slot{path = path, need_import = true})
+		}
+
+		// Verify artifact file existence across all CPU cores in parallel for fast-path hits.
+		if len(checks) >= 16 {
+			_Ex_Ctx :: struct {
+				slots: []_Import_Check_Slot,
+				paths: []string,
+			}
+			art_paths := make([]string, len(checks), context.temp_allocator)
+			for ch, i in checks {
+				if !ch.need_import {
+					guid, _ := engine.asset_db.path_to_guid[ch.path]
+					if e, has := engine._artifact_index_lookup(guid); has {
+						art_paths[i] = engine._artifact_key_path(e.artifact, context.temp_allocator)
+					}
+				}
+			}
+			ex_ctx := _Ex_Ctx{slots = checks[:], paths = art_paths}
+			engine.job_parallel_for(len(checks), 16, proc(start_idx, end_idx: int, ud: rawptr) {
+				c := (^_Ex_Ctx)(ud)
+				for i in start_idx ..< end_idx {
+					if !c.slots[i].need_import && c.paths[i] != "" {
+						if !os.exists(c.paths[i]) {
+							c.slots[i].need_import = true
+						}
+					}
+				}
+			}, &ex_ctx, lane = .Background)
+		} else {
+			for &ch in checks {
+				if !ch.need_import {
+					guid, _ := engine.asset_db.path_to_guid[ch.path]
+					if e, has := engine._artifact_index_lookup(guid); has {
+						if !os.exists(engine._artifact_key_path(e.artifact, context.temp_allocator)) {
+							ch.need_import = true
+						}
+					}
+				}
+			}
+		}
+
+		for ch in checks {
+			if !ch.need_import do continue
+			progress.report(ch.path)
+			asset_pipeline_import_asset(ch.path)
 		}
 	} else {
 		_import_directory(engine.asset_db.root_path)

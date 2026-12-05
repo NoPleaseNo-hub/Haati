@@ -47,6 +47,18 @@ _Sec_Throttle_Slot :: struct {
 
 @(private = "file") _sec_throttle_slots: [32]_Sec_Throttle_Slot
 @(private = "file") _editor_mouse_drag_active: bool
+@(private = "file") _last_input_activity_ns: u64
+
+viewport_note_user_activity :: proc() {
+	_last_input_activity_ns = sdl.GetTicksNS()
+}
+
+viewport_idle_ms :: proc(now_ns: u64) -> f64 {
+	if _last_input_activity_ns == 0 || now_ns <= _last_input_activity_ns {
+		return 0.0
+	}
+	return f64(now_ns - _last_input_activity_ns) / 1_000_000.0
+}
 
 @(private = "file")
 _sec_slot_for_vp :: proc "c" (vp_id: im.ID) -> ^_Sec_Throttle_Slot {
@@ -192,6 +204,14 @@ viewport_find_by_sdl_window :: proc(w: ^sdl.Window) -> ^im.Viewport {
 
 viewport_platform_process_sdl_event :: proc(e: ^sdl.Event) {
 	if e == nil do return
+	#partial switch e.type {
+	case .MOUSE_MOTION, .MOUSE_BUTTON_DOWN, .MOUSE_BUTTON_UP, .MOUSE_WHEEL,
+	     .KEY_DOWN, .KEY_UP, .TEXT_INPUT, .TEXT_EDITING,
+	     .DROP_FILE, .DROP_TEXT, .DROP_BEGIN, .DROP_COMPLETE,
+	     .GAMEPAD_AXIS_MOTION, .GAMEPAD_BUTTON_DOWN, .GAMEPAD_BUTTON_UP,
+	     .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_MOVED, .WINDOW_EXPOSED, .WINDOW_FOCUS_GAINED:
+		viewport_note_user_activity()
+	}
 	#partial switch e.type {
 	case .WINDOW_FOCUS_LOST:
 		// Switching between the main window and floating ImGui OS viewports emits FOCUS_LOST

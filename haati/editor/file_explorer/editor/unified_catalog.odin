@@ -201,12 +201,12 @@ _CATALOG_BUNDLES := [?]Catalog_Bundle_Spec{
 		desc         = "Cubemap environment reflection & diffuse GI probe.",
 	},
 	{
-		name         = "Particle System",
-		node_name    = "ParticleSystem",
+		name         = "GPU VFX Emitter",
+		node_name    = "GPU_VFX_Emitter",
 		category     = .Render_3D,
-		primary_key  = .ParticleSystem,
-		keys         = {.ParticleSystem},
-		desc         = "CPU particle emitter (Transform + ParticleSystem).",
+		primary_key  = .GPU_VFX_Emitter,
+		keys         = {.GPU_VFX_Emitter},
+		desc         = "GPU-only AAA SDF particle, smoke & ribbon emitter (Transform + GPU_VFX_Emitter).",
 	},
 	// Physics 3D
 	{
@@ -379,8 +379,7 @@ catalog_classify_component :: proc(key: engine.TypeKey, src_path: string) -> (ca
 		return .Physics_3D, icons.ICON_MD_WIDGETS, {0.95, 0.58, 0.18, 1.0}
 	}
 	if (strings.contains(p_lower, "control_rig") || strings.contains(p_lower, "animation")) &&
-	   !strings.contains(p_lower, "sequencer/track") &&
-	   !strings.contains(p_lower, "animation_sample") {
+	   !strings.contains(p_lower, "sequencer/track") {
 		return .Anim_Rig, icons.ICON_MD_ANIMATION, {0.78, 0.48, 0.98, 1.0}
 	}
 	if key == .Camera {
@@ -390,7 +389,7 @@ catalog_classify_component :: proc(key: engine.TypeKey, src_path: string) -> (ca
 		return .Render_3D, icons.ICON_MD_RECORD, {1.0, 0.82, 0.20, 1.0}
 	}
 	if key == .MeshFilter || key == .MeshRenderer || key == .SkinnedMeshRenderer ||
-	   key == .ParticleSystem || key == .CSGVolume || key == .ReflectionProbe {
+	   key == .GPU_VFX_Emitter || key == .CSGVolume || key == .ReflectionProbe {
 		return .Render_3D, icons.ICON_MD_DEPLOYED_CODE, {0.30, 0.72, 0.98, 1.0}
 	}
 	if strings.contains(p_lower, "audio") && !strings.contains(p_lower, "sequencer") {

@@ -39,6 +39,7 @@ Editor_Defaults_Data :: struct {
 	background_fps_cap:        i32,
 	present_mode:              i32,
 	foreground_fps_cap:        i32,
+	viewport_unfocused_mode:   i32,
 }
 
 EDITOR_DEFAULTS_PATH :: "UserSettings/editor_defaults.json"
@@ -59,6 +60,7 @@ editor_defaults := Editor_Defaults_Data{
 	background_fps_cap       = 60,
 	present_mode             = 0,
 	foreground_fps_cap       = 240,
+	viewport_unfocused_mode  = 0,
 }
 
 editor_defaults_reset_struct :: proc(d: ^Editor_Defaults_Data) {
@@ -78,6 +80,7 @@ editor_defaults_reset_struct :: proc(d: ^Editor_Defaults_Data) {
 		background_fps_cap       = 60,
 		present_mode             = 0,
 		foreground_fps_cap       = 240,
+		viewport_unfocused_mode  = 0,
 	}
 }
 
@@ -179,6 +182,8 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	app.foreground_fps_cap     = clamp(app.foreground_fps_cap, 0, 500)
 	pm_idx                    := clamp(int(app.present_mode), 0, 2)
 	app.present_mode           = editor_visuals.Present_Mode_Choice(pm_idx)
+	vum_idx                   := clamp(int(app.viewport_unfocused_mode), 0, 2)
+	app.viewport_unfocused_mode = editor_visuals.Viewport_Unfocused_Mode(vum_idx)
 
 	ide := &editor_visuals.code_ide_settings
 	ide.problem_check_delay_sec = math.clamp(ide.problem_check_delay_sec, 0.25, 3.00)
@@ -192,6 +197,7 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	editor_defaults.background_fps_cap       = i32(app.background_fps_cap)
 	editor_defaults.present_mode             = i32(pm_idx)
 	editor_defaults.foreground_fps_cap       = i32(app.foreground_fps_cap)
+	editor_defaults.viewport_unfocused_mode  = i32(vum_idx)
 	gfx.set_user_present_mode(gfx.Present_Mode(pm_idx))
 	editor_defaults.ide_explorer_zoom        = ide.ide_explorer_zoom
 	editor_defaults.ide_code_zoom            = ide.ide_code_zoom
@@ -240,6 +246,7 @@ editor_defaults_init :: proc() {
 	engine.register_pointer_type(editor_visuals.External_IDE_Choice)
 	engine.register_pointer_type(editor_visuals.Graph_Wire_Style_Choice)
 	engine.register_pointer_type(editor_visuals.Present_Mode_Choice)
+	engine.register_pointer_type(editor_visuals.Viewport_Unfocused_Mode)
 	engine.register_pointer_type(engine.GI_Probe_Quality_Preset)
 	engine.register_pointer_type(engine.Void_Environment_Mode)
 	cs.register_sandbox_toggle_hook(_on_ide_sandbox_toggled)
@@ -269,6 +276,8 @@ editor_defaults_foreground_cap_hz :: proc() -> f64 {
 editor_defaults_sync_live_frame_pacing :: proc() {
 	pm := clamp(int(editor_visuals.appearance_settings.present_mode), 0, 2)
 	fcap := clamp(editor_visuals.appearance_settings.foreground_fps_cap, 0, 500)
+	vum := clamp(int(editor_visuals.appearance_settings.viewport_unfocused_mode), 0, 2)
+	editor_defaults.viewport_unfocused_mode = i32(vum)
 	if i32(pm) != editor_defaults.present_mode || i32(fcap) != editor_defaults.foreground_fps_cap {
 		editor_defaults.present_mode = i32(pm)
 		editor_defaults.foreground_fps_cap = i32(fcap)

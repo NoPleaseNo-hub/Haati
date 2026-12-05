@@ -10,6 +10,7 @@ import "base:runtime"
 import "core:hash"
 import "core:strings"
 import engine "../../engine"
+import "haati:editor/widgets"
 
 Vec3_Gizmo_Target_Kind :: enum {
 	Component_Field,
@@ -20,6 +21,7 @@ Vec3_Gizmo_Target_Kind :: enum {
 Vec3_Gizmo_Pin :: struct {
 	id:            u64,
 	kind:          Vec3_Gizmo_Target_Kind,
+	semantic:      widgets.Field_Semantic,
 	owner_tH:      engine.Transform_Handle,
 	comp_handle:   engine.Handle,
 	property_path: string, // owned
@@ -101,6 +103,7 @@ vec3_gizmo_toggle_component :: proc(
 	property_path: string,
 	label:         string,
 	local_space:   bool = true,
+	semantic:      widgets.Field_Semantic = .Position,
 ) -> bool {
 	id := vec3_gizmo_make_id(owner_tH, comp_handle, property_path)
 	for i := 0; i < len(_vec3_pins); i += 1 {
@@ -111,9 +114,11 @@ vec3_gizmo_toggle_component :: proc(
 	}
 	_ensure_pins_array()
 	a := runtime.default_allocator()
+	eff_sem := widgets.field_semantic_is_gizmoable(semantic) ? semantic : widgets.Field_Semantic.Position
 	append(&_vec3_pins, Vec3_Gizmo_Pin{
 		id            = id,
 		kind          = .Component_Field,
+		semantic      = eff_sem,
 		owner_tH      = owner_tH,
 		comp_handle   = comp_handle,
 		property_path = strings.clone(property_path, a),
@@ -132,6 +137,7 @@ vec3_gizmo_toggle_blueprint :: proc(
 	var_idx:       int,
 	label:         string,
 	local_space:   bool = true,
+	semantic:      widgets.Field_Semantic = .Position,
 ) -> bool {
 	key := field_name != "" ? strings.concatenate({var_name, ".", field_name}, context.temp_allocator) : var_name
 	id := vec3_gizmo_make_id(owner_tH, runner_handle, key)
@@ -143,9 +149,11 @@ vec3_gizmo_toggle_blueprint :: proc(
 	}
 	_ensure_pins_array()
 	a := runtime.default_allocator()
+	eff_sem := widgets.field_semantic_is_gizmoable(semantic) ? semantic : widgets.Field_Semantic.Position
 	append(&_vec3_pins, Vec3_Gizmo_Pin{
 		id            = id,
 		kind          = field_name != "" ? .Blueprint_Struct_Field : .Blueprint_Var,
+		semantic      = eff_sem,
 		owner_tH      = owner_tH,
 		comp_handle   = runner_handle,
 		bp_var_name   = strings.clone(var_name, a),
@@ -156,6 +164,21 @@ vec3_gizmo_toggle_blueprint :: proc(
 	})
 	_vec3_selected_id = id
 	return true
+}
+
+vec3_gizmo_set_semantic :: proc(id: u64, sem: widgets.Field_Semantic) {
+	if !widgets.field_semantic_is_gizmoable(sem) {
+		for i := 0; i < len(_vec3_pins); i += 1 {
+			if _vec3_pins[i].id == id {
+				_remove_pin_at(i)
+				return
+			}
+		}
+		return
+	}
+	if pin := vec3_gizmo_find(id); pin != nil {
+		pin.semantic = sem
+	}
 }
 
 vec3_gizmo_toggle_space :: proc(id: u64) -> bool {

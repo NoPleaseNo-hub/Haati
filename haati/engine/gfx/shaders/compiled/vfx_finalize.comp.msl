@@ -1,0 +1,164 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FinalizeUBO
+{
+    uint4 params;
+};
+
+struct GpuVfxCounters
+{
+    uint alive_count;
+    uint next_alive_count;
+    int dead_count;
+    uint alive_parity;
+    uint draw_sprite_add;
+    uint draw_sprite_alpha;
+    uint draw_smoke_alpha;
+    uint ribbon_add_count;
+    uint ribbon_alpha_count;
+    uint sub_spawn_count;
+    uint contact_count;
+    uint telemetry_collisions;
+    uint telemetry_p2p_pairs;
+    uint telemetry_hash_overflows;
+    uint telemetry_hash_inserts;
+    uint pad0;
+    uint ribbon_add_list[1024];
+    uint ribbon_alpha_list[1024];
+    uint ribbon_head[1024];
+    uint ribbon_len[1024];
+};
+
+struct CountersBuf
+{
+    GpuVfxCounters ctr;
+};
+
+struct GpuVfxIndirect
+{
+    uint disp_sim[4];
+    uint disp_sub[4];
+    uint draw_sprite_add[4];
+    uint draw_sprite_alpha[4];
+    uint draw_smoke_alpha[4];
+    uint draw_ribbon_add[4];
+    uint draw_ribbon_alpha[4];
+};
+
+struct IndirectBuf
+{
+    GpuVfxIndirect indirect;
+};
+
+struct GpuVfxTelemetry
+{
+    uint alive_count;
+    uint dead_count;
+    uint sprite_add_drawn;
+    uint sprite_alpha_drawn;
+    uint smoke_drawn;
+    uint sub_spawns;
+    uint collisions;
+    uint p2p_pairs;
+    uint hash_overflows;
+    uint contact_count;
+    uint active_ribbons;
+    uint hash_inserts;
+};
+
+struct TelemetryBuf
+{
+    GpuVfxTelemetry telemetry;
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(1u);
+
+kernel void main0(constant FinalizeUBO& _12 [[buffer(0)]], device CountersBuf& _37 [[buffer(0)]], device IndirectBuf& _55 [[buffer(1)]], device TelemetryBuf& _205 [[buffer(2)]])
+{
+    uint gsize = max(_12.params.z, 64u);
+    if (_12.params.x == 2u)
+    {
+        uint alive_n = min(_37.ctr.alive_count, _12.params.y);
+        uint _58;
+        if (alive_n > 0u)
+        {
+            _58 = ((alive_n + gsize) - 1u) / gsize;
+        }
+        else
+        {
+            _58 = 0u;
+        }
+        _55.indirect.disp_sim[0] = _58;
+        _55.indirect.disp_sim[1] = 1u;
+        _55.indirect.disp_sim[2] = 1u;
+        _55.indirect.disp_sim[3] = 0u;
+        return;
+    }
+    if (_12.params.x == 0u)
+    {
+        uint sub_n = min(_37.ctr.sub_spawn_count, 4096u);
+        _55.indirect.disp_sub[0] = uint(sub_n > 0u);
+        _55.indirect.disp_sub[1] = sub_n;
+        _55.indirect.disp_sub[2] = 1u;
+        _55.indirect.disp_sub[3] = 0u;
+        return;
+    }
+    uint next_alive = min(_37.ctr.next_alive_count, _12.params.y);
+    _37.ctr.alive_count = next_alive;
+    _37.ctr.alive_parity ^= 1u;
+    uint _111;
+    if (next_alive > 0u)
+    {
+        _111 = ((next_alive + gsize) - 1u) / gsize;
+    }
+    else
+    {
+        _111 = 0u;
+    }
+    _55.indirect.disp_sim[0] = _111;
+    _55.indirect.disp_sim[1] = 1u;
+    _55.indirect.disp_sim[2] = 1u;
+    _55.indirect.disp_sim[3] = 0u;
+    uint n_add = min(_37.ctr.draw_sprite_add, _12.params.y);
+    uint n_alpha = min(_37.ctr.draw_sprite_alpha, _12.params.y);
+    uint n_smoke = min(_37.ctr.draw_smoke_alpha, _12.params.y);
+    uint r_add = min(_37.ctr.ribbon_add_count, 1024u);
+    uint r_alpha = min(_37.ctr.ribbon_alpha_count, 1024u);
+    _55.indirect.draw_sprite_add[0] = (n_add > 0u) ? 6u : 0u;
+    _55.indirect.draw_sprite_add[1] = n_add;
+    _55.indirect.draw_sprite_add[2] = 0u;
+    _55.indirect.draw_sprite_add[3] = 0u;
+    _55.indirect.draw_sprite_alpha[0] = (n_alpha > 0u) ? 6u : 0u;
+    _55.indirect.draw_sprite_alpha[1] = n_alpha;
+    _55.indirect.draw_sprite_alpha[2] = 0u;
+    _55.indirect.draw_sprite_alpha[3] = 0u;
+    _55.indirect.draw_smoke_alpha[0] = (n_smoke > 0u) ? 6u : 0u;
+    _55.indirect.draw_smoke_alpha[1] = n_smoke;
+    _55.indirect.draw_smoke_alpha[2] = 0u;
+    _55.indirect.draw_smoke_alpha[3] = 0u;
+    uint rib_verts = 378u;
+    _55.indirect.draw_ribbon_add[0] = (r_add > 0u) ? rib_verts : 0u;
+    _55.indirect.draw_ribbon_add[1] = r_add;
+    _55.indirect.draw_ribbon_add[2] = 0u;
+    _55.indirect.draw_ribbon_add[3] = 0u;
+    _55.indirect.draw_ribbon_alpha[0] = (r_alpha > 0u) ? rib_verts : 0u;
+    _55.indirect.draw_ribbon_alpha[1] = r_alpha;
+    _55.indirect.draw_ribbon_alpha[2] = 0u;
+    _55.indirect.draw_ribbon_alpha[3] = 0u;
+    _205.telemetry.alive_count = next_alive;
+    _205.telemetry.dead_count = uint(max(_37.ctr.dead_count, 0));
+    _205.telemetry.sprite_add_drawn = n_add;
+    _205.telemetry.sprite_alpha_drawn = n_alpha;
+    _205.telemetry.smoke_drawn = n_smoke;
+    _205.telemetry.sub_spawns = min(_37.ctr.sub_spawn_count, 4096u);
+    _205.telemetry.collisions = _37.ctr.telemetry_collisions;
+    _205.telemetry.p2p_pairs = _37.ctr.telemetry_p2p_pairs;
+    _205.telemetry.hash_overflows = _37.ctr.telemetry_hash_overflows;
+    _205.telemetry.contact_count = min(_37.ctr.contact_count, 1024u);
+    _205.telemetry.active_ribbons = r_add + r_alpha;
+    _205.telemetry.hash_inserts = _37.ctr.telemetry_hash_inserts;
+}
+

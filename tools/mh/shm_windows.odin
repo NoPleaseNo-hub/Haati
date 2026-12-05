@@ -10,12 +10,20 @@ import "core:time"
 import win "core:sys/windows"
 
 @(private = "file")
-_SHM_Bridge_Header :: struct #packed {
+_SHM_Bridge_Header :: struct {
 	magic:       u64,
 	total_bytes: u32,
 	bridged:     u32,
 	consumed:    u32,
+	_reserved:   u32,
 }
+
+#assert(offset_of(_SHM_Bridge_Header, magic) == 0)
+#assert(offset_of(_SHM_Bridge_Header, total_bytes) == 8)
+#assert(offset_of(_SHM_Bridge_Header, bridged) == 12)
+#assert(offset_of(_SHM_Bridge_Header, consumed) == 16)
+#assert(size_of(_SHM_Bridge_Header) == 24)
+#assert(align_of(_SHM_Bridge_Header) >= 8)
 
 @(private = "file")
 _SHM_MAGIC :: u64(0x4D48_5348_4D30_3031)

@@ -4,12 +4,14 @@ import "base:runtime"
 import cad_csg "haati:packages/cad_csg"
 import engine "haati:engine"
 import core "haati:engine/core"
+import gfx "haati:engine/gfx"
 
 PG_District_Kind :: enum u8 {
 	PBR_Pavilion        = 0,
 	Light_Respect_Bunker = 1,
 	Destruction_Outpost = 2,
 	Open_Battlefield    = 3,
+	SDF_VFX_Sanctuary   = 4,
 }
 
 _PG_Mesh_Spec :: struct {
@@ -26,6 +28,9 @@ _PG_Mesh_Spec :: struct {
 	is_dynamic_rb:bool,
 	is_sphere_col:bool,
 	col_radius:   f32,
+	script_proc:  string,
+	script_param_a: f32,
+	script_param_b: f32,
 }
 
 _PG_CSG_Brush_Spec :: struct {
@@ -131,6 +136,53 @@ _PG_Chain_Spec :: struct {
 	is_sphere_payload: bool,
 }
 
+_PG_VFX_Spec :: struct {
+	name:                     string,
+	district:                 PG_District_Kind,
+	pos:                      [3]f32,
+	preset:                   engine.GPU_VFX_Preset,
+	use_custom_tuning:        bool,
+	spawn_rate:               f32,
+	burst_on_start:           i32,
+	spawn_radius:             f32,
+	life_min:                 f32,
+	life_max:                 f32,
+	world_direction:          [3]f32,
+	cone_spread_deg:          f32,
+	speed_min:                f32,
+	speed_max:                f32,
+	size_start:               f32,
+	size_end:                 f32,
+	velocity_stretch:         f32,
+	color_start:              [4]f32,
+	color_end:                [4]f32,
+	gravity:                  f32,
+	drag:                     f32,
+	curl_amp:                 f32,
+	curl_freq:                f32,
+	wind_multiplier:          f32,
+	heat_emission:            f32,
+	attractor_pos:            [3]f32,
+	attractor_strength:       f32,
+	sdf_mode:                 gfx.Vfx_Sdf_Mode,
+	particle_radius:          f32,
+	bounce_restitution:       f32,
+	slide_friction:           f32,
+	report_contacts:          bool,
+	contact_event_proc:       string,
+	sub_emit_preset:          engine.GPU_VFX_Preset,
+	sub_emit_count:           i32,
+	p2p_mode:                 gfx.Vfx_P2P_Mode,
+	neighbor_radius:          f32,
+	separation_strength:      f32,
+	alignment_or_heat_absorb: f32,
+	cohesion_or_buoyancy:     f32,
+	max_neighbors:            i32,
+	script_proc:              string,
+	script_param_a:           f32,
+	script_param_b:           f32,
+}
+
 _PG_District_Stage :: struct {
 	meshes:  [dynamic]_PG_Mesh_Spec,
 	csg:     [dynamic]_PG_CSG_Vol_Spec,
@@ -139,16 +191,18 @@ _PG_District_Stage :: struct {
 	invokers:[dynamic]_PG_Nav_Invoker_Spec,
 	agents:  [dynamic]_PG_Nav_Agent_Spec,
 	chains:  [dynamic]_PG_Chain_Spec,
+	vfx:     [dynamic]_PG_VFX_Spec,
 }
 
 _PG_Build_Request :: struct {
-	seed:                u32,
-	map_half_extent:     f32,
-	enable_pbr:          bool,
-	enable_bunker:       bool,
-	enable_destruction:  bool,
-	enable_battlefield:  bool,
-	enable_sky_sun:      bool,
+	seed:                 u32,
+	map_half_extent:      f32,
+	enable_pbr:           bool,
+	enable_bunker:        bool,
+	enable_destruction:   bool,
+	enable_battlefield:   bool,
+	enable_vfx_sanctuary: bool,
+	enable_sky_sun:       bool,
 }
 
 _PG_Sector_Ctx :: struct {
@@ -160,7 +214,7 @@ _PG_Build_Job :: struct {
 	req:       _PG_Build_Request,
 	target_tH: engine.Transform_Handle,
 	gen:       u32,
-	stages:    [4]_PG_District_Stage,
+	stages:    [5]_PG_District_Stage,
 	sectors:   [16]_PG_District_Stage,
 }
 
@@ -174,6 +228,7 @@ _pg_init_stage :: proc(s: ^_PG_District_Stage) {
 	s.invokers = make([dynamic]_PG_Nav_Invoker_Spec, 0, 4, alloc)
 	s.agents   = make([dynamic]_PG_Nav_Agent_Spec, 0, 16, alloc)
 	s.chains   = make([dynamic]_PG_Chain_Spec, 0, 4, alloc)
+	s.vfx      = make([dynamic]_PG_VFX_Spec, 0, 8, alloc)
 }
 
 @(private = "package")
@@ -189,6 +244,7 @@ _pg_free_stage :: proc(s: ^_PG_District_Stage) {
 	delete(s.invokers)
 	delete(s.agents)
 	delete(s.chains)
+	delete(s.vfx)
 	s^ = {}
 }
 
@@ -847,6 +903,476 @@ _pg_job_stage_3_anchors :: proc(user_data: rawptr) {
 	}
 }
 
+_pg_job_stage_4_vfx :: proc(user_data: rawptr) {
+	j := cast(^_PG_Build_Job)user_data
+	if j != nil && j.req.enable_vfx_sanctuary {
+		_pg_generate_sdf_vfx_sanctuary(&j.stages[4], j.req)
+	}
+}
+
+// =============================================================================
+// DISTRICT 4: SDF GPU VFX SANCTUARY (5 Interactive Physics & Shader Stations)
+// =============================================================================
+_pg_generate_sdf_vfx_sanctuary :: proc(s: ^_PG_District_Stage, req: _PG_Build_Request) {
+	alloc := runtime.default_allocator()
+	ox :: f32(0.0)
+	oz :: f32(19.0)
+
+	// Sanctuary dark basalt deck with low obsidian perimeter curbing
+	plaza := _PG_CSG_Vol_Spec{
+		name            = "D4_VFX_Sanctuary_Plaza",
+		district        = .SDF_VFX_Sanctuary,
+		pos             = {ox, 0, oz},
+		scale           = {1, 1, 1},
+		chunk_size      = 16.0,
+		custom_mat      = PG_MAT_DARK_BASALT_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 5, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&plaza.brushes,
+		_PG_CSG_Brush_Spec{name = "Deck",        op = .Add, primitive = .Box, center = {0, -0.20, 0},    size = {28.0, 0.40, 18.0}, color = {255, 255, 255, 255}, anchored = true},
+		_PG_CSG_Brush_Spec{name = "CurbNorth",   op = .Add, primitive = .Box, center = {0,  0.22, 8.8},  size = {28.0, 0.45, 0.40}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "CurbWest",    op = .Add, primitive = .Box, center = {-13.8, 0.22, 0}, size = {0.40, 0.45, 18.0}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "CurbEast",    op = .Add, primitive = .Box, center = { 13.8, 0.22, 0}, size = {0.40, 0.45, 18.0}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, plaza)
+
+	// -------------------------------------------------------------------------
+	// Station 1 (x = -9.5): Plasma Cascade — 5-Step Obsidian Staircase + Chrome Pinballs
+	// -------------------------------------------------------------------------
+	st1_x := ox - 9.5
+	st1_z := oz + 0.5
+	stair_csg := _PG_CSG_Vol_Spec{
+		name            = "D4_St1_Plasma_Staircase",
+		district        = .SDF_VFX_Sanctuary,
+		pos             = {st1_x, 0, st1_z},
+		scale           = {1, 1, 1},
+		chunk_size      = 12.0,
+		custom_mat      = PG_MAT_GLOSSY_OBSIDIAN_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 9, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	for si in 0 ..< 5 {
+		step_h := f32(3.1 - f32(si) * 0.56)
+		step_z := f32(3.6 - f32(si) * 1.45)
+		append(&stair_csg.brushes, _PG_CSG_Brush_Spec{
+			name = "StepTier", op = .Add, primitive = .Box,
+			center = {0, step_h * 0.5, step_z}, size = {5.4, step_h, 1.48},
+			color = {255, 255, 255, 255}, destructible = true, anchored = true,
+		})
+	}
+	append(&stair_csg.brushes,
+		_PG_CSG_Brush_Spec{name = "SideRailW", op = .Add, primitive = .Box, center = {-2.8, 1.85, 0.7}, size = {0.32, 3.7, 7.6}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "SideRailE", op = .Add, primitive = .Box, center = { 2.8, 1.85, 0.7}, size = {0.32, 3.7, 7.6}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "CatchLip",  op = .Add, primitive = .Box, center = { 0.0, 0.35, -3.5}, size = {5.8, 0.70, 0.35}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, stair_csg)
+
+	bump_offsets := [6][3]f32{
+		{-1.45, 2.75, 2.15},
+		{ 1.35, 2.75, 2.15},
+		{ 0.00, 2.18, 0.70},
+		{-1.15, 1.62, -0.75},
+		{ 1.25, 1.62, -0.75},
+		{ 0.00, 1.08, -2.20},
+	}
+	for bo in bump_offsets {
+		append(&s.meshes, _PG_Mesh_Spec{
+			name = "D4_St1_Chrome_Bumper", district = .SDF_VFX_Sanctuary,
+			mesh_guid = PROVING_PILLAR_GUID, mat_guid = PG_MAT_CHROME_GUID,
+			pos = {st1_x + bo.x, bo.y, st1_z + bo.z}, scale = {0.42, 0.95, 0.42},
+			cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+		})
+	}
+	append(&s.vfx, _PG_VFX_Spec{
+		name                     = "D4_VFX_Plasma_Cascade",
+		district                 = .SDF_VFX_Sanctuary,
+		pos                      = {st1_x, 4.15, st1_z + 3.45},
+		preset                   = .SDF_Sparks,
+		use_custom_tuning        = true,
+		spawn_rate               = 950,
+		burst_on_start           = 160,
+		spawn_radius             = 0.16,
+		life_min                 = 1.8,
+		life_max                 = 3.2,
+		world_direction          = {0.0, 0.25, -1.0},
+		cone_spread_deg          = 34,
+		speed_min                = 4.8,
+		speed_max                = 9.6,
+		size_start               = 0.12,
+		size_end                 = 0.025,
+		velocity_stretch         = 0.30,
+		color_start              = {3.6, 1.45, 0.28, 1.0},
+		color_end                = {1.25, 0.18, 0.04, 0.0},
+		gravity                  = 9.81,
+		drag                     = 0.18,
+		curl_amp                 = 1.6,
+		curl_freq                = 1.25,
+		wind_multiplier          = 0.15,
+		heat_emission            = 2.2,
+		sdf_mode                 = .Bounce,
+		particle_radius          = 0.06,
+		bounce_restitution       = 0.72,
+		slide_friction           = 0.12,
+		report_contacts          = true,
+		contact_event_proc       = "vfx_on_sdf_cascade_impact",
+		sub_emit_preset          = .SDF_Sparks,
+		sub_emit_count           = 3,
+		p2p_mode                 = .None,
+		script_proc              = "vfx_sdf_plasma_cascade_tick",
+		script_param_a           = 2.1,
+		script_param_b           = 0.85,
+	})
+	append(&s.lights, _PG_Light_Spec{
+		name = "D4_St1_Plasma_Point", district = .SDF_VFX_Sanctuary,
+		type = .Point, pos = {st1_x, 4.4, st1_z + 1.0}, look_target = {st1_x, 1.0, st1_z},
+		color = {1.0, 0.65, 0.25, 1.0}, intensity = 3.8, range = 12.0,
+	})
+
+	// -------------------------------------------------------------------------
+	// Station 2 (x = -4.2, z = oz - 2.2): Thermal Chimney — Spatial-Hash Heat-Smoke Coupling
+	// -------------------------------------------------------------------------
+	st2_x := ox - 4.2
+	st2_z := oz - 2.2
+	chimney_csg := _PG_CSG_Vol_Spec{
+		name            = "D4_St2_Thermal_Chimney",
+		district        = .SDF_VFX_Sanctuary,
+		pos             = {st2_x, 0, st2_z},
+		scale           = {1, 1, 1},
+		chunk_size      = 12.0,
+		custom_mat      = PG_MAT_MATTE_CONCRETE_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 7, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&chimney_csg.brushes,
+		_PG_CSG_Brush_Spec{name = "HearthBox",   op = .Add,      primitive = .Box, center = {0, 1.65, 0},     size = {3.2, 3.3, 3.2}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "HearthCav",   op = .Subtract, primitive = .Box, center = {0, 1.40, -0.35}, size = {2.4, 2.3, 2.9}, color = {255, 255, 255, 255}},
+		_PG_CSG_Brush_Spec{name = "HoodCollar",  op = .Add,      primitive = .Box, center = {0, 4.40, 0.35},  size = {1.9, 2.4, 1.9}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "FlueShaft",   op = .Subtract, primitive = .Box, center = {0, 4.10, 0.35},  size = {1.2, 3.2, 1.2}, color = {255, 255, 255, 255}},
+		_PG_CSG_Brush_Spec{name = "DeflectShelf",op = .Add,      primitive = .Box, center = {0, 2.85, -0.45}, size = {2.4, 0.30, 1.6}, yaw_deg = 0, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, chimney_csg)
+
+	append(&s.vfx,
+		_PG_VFX_Spec{
+			name                     = "D4_VFX_Thermal_Embers",
+			district                 = .SDF_VFX_Sanctuary,
+			pos                      = {st2_x, 0.55, st2_z - 0.15},
+			preset                   = .SDF_Sparks,
+			use_custom_tuning        = true,
+			spawn_rate               = 420,
+			burst_on_start           = 80,
+			spawn_radius             = 0.55,
+			life_min                 = 1.4,
+			life_max                 = 2.6,
+			world_direction          = {0, 1, 0.15},
+			cone_spread_deg          = 28,
+			speed_min                = 2.2,
+			speed_max                = 4.5,
+			size_start               = 0.08,
+			size_end                 = 0.018,
+			velocity_stretch         = 0.16,
+			color_start              = {3.8, 1.05, 0.18, 1.0},
+			color_end                = {1.4, 0.12, 0.02, 0.0},
+			gravity                  = -0.45,
+			drag                     = 0.35,
+			curl_amp                 = 2.8,
+			curl_freq                = 1.15,
+			wind_multiplier          = 0.35,
+			heat_emission            = 4.2,
+			sdf_mode                 = .Bounce,
+			particle_radius          = 0.06,
+			bounce_restitution       = 0.55,
+			slide_friction           = 0.15,
+			p2p_mode                 = .Heat_Smoke,
+			neighbor_radius          = 1.15,
+			separation_strength      = 0.4,
+			alignment_or_heat_absorb = 1.0,
+			cohesion_or_buoyancy     = 2.4,
+			max_neighbors            = 12,
+			script_proc              = "vfx_sdf_thermal_hearth_tick",
+			script_param_a           = 400.0,
+			script_param_b           = 260.0,
+		},
+		_PG_VFX_Spec{
+			name                     = "D4_VFX_Thermal_Smoke",
+			district                 = .SDF_VFX_Sanctuary,
+			pos                      = {st2_x, 0.85, st2_z},
+			preset                   = .Volumetric_Smoke,
+			use_custom_tuning        = true,
+			spawn_rate               = 110,
+			burst_on_start           = 24,
+			spawn_radius             = 0.60,
+			life_min                 = 3.2,
+			life_max                 = 5.2,
+			world_direction          = {0, 1, 0.1},
+			cone_spread_deg          = 24,
+			speed_min                = 1.0,
+			speed_max                = 2.2,
+			size_start               = 0.85,
+			size_end                 = 2.75,
+			color_start              = {0.72, 0.68, 0.64, 0.78},
+			color_end                = {0.32, 0.34, 0.38, 0.0},
+			gravity                  = -0.55,
+			drag                     = 0.65,
+			curl_amp                 = 2.2,
+			curl_freq                = 0.60,
+			wind_multiplier          = 0.90,
+			heat_emission            = 0.0,
+			sdf_mode                 = .Slide,
+			particle_radius          = 0.32,
+			bounce_restitution       = 0.12,
+			slide_friction           = 0.06,
+			p2p_mode                 = .Heat_Smoke,
+			neighbor_radius          = 1.25,
+			separation_strength      = 1.6,
+			alignment_or_heat_absorb = 3.8,
+			cohesion_or_buoyancy     = 3.2,
+			max_neighbors            = 12,
+		},
+	)
+	append(&s.lights, _PG_Light_Spec{
+		name = "D4_St2_Hearth_Glow", district = .SDF_VFX_Sanctuary,
+		type = .Point, pos = {st2_x, 1.15, st2_z - 0.35}, look_target = {st2_x, 0.0, st2_z - 1.2},
+		color = {1.0, 0.42, 0.12, 1.0}, intensity = 4.6, range = 9.0,
+	})
+
+	// -------------------------------------------------------------------------
+	// Station 3 (Centerpiece, x = 0.0, z = oz + 3.2): Helix Plasma Obelisk & Arches
+	// -------------------------------------------------------------------------
+	st3_x := ox
+	st3_z := oz + 3.2
+	obelisk_csg := _PG_CSG_Vol_Spec{
+		name            = "D4_St3_Helix_Monolith",
+		district        = .SDF_VFX_Sanctuary,
+		pos             = {st3_x, 0, st3_z},
+		scale           = {1, 1, 1},
+		chunk_size      = 12.0,
+		custom_mat      = PG_MAT_GLOSSY_OBSIDIAN_GUID,
+		material_preset = .Steel_Plate,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 7, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&obelisk_csg.brushes,
+		_PG_CSG_Brush_Spec{name = "CoreObelisk", op = .Add,      primitive = .Cylinder, center = {0, 3.0, 0},   size = {1.15, 6.0, 1.15}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ArchRing",    op = .Add,      primitive = .Box,      center = {0, 3.2, 0},   size = {7.2, 0.65, 7.2},  color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ArchHoleX",   op = .Subtract, primitive = .Box,      center = {0, 3.2, 0},   size = {8.0, 0.80, 4.6},  color = {255, 255, 255, 255}},
+		_PG_CSG_Brush_Spec{name = "ArchHoleZ",   op = .Subtract, primitive = .Box,      center = {0, 3.2, 0},   size = {4.6, 0.80, 8.0},  color = {255, 255, 255, 255}},
+		_PG_CSG_Brush_Spec{name = "ButtressNW",  op = .Add,      primitive = .Box,      center = {-3.1, 1.7, -3.1}, size = {0.75, 3.4, 0.75}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ButtressNE",  op = .Add,      primitive = .Box,      center = { 3.1, 1.7, -3.1}, size = {0.75, 3.4, 0.75}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ButtressSE",  op = .Add,      primitive = .Box,      center = { 3.1, 1.7,  3.1}, size = {0.75, 3.4, 0.75}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ButtressSW",  op = .Add,      primitive = .Box,      center = {-3.1, 1.7,  3.1}, size = {0.75, 3.4, 0.75}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, obelisk_csg)
+
+	append(&s.vfx, _PG_VFX_Spec{
+		name               = "D4_VFX_Helix_Ribbons",
+		district           = .SDF_VFX_Sanctuary,
+		pos                = {st3_x, 0.85, st3_z},
+		preset             = .Energy_Ribbon,
+		use_custom_tuning  = true,
+		spawn_rate         = 14,
+		burst_on_start     = 24,
+		spawn_radius       = 1.45,
+		life_min           = 3.4,
+		life_max           = 4.8,
+		world_direction    = {0, 1, 0},
+		cone_spread_deg    = 130,
+		speed_min          = 6.5,
+		speed_max          = 11.0,
+		size_start         = 0.24,
+		size_end           = 0.04,
+		color_start        = {0.30, 2.40, 3.80, 1.0},
+		color_end          = {1.40, 0.20, 2.80, 0.0},
+		gravity            = 0.0,
+		drag               = 0.04,
+		curl_amp           = 8.5,
+		curl_freq          = 0.75,
+		wind_multiplier    = 0.05,
+		heat_emission      = 1.4,
+		attractor_pos      = {st3_x, 2.8, st3_z},
+		attractor_strength = 10.5,
+		sdf_mode           = .Bounce,
+		particle_radius    = 0.14,
+		bounce_restitution = 0.88,
+		slide_friction     = 0.04,
+		p2p_mode           = .None,
+		script_proc        = "vfx_sdf_ribbon_helix_tick",
+		script_param_a     = 2.65,
+		script_param_b     = 1.9,
+	})
+	append(&s.lights, _PG_Light_Spec{
+		name = "D4_St3_Helix_Cyan_Point", district = .SDF_VFX_Sanctuary,
+		type = .Point, pos = {st3_x, 5.2, st3_z}, look_target = {st3_x, 0.0, st3_z},
+		color = {0.30, 0.85, 1.0, 1.0}, intensity = 5.2, range = 16.0,
+	})
+
+	// -------------------------------------------------------------------------
+	// Station 4 (x = +4.8, z = oz - 2.2): Bio-Luminescent GPU Boids Colonnade
+	// -------------------------------------------------------------------------
+	st4_x := ox + 4.8
+	st4_z := oz - 2.2
+	aviary_cols := [8][2]f32{
+		{ 3.0,  0.0}, { 2.1,  2.1}, { 0.0,  3.0}, {-2.1,  2.1},
+		{-3.0,  0.0}, {-2.1, -2.1}, { 0.0, -3.0}, { 2.1, -2.1},
+	}
+	for ac, ci in aviary_cols {
+		append(&s.meshes, _PG_Mesh_Spec{
+			name = "D4_St4_Aviary_Column", district = .SDF_VFX_Sanctuary,
+			mesh_guid = PROVING_PILLAR_GUID, mat_guid = (ci % 2 == 0) ? PG_MAT_CHROME_GUID : PG_MAT_STRIPE_TEAL_GUID,
+			pos = {st4_x + ac.x, 2.2, st4_z + ac.y}, scale = {0.42, 4.4, 0.42},
+			cast_shadows = true, has_box_col = true, col_size = {1.0, 1.0, 1.0},
+		})
+	}
+	// Moving emissive lure orb synchronized 1:1 with the GPU Boids attractor
+	append(&s.meshes, _PG_Mesh_Spec{
+		name           = "D4_St4_Boids_Lure_Orb",
+		district       = .SDF_VFX_Sanctuary,
+		mesh_guid      = PROVING_SPHERE_GUID,
+		mat_guid       = PG_MAT_EMISSIVE_CYAN_GUID,
+		pos            = {st4_x, 2.15, st4_z},
+		scale          = {0.45, 0.45, 0.45},
+		cast_shadows   = false,
+		script_proc    = "vfx_sdf_boids_lure_tick",
+		script_param_a = 1.0,
+		script_param_b = 1.0,
+	})
+	append(&s.vfx, _PG_VFX_Spec{
+		name                     = "D4_VFX_Boids_Swarm",
+		district                 = .SDF_VFX_Sanctuary,
+		pos                      = {st4_x, 2.15, st4_z},
+		preset                   = .Boids_Swarm,
+		use_custom_tuning        = true,
+		spawn_rate               = 90,
+		burst_on_start           = 1024,
+		spawn_radius             = 1.8,
+		life_min                 = 10.0,
+		life_max                 = 16.0,
+		world_direction          = {0, 1, 0},
+		cone_spread_deg          = 180,
+		speed_min                = 4.2,
+		speed_max                = 6.8,
+		size_start               = 0.13,
+		size_end                 = 0.08,
+		velocity_stretch         = 0.22,
+		color_start              = {0.40, 2.25, 2.95, 1.0},
+		color_end                = {0.20, 0.85, 2.50, 0.25},
+		gravity                  = 0.0,
+		drag                     = 0.16,
+		curl_amp                 = 1.1,
+		curl_freq                = 0.55,
+		attractor_pos            = {st4_x, 2.15, st4_z},
+		attractor_strength       = 7.5,
+		sdf_mode                 = .Bounce,
+		particle_radius          = 0.14,
+		bounce_restitution       = 0.84,
+		slide_friction           = 0.04,
+		p2p_mode                 = .Boids,
+		neighbor_radius          = 0.75,
+		separation_strength      = 7.0,
+		alignment_or_heat_absorb = 3.5,
+		cohesion_or_buoyancy     = 2.3,
+		max_neighbors            = 12,
+		script_proc              = "vfx_sdf_boids_flock_tick",
+		script_param_a           = 7.5,
+		script_param_b           = 1.0,
+	})
+
+	// -------------------------------------------------------------------------
+	// Station 5 (x = +9.8, z = oz + 1.5): Hydro-SDF Aqueduct & Splitter Basin
+	// -------------------------------------------------------------------------
+	st5_x := ox + 9.8
+	st5_z := oz + 1.5
+	hydro_csg := _PG_CSG_Vol_Spec{
+		name            = "D4_St5_Hydro_Aqueduct",
+		district        = .SDF_VFX_Sanctuary,
+		pos             = {st5_x, 0, st5_z},
+		scale           = {1, 1, 1},
+		chunk_size      = 12.0,
+		custom_mat      = PG_MAT_GLOSSY_OBSIDIAN_GUID,
+		material_preset = .Reinforced_Concrete,
+		cast_shadows    = true,
+		brushes         = make([dynamic]_PG_CSG_Brush_Spec, 0, 9, alloc),
+		glasses         = make([dynamic]_PG_CSG_Glass_Spec, 0, 0, alloc),
+	}
+	append(&hydro_csg.brushes,
+		_PG_CSG_Brush_Spec{name = "TopTank",       op = .Add, primitive = .Box, center = {0, 3.05, 3.10},  size = {3.8, 0.45, 2.2}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "MidChute",      op = .Add, primitive = .Box, center = {0, 2.05, 1.15},  size = {4.2, 0.40, 2.4}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "LowApron",      op = .Add, primitive = .Box, center = {0, 1.05, -0.85}, size = {4.8, 0.40, 2.4}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "SplitterWedge", op = .Add, primitive = .Box, center = {0, 2.65, 1.15},  size = {0.85, 1.05, 0.85}, yaw_deg = 45.0, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ChuteWallW",    op = .Add, primitive = .Box, center = {-2.25, 1.9, 0.8}, size = {0.35, 3.8, 6.2}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "ChuteWallE",    op = .Add, primitive = .Box, center = { 2.25, 1.9, 0.8}, size = {0.35, 3.8, 6.2}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BasinFront",    op = .Add, primitive = .Box, center = {0, 0.45, -3.55}, size = {5.2, 0.90, 0.40}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+		_PG_CSG_Brush_Spec{name = "BasinBack",     op = .Add, primitive = .Box, center = {0, 1.75, 4.10},  size = {4.8, 3.50, 0.40}, color = {255, 255, 255, 255}, destructible = true, anchored = true},
+	)
+	append(&s.csg, hydro_csg)
+
+	append(&s.vfx, _PG_VFX_Spec{
+		name                     = "D4_VFX_Fluid_Cascade",
+		district                 = .SDF_VFX_Sanctuary,
+		pos                      = {st5_x, 3.65, st5_z + 3.25},
+		preset                   = .Fluid_Splash,
+		use_custom_tuning        = true,
+		spawn_rate               = 1350,
+		burst_on_start           = 384,
+		spawn_radius             = 0.35,
+		life_min                 = 2.4,
+		life_max                 = 3.8,
+		world_direction          = {0.0, 0.15, -1.0},
+		cone_spread_deg          = 22,
+		speed_min                = 3.8,
+		speed_max                = 6.4,
+		size_start               = 0.17,
+		size_end                 = 0.28,
+		velocity_stretch         = 0.10,
+		color_start              = {0.32, 0.90, 1.55, 0.88},
+		color_end                = {0.78, 0.96, 1.25, 0.0},
+		gravity                  = 9.81,
+		drag                     = 0.12,
+		curl_amp                 = 0.35,
+		curl_freq                = 0.70,
+		sdf_mode                 = .Slide,
+		particle_radius          = 0.09,
+		bounce_restitution       = 0.16,
+		slide_friction           = 0.03,
+		p2p_mode                 = .Fluid,
+		neighbor_radius          = 0.58,
+		separation_strength      = 9.0,
+		alignment_or_heat_absorb = 2.8,
+		cohesion_or_buoyancy     = 0.0,
+		max_neighbors            = 14,
+		script_proc              = "vfx_sdf_fluid_fountain_tick",
+		script_param_a           = 1250.0,
+		script_param_b           = 0.65,
+	})
+	append(&s.lights, _PG_Light_Spec{
+		name = "D4_St5_Hydro_Point", district = .SDF_VFX_Sanctuary,
+		type = .Point, pos = {st5_x, 3.4, st5_z - 0.5}, look_target = {st5_x, 0.5, st5_z - 1.5},
+		color = {0.35, 0.85, 1.0, 1.0}, intensity = 3.8, range = 12.0,
+	})
+
+	// Shared Sanctuary Box-Projected Reflection Probe so obsidian pools & chrome pins reflect live glow
+	append(&s.probes, _PG_Probe_Spec{
+		name             = "D4_Probe_VFX_Sanctuary",
+		district         = .SDF_VFX_Sanctuary,
+		pos              = {ox, 3.5, oz},
+		intensity        = 1.15,
+		influence_radius = 18.0,
+		box_projection   = true,
+		box_extents      = {14.5, 6.0, 10.0},
+		priority         = 8,
+		diffuse_gi_boost = 1.0,
+	})
+	_ = req
+}
+
 // Runs all enabled district generators & the 16-sector parallel battlefield builder across Jobs V2 `.Background` threads.
 _pg_build_worker_parallel :: proc(job: ^_PG_Build_Job, fence: ^core.Job_Fence, on_done_main: core.Job_Proc) {
 	alloc := runtime.default_allocator()
@@ -859,6 +1385,7 @@ _pg_build_worker_parallel :: proc(job: ^_PG_Build_Job, fence: ^core.Job_Fence, o
 	engine.job_dispatch(_pg_job_stage_1, job, &sub_fence, lane = .Background)
 	engine.job_dispatch(_pg_job_stage_2, job, &sub_fence, lane = .Background)
 	engine.job_dispatch(_pg_job_stage_3_anchors, job, &sub_fence, lane = .Background)
+	engine.job_dispatch(_pg_job_stage_4_vfx, job, &sub_fence, lane = .Background)
 
 	if job.req.enable_battlefield {
 		sctx := new(_PG_Sector_Ctx, alloc)
@@ -875,6 +1402,7 @@ _pg_build_worker_parallel :: proc(job: ^_PG_Build_Job, fence: ^core.Job_Fence, o
 			delete(sctx.sectors[si].invokers)
 			delete(sctx.sectors[si].agents)
 			delete(sctx.sectors[si].chains)
+			delete(sctx.sectors[si].vfx)
 		}
 		free(sctx, alloc)
 	}

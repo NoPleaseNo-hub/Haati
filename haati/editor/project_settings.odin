@@ -119,6 +119,8 @@ _settings_sync_after_write :: proc(tab_name: string) {
 		mcp_bridge_set_enabled(engine.mcp_settings.enabled)
 	} else if tab_name == "Graphics & Rendering" {
 		engine.world_sdf_mark_dirty()
+	} else if tab_name == "Time" {
+		engine.clear_time_scale_override()
 	}
 }
 
@@ -494,6 +496,11 @@ _draw_settings_tab_fields :: proc(
 			_draw_mcp_bridge_card()
 			drawn_fields += 1
 		}
+	}
+
+	if tab.name == "Code & Script IDE" && (view == .All || len(filter) == 0 || widgets.search_match("odin compiler toolchain stdlib custom path root", filter)) {
+		draw_odin_toolchain_settings_card()
+		drawn_fields += 1
 	}
 
 	if tab.name == "Code & Script IDE" && (view == .All || len(filter) == 0 || widgets.search_match("wolf guard guardian crash vault safe mode quarantine hub", filter)) {

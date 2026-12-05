@@ -82,6 +82,12 @@ mcp_bridge_status :: proc() -> (active: bool, port: int) {
 	return _mcp.active, _mcp.port
 }
 
+mcp_bridge_has_pending_work :: proc() -> bool {
+	if !_mcp.active do return false
+	if len(_mcp.shots) > 0 || _mcp.pending_window_shot.wanted do return true
+	return _mcp.has_client && len(_mcp.fb.data) > 0
+}
+
 mcp_bridge_set_enabled :: proc(enable: bool) {
 	engine.mcp_settings.enabled = enable
 	_ = engine.project_settings_save("MCP", &engine.mcp_settings, typeid_of(type_of(engine.mcp_settings)))
@@ -1301,7 +1307,7 @@ _mcp_png_encode :: proc(pixels: []u8, w, h: int) -> []u8 {
 		bytes := ([^]u8)(data)[:size]
 		append(out, ..bytes)
 	}
-	if stbi.write_png_to_func(cb, &sink, c.int(w), c.int(h), 4, raw_data(pixels), c.int(w * 4)) == 0 {
+	if stbi.write_png_to_func(cb, &sink, c.int(w), c.int(h), 4, raw_data(pixels), c.ptrdiff_t(w * 4)) == 0 {
 		return nil
 	}
 	return sink[:]
@@ -1332,8 +1338,8 @@ _mcp_finish_shot :: proc(shot: _Mcp_Shot, pixels: []u8, w, h: int) {
 		iw = max(int(f32(w) * scale), 1)
 		ih = max(int(f32(h) * scale), 1)
 		scaled := make([]u8, iw * ih * 4, context.temp_allocator)
-		if stbi.resize_uint8(raw_data(pixels), c.int(w), c.int(h), c.int(w * 4),
-			raw_data(scaled), c.int(iw), c.int(ih), c.int(iw * 4), 4) == 0 {
+		if stbi.resize_uint8_srgb(raw_data(pixels), i64(w), i64(h), i64(w * 4),
+			raw_data(scaled), i64(iw), i64(ih), i64(iw * 4), .RGBA) == nil {
 			_mcp_respond_error(shot.id, "encode_failed", "downscale failed")
 			return
 		}

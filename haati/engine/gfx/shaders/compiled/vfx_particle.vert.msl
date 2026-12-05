@@ -1,0 +1,225 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct VfxVertUBO
+{
+    float4x4 view_proj;
+    float4 cam_right_offset;
+    float4 cam_up_time;
+    float4 cam_pos_stretch;
+};
+
+struct DrawListsBuf
+{
+    uint draw_lists[1];
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct GpuParticle_1
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct ParticlesBuf
+{
+    GpuParticle_1 particles[1];
+};
+
+struct GpuVfxEmitter
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct GpuVfxEmitter_1
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct EmittersBuf
+{
+    GpuVfxEmitter_1 emitters[1];
+};
+
+constant spvUnsafeArray<float2, 6> _152 = spvUnsafeArray<float2, 6>({ float2(-1.0), float2(1.0, -1.0), float2(1.0), float2(-1.0), float2(1.0), float2(-1.0, 1.0) });
+
+struct main0_out
+{
+    float2 frag_uv [[user(locn0)]];
+    float4 frag_color [[user(locn1)]];
+    float3 frag_world_pos [[user(locn2)]];
+    float4 frag_params [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+uint vfx_meta_emitter(thread const uint& m)
+{
+    return m & 1023u;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_meta_render_mode(thread const uint& m)
+{
+    return (m >> 10u) & 3u;
+}
+
+vertex main0_out main0(constant VfxVertUBO& _33 [[buffer(0)]], const device ParticlesBuf& _62 [[buffer(0)]], const device DrawListsBuf& _44 [[buffer(1)]], const device EmittersBuf& _97 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    uint list_off = as_type<uint>(_33.cam_right_offset.w);
+    uint p_idx = _44.draw_lists[list_off + uint(int(gl_InstanceIndex))];
+    GpuParticle p;
+    p.pos_age = _62.particles[p_idx].pos_age;
+    p.vel_life = _62.particles[p_idx].vel_life;
+    p.col = _62.particles[p_idx].col;
+    p.aux = _62.particles[p_idx].aux;
+    uint meta = as_type<uint>(p.aux.w);
+    uint param = meta;
+    uint e_idx = min(vfx_meta_emitter(param), 255u);
+    GpuVfxEmitter em;
+    em.pos_radius = _97.emitters[e_idx].pos_radius;
+    em.dir_spread = _97.emitters[e_idx].dir_spread;
+    em.vel_life = _97.emitters[e_idx].vel_life;
+    em.size_rot = _97.emitters[e_idx].size_rot;
+    em.color_start = _97.emitters[e_idx].color_start;
+    em.color_end = _97.emitters[e_idx].color_end;
+    em.physics = _97.emitters[e_idx].physics;
+    em.turbulence = _97.emitters[e_idx].turbulence;
+    em.sdf_params = _97.emitters[e_idx].sdf_params;
+    em.p2p_params = _97.emitters[e_idx].p2p_params;
+    em.p2p_extra = _97.emitters[e_idx].p2p_extra;
+    em.render_params = _97.emitters[e_idx].render_params;
+    em.attractor_pos = _97.emitters[e_idx].attractor_pos;
+    em.flags = _97.emitters[e_idx].flags;
+    float2 c = _152[int(gl_VertexIndex) % 6];
+    float3 center = p.pos_age.xyz;
+    float radius = fast::max(p.aux.x * 0.5, 0.00200000009499490261077880859375);
+    float life_frac = fast::clamp(p.pos_age.w / fast::max(p.vel_life.w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+    float3 right = _33.cam_right_offset.xyz;
+    float3 up = _33.cam_up_time.xyz;
+    float stretch = em.size_rot.z;
+    float spd = length(p.vel_life.xyz);
+    bool _209 = (stretch > 0.00999999977648258209228515625) && (spd > 0.25);
+    bool _216;
+    if (_209)
+    {
+        uint param_1 = meta;
+        _216 = vfx_meta_render_mode(param_1) == 0u;
+    }
+    else
+    {
+        _216 = _209;
+    }
+    float3 world_pos;
+    if (_216)
+    {
+        float3 to_cam = normalize(_33.cam_pos_stretch.xyz - center);
+        float3 vdir = p.vel_life.xyz / float3(spd);
+        float3 side = cross(to_cam, vdir);
+        float side_len = length(side);
+        if (side_len > 0.001000000047497451305389404296875)
+        {
+            side /= float3(side_len);
+            float len_scale = fast::min(1.0 + (spd * stretch), 14.0);
+            world_pos = (center + (side * (c.x * radius))) + (vdir * ((c.y * radius) * len_scale));
+        }
+        else
+        {
+            world_pos = (center + (right * (c.x * radius))) + (up * (c.y * radius));
+        }
+    }
+    else
+    {
+        float cr = cos(p.aux.y);
+        float sr = sin(p.aux.y);
+        float2 rc = float2((c.x * cr) - (c.y * sr), (c.x * sr) + (c.y * cr));
+        world_pos = (center + (right * (rc.x * radius))) + (up * (rc.y * radius));
+    }
+    out.gl_Position = _33.view_proj * float4(world_pos, 1.0);
+    out.frag_uv = (c * 0.5) + float2(0.5);
+    out.frag_color = p.col;
+    out.frag_world_pos = world_pos;
+    uint param_2 = meta;
+    out.frag_params = float4(float(vfx_meta_render_mode(param_2)), p.aux.z, float(p_idx % 1024u) * 0.0009765625, life_frac);
+    return out;
+}
+

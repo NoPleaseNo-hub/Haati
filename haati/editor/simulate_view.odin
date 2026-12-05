@@ -63,6 +63,10 @@ sim_is_active :: proc() -> bool {
     return sim.is_active()
 }
 
+sim_is_paused :: proc() -> bool {
+    return sim.state() == .Paused
+}
+
 @(private="file")
 _sim_selection_ids :: proc() -> []engine.Local_ID {
     out := make([dynamic]engine.Local_ID, context.temp_allocator)
@@ -188,8 +192,14 @@ _sim_host_name_store :: proc(name: string) {
     editor_settings.sim_host = strings.clone(name, runtime.default_allocator())
 }
 
+@(private = "file")
+_last_sim_shortcut_frame: i32 = -1
+
 @(menu_item={path="Edit/Play", order=30, shortcut="Ctrl+P"})
 simulate_menu_play :: proc() {
+    f := im.GetFrameCount()
+    if _last_sim_shortcut_frame == f do return
+    _last_sim_shortcut_frame = f
     if sim.is_active() {
         sim.stop()
     } else {
@@ -205,29 +215,12 @@ _leave_edit_mode_previews :: proc() {
     phase_editor_run(.ExitingEditMode)
 }
 
-@(menu_item={path="Edit/Pause", order=31, shortcut="Ctrl+Shift+P"})
+@(menu_item={path="Edit/Pause", order=31, shortcut="Ctrl+Shift+P", enabled=sim_is_active})
 simulate_menu_pause :: proc() {
+    f := im.GetFrameCount()
+    if _last_sim_shortcut_frame == f do return
+    _last_sim_shortcut_frame = f
     sim.toggle_pause()
-}
-
-// Cmd/Ctrl+P toggles Simulate, Cmd/Ctrl+Shift+P pauses. Routed globally so they
-// work regardless of which view has focus.
-_process_simulate_shortcuts :: proc() {
-    toggle := im.KeyChord(im.Key.ImGuiMod_Ctrl) | im.KeyChord(im.Key.P)
-    pause := im.KeyChord(im.Key.ImGuiMod_Ctrl) | im.KeyChord(im.Key.ImGuiMod_Shift) | im.KeyChord(im.Key.P)
-
-    // Shift variant first: the plain chord is a prefix of it.
-    if im.Shortcut(pause, {.RouteGlobal}) {
-        sim.toggle_pause()
-        return
-    }
-    if im.Shortcut(toggle, {.RouteGlobal}) {
-        if sim.is_active() {
-            sim.stop()
-        } else {
-            _play_start()
-        }
-    }
 }
 
 // Simulate / Pause / Step, all three always visible and enabled. Pressing Pause
@@ -256,7 +249,7 @@ _draw_simulate_controls :: proc() {
     _push_sim_button_bg(active, is_play_btn = true)
     if im.ButtonWithFlags(active \
         ? icons.ICON_MD_STOP + "###SimToggle" \
-        : icons.ICON_MD_PLAY_ARROW + "###SimToggle", sim_slot) {
+        : icons.ICON_MD_PLAY_ARROW + "###SimToggle", sim_slot) && !_toolbar_measuring {
         if active {
             sim.stop()
         } else {
@@ -273,12 +266,12 @@ _draw_simulate_controls :: proc() {
     im.SameLine(0, 1)
     arrow_slot := im.Vec2{im.CalcTextSize(icons.ICON_MD_EXPAND_MORE, nil, false, -1).x + style.FramePadding.x, 0}
     im.PushStyleVarImVec2(.FramePadding, {style.FramePadding.x * 0.5, style.FramePadding.y})
-    if im.ButtonWithFlags(icons.ICON_MD_EXPAND_MORE + "###SimPlayMode", arrow_slot) {
+    if im.ButtonWithFlags(icons.ICON_MD_EXPAND_MORE + "###SimPlayMode", arrow_slot) && !_toolbar_measuring {
         im.OpenPopup("##sim_play_mode")
     }
     im.PopStyleVar()
     widgets.tooltip(fmt.ctprintf("Play mode: %s", PLAY_MODE_LABELS[mode]))
-    if im.BeginPopup("##sim_play_mode") {
+    if !_toolbar_measuring && im.BeginPopup("##sim_play_mode") {
         im.TextDisabled("Play Mode")
         im.Separator()
         for m in Play_Mode {
@@ -303,34 +296,42 @@ _draw_simulate_controls :: proc() {
     }
 
     im.SameLine(0, style.ItemSpacing.x)
-    _push_sim_button_bg(active)
+    _push_sim_button_bg(active, is_play_btn = false, is_paused_highlight = active && paused)
     if im.ButtonWithFlags(paused \
         ? icons.ICON_MD_PLAY_CIRCLE + "###SimPause" \
-        : icons.ICON_MD_PAUSE + "###SimPause", pause_slot) {
+        : icons.ICON_MD_PAUSE + "###SimPause", pause_slot) && !_toolbar_measuring {
         if active {
             sim.toggle_pause()
         } else {
-            sim.start(paused = true)
+            _leave_edit_mode_previews()
+            sim.request_start(paused = true)
         }
     }
     _pop_sim_button_bg()
-    widgets.tooltip(active && paused ? "Resume (Cmd/Ctrl+Shift+P)" : "Pause (Cmd/Ctrl+Shift+P)")
+    widgets.tooltip(active && paused ? "Simulation PAUSED — Click to Resume (Cmd/Ctrl+Shift+P)" : "Pause (Cmd/Ctrl+Shift+P)")
 
     im.SameLine(0, style.ItemSpacing.x)
     _push_sim_button_bg(active)
-    if im.Button(icons.ICON_MD_SKIP_NEXT + "###SimStep") {
+    if im.Button(icons.ICON_MD_SKIP_NEXT + "###SimStep") && !_toolbar_measuring {
         sim.step()
     }
     _pop_sim_button_bg()
     widgets.tooltip("Step Frame")
 }
 
-// `on` tints with the theme's sim_running accent; off keeps clean tonal pills
-// (with a calm status_success emerald glyph on the Play button).
-_push_sim_button_bg :: proc(on: bool, is_play_btn: bool = false) {
+// `on` tints with the theme's sim_running accent (or status_warning amber when paused);
+// off keeps clean tonal pills (with a calm status_success emerald glyph on the Play button).
+_push_sim_button_bg :: proc(on: bool, is_play_btn: bool = false, is_paused_highlight: bool = false) {
     style := im.GetStyle()
     p := thm.palette()
-    if on {
+    if is_paused_highlight {
+        hi := thm.lerp_col(p.status_warning, thm.rgb(0xFFFFFF), 0.16)
+        lo := thm.lerp_col(p.status_warning, thm.rgb(0x000000), 0.14)
+        im.PushStyleColorImVec4(.Button, p.status_warning)
+        im.PushStyleColorImVec4(.ButtonHovered, hi)
+        im.PushStyleColorImVec4(.ButtonActive, lo)
+        im.PushStyleColorImVec4(.Text, thm.rgb(0x111111))
+    } else if on {
         hi := thm.lerp_col(p.sim_running, thm.rgb(0xFFFFFF), 0.16)
         lo := thm.lerp_col(p.sim_running, thm.rgb(0x000000), 0.14)
         im.PushStyleColorImVec4(.Button, p.sim_running)

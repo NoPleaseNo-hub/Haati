@@ -438,7 +438,7 @@ repo_root :: proc() -> (root: string, ok: bool) {
 chdir_repo_root :: proc() -> bool {
 	root, ok := repo_root()
 	if !ok {
-		fmt.eprintln("mh: cannot find the repo root (no moonhug/ folder at or above the working directory)")
+		fmt.eprintln("mh: cannot find the repo root (no haati/ folder at or above the working directory)")
 		return false
 	}
 	if err := os.set_working_directory(root); err != nil {

@@ -22,9 +22,13 @@ import "base:runtime"
 // the old artifact, not a re-import. ArtifactDB.json maps guid -> current
 // artifact key plus the file stamp and settings hash that make the per-scan
 // freshness check cheap (no rehash of unchanged files).
-LIBRARY_DIR      :: "library"
-ARTIFACTS_DIR    :: "library/artifacts" // Artifacts/<first 2 hex>/<32-hex key>.bin
-ARTIFACT_DB_PATH :: "library/artifact_db.json"
+LIBRARY_DIR          :: "library"
+ARTIFACTS_DIR        :: "library/artifacts" // Artifacts/<first 2 hex>/<32-hex key>.bin
+ARTIFACT_DB_PATH     :: "library/artifact_db.json"
+ARTIFACT_DB_BIN_PATH :: "library/artifact_db.bin"
+
+_ARTIFACT_IDX_MAGIC  :: "HTIDX001"
+_ARTIFACT_IDX_VER    :: u32(1)
 
 // A meta file's identity + import half. Settings materialize from the
 // settings object's own __type_guid (every written meta carries one), so
@@ -109,6 +113,90 @@ _Artifact_Entry :: struct {
 @(private = "file") _artifact_index_dirty: bool
 @(private = "file") _artifact_index_batch: bool
 
+// Binary `HTIDX001` reader/writer for `library/artifact_db.bin`.
+artifact_index_load_binary :: proc(path: string = ARTIFACT_DB_BIN_PATH) -> bool {
+    _artifact_index_ensure()
+    data, err := os.read_entire_file(path, context.temp_allocator)
+    if err != nil do return false
+    return _artifact_index_load_bin_bytes(data)
+}
+
+artifact_index_save_binary :: proc(path: string = ARTIFACT_DB_BIN_PATH) -> bool {
+    _artifact_index_ensure()
+    return _artifact_index_save_bin(path)
+}
+
+@(private)
+_artifact_index_load_bin_bytes :: proc(data: []u8) -> bool {
+    if len(data) < 16 || string(data[:8]) != _ARTIFACT_IDX_MAGIC do return false
+    r := _Bin_Reader{buf = data, pos = 8}
+    ver, ok_v := _br_u32(&r)
+    cnt, ok_c := _br_u32(&r)
+    if !ok_v || !ok_c || ver != _ARTIFACT_IDX_VER do return false
+
+    prev_alloc := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
+
+    for _ in 0 ..< cnt {
+        guid_g, ok_g := _br_guid(&r)
+        mtime, ok_mt := _br_i64(&r)
+        size, ok_sz := _br_i64(&r)
+        meta_mtime, ok_mmt := _br_i64(&r)
+        meta_size, ok_msz := _br_i64(&r)
+        art, ok_art := _br_str(&r, runtime.default_allocator())
+        if !ok_g || !ok_mt || !ok_sz || !ok_mmt || !ok_msz || !ok_art {
+            if ok_art do delete(art)
+            return false
+        }
+        settings, ok_set := _br_str(&r, runtime.default_allocator())
+        if !ok_set {
+            delete(art)
+            return false
+        }
+        if len(art) < 2 {
+            delete(art)
+            delete(settings)
+            continue
+        }
+        gid := uuid.Identifier(guid_g)
+        if old, has := _artifact_index[gid]; has {
+            delete(old.artifact)
+            delete(old.settings)
+        }
+        _artifact_index[gid] = _Artifact_Entry{
+            artifact   = art,
+            mtime      = mtime,
+            size       = size,
+            meta_mtime = meta_mtime,
+            meta_size  = meta_size,
+            settings   = settings,
+        }
+    }
+    return true
+}
+
+@(private)
+_artifact_index_save_bin :: proc(path: string = ARTIFACT_DB_BIN_PATH) -> bool {
+    w := _Bin_Writer{buf = make([dynamic]u8, 0, max(256, len(_artifact_index) * 80), context.temp_allocator)}
+    append(&w.buf, ..transmute([]u8)string(_ARTIFACT_IDX_MAGIC))
+    _bw_u32(&w, _ARTIFACT_IDX_VER)
+    _bw_u32(&w, u32(len(_artifact_index)))
+    for guid, e in _artifact_index {
+        _bw_guid(&w, Asset_GUID(guid))
+        _bw_i64(&w, e.mtime)
+        _bw_i64(&w, e.size)
+        _bw_i64(&w, e.meta_mtime)
+        _bw_i64(&w, e.meta_size)
+        _bw_str(&w, e.artifact)
+        _bw_str(&w, e.settings)
+    }
+    if path == ARTIFACT_DB_BIN_PATH {
+        os.make_directory(LIBRARY_DIR)
+    }
+    return os.write_entire_file(path, w.buf[:]) == nil
+}
+
 // Lazy so every consumer works with no init wiring — the game binary loads
 // artifacts through the same index the editor wrote.
 _artifact_index_ensure :: proc() {
@@ -117,6 +205,13 @@ _artifact_index_ensure :: proc() {
     context.allocator = runtime.default_allocator()
     _artifact_index = make(map[uuid.Identifier]_Artifact_Entry)
 
+    if bdata, berr := os.read_entire_file(ARTIFACT_DB_BIN_PATH, context.temp_allocator); berr == nil {
+        if _artifact_index_load_bin_bytes(bdata) {
+            return
+        }
+    }
+
+    // Legacy JSON fallback for existing workspaces; next save writes `artifact_db.bin`.
     data, read_err := os.read_entire_file(ARTIFACT_DB_PATH, context.temp_allocator)
     if read_err != nil do return
     raw: map[string]_Artifact_Entry
@@ -167,19 +262,7 @@ _artifact_index_set :: proc(guid: uuid.Identifier, key: string, mtime, size: i64
 _artifact_index_save :: proc() {
     if !_artifact_index_dirty || _artifact_index_batch do return
     _artifact_index_dirty = false
-
-    raw := make(map[string]_Artifact_Entry, len(_artifact_index), context.temp_allocator)
-    for guid, e in _artifact_index {
-        raw[uuid.to_string(guid, context.temp_allocator)] = e
-    }
-    opts := json.Marshal_Options{
-        spec = .JSON, pretty = true, use_spaces = true, spaces = 2,
-        sort_maps_by_key = true,
-    }
-    data, merr := json.marshal(raw, opts, context.temp_allocator)
-    if merr != nil do return
-    os.make_directory(LIBRARY_DIR)
-    _ = os.write_entire_file(ARTIFACT_DB_PATH, data)
+    _ = _artifact_index_save_bin(ARTIFACT_DB_BIN_PATH)
 }
 
 // Drops entries whose asset no longer exists, so the artifact sweep below can

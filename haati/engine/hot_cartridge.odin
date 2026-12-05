@@ -707,6 +707,42 @@ _cb_vfx_emitter_spawn :: proc "c" (self: hot.Hot_Entity, vfx_str: cstring, spawn
 }
 
 @(private = "file")
+_cb_vfx_emit_burst :: proc "c" (target: hot.Hot_Entity, count: i32, pos_override: [3]f32, has_pos_override: bool) {
+	context = _hot_restore_ctx()
+	gpu_vfx_emit_burst(hot_entity_to_transform(target), count, pos_override, has_pos_override)
+}
+
+@(private = "file")
+_cb_vfx_set_rate :: proc "c" (target: hot.Hot_Entity, spawn_rate: f32) {
+	context = _hot_restore_ctx()
+	gpu_vfx_set_rate(hot_entity_to_transform(target), spawn_rate)
+}
+
+@(private = "file")
+_cb_vfx_set_color :: proc "c" (target: hot.Hot_Entity, color_start, color_end: [4]f32) {
+	context = _hot_restore_ctx()
+	gpu_vfx_set_color(hot_entity_to_transform(target), color_start, color_end)
+}
+
+@(private = "file")
+_cb_vfx_set_attractor :: proc "c" (target: hot.Hot_Entity, attractor_pos: [3]f32, strength: f32) {
+	context = _hot_restore_ctx()
+	gpu_vfx_set_attractor(hot_entity_to_transform(target), attractor_pos, strength)
+}
+
+@(private = "file")
+_cb_vfx_set_wind :: proc "c" (wind: [3]f32) {
+	context = _hot_restore_ctx()
+	gpu_vfx_set_wind(wind)
+}
+
+@(private = "file")
+_cb_vfx_bind_contact :: proc "c" (target: hot.Hot_Entity, proc_name: cstring) {
+	context = _hot_restore_ctx()
+	gpu_vfx_bind_contact(hot_entity_to_transform(target), proc_name != nil ? string(proc_name) : "")
+}
+
+@(private = "file")
 _cb_anim_set_ik_target :: proc "c" (self: hot.Hot_Entity, effector_name: cstring, world_target: [3]f32, weight: f32) {
 	context = _hot_restore_ctx()
 	visual_script_anim_ik_target_runtime(hot_entity_to_transform(self), effector_name != nil ? string(effector_name) : "Right_Hand", world_target, weight)
@@ -935,6 +971,12 @@ _ensure_hot_init :: proc() {
 		character_move                  = _cb_character_move,
 		character_jump                  = _cb_character_jump,
 		character_get_state             = _cb_character_get_state,
+		vfx_emit_burst                  = _cb_vfx_emit_burst,
+		vfx_set_rate                    = _cb_vfx_set_rate,
+		vfx_set_color                   = _cb_vfx_set_color,
+		vfx_set_attractor               = _cb_vfx_set_attractor,
+		vfx_set_wind                    = _cb_vfx_set_wind,
+		vfx_bind_contact                = _cb_vfx_bind_contact,
 	}
 	if !_hot_reg.preflight_initialized {
 		_hot_reg.preflight_initialized = true

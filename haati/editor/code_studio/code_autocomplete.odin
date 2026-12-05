@@ -52,11 +52,12 @@ Indexed_Symbol :: struct {
 }
 
 Autocomplete_Item :: struct {
-	label:       string,
-	insert_text: string,
-	detail:      string,
-	kind:        Completion_Kind,
-	score:       int,
+	label:           string,
+	insert_text:     string,
+	detail:          string,
+	kind:            Completion_Kind,
+	score:           int,
+	auto_import_pkg: string,
 }
 
 @(private = "file")
@@ -96,7 +97,7 @@ _AC_Worker_State :: struct {
 	cached_import_pkgs_ok: bool,
 }
 
-@(private = "file")
+@(private)
 _ac: _AC_Worker_State
 
 @(private = "file")
@@ -110,7 +111,7 @@ _free_indexed_symbol :: proc(s: Indexed_Symbol) {
 	if s.receiver    != "" do delete(s.receiver)
 }
 
-@(private = "file")
+@(private)
 _clone_indexed_symbol :: proc(s: Indexed_Symbol, allocator := context.allocator) -> Indexed_Symbol {
 	return Indexed_Symbol{
 		name        = s.name        != "" ? strings.clone(s.name, allocator)        : "",
@@ -121,7 +122,7 @@ _clone_indexed_symbol :: proc(s: Indexed_Symbol, allocator := context.allocator)
 	}
 }
 
-@(private = "file")
+@(private)
 _node_slice :: proc(src: string, n: ^ast.Node) -> string {
 	if n == nil do return ""
 	s := clamp(n.pos.offset, 0, len(src))
@@ -129,7 +130,7 @@ _node_slice :: proc(src: string, n: ^ast.Node) -> string {
 	return strings.trim_space(src[s:e])
 }
 
-@(private = "file")
+@(private)
 _clean_type_name :: proc(raw_type: string) -> string {
 	t := strings.trim_space(raw_type)
 	for strings.has_prefix(t, "^") {
@@ -141,7 +142,7 @@ _clean_type_name :: proc(raw_type: string) -> string {
 	return t
 }
 
-@(private = "file")
+@(private)
 _extract_proc_return_type :: proc(sig: string) -> string {
 	arrow := strings.index(sig, "->")
 	if arrow < 0 do return ""
@@ -165,19 +166,6 @@ _extract_proc_return_type :: proc(sig: string) -> string {
 @(private = "file")
 _infer_rhs_type :: proc(src: string, expr: ^ast.Expr, proc_rets: map[string]string = nil) -> string {
 	if expr == nil do return ""
-	txt := _node_slice(src, expr)
-	if strings.has_prefix(txt, "hot.pos_ref(") || strings.has_prefix(txt, "hot.slot_ref_vec3(") {
-		return "^[3]f32"
-	}
-	if strings.has_prefix(txt, "hot.get_pos(") || strings.has_prefix(txt, "hot.get_scale(") || strings.has_prefix(txt, "hot.damp_vec3(") || strings.has_prefix(txt, "hot.slot_read_vec3(") {
-		return "[3]f32"
-	}
-	if strings.has_prefix(txt, "hot.get_rot(") {
-		return "[4]f32"
-	}
-	if strings.has_prefix(txt, "hot.damp_f32(") || strings.has_prefix(txt, "hot.slot_read_f32(") || strings.has_prefix(txt, "math.sin(") || strings.has_prefix(txt, "math.cos(") {
-		return "f32"
-	}
 	#partial switch d in expr.derived_expr {
 	case ^ast.Comp_Lit:
 		if d.type != nil do return _node_slice(src, d.type)
@@ -189,15 +177,15 @@ _infer_rhs_type :: proc(src: string, expr: ^ast.Expr, proc_rets: map[string]stri
 					return rt
 				}
 			}
-			// Check built-in table (`linalg.normalize0`, `math.sin`, `hot.get_pos`, etc.)
+			// Query live dynamically-indexed procedure catalog (`core:*`, `base:*`, `vendor:*`, `haati:*`, `project`)
+			rec := ""
+			fnm := fn_txt
 			if dot := strings.last_index_byte(fn_txt, '.'); dot > 0 {
-				rec := fn_txt[:dot]
-				fnm := fn_txt[dot + 1:]
-				for b in _BUILTIN_ENTRIES {
-					if b.receiver == rec && b.name == fnm {
-						if rt := _extract_proc_return_type(b.detail); rt != "" do return rt
-					}
-				}
+				rec = fn_txt[:dot]
+				fnm = fn_txt[dot + 1:]
+			}
+			if e, ok_cat := engine.proc_catalog_find_entry(rec, fnm, context.temp_allocator); ok_cat {
+				if rt := _extract_proc_return_type(e.sig); rt != "" do return rt
 			}
 			if len(fn_txt) > 0 && fn_txt[0] >= 'A' && fn_txt[0] <= 'Z' {
 				return fn_txt
@@ -347,6 +335,18 @@ parse_buffer_symbols_in_ram :: proc(
 			val: ^ast.Expr = ni < len(vd.values) ? vd.values[ni] : nil
 			if val != nil {
 				#partial switch v in val.derived_expr {
+				case ^ast.Proc_Group:
+					if id.name != "_mh_body" && !(id.name in seen) {
+						seen[id.name] = true
+						append(&out, Indexed_Symbol{
+							name        = strings.clone(id.name, allocator),
+							insert_text = strings.concatenate({id.name, "("}, allocator),
+							detail      = strings.clone("proc group", allocator),
+							kind        = .Procedure,
+						})
+					}
+					continue
+
 				case ^ast.Proc_Lit:
 					if id.name != "_mh_body" && !(id.name in seen) {
 						seen[id.name] = true
@@ -745,21 +745,67 @@ Using_Space_Spec :: struct {
 	description: string,
 }
 
-USING_SPACE_CATALOG := [?]Using_Space_Spec{
-	{"self",          "using self (Blueprint)", "",                                                                   "bp",            "",                                             true,  "Injects `using bp: ^Blueprint_State` so Blueprint variables read/write directly like OOP fields!"},
-	{"hot",           "hot (Hot API & Bind)",   "import hot \"haati:engine/hot_api\"",                              "hot",           "haati/engine/hot_api",                       true,  "Entity transforms, TimeScale, Odin Input/Delegate `bind_action` / `unbind_action` helpers"},
-	{"math",          "math",                   "@(require) import \"core:math\"",                                    "math",          "",                                             true,  "Standard trigonometry, `TAU`, `PI`, `lerp`, `to_radians`"},
-	{"using_math",    "using math",             "@(require) import \"core:math\"",                                    "math",          "",                                             true,  "Brings `sin`, `cos`, `atan2`, `TAU`, `PI`, `lerp` directly into unqualified scope"},
-	{"linalg",        "linalg",                 "@(require) import \"core:math/linalg\"",                             "linalg",        "",                                             true,  "Vector/Quaternion `dot`, `cross`, `normalize0`, `length`, `quaternion_angle_axis`"},
-	{"using_linalg",  "using linalg",           "@(require) import \"core:math/linalg\"",                             "linalg",        "",                                             true,  "Brings `dot`, `cross`, `normalize0`, `length` directly into unqualified scope"},
-	{"ease",          "ease (Curves)",          "@(require) import \"core:math/ease\"",                               "ease",          "",                                             true,  "Procedural easing curves (`cubic_in_out`, `elastic_out`, `back_out`)"},
-	{"rand",          "rand",                   "@(require) import \"core:math/rand\"",                               "rand",          "",                                             true,  "Fast PRNG (`float32_range`, `int_max`, `float32`)"},
-	{"engine",        "engine",                 "@(require) import \"haati:engine\"",                               "engine",        "haati/engine",                               false, "Haati ECS World, Transform pools, Scene & Asset APIs"},
-	{"input",         "input",                  "@(require) import \"haati:engine/input\"",                         "input",         "haati/engine/input",                         false, "Low-level keyboard scancode, mouse & gamepad state queries"},
-	{"input_manager", "input_manager",          "@(require) import \"haati:packages/input_manager\"",               "input_manager", "haati/packages/input_manager",               false, "Prioritized Action & Vector router (`claim_action_by_name`, `release_action_by_name`)"},
-	{"physics3d",     "physics3d",              "@(require) import \"haati:packages/physics3d\"",                   "physics3d",     "haati/packages/physics3d",                   false, "SDF 3D rigidbodies, raycasts, shapecasts & character controllers"},
-	{"cad_csg",       "cad_csg",                "@(require) import \"haati:packages/cad_csg\"",                     "cad_csg",       "haati/packages/cad_csg",                     false, "Realtime CSG boolean primitives & procedural level brushes"},
-	{"control_rig",   "control_rig",            "@(require) import \"haati:packages/control_rig\"",                 "control_rig",   "haati/packages/control_rig",                 false, "Procedural IK/FK skeletal rig evaluation & bone drivers"},
+// Dynamic Using & Package catalog built live from `engine.proc_catalog_list_packages()` (zero hardcoded stdlib/engine proc tables).
+get_using_space_catalog :: proc(allocator := context.temp_allocator) -> []Using_Space_Spec {
+	out := make([dynamic]Using_Space_Spec, 0, 32, allocator)
+	append(&out, Using_Space_Spec{
+		id          = strings.clone("self", allocator),
+		label       = strings.clone("using self (Blueprint)", allocator),
+		import_line = "",
+		pkg_alias   = strings.clone("bp", allocator),
+		repo_dir    = "",
+		hot_safe    = true,
+		description = strings.clone("Injects Blueprint State fields directly into unqualified scope", allocator),
+	})
+
+	pkgs := engine.proc_catalog_list_packages(context.temp_allocator)
+	for pk in pkgs {
+		if pk.import_path == "" do continue
+		if pk.import_path == "haati:engine/hot_api" {
+			append(&out, Using_Space_Spec{
+				id          = strings.clone("hot", allocator),
+				label       = strings.clone("hot (Hot API)", allocator),
+				import_line = strings.clone("import hot \"haati:engine/hot_api\"", allocator),
+				pkg_alias   = strings.clone("hot", allocator),
+				repo_dir    = strings.clone("haati/engine/hot_api", allocator),
+				hot_safe    = true,
+				description = strings.clone("Package haati:engine/hot_api", allocator),
+			})
+			continue
+		}
+		is_core := strings.has_prefix(pk.import_path, "core:")
+		is_base := strings.has_prefix(pk.import_path, "base:")
+		is_std  := pk.source == .Stdlib
+		id_str  := pk.import_path
+		if is_core && (pk.alias == "math" || pk.alias == "linalg" || pk.alias == "ease" || pk.alias == "rand") {
+			id_str = pk.alias
+		} else if pk.import_path == "haati:engine" {
+			id_str = "engine"
+		} else if strings.has_prefix(pk.import_path, "haati:engine/") || strings.has_prefix(pk.import_path, "haati:packages/") {
+			id_str = pk.alias
+		}
+		append(&out, Using_Space_Spec{
+			id          = strings.clone(id_str, allocator),
+			label       = is_std ? strings.clone(pk.import_path, allocator) : strings.clone(pk.alias != "" ? pk.alias : pk.import_path, allocator),
+			import_line = fmt.aprintf("@(require) import %q", pk.import_path, allocator = allocator),
+			pkg_alias   = strings.clone(pk.alias, allocator),
+			repo_dir    = strings.clone(pk.dir_path, allocator),
+			hot_safe    = is_core || is_base,
+			description = fmt.aprintf("Package %s", pk.import_path, allocator = allocator),
+		})
+		if is_core && (pk.alias == "math" || pk.alias == "linalg") {
+			append(&out, Using_Space_Spec{
+				id          = fmt.aprintf("using_%s", pk.alias, allocator = allocator),
+				label       = fmt.aprintf("using %s", pk.alias, allocator = allocator),
+				import_line = fmt.aprintf("@(require) import %q", pk.import_path, allocator = allocator),
+				pkg_alias   = strings.clone(pk.alias, allocator),
+				repo_dir    = strings.clone(pk.dir_path, allocator),
+				hot_safe    = true,
+				description = fmt.aprintf("Brings `%s` exports directly into unqualified scope", pk.import_path, allocator = allocator),
+			})
+		}
+	}
+	return out[:]
 }
 
 // Updates the Blueprint `using self` variables, custom procedures, and active `using_spaces` for zero-guess autocomplete!
@@ -845,6 +891,19 @@ _resolve_import_spec_to_dir :: proc(imp_spec: string, allocator := context.temp_
 	}
 
 	switch col_name {
+	case "core", "base", "vendor":
+		odin_root, has_odin := engine.resolve_odin_root(context.temp_allocator)
+		if has_odin && odin_root != "" {
+			if sub != "" && sub != "." {
+				if joined, jerr := filepath.join({odin_root, col_name, sub}, context.temp_allocator); jerr == nil && os.is_dir(joined) {
+					dir = strings.clone(joined, allocator)
+				}
+			} else {
+				if joined, jerr := filepath.join({odin_root, col_name}, context.temp_allocator); jerr == nil && os.is_dir(joined) {
+					dir = strings.clone(joined, allocator)
+				}
+			}
+		}
 	case "haati":
 		if sub == "" || sub == "." {
 			dir = strings.clone("haati", allocator)
@@ -920,19 +979,6 @@ _extract_imported_package_dirs :: proc(code: string, allocator := context.temp_a
 	for raw_ln in strings.split_lines(code, context.temp_allocator) {
 		tl := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
 		if tl == "" || strings.has_prefix(tl, "//") || strings.has_prefix(tl, "package ") do continue
-
-		// Check catalog shortcuts first for exact line matches
-		for spec in USING_SPACE_CATALOG {
-			if spec.repo_dir == "" do continue
-			q1 := strings.index_byte(spec.import_line, '"')
-			q2 := strings.last_index_byte(spec.import_line, '"')
-			if q1 >= 0 && q2 > q1 {
-				imp_path := spec.import_line[q1:q2 + 1]
-				if strings.contains(tl, imp_path) {
-					_push_pair(&pairs, &seen, spec.pkg_alias, spec.repo_dir, allocator)
-				}
-			}
-		}
 
 		// Strip leading `@(...)` attributes (e.g. `@(require) import ...`)
 		work := tl
@@ -1060,137 +1106,66 @@ _Builtin_Entry :: struct {
 	kind:     Completion_Kind,
 }
 
-@(private = "file")
+// Language-only Odin keywords, built-in operators, and primitive types (ZERO hardcoded library procedures!).
+@(private)
 _BUILTIN_ENTRIES := [?]_Builtin_Entry{
-	// `hot.*` (`haati:engine/hot_api` context-implicit & explicit C-ABI helpers)
-	{"hot", "state",                "state(self, ",                          "proc(e, $T) -> ^T (per-entity state)", .Hot_API},
-	{"hot", "get_component",        "get_component(self, ",                  "proc(e, $T) -> ^T (ECS component)",    .Hot_API},
-	{"hot", "print",                "print(",                                "proc(msg: string, dur: f32 = 3.0)",    .Hot_API},
-	{"hot", "log",                  "log(",                                  "proc(msg: string)",                    .Hot_API},
-	{"hot", "pos_ref",              "pos_ref(self)",                         "proc([api,] e) -> ^[3]f32",            .Hot_API},
-	{"hot", "get_pos",              "get_pos(self)",                         "proc([api,] e) -> [3]f32",             .Hot_API},
-	{"hot", "set_pos",              "set_pos(self, ",                        "proc([api,] e, [3]f32)",               .Hot_API},
-	{"hot", "get_rot",              "get_rot(self)",                         "proc([api,] e) -> [4]f32",             .Hot_API},
-	{"hot", "set_rot",              "set_rot(self, ",                        "proc([api,] e, [4]f32)",               .Hot_API},
-	{"hot", "get_scale",            "get_scale(self)",                       "proc([api,] e) -> [3]f32",             .Hot_API},
-	{"hot", "set_scale",            "set_scale(self, ",                      "proc([api,] e, [3]f32)",               .Hot_API},
-	{"hot", "set_object_timescale", "set_object_timescale(api, self, ",      "proc(api, e, scale: f32)",.Hot_API},
-	{"hot", "damp_f32",             "damp_f32(",                             "proc(cur, tgt, spd, dt) -> f32", .Hot_API},
-	{"hot", "damp_vec3",            "damp_vec3(",                            "proc(cur, tgt, spd, dt) -> [3]f32", .Hot_API},
-	{"hot", "slot_read_f32",        "slot_read_f32(",                        "proc(^Hot_Slot) -> f32",  .Hot_API},
-	{"hot", "slot_ref_f32",         "slot_ref_f32(",                         "proc(^Hot_Slot) -> ^f32", .Hot_API},
-	{"hot", "slot_read_vec3",       "slot_read_vec3(",                       "proc(^Hot_Slot) -> [3]f32", .Hot_API},
-	{"hot", "slot_ref_vec3",        "slot_ref_vec3(",                        "proc(^Hot_Slot) -> ^[3]f32", .Hot_API},
-	{"hot", "bind_action",          "bind_action(api, self, \"Jump\", ",     "proc(api, self, action, target_proc, trigger, prio, consume)", .Hot_API},
-	{"hot", "unbind_action",        "unbind_action(api, self, \"Jump\")",    "proc(api, self, action: cstring)", .Hot_API},
-	{"hot", "bind_vector",          "bind_vector(api, self, false, ",        "proc(api, self, is_look, target_proc, prio, consume)", .Hot_API},
-	{"hot", "unbind_vector",        "unbind_vector(api, self, false)",       "proc(api, self, is_look: bool)", .Hot_API},
-	{"hot", "bind_debug_key",       "bind_debug_key(api, self, 10, ",        "proc(api, self, scancode, target_proc, trigger)", .Hot_API},
-	{"hot", "unbind_debug_key",     "unbind_debug_key(api, self, 10)",       "proc(api, self, scancode: i32)", .Hot_API},
-	{"hot", "unbind_all",           "unbind_all(api, self)",                 "proc(api, self)", .Hot_API},
-	{"hot", "bind_delegate",        "bind_delegate(api, self, ",             "proc(api, self, delegate_name, target_proc)", .Hot_API},
-	{"hot", "unbind_delegate",      "unbind_delegate(api, self, ",           "proc(api, self, delegate_name)", .Hot_API},
-	{"hot", "broadcast_delegate",   "broadcast_delegate(api, self, ",        "proc(api, self, delegate_name, payload_f32)", .Hot_API},
-	{"hot", "var_ptr",              "var_ptr(api, self, 0)",                 "proc(api, self, var_index: i32) -> rawptr", .Hot_API},
-	{"hot", "destruct_bend",        "destruct_bend(world_pos, hit_dir, ",    "proc(pos, hit_dir, axis, rad, angle_rad, frac_rad) -> i32", .Hot_API},
-	{"hot", "destruct_dent",        "destruct_dent(world_pos, normal, ",     "proc(pos, normal, rad, depth) -> i32", .Hot_API},
-	{"hot", "destruct_stamp",       "destruct_stamp(world_pos, radius, ",    "proc(pos, rad, impulse, mat) -> i32", .Hot_API},
-	{"hot", "destruct_slice",       "destruct_slice(world_pos, normal, ",    "proc(pos, plane_n, split_gap, mat) -> i32", .Hot_API},
-	{"hot", "destruct_paint_damage_material", "destruct_paint_damage_material(self, ", "proc(target, mat, strain_thresh) -> bool", .Hot_API},
-
-	// `ease.*` (`core:math/ease`)
-	{"ease", "cubic_in_out",        "cubic_in_out(",                         "proc(t: f32) -> f32", .Procedure},
-	{"ease", "cubic_out",           "cubic_out(",                            "proc(t: f32) -> f32", .Procedure},
-	{"ease", "quad_in_out",         "quad_in_out(",                          "proc(t: f32) -> f32", .Procedure},
-	{"ease", "elastic_out",         "elastic_out(",                          "proc(t: f32) -> f32", .Procedure},
-	{"ease", "back_out",            "back_out(",                             "proc(t: f32) -> f32", .Procedure},
-	{"ease", "sine_in_out",         "sine_in_out(",                          "proc(t: f32) -> f32", .Procedure},
-
-	// `rand.*` (`core:math/rand`)
-	{"rand", "float32",             "float32()",                             "proc() -> f32 [0..1)", .Procedure},
-	{"rand", "float32_range",       "float32_range(",                        "proc(lo, hi: f32) -> f32", .Procedure},
-	{"rand", "int_max",             "int_max(",                              "proc(n: int) -> int", .Procedure},
-
-	// `api.*` (`Engine_Hot_API` vtable fields)
-	{"api", "entity_valid",         "entity_valid(self)",                    "proc(Hot_Entity) -> bool", .Hot_API},
-	{"api", "get_world_position",   "get_world_position(self)",              "proc(Hot_Entity) -> [3]f32", .Hot_API},
-	{"api", "get_forward",          "get_forward(self)",                     "proc(Hot_Entity) -> [3]f32", .Hot_API},
-	{"api", "get_up",               "get_up(self)",                          "proc(Hot_Entity) -> [3]f32", .Hot_API},
-	{"api", "get_right",            "get_right(self)",                       "proc(Hot_Entity) -> [3]f32", .Hot_API},
-	{"api", "get_time_scale",       "get_time_scale()",                      "proc() -> f32", .Hot_API},
-	{"api", "set_time_scale",       "set_time_scale(",                       "proc(scale: f32)", .Hot_API},
-	{"api", "get_object_dt",        "get_object_dt(self, dt)",               "proc(self, raw_dt) -> f32", .Hot_API},
-	{"api", "log_info",             "log_info(",                             "proc(msg: cstring)", .Hot_API},
-
-	// `math.*`
-	{"math", "sin",        "sin(",        "proc(f32) -> f32",      .Procedure},
-	{"math", "cos",        "cos(",        "proc(f32) -> f32",      .Procedure},
-	{"math", "tan",        "tan(",        "proc(f32) -> f32",      .Procedure},
-	{"math", "atan2",      "atan2(",      "proc(y, x: f32) -> f32",.Procedure},
-	{"math", "sqrt",       "sqrt(",       "proc(f32) -> f32",      .Procedure},
-	{"math", "abs",        "abs(",        "proc(x) -> x",          .Procedure},
-	{"math", "lerp",       "lerp(",       "proc(a, b, t) -> T",    .Procedure},
-	{"math", "floor",      "floor(",      "proc(f32) -> f32",      .Procedure},
-	{"math", "ceil",       "ceil(",       "proc(f32) -> f32",      .Procedure},
-	{"math", "round",      "round(",      "proc(f32) -> f32",      .Procedure},
-	{"math", "to_radians", "to_radians(", "proc(deg) -> rad",      .Procedure},
-	{"math", "to_degrees", "to_degrees(", "proc(rad) -> deg",      .Procedure},
-	{"math", "PI",         "PI",          "3.14159265",            .Local_Var},
-	{"math", "TAU",        "TAU",         "6.28318530",            .Local_Var},
-
-	// `linalg.*`
-	{"linalg", "dot",                       "dot(",                       "proc(a, b) -> f32",      .Procedure},
-	{"linalg", "cross",                     "cross(",                     "proc(a, b: [3]f32)",     .Procedure},
-	{"linalg", "length",                    "length(",                    "proc(v) -> f32",         .Procedure},
-	{"linalg", "length2",                   "length2(",                   "proc(v) -> f32",         .Procedure},
-	{"linalg", "normalize0",                "normalize0(",                "proc(v) -> v",           .Procedure},
-	{"linalg", "distance",                  "distance(",                  "proc(a, b) -> f32",      .Procedure},
-	{"linalg", "lerp",                      "lerp(",                      "proc(a, b, t)",          .Procedure},
-	{"linalg", "quaternion_angle_axis",     "quaternion_angle_axis(",     "proc(rad, axis) -> quat",.Procedure},
-	{"linalg", "quaternion128_mul_vector3", "quaternion128_mul_vector3(", "proc(q, v) -> [3]f32",   .Procedure},
-
-	// Top-level namespaces, Odin keywords & built-ins
-	{"", "hot",           "hot.",          "package haati:engine/hot_api", .Hot_API},
-	{"", "bp",            "bp.",           "^Blueprint_State (self fields)", .Pin_Ref},
-	{"", "math",          "math.",         "package core:math",              .Type_Sym},
-	{"", "linalg",        "linalg.",       "package core:math/linalg",       .Type_Sym},
-	{"", "ease",          "ease.",         "package core:math/ease",         .Type_Sym},
-	{"", "rand",          "rand.",         "package core:math/rand",         .Type_Sym},
-	{"", "api",           "api",           "^Engine_Hot_API",                .Hot_API},
-	{"", "self",          "self",          "Hot_Entity",                     .Hot_API},
-	{"", "dt",            "dt",            "f32 (frame delta sec)",          .Local_Var},
-	{"", "clamp",         "clamp(",        "builtin(v, lo, hi)",             .Procedure},
-	{"", "min",           "min(",          "builtin(a, b)",                  .Procedure},
-	{"", "max",           "max(",          "builtin(a, b)",                  .Procedure},
-	{"", "abs",           "abs(",          "builtin(x)",                     .Procedure},
-	{"", "len",           "len(",          "builtin(slice) -> int",          .Procedure},
-	{"", "append",        "append(&",      "builtin(&dyn, elem)",            .Procedure},
-	{"", "import",        "import ",       "keyword (import package)",       .Keyword},
-	{"", "defer",         "defer ",        "keyword",                        .Keyword},
-	{"", "return",        "return",        "keyword",                        .Keyword},
-	{"", "switch",        "switch ",       "keyword",                        .Keyword},
-	{"", "for",           "for ",          "keyword",                        .Keyword},
-	{"", "proc",          "proc(",         "keyword",                        .Keyword},
-	{"", "struct",        "struct {",      "keyword",                        .Keyword},
-	{"", "enum",          "enum {",        "keyword",                        .Keyword},
-	{"", "f32",           "f32",           "32-bit float",                   .Type_Sym},
-	{"", "f64",           "f64",           "64-bit float",                   .Type_Sym},
-	{"", "int",           "int",           "pointer-sized signed int",       .Type_Sym},
-	{"", "uint",          "uint",          "pointer-sized unsigned int",     .Type_Sym},
-	{"", "i8",            "i8",            "8-bit signed int",               .Type_Sym},
-	{"", "i16",           "i16",           "16-bit signed int",              .Type_Sym},
-	{"", "i32",           "i32",           "32-bit int",                     .Type_Sym},
-	{"", "i64",           "i64",           "64-bit signed int",              .Type_Sym},
-	{"", "u8",            "u8",            "8-bit unsigned int",             .Type_Sym},
-	{"", "u16",           "u16",           "16-bit unsigned int",            .Type_Sym},
-	{"", "u32",           "u32",           "32-bit unsigned int",            .Type_Sym},
-	{"", "u64",           "u64",           "64-bit unsigned int",            .Type_Sym},
-	{"", "byte",          "byte",          "alias for u8",                   .Type_Sym},
-	{"", "bool",          "bool",          "boolean",                        .Type_Sym},
-	{"", "string",        "string",        "UTF-8 slice",                    .Type_Sym},
-	{"", "cstring",       "cstring",       "NUL-terminated C string",        .Type_Sym},
-	{"", "rawptr",        "rawptr",        "untyped raw pointer",            .Type_Sym},
-	{"", "quaternion128", "quaternion128", "128-bit quaternion",             .Type_Sym},
+	{"", "bp",            "bp.",           "^State (self fields)",         .Pin_Ref},
+	{"", "self",          "self",          "Hot_Entity",                   .Hot_API},
+	{"", "clamp",         "clamp(",        "builtin(v, lo, hi)",           .Procedure},
+	{"", "min",           "min(",          "builtin(a, b)",                .Procedure},
+	{"", "max",           "max(",          "builtin(a, b)",                .Procedure},
+	{"", "abs",           "abs(",          "builtin(x)",                   .Procedure},
+	{"", "len",           "len(",          "builtin(x) -> int",            .Procedure},
+	{"", "cap",           "cap(",          "builtin(x) -> int",            .Procedure},
+	{"", "append",        "append(&",      "builtin(&dyn, elem)",          .Procedure},
+	{"", "clear",         "clear(&",       "builtin(&container)",          .Procedure},
+	{"", "delete",        "delete(",       "builtin(val)",                 .Procedure},
+	{"", "make",          "make(",         "builtin($T, len)",             .Procedure},
+	{"", "new",           "new(",          "builtin($T)",                  .Procedure},
+	{"", "free",          "free(",         "builtin(ptr)",                 .Procedure},
+	{"", "copy",          "copy(",         "builtin(dst, src) -> int",     .Procedure},
+	{"", "size_of",       "size_of(",      "builtin($T) -> int",           .Procedure},
+	{"", "align_of",      "align_of(",     "builtin($T) -> int",           .Procedure},
+	{"", "offset_of",     "offset_of(",    "builtin($T, field) -> uintptr",.Procedure},
+	{"", "type_of",       "type_of(",      "builtin(x)",                   .Procedure},
+	{"", "import",        "import ",       "keyword (import package)",     .Keyword},
+	{"", "defer",         "defer ",        "keyword",                      .Keyword},
+	{"", "return",        "return",        "keyword",                      .Keyword},
+	{"", "switch",        "switch ",       "keyword",                      .Keyword},
+	{"", "for",           "for ",          "keyword",                      .Keyword},
+	{"", "proc",          "proc(",         "keyword",                      .Keyword},
+	{"", "struct",        "struct {",      "keyword",                      .Keyword},
+	{"", "enum",          "enum {",        "keyword",                      .Keyword},
+	{"", "union",         "union {",       "keyword",                      .Keyword},
+	{"", "bit_set",       "bit_set[",      "keyword",                      .Keyword},
+	{"", "distinct",      "distinct ",     "keyword",                      .Keyword},
+	{"", "using",         "using ",        "keyword",                      .Keyword},
+	{"", "when",          "when ",         "keyword",                      .Keyword},
+	{"", "context",       "context",       "implicit runtime context",     .Keyword},
+	{"", "nil",           "nil",           "zero/null literal",            .Keyword},
+	{"", "true",          "true",          "bool literal",                 .Keyword},
+	{"", "false",         "false",         "bool literal",                 .Keyword},
+	{"", "f32",           "f32",           "32-bit float",                 .Type_Sym},
+	{"", "f64",           "f64",           "64-bit float",                 .Type_Sym},
+	{"", "int",           "int",           "pointer-sized signed int",     .Type_Sym},
+	{"", "uint",          "uint",          "pointer-sized unsigned int",   .Type_Sym},
+	{"", "uintptr",       "uintptr",       "pointer-sized integer",        .Type_Sym},
+	{"", "i8",            "i8",            "8-bit signed int",             .Type_Sym},
+	{"", "i16",           "i16",           "16-bit signed int",            .Type_Sym},
+	{"", "i32",           "i32",           "32-bit int",                   .Type_Sym},
+	{"", "i64",           "i64",           "64-bit signed int",            .Type_Sym},
+	{"", "u8",            "u8",            "8-bit unsigned int",           .Type_Sym},
+	{"", "u16",           "u16",           "16-bit unsigned int",          .Type_Sym},
+	{"", "u32",           "u32",           "32-bit unsigned int",          .Type_Sym},
+	{"", "u64",           "u64",           "64-bit unsigned int",          .Type_Sym},
+	{"", "byte",          "byte",          "alias for u8",                 .Type_Sym},
+	{"", "bool",          "bool",          "boolean",                      .Type_Sym},
+	{"", "string",        "string",        "UTF-8 slice",                  .Type_Sym},
+	{"", "cstring",       "cstring",       "NUL-terminated C string",      .Type_Sym},
+	{"", "rawptr",        "rawptr",        "untyped raw pointer",          .Type_Sym},
+	{"", "any",           "any",           "type-erased value",            .Type_Sym},
+	{"", "typeid",        "typeid",        "runtime type identifier",      .Type_Sym},
+	{"", "quaternion128", "quaternion128", "128-bit quaternion",           .Type_Sym},
 }
 
 @(private = "file")
@@ -1205,19 +1180,44 @@ _is_vec_like_type :: proc(t: string) -> (dim: int) {
 	return 0
 }
 
-@(private = "file")
-_IMPORT_PKG_SUGGESTIONS := [?][3]string{
-	{"core:math",              "\"core:math\"",               "Odin std math (sin, cos, lerp)"},
-	{"core:math/linalg",       "\"core:math/linalg\"",        "Odin std vector/matrix/quat math"},
-	{"core:math/ease",         "\"core:math/ease\"",          "Odin easing curves"},
-	{"core:math/rand",         "\"core:math/rand\"",          "Odin random utilities"},
-	{"core:fmt",               "\"core:fmt\"",                "Odin formatting"},
-	{"core:strings",           "\"core:strings\"",            "Odin string helpers"},
-	{"core:slice",             "\"core:slice\"",              "Odin slice sort/search"},
-	{"core:time",              "\"core:time\"",               "Odin time & Tick"},
-	{"core:os",                "\"core:os\"",                 "Odin filesystem OS ops"},
-	{"haati:engine/hot_api", "hot \"haati:engine/hot_api\"", "Haati C-ABI hot cartridge API"},
-	{"haati:engine",         "\"haati:engine\"",          "Engine package (Plugins/Engine only)"},
+// Extracts `import [alias] "<spec>"` mappings from an Odin source buffer.
+@(private)
+_extract_buffer_import_alias_map :: proc(src: string, allocator := context.temp_allocator) -> map[string]string {
+	out := make(map[string]string, 16, allocator)
+	for raw_ln in strings.split_lines(src, context.temp_allocator) {
+		tl := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
+		if tl == "" || strings.has_prefix(tl, "//") do continue
+		work := tl
+		for strings.has_prefix(work, "@(") {
+			rp := strings.index_byte(work, ')')
+			if rp < 0 do break
+			work = strings.trim_left_space(work[rp + 1:])
+		}
+		if strings.has_prefix(work, "import ") {
+			work = strings.trim_left_space(work[len("import "):])
+		} else if strings.has_prefix(work, "import\t") {
+			work = strings.trim_left_space(work[len("import\t"):])
+		} else {
+			continue
+		}
+		q1 := strings.index_byte(work, '"')
+		if q1 < 0 do continue
+		q2_rel := strings.index_byte(work[q1 + 1:], '"')
+		if q2_rel <= 0 do continue
+		explicit_alias := strings.trim_space(work[:q1])
+		imp_spec := work[q1 + 1 : q1 + 1 + q2_rel]
+		alias := explicit_alias
+		if alias == "" {
+			leaf := imp_spec
+			if sl := strings.last_index_byte(leaf, '/'); sl >= 0 do leaf = leaf[sl + 1:]
+			else if col := strings.index_byte(leaf, ':'); col >= 0 do leaf = leaf[col + 1:]
+			alias = leaf
+		}
+		if alias != "" && alias != "_" {
+			out[strings.clone(alias, allocator)] = strings.clone(imp_spec, allocator)
+		}
+	}
+	return out
 }
 
 @(private = "file")
@@ -1321,6 +1321,48 @@ _collect_dynamic_import_packages :: proc(allocator := context.temp_allocator) ->
 		}
 	}
 
+	_scan_collection_tree :: proc(base_abs, prefix, desc: string, depth, max_depth: int, out: ^[dynamic][2]string, alloc: mem.Allocator) {
+		if depth > max_depth || base_abs == "" || !os.is_dir(base_abs) do return
+		dh, derr := os.open(base_abs)
+		if derr != nil do return
+		defer os.close(dh)
+		entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
+		if rerr != nil do return
+		for fi in entries {
+			if fi.type != .Directory do continue
+			if strings.has_prefix(fi.name, ".") || strings.has_prefix(fi.name, "_") do continue
+			sub_abs, _ := filepath.join({base_abs, fi.name}, context.temp_allocator)
+			sub_pkg := fmt.tprintf("%s%s", prefix, fi.name)
+			if _dir_has_odin_files(sub_abs) {
+				append(out, [2]string{
+					strings.clone(sub_pkg, alloc),
+					strings.clone(desc, alloc),
+				})
+			}
+			if depth < max_depth {
+				_scan_collection_tree(sub_abs, fmt.tprintf("%s/", sub_pkg), desc, depth + 1, max_depth, out, alloc)
+			}
+		}
+	}
+
+	// Prefer the already-indexed live Proc_Catalog package table when available
+	cat_pkgs := engine.proc_catalog_list_packages(context.temp_allocator)
+	if len(cat_pkgs) > 1 {
+		for pk in cat_pkgs {
+			if pk.import_path == "" do continue
+			desc := "Package"
+			switch pk.source {
+			case .Hot_API: desc = "Haati Hot API"
+			case .Stdlib:  desc = strings.has_prefix(pk.import_path, "base:") ? "Odin base runtime" : (strings.has_prefix(pk.import_path, "vendor:") ? "Odin vendor binding" : "Odin core stdlib")
+			case .Engine:  desc = "Haati engine package"
+			case .Plugin:  desc = "Haati plugin package"
+			case .Project: desc = "Active project package"
+			}
+			append(&out, [2]string{strings.clone(pk.import_path, allocator), strings.clone(desc, allocator)})
+		}
+		return out[:]
+	}
+
 	if eng_root != "" {
 		h_dir, _ := filepath.join({eng_root, "haati"}, context.temp_allocator)
 		_scan_subdirs(h_dir, "haati:", "Haati engine package", []string{"packages", "external", "builds"}, &out, allocator)
@@ -1330,6 +1372,14 @@ _collect_dynamic_import_packages :: proc(allocator := context.temp_allocator) ->
 
 		p_dir, _ := filepath.join({h_dir, "packages"}, context.temp_allocator)
 		_scan_subdirs(p_dir, "haati:packages/", "Haati package", nil, &out, allocator)
+	}
+
+	if odin_root, has_odin := engine.resolve_odin_root(context.temp_allocator); has_odin && odin_root != "" {
+		for col in ([3]string{"core", "base", "vendor"}) {
+			col_dir, _ := filepath.join({odin_root, col}, context.temp_allocator)
+			col_desc := col == "core" ? "Odin core stdlib" : (col == "base" ? "Odin base runtime" : "Odin vendor binding")
+			_scan_collection_tree(col_dir, fmt.tprintf("%s:", col), col_desc, 0, 4, &out, allocator)
+		}
 	}
 
 	if engine.has_active_project() {
@@ -1392,7 +1442,22 @@ _get_cached_dynamic_import_packages :: proc(allocator := context.temp_allocator)
 	sync.mutex_unlock(&_ac.mu)
 
 	if worker_running {
-		return nil
+		cat_pkgs := engine.proc_catalog_list_packages(context.temp_allocator)
+		if len(cat_pkgs) == 0 do return nil
+		out := make([dynamic][2]string, 0, len(cat_pkgs), allocator)
+		for pk in cat_pkgs {
+			if pk.import_path == "" do continue
+			desc := "Package"
+			switch pk.source {
+			case .Hot_API: desc = "Haati Hot API"
+			case .Stdlib:  desc = strings.has_prefix(pk.import_path, "base:") ? "Odin base runtime" : (strings.has_prefix(pk.import_path, "vendor:") ? "Odin vendor binding" : "Odin core stdlib")
+			case .Engine:  desc = "Haati engine package"
+			case .Plugin:  desc = "Haati plugin package"
+			case .Project: desc = "Active project package"
+			}
+			append(&out, [2]string{strings.clone(pk.import_path, allocator), strings.clone(desc, allocator)})
+		}
+		return out[:]
 	}
 	fresh := _collect_dynamic_import_packages(context.temp_allocator)
 	sync.mutex_lock(&_ac.mu)
@@ -1416,6 +1481,70 @@ _get_cached_dynamic_import_packages :: proc(allocator := context.temp_allocator)
 		out[i] = {strings.clone(entry[0], allocator), strings.clone(entry[1], allocator)}
 	}
 	return out
+}
+
+// Thread-safe snapshot of worker `pub_revision` for UI-thread autocomplete result caching.
+autocomplete_pub_revision :: proc() -> u64 {
+	if !_ac.started do return 0
+	sync.mutex_lock(&_ac.mu)
+	defer sync.mutex_unlock(&_ac.mu)
+	return _ac.pub_revision
+}
+
+// Thread-safe snapshot of worker `local_types` for UI-thread EOL inlay hints & quick-fixes.
+autocomplete_snapshot_local_types :: proc(allocator := context.temp_allocator) -> map[string]string {
+	out := make(map[string]string, 16, allocator)
+	if !_ac.started do return out
+	sync.mutex_lock(&_ac.mu)
+	defer sync.mutex_unlock(&_ac.mu)
+	for k, v in _ac.local_types {
+		out[strings.clone(k, allocator)] = strings.clone(v, allocator)
+	}
+	return out
+}
+
+invalidate_dynamic_package_cache :: proc() {
+	sync.mutex_lock(&_ac.mu)
+	_ac.cached_import_pkgs_ok = false
+	sync.mutex_unlock(&_ac.mu)
+}
+
+// Public read of the async-indexed import package catalog (dynamic `core:*`, `base:*`, `vendor:*`, `haati:*`, `project:*`).
+autocomplete_cached_import_packages :: proc(allocator := context.temp_allocator) -> [][2]string {
+	return _get_cached_dynamic_import_packages(allocator)
+}
+
+// Resolves a missing package alias or catalog procedure name to its canonical import specification.
+lookup_import_for_symbol :: proc(sym_or_alias: string, allocator := context.temp_allocator) -> (pkg_spec: string, import_line: string, ok: bool) {
+	id := strings.trim_space(sym_or_alias)
+	if id == "" do return "", "", false
+
+	for dyn in _get_cached_dynamic_import_packages(context.temp_allocator) {
+		p := dyn[0]
+		leaf := p
+		if sl := strings.last_index_byte(p, '/'); sl >= 0 do leaf = p[sl + 1:]
+		else if co := strings.index_byte(p, ':'); co >= 0 do leaf = p[co + 1:]
+		if leaf == id || (id == "hot" && p == "haati:engine/hot_api") || (id == "input_mgr" && p == "haati:packages/input_manager") {
+			imp_ln := p == "haati:engine/hot_api" \
+				? strings.clone("import hot \"haati:engine/hot_api\"", allocator) \
+				: fmt.aprintf("import \"%s\"", p, allocator = allocator)
+			return strings.clone(p, allocator), imp_ln, true
+		}
+	}
+	if entry, found := engine.proc_catalog_find_entry(id, "", context.temp_allocator); !found {
+		if entry2, found2 := engine.proc_catalog_find_entry("", id, context.temp_allocator); found2 && entry2.import_path != "" {
+			imp_ln := entry2.import_alias != "" && !strings.has_suffix(entry2.import_path, entry2.import_alias) \
+				? fmt.aprintf("import %s \"%s\"", entry2.import_alias, entry2.import_path, allocator = allocator) \
+				: fmt.aprintf("import \"%s\"", entry2.import_path, allocator = allocator)
+			return strings.clone(entry2.import_path, allocator), imp_ln, true
+		}
+	} else if entry.import_path != "" {
+		imp_ln := entry.import_alias != "" && !strings.has_suffix(entry.import_path, entry.import_alias) \
+			? fmt.aprintf("import %s \"%s\"", entry.import_alias, entry.import_path, allocator = allocator) \
+			: fmt.aprintf("import \"%s\"", entry.import_path, allocator = allocator)
+		return strings.clone(entry.import_path, allocator), imp_ln, true
+	}
+	return "", "", false
 }
 
 @(private = "file")
@@ -1722,7 +1851,7 @@ _extract_receiver_chain :: proc(src: string, replace_start: int, allocator := co
 }
 
 // Detects Odin implicit-dot enum shorthand (`mode == .|`, `edge = .|`, `case .|`).
-@(private = "file")
+@(private)
 _detect_implicit_dot_enum_context :: proc(src: string, replace_start: int) -> (is_implicit_dot: bool, lhs_var: string) {
 	p := clamp(replace_start, 0, len(src))
 	if p <= 0 || src[p - 1] != '.' do return false, ""
@@ -1761,7 +1890,7 @@ _detect_implicit_dot_enum_context :: proc(src: string, replace_start: int) -> (i
 }
 
 // Detects when cursor is inside a struct composite literal field-name slot (`Bob{ | }` or `State{ hp = 1, | }`).
-@(private = "file")
+@(private)
 _detect_struct_literal_type :: proc(src: string, replace_start: int) -> string {
 	p := clamp(replace_start, 0, len(src))
 	if p <= 1 do return ""
@@ -1836,6 +1965,10 @@ query_autocomplete_suggestions :: proc(
 		return cands[:lim], attr_rep
 	}
 
+	if dir_items, dir_rep, is_dir_or_tag := query_directive_or_tag_completions(src, cursor_pos, allocator); is_dir_or_tag {
+		return dir_items, dir_rep
+	}
+
 	if is_imp, imp_q, imp_rep, in_quotes, has_close, has_al := _line_import_context(src, cursor_pos); is_imp {
 		cands := make([dynamic]Autocomplete_Item, 0, 24, allocator)
 		_push_imp_cand :: proc(
@@ -1862,18 +1995,10 @@ query_autocomplete_suggestions :: proc(
 			}
 		}
 
-		for entry in _IMPORT_PKG_SUGGESTIONS {
-			_push_imp_cand(&cands, entry[0], entry[2], imp_q, 900, .Type_Sym, in_quotes, has_close, has_al, allocator)
-		}
-		for spec in USING_SPACE_CATALOG {
-			q1 := strings.index_byte(spec.import_line, '"')
-			q2 := strings.last_index_byte(spec.import_line, '"')
-			if q1 < 0 || q2 <= q1 do continue
-			pkg := spec.import_line[q1 + 1:q2]
-			_push_imp_cand(&cands, pkg, spec.description, imp_q, 850, spec.hot_safe ? .Hot_API : .Type_Sym, in_quotes, has_close, has_al, allocator)
-		}
 		for dyn in _get_cached_dynamic_import_packages(context.temp_allocator) {
-			_push_imp_cand(&cands, dyn[0], dyn[1], imp_q, 800, .Type_Sym, in_quotes, has_close, has_al, allocator)
+			prio := dyn[0] == "haati:engine/hot_api" ? 900 : (strings.has_prefix(dyn[0], "core:") ? 840 : 800)
+			k_imp: Completion_Kind = dyn[0] == "haati:engine/hot_api" ? .Hot_API : .Type_Sym
+			_push_imp_cand(&cands, dyn[0], dyn[1], imp_q, prio, k_imp, in_quotes, has_close, has_al, allocator)
 		}
 		slice.sort_by(cands[:], proc(a, b: Autocomplete_Item) -> bool {
 			if a.score != b.score do return a.score > b.score
@@ -1886,14 +2011,32 @@ query_autocomplete_suggestions :: proc(
 	receiver, prefix, rep_start := extract_completion_context(src, cursor_pos)
 	replace_start = rep_start
 
+	// Support call/indexed dot expressions like `get_outer().|` or `arr[0].|`
+	after_chain_dot := false
+	{
+		tp := clamp(rep_start, 0, len(src))
+		for tp > 0 && (src[tp - 1] == ' ' || src[tp - 1] == '\t') do tp -= 1
+		if tp > 0 && src[tp - 1] == '.' {
+			after_chain_dot = true
+		}
+	}
+
 	is_imp_dot, imp_dot_lhs := _detect_implicit_dot_enum_context(src, replace_start)
+	if after_chain_dot && is_imp_dot {
+		// Disambiguate `get_outer().|` vs real implicit enum `.|`
+		p_chk := clamp(replace_start, 0, len(src))
+		for p_chk > 0 && (src[p_chk - 1] == ' ' || src[p_chk - 1] == '\t') do p_chk -= 1
+		if p_chk >= 2 && src[p_chk - 1] == '.' && (src[p_chk - 2] == ')' || src[p_chk - 2] == ']') {
+			is_imp_dot = false
+		}
+	}
 	lit_struct := receiver == "" && !is_imp_dot ? _detect_struct_literal_type(src, replace_start) : ""
 	scope := receiver == "" ? _analyze_cursor_scope(src, replace_start) : _Cursor_Scope_Info{}
 	top_level_decl_trigger := !is_scoped && scope.brace_depth == 0 && (scope.after_double_colon || scope.immediate_single_colon)
 
 	// Open automatically after `.`, implicit enum `.`, struct literal `{`, at top-level `:` / `::`
 	// declaration sites, or once >= 1 identifier character is typed (or on `Ctrl+Space` `force_open`).
-	if !force_open && receiver == "" && !is_imp_dot && lit_struct == "" && len(prefix) == 0 && !top_level_decl_trigger {
+	if !force_open && receiver == "" && !after_chain_dot && !is_imp_dot && lit_struct == "" && len(prefix) == 0 && !top_level_decl_trigger {
 		return nil, replace_start
 	}
 
@@ -1921,17 +2064,19 @@ query_autocomplete_suggestions :: proc(
 		k: Completion_Kind,
 		alloc: runtime.Allocator,
 		extra_boost: int = 0,
+		auto_import_pkg: string = "",
 	) {
 		if lbl == "" || (lbl in seen^) do return
 		sc := max(fuzzy_match_score(prefix, lbl), _decl_keyword_typo_score(prefix, lbl))
 		if sc <= 0 do return
 		seen^[lbl] = true
 		append(cands, Autocomplete_Item{
-			label       = strings.clone(lbl, alloc),
-			insert_text = strings.clone(ins, alloc),
-			detail      = strings.clone(det, alloc),
-			kind        = k,
-			score       = sc + kind_boost(k) + extra_boost,
+			label           = strings.clone(lbl, alloc),
+			insert_text     = strings.clone(ins, alloc),
+			detail          = strings.clone(det, alloc),
+			kind            = k,
+			score           = sc + kind_boost(k) + extra_boost,
+			auto_import_pkg = auto_import_pkg != "" ? strings.clone(auto_import_pkg, alloc) : "",
 		})
 	}
 
@@ -2025,40 +2170,22 @@ query_autocomplete_suggestions :: proc(
 		return ""
 	}
 
-	// Multi-hop chained receiver resolution (`st.bob.|`, `st^.bob.pos.|`)!
-	if receiver != "" {
-		chain := _extract_receiver_chain(src, replace_start, context.temp_allocator)
-		if len(chain) >= 2 {
-			cur_t := resolve_ident_type(chain[0], pins, bp_vars, sync_ltypes_map)
-			if cur_t == "" do cur_t = chain[0]
-			for ci in 1 ..< len(chain) {
-				ck := _clean_type_name(cur_t)
-				field_nm := chain[ci]
-				next_t := ""
-				for s in buf_syms {
-					if s.kind == .Field && s.receiver == ck && s.name == field_nm {
-						next_t = s.detail
-						break
-					}
-				}
-				if next_t == "" {
-					for s in pkg_syms {
-						if s.kind == .Field && s.receiver == ck && s.name == field_nm {
-							next_t = s.detail
-							break
-						}
-					}
-				}
-				if next_t == "" do break
-				cur_t = next_t
-			}
-			if cur_t != "" do rec_type = cur_t
+	// Full multi-hop chained & proc-return receiver resolution (`st.bob.|`, `get_outer().inner.|`, `arr[0].|`)
+	if receiver != "" || after_chain_dot {
+		if chained_t := resolve_chained_member_type(src, replace_start, buf_syms, pkg_syms, pins, bp_vars, sync_ltypes_map, context.temp_allocator); chained_t != "" {
+			rec_type = chained_t
+			if receiver == "" do receiver = _clean_type_name(chained_t)
 		}
 	}
 
-	// --- CASE A0: Odin Implicit-Dot Enum Shorthand (`mode == .|`, `case .|`) ---
+	// --- CASE A0: Odin Implicit-Dot Enum Shorthand (`mode == .|`, `case .|`, `bind_action(..., .|)`) ---
 	if is_imp_dot {
 		enum_type := _clean_type_name(resolve_ident_type(imp_dot_lhs, pins, bp_vars, sync_ltypes_map))
+		if enum_type == "" {
+			if _, inf_et := infer_implicit_enum_context(src, replace_start, buf_syms, pkg_syms, pins, bp_vars, sync_ltypes_map); inf_et != "" {
+				enum_type = inf_et
+			}
+		}
 		// Collect enum type names declared in buffer/package so we only suggest real enum variants
 		enum_names := make(map[string]bool, 8, context.temp_allocator)
 		for s in buf_syms do if s.kind == .Type_Sym && s.detail == "enum" do enum_names[s.name] = true
@@ -2095,10 +2222,33 @@ query_autocomplete_suggestions :: proc(
 				push_candidate(&candidates, &seen, prefix, bv.name, bv.name, fmt.tprintf("[self] %s", bv.odin_type), .Field, allocator)
 			}
 		}
-		for b in _BUILTIN_ENTRIES {
-			if b.receiver == receiver {
-				push_candidate(&candidates, &seen, prefix, b.name, b.insert, b.detail, b.kind, allocator)
+
+		// Dynamic Package-Scoped Lookup from live Proc_Catalog (`hot.`, `os.`, `sdl3.`, `runtime.`, `math.`, `engine.`, etc.)
+		imp_map := _extract_buffer_import_alias_map(src, context.temp_allocator)
+		pkg_query, is_imported := imp_map[receiver]
+		if !is_imported {
+			pkg_query = receiver
+		}
+		cat_entries := engine.proc_catalog_entries_for_package(pkg_query, context.temp_allocator)
+		for ce in cat_entries {
+			ins_s := ce.name
+			ckind := Completion_Kind.Procedure
+			switch ce.kind {
+			case .Procedure, .Proc_Group:
+				ins_s = fmt.tprintf("%s(", ce.name)
+				ckind = ce.source == .Hot_API ? .Hot_API : .Procedure
+			case .Struct, .Enum, .Type_Alias:
+				ckind = .Type_Sym
+			case .Const:
+				ckind = .Local_Var
 			}
+			auto_imp := ""
+			if !is_imported && ce.import_path != "" && !strings.contains(src, fmt.tprintf("%q", ce.import_path)) {
+				auto_imp = ce.import_path == "haati:engine/hot_api" \
+					? "hot \"haati:engine/hot_api\"" \
+					: fmt.tprintf("%q", ce.import_path)
+			}
+			push_candidate(&candidates, &seen, prefix, ce.name, ins_s, ce.sig, ckind, allocator, auto_import_pkg = auto_imp)
 		}
 
 		if vdim := _is_vec_like_type(rec_type); vdim >= 2 {
@@ -2123,6 +2273,17 @@ query_autocomplete_suggestions :: proc(
 		for s in pkg_syms {
 			if s.receiver != "" && (s.receiver == receiver || s.receiver == struct_key) {
 				push_candidate(&candidates, &seen, prefix, s.name, s.insert_text, s.detail, s.kind, allocator)
+			}
+		}
+		// Include `using` embedded parent struct fields recursively!
+		if struct_key != "" {
+			usings := extract_struct_using_map(src, context.temp_allocator)
+			for uf in collect_using_inherited_fields(struct_key, buf_syms, pkg_syms, usings, context.temp_allocator) {
+				push_candidate(&candidates, &seen, prefix, uf.name, uf.insert_text, uf.detail, uf.kind, allocator)
+			}
+			// Dynamic stdlib / engine struct & enum fields from `Proc_Catalog`!
+			for cf in engine.proc_catalog_find_type_fields(struct_key, "", context.temp_allocator) {
+				push_candidate(&candidates, &seen, prefix, cf.name, cf.name, cf.odin_type, .Field, allocator)
 			}
 		}
 	} else {
@@ -2186,28 +2347,31 @@ query_autocomplete_suggestions :: proc(
 				}
 			}
 
-			// Active `using math` / `using linalg` unqualified symbol injection!
+			// Active `using math` / `using linalg` unqualified symbol injection from live Proc_Catalog!
 			if has_space(bp_spaces, "using_math") {
-				for b in _BUILTIN_ENTRIES {
-					if b.receiver == "math" {
-						push_candidate(&candidates, &seen, prefix, b.name, b.insert, fmt.tprintf("[using math] %s", b.detail), b.kind, allocator)
-					}
+				for ce in engine.proc_catalog_entries_for_package("core:math", context.temp_allocator) {
+					ins_s := (ce.kind == .Procedure || ce.kind == .Proc_Group) ? fmt.tprintf("%s(", ce.name) : ce.name
+					push_candidate(&candidates, &seen, prefix, ce.name, ins_s, fmt.tprintf("[using math] %s", ce.sig), .Procedure, allocator)
 				}
 			}
 			if has_space(bp_spaces, "using_linalg") {
-				for b in _BUILTIN_ENTRIES {
-					if b.receiver == "linalg" {
-						push_candidate(&candidates, &seen, prefix, b.name, b.insert, fmt.tprintf("[using linalg] %s", b.detail), b.kind, allocator)
-					}
+				for ce in engine.proc_catalog_entries_for_package("core:math/linalg", context.temp_allocator) {
+					ins_s := (ce.kind == .Procedure || ce.kind == .Proc_Group) ? fmt.tprintf("%s(", ce.name) : ce.name
+					push_candidate(&candidates, &seen, prefix, ce.name, ins_s, fmt.tprintf("[using linalg] %s", ce.sig), .Procedure, allocator)
 				}
 			}
 		}
 
-		// Package aliases from imported / selected `Using` spaces
+		// Package aliases from imported buffer statements & discovered packages
 		if !is_top_decl_double {
-			for spec in USING_SPACE_CATALOG {
-				if spec.repo_dir != "" && spec.pkg_alias != "" {
-					push_candidate(&candidates, &seen, prefix, spec.pkg_alias, fmt.tprintf("%s.", spec.pkg_alias), spec.label, .Type_Sym, allocator)
+			imp_map := _extract_buffer_import_alias_map(src, context.temp_allocator)
+			for alias, spec_path in imp_map {
+				push_candidate(&candidates, &seen, prefix, alias, fmt.tprintf("%s.", alias), spec_path, .Type_Sym, allocator)
+			}
+			for pk in engine.proc_catalog_list_packages(context.temp_allocator) {
+				if pk.alias != "" {
+					k_pk: Completion_Kind = pk.source == .Hot_API ? .Hot_API : .Type_Sym
+					push_candidate(&candidates, &seen, prefix, pk.alias, fmt.tprintf("%s.", pk.alias), pk.import_path, k_pk, allocator)
 				}
 			}
 		}
@@ -2229,6 +2393,19 @@ query_autocomplete_suggestions :: proc(
 			}
 		}
 
+		// Persistent Custom & Built-in User Snippets (trigger prefix -> Tab-jumpable Odin template!)
+		if !is_type_pos && len(prefix) >= 2 {
+			for sn in user_snippets_snapshot(context.temp_allocator) {
+				if sn.trigger == "" do continue
+				if is_top_decl_double && sn.trigger != "struct" && sn.trigger != "enum" && sn.trigger != "union" && sn.trigger != "proc" {
+					continue
+				}
+				det := sn.is_builtin ? fmt.tprintf("Template: %s", sn.name) : fmt.tprintf("Custom Snippet: %s", sn.name)
+				boost := sn.is_builtin ? 140 : 210
+				push_candidate(&candidates, &seen, prefix, sn.trigger, sn.body, det, .Keyword, allocator, extra_boost = boost)
+			}
+		}
+
 		for b in _BUILTIN_ENTRIES {
 			if b.receiver == "" {
 				if is_top_decl_double {
@@ -2238,16 +2415,6 @@ query_autocomplete_suggestions :: proc(
 				} else if !is_type_pos || b.kind == .Type_Sym || strings.has_suffix(b.insert, ".") || b.name == "proc" || b.name == "struct" || b.name == "enum" {
 					push_candidate(&candidates, &seen, prefix, b.name, b.insert, b.detail, b.kind, allocator)
 				}
-			}
-		}
-
-		// Persistent Custom & Built-in User Snippets (trigger prefix -> full Odin snippet body!)
-		if !is_type_pos && !is_top_decl_double && len(prefix) >= 2 {
-			for sn in user_snippets_snapshot(context.temp_allocator) {
-				if sn.trigger == "" do continue
-				det := sn.is_builtin ? fmt.tprintf("Snippet: %s", sn.name) : fmt.tprintf("Custom Snippet: %s", sn.name)
-				boost := sn.is_builtin ? 90 : 180
-				push_candidate(&candidates, &seen, prefix, sn.trigger, sn.body, det, .Keyword, allocator, extra_boost = boost)
 			}
 		}
 	}
@@ -2266,15 +2433,17 @@ query_autocomplete_suggestions :: proc(
 // =============================================================================
 
 Call_Tip_Info :: struct {
-	callee:       string,
-	receiver:     string,
-	signature:    string,
-	params:       []string,
-	active_param: int,
+	callee:          string,
+	receiver:        string,
+	signature:       string,
+	params:          []string,
+	active_param:    int,
+	overloads:       []string,
+	active_overload: int,
 }
 
 // Scans backward on the current expression from `cursor_pos` to detect an enclosing `callee(arg0, |)` call!
-extract_call_tip_info :: proc(src: string, cursor_pos: int, allocator := context.temp_allocator) -> (tip: Call_Tip_Info, ok: bool) {
+extract_call_tip_info :: proc(src: string, cursor_pos: int, allocator := context.temp_allocator, overload_idx: int = 0) -> (tip: Call_Tip_Info, ok: bool) {
 	pos := clamp(cursor_pos, 0, len(src))
 	if pos == 0 do return {}, false
 
@@ -2338,36 +2507,23 @@ extract_call_tip_info :: proc(src: string, cursor_pos: int, allocator := context
 
 	rec := extract_dot_receiver_before(src, fn_start)
 
-	sig := ""
-	for b in _BUILTIN_ENTRIES {
-		if b.name == callee && (b.receiver == rec || (rec == "" && (b.receiver == "math" || b.receiver == "linalg" || b.receiver == ""))) {
-			if strings.contains(b.detail, "(") {
-				sig = b.detail
-				break
-			}
-		}
-	}
-
-	if sig == "" && _ac.started {
+	buf_snap: []Indexed_Symbol = nil
+	pkg_snap: []Indexed_Symbol = nil
+	if _ac.started {
 		sync.mutex_lock(&_ac.mu)
-		for s in _ac.buf_symbols {
-			if s.name == callee && s.receiver == rec && strings.contains(s.detail, "(") {
-				sig = strings.clone(s.detail, allocator)
-				break
-			}
-		}
-		if sig == "" {
-			for s in _ac.pkg_symbols {
-				if s.name == callee && (s.receiver == rec || rec == "") && strings.contains(s.detail, "(") {
-					sig = strings.clone(s.detail, allocator)
-					break
-				}
-			}
-		}
+		bs := make([dynamic]Indexed_Symbol, 0, len(_ac.buf_symbols), context.temp_allocator)
+		for s in _ac.buf_symbols do append(&bs, _clone_indexed_symbol(s, context.temp_allocator))
+		ps := make([dynamic]Indexed_Symbol, 0, len(_ac.pkg_symbols), context.temp_allocator)
+		for s in _ac.pkg_symbols do append(&ps, _clone_indexed_symbol(s, context.temp_allocator))
+		buf_snap = bs[:]
+		pkg_snap = ps[:]
 		sync.mutex_unlock(&_ac.mu)
 	}
+	overloads := collect_call_overloads(callee, rec, buf_snap, pkg_snap, allocator)
+	if len(overloads) == 0 do return {}, false
 
-	if sig == "" do return {}, false
+	act_ov := ((overload_idx % len(overloads)) + len(overloads)) % len(overloads)
+	sig := overloads[act_ov]
 
 	p_open  := strings.index_byte(sig, '(')
 	p_close := strings.index_byte(sig, ')')
@@ -2382,11 +2538,13 @@ extract_call_tip_info :: proc(src: string, cursor_pos: int, allocator := context
 	}
 
 	return Call_Tip_Info{
-		callee       = callee,
-		receiver     = rec,
-		signature    = sig,
-		params       = params[:],
-		active_param = commas,
+		callee          = callee,
+		receiver        = rec,
+		signature       = sig,
+		params          = params[:],
+		active_param    = commas,
+		overloads       = overloads,
+		active_overload = act_ov,
 	}, true
 }
 
@@ -2406,6 +2564,12 @@ resolve_symbol_hover_info :: proc(ident: string, receiver: string, pins: []Scope
 			}
 			return fmt.tprintf("%s — %s", b.name, b.detail)
 		}
+	}
+	if ce, ok_cat := engine.proc_catalog_find_entry(receiver, ident, context.temp_allocator); ok_cat {
+		if ce.doc != "" {
+			return fmt.tprintf("%s — %s", ce.sig, ce.doc)
+		}
+		return strings.clone(ce.sig, allocator)
 	}
 	sync.mutex_lock(&_ac.mu)
 	defer sync.mutex_unlock(&_ac.mu)

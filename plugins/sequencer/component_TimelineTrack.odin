@@ -7,7 +7,7 @@ package sequencer
 // ordinary scene content.
 //
 // A track node carries TWO components: TimelineTrack (what every track has)
-// and its KIND component (TrackAudio, TrackParticles, ...), which is the
+// and its KIND component (TrackAudio, TrackAnimation, ...), which is the
 // discriminator — the registry keys on its TypeKey. Kind components own
 // their own targets and options, so a `ref:` tag drives the picker and no
 // shared field has to mean different things per kind. Same split for clips:

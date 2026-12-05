@@ -1,0 +1,70 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ClearUBO
+{
+    uint4 params;
+};
+
+struct HashCntBuf
+{
+    uint hash_counts[1];
+};
+
+struct GpuVfxCounters
+{
+    uint alive_count;
+    uint next_alive_count;
+    int dead_count;
+    uint alive_parity;
+    uint draw_sprite_add;
+    uint draw_sprite_alpha;
+    uint draw_smoke_alpha;
+    uint ribbon_add_count;
+    uint ribbon_alpha_count;
+    uint sub_spawn_count;
+    uint contact_count;
+    uint telemetry_collisions;
+    uint telemetry_p2p_pairs;
+    uint telemetry_hash_overflows;
+    uint telemetry_hash_inserts;
+    uint pad0;
+    uint ribbon_add_list[1024];
+    uint ribbon_alpha_list[1024];
+    uint ribbon_head[1024];
+    uint ribbon_len[1024];
+};
+
+struct CountersBuf
+{
+    GpuVfxCounters ctr;
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(256u, 1u, 1u);
+
+kernel void main0(constant ClearUBO& _20 [[buffer(0)]], device CountersBuf& _48 [[buffer(0)]], device HashCntBuf& _33 [[buffer(1)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx < _20.params.x)
+    {
+        _33.hash_counts[idx] = 0u;
+    }
+    if (idx == 0u)
+    {
+        _48.ctr.next_alive_count = 0u;
+        _48.ctr.draw_sprite_add = 0u;
+        _48.ctr.draw_sprite_alpha = 0u;
+        _48.ctr.draw_smoke_alpha = 0u;
+        _48.ctr.ribbon_add_count = 0u;
+        _48.ctr.ribbon_alpha_count = 0u;
+        _48.ctr.sub_spawn_count = 0u;
+        _48.ctr.contact_count = 0u;
+        _48.ctr.telemetry_collisions = 0u;
+        _48.ctr.telemetry_p2p_pairs = 0u;
+        _48.ctr.telemetry_hash_overflows = 0u;
+        _48.ctr.telemetry_hash_inserts = 0u;
+    }
+}
+

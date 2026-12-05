@@ -164,7 +164,7 @@ row_meta_pop :: proc(prev: Row_Meta_Scope) {
 _default_proto_cache: map[typeid]rawptr
 
 @(private = "file")
-_color_mode_overrides: map[u64]bool
+_field_semantic_overrides: map[u64]widgets.Field_Semantic
 
 default_proto_for_type :: proc(tid: typeid) -> rawptr {
 	if tid == nil do return nil
@@ -414,32 +414,56 @@ field_reset_to_default :: proc(
 	return true
 }
 
-// ── Flexible Color Recognizer & Runtime Mode Toggle ───────────────────────────
+// ── Field Semantic Inference & Runtime Mode Overrides ───────────────────────
 
-field_is_color_mode_id :: proc(id: u64, field_name: string, tag: reflect.Struct_Tag = "") -> (is_color: bool, auto_detected: bool) {
-	auto := _tag_has_flag(tag, "color") || strings.contains(string(tag), "decor:color") || widgets.is_color_field_name(field_name)
+field_semantic_for_id :: proc(
+	id:         u64,
+	field_name: string,
+	kind:       widgets.Field_Value_Kind,
+	tag:        reflect.Struct_Tag = "",
+) -> (sem, auto_sem: widgets.Field_Semantic) {
+	auto_sem = widgets.infer_field_semantic(field_name, kind, string(tag))
 	if id != 0 {
-		if ov, has := _color_mode_overrides[id]; has {
-			return ov, auto
+		if ov, has := _field_semantic_overrides[id]; has {
+			return ov, auto_sem
 		}
 	}
-	return auto, auto
+	return auto_sem, auto_sem
 }
 
-field_toggle_color_mode_id :: proc(id: u64, current_is_color: bool) {
+field_set_semantic_override_id :: proc(id: u64, sem: widgets.Field_Semantic) {
 	if id == 0 do return
-	if _color_mode_overrides == nil {
-		_color_mode_overrides = make(map[u64]bool, 32, runtime.default_allocator())
+	if _field_semantic_overrides == nil {
+		_field_semantic_overrides = make(map[u64]widgets.Field_Semantic, 32, runtime.default_allocator())
 	}
-	_color_mode_overrides[id] = !current_is_color
+	_field_semantic_overrides[id] = sem
+}
+
+field_clear_semantic_override_id :: proc(id: u64) {
+	if id == 0 || _field_semantic_overrides == nil do return
+	delete_key(&_field_semantic_overrides, id)
+}
+
+field_is_color_mode_id :: proc(id: u64, field_name: string, tag: reflect.Struct_Tag = "") -> (is_color: bool, auto_detected: bool) {
+	sem, auto_sem := field_semantic_for_id(id, field_name, .Vec4, tag)
+	return widgets.field_semantic_is_color(sem), widgets.field_semantic_is_color(auto_sem)
+}
+
+field_toggle_color_mode_id :: proc(id: u64, current_is_color: bool, is_vec4: bool = true) {
+	if id == 0 do return
+	if current_is_color {
+		field_set_semantic_override_id(id, .Generic)
+	} else {
+		field_set_semantic_override_id(id, is_vec4 ? .Color_RGBA : .Color_RGB)
+	}
 }
 
 field_is_color_mode :: proc(ptr: rawptr, field_name: string, tag: reflect.Struct_Tag) -> (is_color: bool, auto_detected: bool) {
 	return field_is_color_mode_id(u64(uintptr(ptr)), field_name, tag)
 }
 
-field_toggle_color_mode :: proc(ptr: rawptr, current_is_color: bool) {
-	field_toggle_color_mode_id(u64(uintptr(ptr)), current_is_color)
+field_toggle_color_mode :: proc(ptr: rawptr, current_is_color: bool, is_vec4: bool = true) {
+	field_toggle_color_mode_id(u64(uintptr(ptr)), current_is_color, is_vec4)
 }
 
 inspector_v2_shutdown :: proc() {
@@ -453,7 +477,7 @@ inspector_v2_shutdown :: proc() {
 	}
 	delete(_default_proto_cache)
 	_default_proto_cache = nil
-	delete(_color_mode_overrides)
-	_color_mode_overrides = nil
+	delete(_field_semantic_overrides)
+	_field_semantic_overrides = nil
 	vec3_gizmo_shutdown()
 }

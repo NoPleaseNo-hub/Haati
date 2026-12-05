@@ -479,7 +479,7 @@ _unmarshal_value_direct :: proc(
 			off := info.offsets[i]
 			ftype := info.types[i]
 			name := info.names[i]
-			if info.usings[i] && name == "_" {
+			if (.Using in info.field_flags[i]) && name == "_" {
 				if _, is_sub := runtime.type_info_base(ftype).variant.(runtime.Type_Info_Struct); is_sub {
 					eh, eerr := _unmarshal_value_direct(v, rawptr(uintptr(ptr) + off), ftype.id, allocator)
 					if !eh do return false, nil
@@ -541,7 +541,7 @@ _take_absent_fields :: proc(dst, src: rawptr, info: runtime.Type_Info_Struct, ob
 		off := info.offsets[i]
 		ftype := info.types[i]
 		name := info.names[i]
-		if info.usings[i] && name == "_" {
+		if (.Using in info.field_flags[i]) && name == "_" {
 			if sub, ok := runtime.type_info_base(ftype).variant.(runtime.Type_Info_Struct); ok {
 				_take_absent_fields(rawptr(uintptr(dst) + off), rawptr(uintptr(src) + off), sub, obj)
 				continue

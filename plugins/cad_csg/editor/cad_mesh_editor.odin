@@ -7087,14 +7087,16 @@ apply_soft_deform_to_editable_poly_mesh :: proc(
 			m := len(f.verts)
 			if m < 3 do continue
 			_, fc := _face_normal_and_center(f)
-			if linalg.length(fc - local_pos) > r_loc * 1.25 do continue
-			max_edge: f32 = 0.0
+			r_lim := r_loc * 1.25
+			if linalg.length2(fc - local_pos) > r_lim * r_lim do continue
+			max_edge_sq: f32 = 0.0
 			for i in 0 ..< m {
 				va := _mesh_ed.verts[f.verts[i]]
 				vb := _mesh_ed.verts[f.verts[(i + 1) % m]]
-				max_edge = max(max_edge, linalg.length(vb - va))
+				max_edge_sq = max(max_edge_sq, linalg.length2(vb - va))
 			}
-			if max_edge > max(r_loc * 0.42, 0.28) {
+			split_thresh := max(r_loc * 0.42, 0.28)
+			if max_edge_sq > split_thresh * split_thresh {
 				ring := make([]u32, m, context.temp_allocator)
 				copy(ring, f.verts[:])
 				f_col := f.color
@@ -7354,10 +7356,12 @@ draw_and_handle_mesh_editor_gizmos :: proc(tool: handles.Tool = .Translate) {
 		switch _mesh_ed.select_mode {
 		case .Vertex:
 			best_px := f32(14.0 * 14.0)
+			has_t_lim := best_t < 1e15
+			t_lim_sq := (best_t + 0.25) * (best_t + 0.25)
 			for wp, vi in wverts {
 				if !_mesh_ed.xray_mode {
 					if !vert_front[vi] do continue
-					if best_t < max(f32) && linalg.length(wp - f.ray.origin) > best_t + 0.25 do continue
+					if has_t_lim && linalg.length2(wp - f.ray.origin) > t_lim_sq do continue
 				}
 				if px, ok := gizmos.helper_project_in(f.view, wp); ok {
 					if d2 := linalg.length2(px - mouse); d2 < best_px {

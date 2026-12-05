@@ -1,0 +1,452 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wunused-variable"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+struct GpuVfxCounters
+{
+    uint alive_count;
+    uint next_alive_count;
+    int dead_count;
+    uint alive_parity;
+    uint draw_sprite_add;
+    uint draw_sprite_alpha;
+    uint draw_smoke_alpha;
+    uint ribbon_add_count;
+    uint ribbon_alpha_count;
+    uint sub_spawn_count;
+    uint contact_count;
+    uint telemetry_collisions;
+    uint telemetry_p2p_pairs;
+    uint telemetry_hash_overflows;
+    uint telemetry_hash_inserts;
+    uint pad0;
+    uint ribbon_add_list[1024];
+    uint ribbon_alpha_list[1024];
+    uint ribbon_head[1024];
+    uint ribbon_len[1024];
+};
+
+struct CountersBuf
+{
+    GpuVfxCounters ctr;
+};
+
+struct DeadStackBuf
+{
+    uint dead_stack[1];
+};
+
+struct SpawnUBO
+{
+    uint4 params;
+};
+
+struct GpuVfxSpawnReq
+{
+    float4 pos_speed;
+    float4 dir_count;
+    float4 col_override;
+    uint4 meta;
+};
+
+struct GpuVfxSpawnReq_1
+{
+    float4 pos_speed;
+    float4 dir_count;
+    float4 col_override;
+    uint4 meta;
+};
+
+struct SpawnReqsBuf
+{
+    GpuVfxSpawnReq_1 spawn_reqs[1];
+};
+
+struct GpuVfxEmitter
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct GpuVfxEmitter_1
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct EmittersBuf
+{
+    GpuVfxEmitter_1 emitters[1];
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct GpuParticle_1
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct ParticlesBuf
+{
+    GpuParticle_1 particles[1];
+};
+
+struct AliveTgtBuf
+{
+    uint alive_target[1];
+};
+
+struct DrawListsBuf
+{
+    uint draw_lists[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
+
+static inline __attribute__((always_inline))
+bool pop_free_slot(thread uint& slot, device CountersBuf& v_226, device DeadStackBuf& v_255)
+{
+    int _232 = atomic_fetch_add_explicit((device atomic_int*)&v_226.ctr.dead_count, 0, memory_order_relaxed);
+    int cur = _232;
+    while (cur > 0)
+    {
+        int _246;
+        do
+        {
+            _246 = cur;
+        } while (!atomic_compare_exchange_weak_explicit((device atomic_int*)&v_226.ctr.dead_count, &_246, cur - 1, memory_order_relaxed, memory_order_relaxed) && _246 == cur);
+        int prev = _246;
+        if (prev == cur)
+        {
+            slot = v_255.dead_stack[uint(cur - 1)];
+            return true;
+        }
+        cur = prev;
+    }
+    slot = 0u;
+    return false;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_hash_u32(thread uint& x)
+{
+    x = ((x >> 16u) ^ x) * 73244475u;
+    x = ((x >> 16u) ^ x) * 73244475u;
+    x = (x >> 16u) ^ x;
+    return x;
+}
+
+static inline __attribute__((always_inline))
+float vfx_rand01(thread uint& state)
+{
+    uint param = state + 2654435769u;
+    uint _87 = vfx_hash_u32(param);
+    state = _87;
+    return float(state & 16777215u) / 16777216.0;
+}
+
+static inline __attribute__((always_inline))
+float3 vfx_rand_unit_vec(thread uint& state)
+{
+    uint param = state;
+    float _99 = vfx_rand01(param);
+    state = param;
+    float z = (_99 * 2.0) - 1.0;
+    uint param_1 = state;
+    float _108 = vfx_rand01(param_1);
+    state = param_1;
+    float a = _108 * 6.283185482025146484375;
+    float r = sqrt(fast::max(1.0 - (z * z), 0.0));
+    return float3(r * cos(a), r * sin(a), z);
+}
+
+static inline __attribute__((always_inline))
+float3 vfx_rand_cone(thread const float3& dir, thread const float& spread_rad, thread uint& state)
+{
+    float3 _137;
+    if (length(dir) > 9.9999997473787516355514526367188e-05)
+    {
+        _137 = normalize(dir);
+    }
+    else
+    {
+        _137 = float3(0.0, 1.0, 0.0);
+    }
+    float3 d = _137;
+    if (spread_rad <= 9.9999997473787516355514526367188e-05)
+    {
+        return d;
+    }
+    float3 up = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(d.y) < 0.9900000095367431640625));
+    float3 t = normalize(cross(up, d));
+    float3 b = cross(d, t);
+    float cos_max = cos(fast::min(spread_rad, 3.141590118408203125));
+    uint param = state;
+    float _179 = vfx_rand01(param);
+    state = param;
+    float cos_t = mix(cos_max, 1.0, _179);
+    float sin_t = sqrt(fast::max(1.0 - (cos_t * cos_t), 0.0));
+    uint param_1 = state;
+    float _192 = vfx_rand01(param_1);
+    state = param_1;
+    float phi = _192 * 6.283185482025146484375;
+    return normalize(((t * (sin_t * cos(phi))) + (b * (sin_t * sin(phi)))) + (d * cos_t));
+}
+
+static inline __attribute__((always_inline))
+uint vfx_pack_meta(thread const uint& emitter_idx, thread const uint& render_mode, thread const uint& blend_mode, thread const uint& bounces)
+{
+    return (((emitter_idx & 1023u) | ((render_mode & 3u) << 10u)) | ((blend_mode & 1u) << 12u)) | ((bounces & 255u) << 16u);
+}
+
+kernel void main0(constant SpawnUBO& _272 [[buffer(0)]], const device EmittersBuf& _352 [[buffer(0)]], device ParticlesBuf& _620 [[buffer(0)]], device CountersBuf& v_226 [[buffer(1)]], const device SpawnReqsBuf& _315 [[buffer(1)]], device AliveTgtBuf& _651 [[buffer(2)]], device DeadStackBuf& v_255 [[buffer(3)]], device DrawListsBuf& _684 [[buffer(4)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+{
+    uint req_count = _272.params.x;
+    if (_272.params.y == 1u)
+    {
+        req_count = min(v_226.ctr.sub_spawn_count, 4096u);
+    }
+    if (req_count == 0u)
+    {
+        return;
+    }
+    uint g_idx = gl_GlobalInvocationID.x;
+    uint req_idx = gl_WorkGroupID.y;
+    if (req_idx >= req_count)
+    {
+        return;
+    }
+    GpuVfxSpawnReq req;
+    req.pos_speed = _315.spawn_reqs[req_idx].pos_speed;
+    req.dir_count = _315.spawn_reqs[req_idx].dir_count;
+    req.col_override = _315.spawn_reqs[req_idx].col_override;
+    req.meta = _315.spawn_reqs[req_idx].meta;
+    uint count = as_type<uint>(req.dir_count.w);
+    if (g_idx >= count)
+    {
+        return;
+    }
+    uint e_idx = min(req.meta.x, 255u);
+    GpuVfxEmitter em;
+    em.pos_radius = _352.emitters[e_idx].pos_radius;
+    em.dir_spread = _352.emitters[e_idx].dir_spread;
+    em.vel_life = _352.emitters[e_idx].vel_life;
+    em.size_rot = _352.emitters[e_idx].size_rot;
+    em.color_start = _352.emitters[e_idx].color_start;
+    em.color_end = _352.emitters[e_idx].color_end;
+    em.physics = _352.emitters[e_idx].physics;
+    em.turbulence = _352.emitters[e_idx].turbulence;
+    em.sdf_params = _352.emitters[e_idx].sdf_params;
+    em.p2p_params = _352.emitters[e_idx].p2p_params;
+    em.p2p_extra = _352.emitters[e_idx].p2p_extra;
+    em.render_params = _352.emitters[e_idx].render_params;
+    em.attractor_pos = _352.emitters[e_idx].attractor_pos;
+    em.flags = _352.emitters[e_idx].flags;
+    uint param;
+    bool _396 = pop_free_slot(param, v_226, v_255);
+    uint p_slot = param;
+    if (!_396)
+    {
+        return;
+    }
+    if (p_slot >= _272.params.w)
+    {
+        return;
+    }
+    uint param_1 = _272.params.z ^ (((req_idx * 747796405u) + (g_idx * 2891336453u)) + req.meta.y);
+    uint _425 = vfx_hash_u32(param_1);
+    uint rng = _425;
+    float spawn_r = fast::max(em.pos_radius.w, 0.0);
+    float3 _433;
+    if (spawn_r > 9.9999997473787516355514526367188e-05)
+    {
+        uint param_2 = rng;
+        float3 _438 = vfx_rand_unit_vec(param_2);
+        rng = param_2;
+        uint param_3 = rng;
+        float _442 = vfx_rand01(param_3);
+        rng = param_3;
+        _433 = _438 * (pow(_442, 0.33329999446868896484375) * spawn_r);
+    }
+    else
+    {
+        _433 = float3(0.0);
+    }
+    float3 offset = _433;
+    float3 spawn_pos = req.pos_speed.xyz + offset;
+    float3 _464;
+    if (length(req.dir_count.xyz) > 9.9999997473787516355514526367188e-05)
+    {
+        _464 = normalize(req.dir_count.xyz);
+    }
+    else
+    {
+        _464 = em.dir_spread.xyz;
+    }
+    float3 base_dir = _464;
+    float3 param_4 = base_dir;
+    float param_5 = em.dir_spread.w;
+    uint param_6 = rng;
+    float3 _484 = vfx_rand_cone(param_4, param_5, param_6);
+    rng = param_6;
+    float3 dir = _484;
+    float _490;
+    if (req.pos_speed.w >= 0.0)
+    {
+        uint param_7 = rng;
+        float _499 = vfx_rand01(param_7);
+        rng = param_7;
+        _490 = req.pos_speed.w * mix(0.75, 1.25, _499);
+    }
+    else
+    {
+        uint param_8 = rng;
+        float _510 = vfx_rand01(param_8);
+        rng = param_8;
+        _490 = mix(em.vel_life.x, em.vel_life.y, _510);
+    }
+    float spd = _490;
+    uint param_9 = rng;
+    float _521 = vfx_rand01(param_9);
+    rng = param_9;
+    float life = fast::max(mix(em.vel_life.z, em.vel_life.w, _521), 0.0500000007450580596923828125);
+    float4 _530;
+    if (req.col_override.w >= 0.0)
+    {
+        _530 = req.col_override;
+    }
+    else
+    {
+        _530 = em.color_start;
+    }
+    float4 col = _530;
+    uint render_mode = uint(fast::clamp(em.render_params.x, 0.0, 2.0));
+    uint blend_mode = uint(fast::clamp(em.render_params.y, 0.0, 1.0));
+    if (render_mode == 2u)
+    {
+        uint r_slot = p_slot % 1024u;
+        v_226.ctr.ribbon_len[r_slot] = 0u;
+    }
+    uint param_10 = rng;
+    float _562 = vfx_rand01(param_10);
+    rng = param_10;
+    float rot = _562 * 6.283185482025146484375;
+    float heat = as_type<float>(req.meta.z);
+    bool _570 = heat == 0.0;
+    bool _576;
+    if (_570)
+    {
+        _576 = em.turbulence.w > 0.0;
+    }
+    else
+    {
+        _576 = _570;
+    }
+    if (_576)
+    {
+        heat = em.turbulence.w;
+    }
+    GpuParticle p;
+    p.pos_age = float4(spawn_pos, 0.0);
+    p.vel_life = float4(dir * spd, life);
+    p.col = col;
+    uint param_11 = e_idx;
+    uint param_12 = render_mode;
+    uint param_13 = blend_mode;
+    uint param_14 = 0u;
+    p.aux = float4(em.size_rot.x, rot, heat, as_type<float>(vfx_pack_meta(param_11, param_12, param_13, param_14)));
+    _620.particles[p_slot].pos_age = p.pos_age;
+    _620.particles[p_slot].vel_life = p.vel_life;
+    _620.particles[p_slot].col = p.col;
+    _620.particles[p_slot].aux = p.aux;
+    if (_272.params.y == 0u)
+    {
+        uint _641 = atomic_fetch_add_explicit((device atomic_uint*)&v_226.ctr.alive_count, 1u, memory_order_relaxed);
+        uint dst = _641;
+        if (dst < _272.params.w)
+        {
+            _651.alive_target[dst] = p_slot;
+        }
+    }
+    else
+    {
+        uint _658 = atomic_fetch_add_explicit((device atomic_uint*)&v_226.ctr.next_alive_count, 1u, memory_order_relaxed);
+        uint dst_1 = _658;
+        if (dst_1 < _272.params.w)
+        {
+            _651.alive_target[dst_1] = p_slot;
+        }
+        if (render_mode == 1u)
+        {
+            uint _674 = atomic_fetch_add_explicit((device atomic_uint*)&v_226.ctr.draw_smoke_alpha, 1u, memory_order_relaxed);
+            uint d_idx = _674;
+            if (d_idx < _272.params.w)
+            {
+                _684.draw_lists[(2u * _272.params.w) + d_idx] = p_slot;
+            }
+        }
+        else
+        {
+            if (render_mode == 0u)
+            {
+                if (blend_mode == 1u)
+                {
+                    uint _703 = atomic_fetch_add_explicit((device atomic_uint*)&v_226.ctr.draw_sprite_alpha, 1u, memory_order_relaxed);
+                    uint d_idx_1 = _703;
+                    if (d_idx_1 < _272.params.w)
+                    {
+                        _684.draw_lists[_272.params.w + d_idx_1] = p_slot;
+                    }
+                }
+                else
+                {
+                    uint _719 = atomic_fetch_add_explicit((device atomic_uint*)&v_226.ctr.draw_sprite_add, 1u, memory_order_relaxed);
+                    uint d_idx_2 = _719;
+                    if (d_idx_2 < _272.params.w)
+                    {
+                        _684.draw_lists[d_idx_2] = p_slot;
+                    }
+                }
+            }
+        }
+    }
+}
+

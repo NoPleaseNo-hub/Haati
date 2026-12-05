@@ -1,6 +1,7 @@
 package material_studio
 
 import "base:runtime"
+import "core:c"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:math"
@@ -63,7 +64,7 @@ _resolve_disk_path_from_db_path :: proc(path: string, alloc := context.temp_allo
 		if os.exists(cand1) do return cand1
 		cand2 := fmt.tprintf("haati/%s", norm_p)
 		if os.exists(cand2) do return cand2
-		for parent_pkg in ([?]string{"animation", "particles"}) {
+		for parent_pkg in ([?]string{"animation"}) {
 			cand_sample_ws := file_exp.resolve_workspace_path(fmt.tprintf("plugins/%s/samples/%s", parent_pkg, after_pkg), alloc)
 			if os.exists(cand_sample_ws) do return cand_sample_ws
 			cand_sample := fmt.tprintf("plugins/%s/samples/%s", parent_pkg, after_pkg)
@@ -419,7 +420,11 @@ _eval_graph_node_rgba :: proc(node_id: i32, u, v: f32, depth: int = 0, out_pin: 
 		if n.in_node_id[1] > 0 {
 			base_c := _eval_graph_node_rgba(n.in_node_id[1], u, v, depth + 1, n.in_src_out_pin[1])
 			ndotl := clamp(nx * (-0.45) + ny * (-0.45) + nz * 0.77, 0.15, 1.35)
-			spec  := math.pow(clamp(nz, 0.0, 1.0), 16.0) * 0.18 * clamp(n.bump_strength * 0.3, 0.0, 1.0)
+			nz_p := clamp(nz, f32(0.0), f32(1.0))
+			nz2 := nz_p * nz_p
+			nz4 := nz2 * nz2
+			nz8 := nz4 * nz4
+			spec  := (nz8 * nz8) * 0.18 * clamp(n.bump_strength * 0.3, 0.0, 1.0)
 			raw_out = {
 				clamp(base_c.r * ndotl + spec, 0.0, 1.0),
 				clamp(base_c.g * ndotl + spec, 0.0, 1.0),
@@ -545,6 +550,55 @@ _eval_graph_node_rgba :: proc(node_id: i32, u, v: f32, depth: int = 0, out_pin: 
 	return _apply_out_pin_channel(raw_out, out_pin)
 }
 
+@(private = "file")
+_prepare_mat_graph_proc_caches :: proc() {
+	for &n in _mat_graph.nodes {
+		if n.kind != .Proc_Pattern do continue
+		prev_a := context.allocator
+		context.allocator = runtime.default_allocator()
+		if n.proc_cache != nil {
+			delete(n.proc_cache)
+			n.proc_cache = nil
+			n.proc_cache_w = 0
+		}
+		params := cad_csg.csg_default_proc_texture_params(n.proc_pat)
+		params.width           = 128
+		params.height          = 128
+		params.primary_color   = n.col_a
+		params.secondary_color = n.col_b
+		params.scale           = max(n.proc_scale, 0.5)
+		n.proc_cache           = cad_csg.csg_generate_procedural_texture_rgba(params, runtime.default_allocator())
+		n.proc_cache_w         = 128
+		context.allocator = prev_a
+	}
+}
+
+@(private = "file")
+_Mat_Graph_Preview_Job :: struct {
+	out:         []u8,
+	w, h:        int,
+	out_node_id: i32,
+}
+
+@(private = "file")
+_eval_mat_graph_pixels_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
+	ctx := cast(^_Mat_Graph_Preview_Job)user_data
+	w := ctx.w
+	h := ctx.h
+	for py in start_idx ..< end_idx {
+		v := f32(py) / f32(h)
+		for px in 0 ..< w {
+			u := f32(px) / f32(w)
+			rgba := _eval_graph_node_rgba(ctx.out_node_id, u, v, 0)
+			d_idx := (py * w + px) * 4
+			ctx.out[d_idx + 0] = u8(clamp(rgba.r * 255.0, 0, 255))
+			ctx.out[d_idx + 1] = u8(clamp(rgba.g * 255.0, 0, 255))
+			ctx.out[d_idx + 2] = u8(clamp(rgba.b * 255.0, 0, 255))
+			ctx.out[d_idx + 3] = u8(clamp(rgba.a * 255.0, 0, 255))
+		}
+	}
+}
+
 @(private)
 _eval_mat_graph_pixels :: proc(width, height: i32, alloc := context.temp_allocator) -> []u8 {
 	_ensure_mat_graph_init()
@@ -552,16 +606,7 @@ _eval_mat_graph_pixels :: proc(width, height: i32, alloc := context.temp_allocat
 	h := max(height, 16)
 	out := make([]u8, int(w * h * 4), alloc)
 
-	for &n in _mat_graph.nodes {
-		if n.kind == .Proc_Pattern && n.proc_cache != nil {
-			prev_a := context.allocator
-			context.allocator = runtime.default_allocator()
-			delete(n.proc_cache)
-			n.proc_cache = nil
-			n.proc_cache_w = 0
-			context.allocator = prev_a
-		}
-	}
+	_prepare_mat_graph_proc_caches()
 
 	out_node_id: i32 = 0
 	for n in _mat_graph.nodes {
@@ -571,18 +616,13 @@ _eval_mat_graph_pixels :: proc(width, height: i32, alloc := context.temp_allocat
 		}
 	}
 
-	for py in 0 ..< h {
-		v := f32(py) / f32(h)
-		for px in 0 ..< w {
-			u := f32(px) / f32(w)
-			rgba := _eval_graph_node_rgba(out_node_id, u, v, 0)
-			d_idx := (int(py) * int(w) + int(px)) * 4
-			out[d_idx + 0] = u8(clamp(rgba.r * 255.0, 0, 255))
-			out[d_idx + 1] = u8(clamp(rgba.g * 255.0, 0, 255))
-			out[d_idx + 2] = u8(clamp(rgba.b * 255.0, 0, 255))
-			out[d_idx + 3] = u8(clamp(rgba.a * 255.0, 0, 255))
-		}
+	job := _Mat_Graph_Preview_Job{
+		out         = out,
+		w           = int(w),
+		h           = int(h),
+		out_node_id = out_node_id,
 	}
+	engine.job_parallel_for(int(h), 8, _eval_mat_graph_pixels_worker, &job)
 	return out
 }
 
@@ -596,6 +636,72 @@ _eval_mat_graph_pin_rgba :: proc(out_node_id: i32, pin_idx: int, u, v: f32, fall
 }
 
 @(private = "file")
+_Mat_Graph_PBR_Job :: struct {
+	out_node:      ^Mat_Graph_Node,
+	albedo_px:     []u8,
+	orm_px:        []u8,
+	normal_px:     []u8,
+	emissive_px:   []u8,
+	w, h:          int,
+	want_albedo:   bool,
+	want_orm:      bool,
+	want_normal:   bool,
+	want_emissive: bool,
+	def_metal:     f32,
+	def_rough:     f32,
+	def_ao:        f32,
+}
+
+@(private = "file")
+_eval_mat_graph_pbr_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
+	ctx := cast(^_Mat_Graph_PBR_Job)user_data
+	out_node := ctx.out_node
+	w := ctx.w
+	h := ctx.h
+	def_metal := ctx.def_metal
+	def_rough := ctx.def_rough
+	def_ao    := ctx.def_ao
+
+	for py in start_idx ..< end_idx {
+		v := f32(py) / f32(h)
+		for px in 0 ..< w {
+			u := f32(px) / f32(w)
+			d_idx := (py * w + px) * 4
+			if ctx.want_albedo {
+				base_c := _eval_mat_graph_pin_rgba(out_node.id, 0, u, v, {1, 1, 1, 1})
+				ctx.albedo_px[d_idx + 0] = u8(clamp(base_c.r * out_node.col_a.r * 255.0, 0, 255))
+				ctx.albedo_px[d_idx + 1] = u8(clamp(base_c.g * out_node.col_a.g * 255.0, 0, 255))
+				ctx.albedo_px[d_idx + 2] = u8(clamp(base_c.b * out_node.col_a.b * 255.0, 0, 255))
+				ctx.albedo_px[d_idx + 3] = u8(clamp(base_c.a * out_node.col_a.a * 255.0, 0, 255))
+			}
+			if ctx.want_orm {
+				ao_c := _eval_mat_graph_pin_rgba(out_node.id, 6, u, v, {def_ao, def_ao, def_ao, 1})
+				ro_c := _eval_mat_graph_pin_rgba(out_node.id, 2, u, v, {def_rough, def_rough, def_rough, 1})
+				me_c := _eval_mat_graph_pin_rgba(out_node.id, 1, u, v, {def_metal, def_metal, def_metal, 1})
+				ctx.orm_px[d_idx + 0] = u8(clamp(ao_c.r * 255.0, 0, 255))
+				ctx.orm_px[d_idx + 1] = u8(clamp(ro_c.r * 255.0, 0, 255))
+				ctx.orm_px[d_idx + 2] = u8(clamp(me_c.r * 255.0, 0, 255))
+				ctx.orm_px[d_idx + 3] = 255
+			}
+			if ctx.want_normal {
+				n_c := _eval_mat_graph_pin_rgba(out_node.id, 3, u, v, {0.5, 0.5, 1.0, 1.0})
+				ctx.normal_px[d_idx + 0] = u8(clamp(n_c.r * 255.0, 0, 255))
+				ctx.normal_px[d_idx + 1] = u8(clamp(n_c.g * 255.0, 0, 255))
+				ctx.normal_px[d_idx + 2] = u8(clamp(max(n_c.b, 0.5) * 255.0, 0, 255))
+				ctx.normal_px[d_idx + 3] = 255
+			}
+			if ctx.want_emissive {
+				em_c := _eval_mat_graph_pin_rgba(out_node.id, 4, u, v, {0, 0, 0, 1})
+				ctx.emissive_px[d_idx + 0] = u8(clamp(em_c.r * 255.0, 0, 255))
+				ctx.emissive_px[d_idx + 1] = u8(clamp(em_c.g * 255.0, 0, 255))
+				ctx.emissive_px[d_idx + 2] = u8(clamp(em_c.b * 255.0, 0, 255))
+				ctx.emissive_px[d_idx + 3] = 255
+			}
+		}
+	}
+}
+
+@(private = "file")
 _eval_mat_graph_pbr_maps :: proc(
 	out_node: ^Mat_Graph_Node,
 	width, height: i32,
@@ -606,63 +712,30 @@ _eval_mat_graph_pbr_maps :: proc(
 	h := max(height, 16)
 	sz := int(w * h * 4)
 
-	for &n in _mat_graph.nodes {
-		if n.kind == .Proc_Pattern && n.proc_cache != nil {
-			prev_a := context.allocator
-			context.allocator = runtime.default_allocator()
-			delete(n.proc_cache)
-			n.proc_cache = nil
-			n.proc_cache_w = 0
-			context.allocator = prev_a
-		}
-	}
+	_prepare_mat_graph_proc_caches()
 
 	if want_albedo   do albedo_px   = make([]u8, sz, alloc)
 	if want_orm      do orm_px      = make([]u8, sz, alloc)
 	if want_normal   do normal_px   = make([]u8, sz, alloc)
 	if want_emissive do emissive_px = make([]u8, sz, alloc)
 
-	def_metal := clamp(out_node.out_metallic, 0, 1)
-	def_rough := clamp(out_node.out_roughness, 0.04, 1)
-	def_ao    := clamp(out_node.out_ao_strength, 0, 1)
-
-	for py in 0 ..< h {
-		v := f32(py) / f32(h)
-		for px in 0 ..< w {
-			u := f32(px) / f32(w)
-			d_idx := (int(py) * int(w) + int(px)) * 4
-			if want_albedo {
-				base_c := _eval_mat_graph_pin_rgba(out_node.id, 0, u, v, {1, 1, 1, 1})
-				albedo_px[d_idx + 0] = u8(clamp(base_c.r * out_node.col_a.r * 255.0, 0, 255))
-				albedo_px[d_idx + 1] = u8(clamp(base_c.g * out_node.col_a.g * 255.0, 0, 255))
-				albedo_px[d_idx + 2] = u8(clamp(base_c.b * out_node.col_a.b * 255.0, 0, 255))
-				albedo_px[d_idx + 3] = u8(clamp(base_c.a * out_node.col_a.a * 255.0, 0, 255))
-			}
-			if want_orm {
-				ao_c := _eval_mat_graph_pin_rgba(out_node.id, 6, u, v, {def_ao, def_ao, def_ao, 1})
-				ro_c := _eval_mat_graph_pin_rgba(out_node.id, 2, u, v, {def_rough, def_rough, def_rough, 1})
-				me_c := _eval_mat_graph_pin_rgba(out_node.id, 1, u, v, {def_metal, def_metal, def_metal, 1})
-				orm_px[d_idx + 0] = u8(clamp(ao_c.r * 255.0, 0, 255))
-				orm_px[d_idx + 1] = u8(clamp(ro_c.r * 255.0, 0, 255))
-				orm_px[d_idx + 2] = u8(clamp(me_c.r * 255.0, 0, 255))
-				orm_px[d_idx + 3] = 255
-			}
-			if want_normal {
-				n_c := _eval_mat_graph_pin_rgba(out_node.id, 3, u, v, {0.5, 0.5, 1.0, 1.0})
-				normal_px[d_idx + 0] = u8(clamp(n_c.r * 255.0, 0, 255))
-				normal_px[d_idx + 1] = u8(clamp(n_c.g * 255.0, 0, 255))
-				normal_px[d_idx + 2] = u8(clamp(max(n_c.b, 0.5) * 255.0, 0, 255))
-				normal_px[d_idx + 3] = 255
-			}
-			if want_emissive {
-				em_c := _eval_mat_graph_pin_rgba(out_node.id, 4, u, v, {0, 0, 0, 1})
-				emissive_px[d_idx + 0] = u8(clamp(em_c.r * 255.0, 0, 255))
-				emissive_px[d_idx + 1] = u8(clamp(em_c.g * 255.0, 0, 255))
-				emissive_px[d_idx + 2] = u8(clamp(em_c.b * 255.0, 0, 255))
-				emissive_px[d_idx + 3] = 255
-			}
-		}
+	job := _Mat_Graph_PBR_Job{
+		out_node      = out_node,
+		albedo_px     = albedo_px,
+		orm_px        = orm_px,
+		normal_px     = normal_px,
+		emissive_px   = emissive_px,
+		w             = int(w),
+		h             = int(h),
+		want_albedo   = want_albedo,
+		want_orm      = want_orm,
+		want_normal   = want_normal,
+		want_emissive = want_emissive,
+		def_metal     = clamp(out_node.out_metallic, 0, 1),
+		def_rough     = clamp(out_node.out_roughness, 0.04, 1),
+		def_ao        = clamp(out_node.out_ao_strength, 0, 1),
 	}
+	engine.job_parallel_for(int(h), 8, _eval_mat_graph_pbr_worker, &job)
 	return
 }
 
@@ -1110,7 +1183,7 @@ _save_mat_graph_to_connected_mat :: proc(force_bake := false) -> bool {
 		if len(px) == 0 do return {}
 		rel := fmt.tprintf("%s/%s%s.png", mat_dir, mat_stem, suffix)
 		if force_disk {
-			_ = stbi.write_png(strings.clone_to_cstring(rel, context.temp_allocator), res, res, 4, raw_data(px), res * 4)
+			_ = stbi.write_png(strings.clone_to_cstring(rel, context.temp_allocator), res, res, 4, raw_data(px), c.ptrdiff_t(res * 4))
 			engine.asset_db_request_refresh()
 			if tid, tok := engine.asset_db_lookup_guid_any(rel); tok {
 				engine.texture_queue_procedural_upsert(tid, px, res, res)
@@ -1120,7 +1193,7 @@ _save_mat_graph_to_connected_mat :: proc(force_bake := false) -> bool {
 			engine.texture_queue_procedural_upsert(tid, px, res, res)
 			return tid
 		} else if !drag_active {
-			_ = stbi.write_png(strings.clone_to_cstring(rel, context.temp_allocator), res, res, 4, raw_data(px), res * 4)
+			_ = stbi.write_png(strings.clone_to_cstring(rel, context.temp_allocator), res, res, 4, raw_data(px), c.ptrdiff_t(res * 4))
 			engine.asset_db_request_refresh()
 			if tid2, tok2 := engine.asset_db_lookup_guid_any(rel); tok2 {
 				engine.texture_queue_procedural_upsert(tid2, px, res, res)

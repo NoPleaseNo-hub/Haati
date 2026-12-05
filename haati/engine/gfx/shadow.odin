@@ -47,8 +47,10 @@ shadow_tile_rect :: proc(tile: int) -> (x, y, size: i32) {
 _shadow: struct {
 	atlas:                  ^sdl.GPUTexture,
 	probe_dir_atlas:        ^sdl.GPUTexture,
+	fallback_depth:         ^sdl.GPUTexture,
 	sampler:                ^sdl.GPUSampler,
 	pipeline:               ^sdl.GPUGraphicsPipeline,
+	fallback_cleared:       bool,
 	last_shadow_mats:       [16]matrix[4, 4]f32,
 	last_cascade_splits:    [4]f32,
 	last_shadow_atlas_info: [4]f32,
@@ -108,8 +110,62 @@ _shadow_probe_depth_format :: proc() -> sdl.GPUTextureFormat {
 }
 
 @(private)
+_shadow_init_fallback :: proc() -> bool {
+	if _gfx.device == nil do return false
+	if _shadow.sampler == nil {
+		_shadow.sampler = sdl.CreateGPUSampler(_gfx.device, sdl.GPUSamplerCreateInfo{
+			min_filter     = .LINEAR,
+			mag_filter     = .LINEAR,
+			mipmap_mode    = .NEAREST,
+			address_mode_u = .CLAMP_TO_EDGE,
+			address_mode_v = .CLAMP_TO_EDGE,
+			address_mode_w = .CLAMP_TO_EDGE,
+			compare_op     = .LESS_OR_EQUAL,
+			enable_compare = true,
+		})
+	}
+	if _shadow.fallback_depth == nil {
+		fmt := _shadow_probe_depth_format()
+		_shadow.fallback_depth = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type                 = .D2,
+			format               = fmt,
+			usage                = {.DEPTH_STENCIL_TARGET, .SAMPLER},
+			width                = 1,
+			height               = 1,
+			layer_count_or_depth = 1,
+			num_levels           = 1,
+		})
+	}
+	return _shadow.sampler != nil && _shadow.fallback_depth != nil
+}
+
+@(private)
+_shadow_ensure_fallback_cleared :: proc(cmd: ^sdl.GPUCommandBuffer) {
+	if _shadow.fallback_cleared || _pass.active || cmd == nil || _shadow.fallback_depth == nil do return
+	_shadow.fallback_cleared = true
+	ds := sdl.GPUDepthStencilTargetInfo{
+		texture          = _shadow.fallback_depth,
+		clear_depth      = 1.0,
+		load_op          = .CLEAR,
+		store_op         = .STORE,
+		stencil_load_op  = .DONT_CARE,
+		stencil_store_op = .DONT_CARE,
+	}
+	if rp := sdl.BeginGPURenderPass(cmd, nil, 0, &ds); rp != nil {
+		sdl.EndGPURenderPass(rp)
+	}
+}
+
+@(private)
+_shadow_ensure_init :: proc() -> bool {
+	if _shadow.pipeline != nil && _shadow.atlas != nil && _shadow.probe_dir_atlas != nil do return true
+	return _shadow_init()
+}
+
+@(private)
 _shadow_init :: proc() -> bool {
 	if _gfx.device == nil do return false
+	if !_shadow_init_fallback() do return false
 	fmt := _shadow_probe_depth_format()
 	_shadow.atlas = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
 		type                 = .D2,
@@ -131,21 +187,6 @@ _shadow_init :: proc() -> bool {
 		layer_count_or_depth = 1,
 		num_levels           = 1,
 	})
-
-	_shadow.sampler = sdl.CreateGPUSampler(_gfx.device, sdl.GPUSamplerCreateInfo{
-		min_filter     = .LINEAR,
-		mag_filter     = .LINEAR,
-		mipmap_mode    = .NEAREST,
-		address_mode_u = .CLAMP_TO_EDGE,
-		address_mode_v = .CLAMP_TO_EDGE,
-		address_mode_w = .CLAMP_TO_EDGE,
-		compare_op     = .LESS_OR_EQUAL,
-		enable_compare = true,
-	})
-	if _shadow.sampler == nil {
-		_shadow_shutdown()
-		return false
-	}
 
 	vert := _create_shader(.VERTEX, 0, 1, _WORLD_VERT_SPV, _WORLD_VERT_MSL)
 	frag := _create_shader(.FRAGMENT, 0, 0, _DEPTH_FRAG_SPV, _DEPTH_FRAG_MSL)
@@ -209,6 +250,7 @@ _shadow_shutdown :: proc() {
 	if _gfx.device != nil {
 		if _shadow.pipeline != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _shadow.pipeline)
 		if _shadow.sampler != nil do sdl.ReleaseGPUSampler(_gfx.device, _shadow.sampler)
+		if _shadow.fallback_depth != nil do sdl.ReleaseGPUTexture(_gfx.device, _shadow.fallback_depth)
 		if _shadow.probe_dir_atlas != nil do sdl.ReleaseGPUTexture(_gfx.device, _shadow.probe_dir_atlas)
 		if _shadow.atlas != nil do sdl.ReleaseGPUTexture(_gfx.device, _shadow.atlas)
 	}
@@ -543,7 +585,9 @@ _render_shadow_tile_rect :: proc(
 // 4096x4096 16-tile variable-resolution depth atlas (tiles 0..2 dir 2048px CSM,
 // 3 spot 1024px, 4..9 point0 512px, 10..15 point1 512px).
 shadow_render_pass :: proc(cam_pos: [3]f32, cam_forward: [3]f32 = {}) {
-	if !_pass.active || _gfx.cmd == nil || _shadow.atlas == nil || _shadow.pipeline == nil do return
+	if !_pass.active || _gfx.cmd == nil do return
+	if !_shadow_ensure_init() do return
+	if _shadow.atlas == nil || _shadow.pipeline == nil do return
 
 	light := _pass.light.? or_else _LIGHT_DEFAULT
 	count := min(int(light.ambient_count.y), MAX_LIGHTS)

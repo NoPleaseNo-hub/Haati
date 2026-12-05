@@ -6,7 +6,7 @@ package inspector
 // textures as their one sprite, sliced textures contributing their slices),
 // and the field accepts texture drops (whole) and ASSET_PPTR sub-asset drops
 // (exact slice). Slices are engine data (TextureSettings), so any package's
-// editor half can use this row — SpriteRenderer and ParticleSystem do.
+// editor half can use this row — SpriteRenderer does.
 //
 // Returns changed=true after writing `ref` — the caller commits (undo mark +
 // override recording with its own property path).

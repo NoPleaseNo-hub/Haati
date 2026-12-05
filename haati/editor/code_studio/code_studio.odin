@@ -27,6 +27,8 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:unicode/utf8"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
 import "haati:editor/widgets"
@@ -64,7 +66,7 @@ Scoped_Using_Toggle_Fn :: #type proc(space_id: string, user_ptr: rawptr) -> stri
 Scoped_Using_Query_Fn  :: #type proc(space_id: string, user_ptr: rawptr) -> bool
 
 // Per-editor interactive IDE state (shared cleanly by Scoped Popup and Docked Studio)
-@(private = "file")
+@(private)
 _Surface_IDE_State :: struct {
 	cursor_pos:         int,
 	sel_start:          int,
@@ -77,13 +79,34 @@ _Surface_IDE_State :: struct {
 	ac_dismissed_pos:     int, // Suppresses re-opening at exact same cursor offset after `Esc`
 	ac_selected_idx:      int,
 	ac_replace_start:     int,
+	ac_replace_end:       int,
+	ac_just_accepted:     bool,
 	ac_force_open:        bool,
 	ac_pending_accept:    bool,
 	ac_refocus_input:     bool,
 	ac_popup_interacting: bool,
 	ac_popup_dragging:    bool,
-	ac_accept_text:       [256]byte,
+	ac_accept_text:       [512]byte,
 	ac_accept_len:        int,
+	ac_accept_auto_import:[128]byte,
+	ac_cache_valid:       bool,
+	ac_cache_hash:        u64,
+	ac_cache_cpos:        int,
+	ac_cache_force:       bool,
+	ac_cache_scoped:      bool,
+	ac_cache_pins_len:    int,
+	ac_cache_pub_rev:     u64,
+	ac_cache_cat_gen:     u64,
+	ac_cache_rep_start:   int,
+	ac_cache_items:       [dynamic]Autocomplete_Item,
+
+	// Tab-jumpable Live Template Session (`$1 -> $2 -> $0`)
+	tabstop_active:       bool,
+	tabstop_count:        int,
+	tabstop_idx:          int,
+	tabstop_spans:        [8][2]int,
+	cmd_tabstop_advance:  bool,
+	cmd_auto_close_trig:  bool,
 
 	// Ctrl+Click symbol jump output (`req_jump_ident` set for 1 frame when user Ctrl+Clicks an identifier)
 	req_jump_ident:     string,
@@ -163,6 +186,39 @@ _Surface_IDE_State :: struct {
 	bracket_cache_ok:           bool,
 	bracket_cache_b1:           int,
 	bracket_cache_b2:           int,
+
+	// Call-tip overload switcher & cached EOL Inlay Hints / Symbol Occurrences
+	call_tip_overload_idx:      int,
+	hide_inlay_hints:           bool,
+	intel_cache_hash:           u64,
+	intel_inlay_hints:          map[int]string,
+	intel_occ_cpos:             int,
+	intel_occ_hash:             u64,
+	intel_occs:                 [dynamic]Symbol_Occurrence,
+	surface_id_seq:             int,
+	doc_edit_rev:               u64,
+
+	// Milestone D: Semantic Rename, Extract Proc, Dataflow, Multi-Cursor, Fold, Expand Sel, Smart Enter & CodeLens
+	cmd_set_sel_active:         bool,
+	cmd_set_sel_s:              int,
+	cmd_set_sel_e:              int,
+	hide_codelens:              bool,
+	extra_cursors:              [dynamic]Multi_Cursor_Point,
+	mc_pending_backspace:       bool,
+	mc_pending_char:            rune,
+	fold_regions:               [dynamic]Code_Fold_Region,
+	inspections:                [dynamic]Dataflow_Inspection,
+	codelens:                   map[int]CodeLens_Badge,
+	expand_sel_stack:           [dynamic][2]int,
+	rename_bar_open:            bool,
+	rename_bar_focus:           bool,
+	rename_old_sym:             string,
+	rename_buf:                 [96]byte,
+	rename_is_local:            bool,
+	extract_popup_open:         bool,
+	extract_popup_focus:        bool,
+	extract_proc_buf:           [96]byte,
+	cmd_smart_enter:            bool,
 }
 
 CODE_UNDO_MAX                 :: 64
@@ -283,7 +339,7 @@ _Scoped_Popup_State :: struct {
 	undo:               Code_Undo_Stack,
 }
 
-@(private = "file")
+@(private)
 _Tab_Doc :: struct {
 	uid:            int,
 	title:          string,
@@ -365,7 +421,7 @@ _Studio_State :: struct {
 	emb_user_closed:        bool,
 }
 
-@(private = "file")
+@(private)
 _clamp_utf8_boundary :: #force_inline proc(s: string, pos: int) -> int {
 	p := clamp(pos, 0, len(s))
 	for p > 0 && p < len(s) && (s[p] & 0xC0) == 0x80 {
@@ -384,20 +440,445 @@ _fnv1a_src :: #force_inline proc(s: string) -> u64 {
 }
 
 @(private = "file")
-_free_ide_surface_cache :: proc(ide: ^_Surface_IDE_State) {
+_Occ_Req_Key :: struct {
+	doc_hash: u64,
+	cpos:     int,
+}
+
+@(private = "file")
+_Async_Doc_Intel :: struct {
+	doc_hash:    u64,
+	cpos:        int,
+	inlay_hints: map[int]string,
+	fold_regions: []Code_Fold_Region,
+	inspections:  []Dataflow_Inspection,
+	codelens:    map[int]CodeLens_Badge,
+	occs:        []Symbol_Occurrence,
+}
+
+@(private = "file")
+_Async_Occ_Intel :: struct {
+	doc_hash: u64,
+	cpos:     int,
+	occs:     []Symbol_Occurrence,
+}
+
+@(private = "file")
+_Doc_Intel_Job_Args :: struct {
+	surface_id: int,
+	doc_hash:   u64,
+	cpos:       int,
+	src:        string,
+	ltypes:     map[string]string,
+}
+
+@(private = "file")
+_Occ_Intel_Job_Args :: struct {
+	surface_id: int,
+	doc_hash:   u64,
+	cpos:       int,
+	src:        string,
+}
+
+@(private = "file")
+_intel_async: struct {
+	mu:            sync.Mutex,
+	fence:         engine.Job_Fence,
+	shutting_down: bool,
+	req_doc_hash:  map[int]u64,
+	req_occ_key:   map[int]_Occ_Req_Key,
+	pub_doc:       map[int]_Async_Doc_Intel,
+	pub_occ:       map[int]_Async_Occ_Intel,
+}
+
+@(private = "file")
+_free_doc_intel_payload :: proc(d: ^_Async_Doc_Intel) {
+	if d == nil do return
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_a
+	for k, v in d.inlay_hints { _ = k; delete(v) }
+	delete(d.inlay_hints)
+	for fr in d.fold_regions {
+		delete(fr.kind)
+		delete(fr.header_text)
+	}
+	delete(d.fold_regions)
+	for insp in d.inspections {
+		delete(insp.var_name)
+		delete(insp.message)
+	}
+	delete(d.inspections)
+	for ck, cl in d.codelens {
+		_ = ck
+		delete(cl.proc_name)
+		delete(cl.badge_txt)
+	}
+	delete(d.codelens)
+	delete(d.occs)
+	d^ = {}
+}
+
+@(private = "file")
+_intel_doc_worker :: proc(ud: rawptr) {
+	args := (^_Doc_Intel_Job_Args)(ud)
+	if args == nil do return
+	def_alloc := runtime.default_allocator()
+	defer {
+		delete(args.src, def_alloc)
+		for k, v in args.ltypes {
+			delete(k, def_alloc)
+			delete(v, def_alloc)
+		}
+		delete(args.ltypes)
+		free(args, def_alloc)
+	}
+
+	sync.mutex_lock(&_intel_async.mu)
+	skip_early := _intel_async.shutting_down || _intel_async.req_doc_hash[args.surface_id] != args.doc_hash
+	sync.mutex_unlock(&_intel_async.mu)
+	if skip_early do return
+
+	prev_a := context.allocator
+	context.allocator = def_alloc
+	hints := compute_eol_inlay_hints(args.src, args.ltypes, def_alloc)
+	folds := compute_ast_fold_regions(args.src, def_alloc)
+	insps := run_odin_dataflow_inspections(args.src, def_alloc)
+	lens  := compute_eol_codelens_badges(args.src, def_alloc)
+	occs, _ := collect_symbol_occurrences(args.src, args.cpos, def_alloc)
+	context.allocator = prev_a
+
+	res := _Async_Doc_Intel{
+		doc_hash     = args.doc_hash,
+		cpos         = args.cpos,
+		inlay_hints  = hints,
+		fold_regions = folds,
+		inspections  = insps,
+		codelens     = lens,
+		occs         = occs,
+	}
+
+	sync.mutex_lock(&_intel_async.mu)
+	still_valid := !_intel_async.shutting_down && _intel_async.req_doc_hash[args.surface_id] == args.doc_hash
+	if still_valid {
+		if old_pub, has_old := &_intel_async.pub_doc[args.surface_id]; has_old {
+			_free_doc_intel_payload(old_pub)
+		}
+		_intel_async.pub_doc[args.surface_id] = res
+	}
+	sync.mutex_unlock(&_intel_async.mu)
+
+	if !still_valid {
+		_free_doc_intel_payload(&res)
+	}
+}
+
+@(private = "file")
+_intel_occ_worker :: proc(ud: rawptr) {
+	args := (^_Occ_Intel_Job_Args)(ud)
+	if args == nil do return
+	def_alloc := runtime.default_allocator()
+	defer {
+		delete(args.src, def_alloc)
+		free(args, def_alloc)
+	}
+
+	want_key := _Occ_Req_Key{doc_hash = args.doc_hash, cpos = args.cpos}
+	sync.mutex_lock(&_intel_async.mu)
+	skip_early := _intel_async.shutting_down || _intel_async.req_occ_key[args.surface_id] != want_key
+	sync.mutex_unlock(&_intel_async.mu)
+	if skip_early do return
+
+	prev_a := context.allocator
+	context.allocator = def_alloc
+	occs, _ := collect_symbol_occurrences(args.src, args.cpos, def_alloc)
+	context.allocator = prev_a
+
+	sync.mutex_lock(&_intel_async.mu)
+	still_valid := !_intel_async.shutting_down && _intel_async.req_occ_key[args.surface_id] == want_key
+	if still_valid {
+		if old_occ, has_old := &_intel_async.pub_occ[args.surface_id]; has_old {
+			delete(old_occ.occs, def_alloc)
+		}
+		_intel_async.pub_occ[args.surface_id] = _Async_Occ_Intel{
+			doc_hash = args.doc_hash,
+			cpos     = args.cpos,
+			occs     = occs,
+		}
+	}
+	sync.mutex_unlock(&_intel_async.mu)
+
+	if !still_valid {
+		delete(occs, def_alloc)
+	}
+}
+
+@(private = "file")
+_ensure_intel_job_pool :: #force_inline proc() {
+	if engine.job_system_worker_count() == 0 {
+		engine.job_system_init()
+	}
+}
+
+@(private = "file")
+_request_doc_intel_if_needed :: proc(surface_id: int, doc_hash: u64, cpos: int, src: string) {
+	if surface_id == 0 do return
+	_ensure_intel_job_pool()
+	def_alloc := runtime.default_allocator()
+	prev_a := context.allocator
+	context.allocator = def_alloc
+	defer context.allocator = prev_a
+
+	sync.mutex_lock(&_intel_async.mu)
+	if _intel_async.shutting_down || _intel_async.req_doc_hash[surface_id] == doc_hash {
+		sync.mutex_unlock(&_intel_async.mu)
+		return
+	}
+	_intel_async.req_doc_hash[surface_id] = doc_hash
+	_intel_async.req_occ_key[surface_id] = _Occ_Req_Key{doc_hash = doc_hash, cpos = cpos}
+	sync.mutex_unlock(&_intel_async.mu)
+
+	ltypes_raw := autocomplete_snapshot_local_types(def_alloc)
+	args := new(_Doc_Intel_Job_Args, def_alloc)
+	args^ = _Doc_Intel_Job_Args{
+		surface_id = surface_id,
+		doc_hash   = doc_hash,
+		cpos       = cpos,
+		src        = strings.clone(src, def_alloc),
+		ltypes     = ltypes_raw,
+	}
+	engine.job_dispatch(_intel_doc_worker, args, &_intel_async.fence, .Background)
+}
+
+@(private = "file")
+_request_occ_intel_if_needed :: proc(surface_id: int, doc_hash: u64, cpos: int, src: string) {
+	if surface_id == 0 do return
+	_ensure_intel_job_pool()
+	def_alloc := runtime.default_allocator()
+	want_key := _Occ_Req_Key{doc_hash = doc_hash, cpos = cpos}
+
+	sync.mutex_lock(&_intel_async.mu)
+	if _intel_async.shutting_down || _intel_async.req_occ_key[surface_id] == want_key {
+		sync.mutex_unlock(&_intel_async.mu)
+		return
+	}
+	_intel_async.req_occ_key[surface_id] = want_key
+	sync.mutex_unlock(&_intel_async.mu)
+
+	args := new(_Occ_Intel_Job_Args, def_alloc)
+	args^ = _Occ_Intel_Job_Args{
+		surface_id = surface_id,
+		doc_hash   = doc_hash,
+		cpos       = cpos,
+		src        = strings.clone(src, def_alloc),
+	}
+	engine.job_dispatch(_intel_occ_worker, args, &_intel_async.fence, .Background)
+}
+
+@(private = "file")
+_poll_and_apply_intel_async :: proc(ide: ^_Surface_IDE_State) {
+	if ide == nil || ide.surface_id_seq == 0 do return
+	sid := ide.surface_id_seq
+	def_alloc := runtime.default_allocator()
+	prev_a := context.allocator
+	context.allocator = def_alloc
+	defer context.allocator = prev_a
+
+	has_doc := false
+	doc_res: _Async_Doc_Intel
+	has_occ := false
+	occ_res: _Async_Occ_Intel
+
+	sync.mutex_lock(&_intel_async.mu)
+	if d, ok := _intel_async.pub_doc[sid]; ok {
+		doc_res = d
+		has_doc = true
+		delete_key(&_intel_async.pub_doc, sid)
+	}
+	if o, ok := _intel_async.pub_occ[sid]; ok {
+		occ_res = o
+		has_occ = true
+		delete_key(&_intel_async.pub_occ, sid)
+	}
+	sync.mutex_unlock(&_intel_async.mu)
+
+	if has_doc {
+		for k, v in ide.intel_inlay_hints { _ = k; delete(v) }
+		delete(ide.intel_inlay_hints)
+		ide.intel_inlay_hints = doc_res.inlay_hints
+
+		old_collapsed := make(map[int]bool, len(ide.fold_regions), context.temp_allocator)
+		for fr in ide.fold_regions {
+			if fr.collapsed do old_collapsed[fr.start_line] = true
+			delete(fr.kind)
+			delete(fr.header_text)
+		}
+		clear(&ide.fold_regions)
+		for fr in doc_res.fold_regions {
+			fmut := fr
+			if prev_col, ok_fc := old_collapsed[fr.start_line]; ok_fc do fmut.collapsed = prev_col
+			append(&ide.fold_regions, fmut)
+		}
+		delete(doc_res.fold_regions)
+
+		for insp in ide.inspections {
+			delete(insp.var_name)
+			delete(insp.message)
+		}
+		clear(&ide.inspections)
+		for insp in doc_res.inspections {
+			append(&ide.inspections, insp)
+		}
+		delete(doc_res.inspections)
+
+		for ck, cl in ide.codelens {
+			_ = ck
+			delete(cl.proc_name)
+			delete(cl.badge_txt)
+		}
+		delete(ide.codelens)
+		ide.codelens = doc_res.codelens
+
+		clear(&ide.intel_occs)
+		for o in doc_res.occs do append(&ide.intel_occs, o)
+		delete(doc_res.occs)
+
+		ide.intel_cache_hash = doc_res.doc_hash
+		ide.intel_occ_hash   = doc_res.doc_hash
+		ide.intel_occ_cpos   = doc_res.cpos
+	}
+
+	if has_occ {
+		if occ_res.doc_hash == ide.cache_hash {
+			clear(&ide.intel_occs)
+			for o in occ_res.occs do append(&ide.intel_occs, o)
+			ide.intel_occ_hash = occ_res.doc_hash
+			ide.intel_occ_cpos = occ_res.cpos
+		}
+		delete(occ_res.occs)
+	}
+}
+
+@(private = "file")
+_clear_surface_intel_async :: proc(sid: int) {
+	if sid == 0 do return
+	def_alloc := runtime.default_allocator()
+	sync.mutex_lock(&_intel_async.mu)
+	delete_key(&_intel_async.req_doc_hash, sid)
+	delete_key(&_intel_async.req_occ_key, sid)
+	if d, ok := &_intel_async.pub_doc[sid]; ok {
+		_free_doc_intel_payload(d)
+		delete_key(&_intel_async.pub_doc, sid)
+	}
+	if o, ok := &_intel_async.pub_occ[sid]; ok {
+		delete(o.occs, def_alloc)
+		delete_key(&_intel_async.pub_occ, sid)
+	}
+	sync.mutex_unlock(&_intel_async.mu)
+}
+
+@(private = "file")
+_shutdown_intel_async :: proc() {
+	sync.mutex_lock(&_intel_async.mu)
+	_intel_async.shutting_down = true
+	sync.mutex_unlock(&_intel_async.mu)
+
+	engine.job_wait(&_intel_async.fence)
+
+	def_alloc := runtime.default_allocator()
+	prev_a := context.allocator
+	context.allocator = def_alloc
+	defer context.allocator = prev_a
+	sync.mutex_lock(&_intel_async.mu)
+	for _, &d in _intel_async.pub_doc {
+		_free_doc_intel_payload(&d)
+	}
+	delete(_intel_async.pub_doc)
+	for _, &o in _intel_async.pub_occ {
+		delete(o.occs, def_alloc)
+	}
+	delete(_intel_async.pub_occ)
+	delete(_intel_async.req_doc_hash)
+	delete(_intel_async.req_occ_key)
+	_intel_async.pub_doc      = nil
+	_intel_async.pub_occ      = nil
+	_intel_async.req_doc_hash = nil
+	_intel_async.req_occ_key  = nil
+	_intel_async.shutting_down = false
+	sync.mutex_unlock(&_intel_async.mu)
+}
+
+@(private = "file")
+_clear_ide_ac_cache :: proc(ide: ^_Surface_IDE_State) {
 	if ide == nil do return
-	_clear_ide_pending_paste(ide)
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
+	for item in ide.ac_cache_items {
+		if item.label != ""           do delete(item.label)
+		if item.insert_text != ""     do delete(item.insert_text)
+		if item.detail != ""          do delete(item.detail)
+		if item.auto_import_pkg != "" do delete(item.auto_import_pkg)
+	}
+	clear(&ide.ac_cache_items)
+	ide.ac_cache_valid = false
+}
+
+@(private = "file")
+_free_ide_surface_cache :: proc(ide: ^_Surface_IDE_State) {
+	if ide == nil do return
+	if ide.surface_id_seq != 0 {
+		_clear_surface_intel_async(ide.surface_id_seq)
+	}
+	_clear_ide_pending_paste(ide)
+	_clear_ide_ac_cache(ide)
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	delete(ide.ac_cache_items)
 	delete(ide.cached_line_starts)
 	delete(ide.cached_spans)
 	delete(ide.cached_line_span_head)
 	delete(ide.cached_unused_import_lines)
+	for k, v in ide.intel_inlay_hints { _ = k; delete(v) }
+	delete(ide.intel_inlay_hints)
+	delete(ide.intel_occs)
+	delete(ide.extra_cursors)
+	for fr in ide.fold_regions {
+		delete(fr.kind)
+		delete(fr.header_text)
+	}
+	delete(ide.fold_regions)
+	for insp in ide.inspections {
+		delete(insp.var_name)
+		delete(insp.message)
+	}
+	delete(ide.inspections)
+	for ck, cl in ide.codelens {
+		_ = ck
+		delete(cl.proc_name)
+		delete(cl.badge_txt)
+	}
+	delete(ide.codelens)
+	delete(ide.expand_sel_stack)
+	if ide.rename_old_sym != "" {
+		delete(ide.rename_old_sym)
+		ide.rename_old_sym = ""
+	}
+	ide.ac_cache_items             = nil
 	ide.cached_line_starts         = nil
 	ide.cached_spans               = nil
 	ide.cached_line_span_head      = nil
 	ide.cached_unused_import_lines = nil
+	ide.intel_inlay_hints          = nil
+	ide.intel_occs                 = nil
+	ide.extra_cursors              = nil
+	ide.fold_regions               = nil
+	ide.inspections                = nil
+	ide.codelens                   = nil
+	ide.expand_sel_stack           = nil
+	ide.intel_cache_hash           = 0
+	ide.intel_occ_hash             = 0
 	ide.cache_valid                = false
 	ide.cache_hash                 = 0
 	ide.cache_len                  = 0
@@ -506,7 +987,7 @@ _ensure_ide_surface_cache :: proc(ide: ^_Surface_IDE_State, src: string) {
 	ide.cache_max_cols = max_cols
 }
 
-@(private = "file")
+@(private)
 _get_cached_outline_symbols :: proc(src: string) -> []Outline_Symbol {
 	h := _fnv1a_src(src)
 	if _studio.outline_valid && _studio.outline_hash == h && _studio.outline_len == len(src) {
@@ -531,7 +1012,7 @@ _scoped: _Scoped_Popup_State
 @(private = "file")
 _emb_scoped: _Scoped_Popup_State
 
-@(private = "file")
+@(private)
 _studio: _Studio_State
 
 @(private = "file")
@@ -996,8 +1477,10 @@ upsert_open_tab_ram_text :: proc(abs_or_rel_path: string, new_src: string) {
 }
 
 shutdown_studio :: proc() {
+	_shutdown_intel_async()
 	shutdown_checker()
 	shutdown_autocomplete()
+	shutdown_format_and_refs()
 	user_snippets_shutdown()
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
@@ -1299,12 +1782,12 @@ _copy_to_c_buf_grow :: proc(dst: ^[]byte, text: string, min_cap: int = STUDIO_MI
 	widgets.buf_set(dst^, clean)
 }
 
-@(private = "file")
+@(private)
 _c_buf_string :: #force_inline proc(buf: []byte) -> string {
 	return widgets.buf_str(buf)
 }
 
-@(private = "file")
+@(private)
 _norm_slashes_alloc :: proc(s: string, allocator: mem.Allocator) -> string {
 	res, was_alloc := strings.replace_all(s, "\\", "/", allocator)
 	if !was_alloc {
@@ -1718,6 +2201,13 @@ open_file_in_studio :: proc(abs_or_rel_path: string, jump_line: int = 0) -> bool
 
 	raw, rerr := os.read_entire_file(norm_abs, context.temp_allocator)
 	if rerr != nil do return false
+	if engine.vg_is_bodin_v3_bytes(raw) {
+		sib := engine.vg_bodin_sibling_odin_path(norm_abs, context.temp_allocator)
+		if sib != "" && os.exists(sib) {
+			return open_file_in_studio(sib, jump_line)
+		}
+		return false
+	}
 
 	pkg_dir := _infer_pkg_dir(norm_abs, context.temp_allocator)
 	base_name := filepath.base(norm_abs)
@@ -1862,7 +2352,7 @@ _find_matching_bracket :: proc(src: string, pos: int) -> (p1, p2: int, ok: bool)
 	return find_matching_bracket_tokenized(src, pos)
 }
 
-@(private = "file")
+@(private)
 _line_bounds_at :: proc(s: string, offset: int) -> (ls, le: int) {
 	pos := clamp(offset, 0, len(s))
 	ls = pos
@@ -1903,8 +2393,35 @@ _code_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 			data.EventChar = 0
 			return 1
 		}
+		if len(ide.extra_cursors) > 0 && data.EventChar >= 32 {
+			ide.mc_pending_char = rune(data.EventChar)
+			data.EventChar = 0
+			return 1
+		}
 		if data.EventChar == '\n' || data.EventChar == '\r' {
 			if ide.ac_open && ide.ac_accept_len > 0 {
+				is_exact_bare_kw := false
+				if ide.active_buf != nil && ide.ac_accept_auto_import[0] == 0 {
+					ins_s := string(ide.ac_accept_text[:ide.ac_accept_len])
+					if !strings.has_suffix(ins_s, "(") && !strings.has_suffix(ins_s, ".") {
+						src_s := _c_buf_string(ide.active_buf^)
+						if ide.ac_replace_start >= 0 && ide.ac_replace_end > ide.ac_replace_start && ide.ac_replace_end <= len(src_s) {
+							typed_s := src_s[ide.ac_replace_start:ide.ac_replace_end]
+							if typed_s == strings.trim_space(ins_s) {
+								is_exact_bare_kw = true
+							}
+						}
+					}
+				}
+				if is_exact_bare_kw {
+					ide.ac_open              = false
+					ide.ac_force_open        = false
+					ide.ac_accept_len        = 0
+					ide.ac_popup_interacting = false
+					ide.ac_popup_dragging    = false
+					ide.cmd_auto_indent      = true
+					return 0
+				}
 				ide.ac_pending_accept   = true
 				ide.next_edit_immediate = true
 				data.EventChar = 0
@@ -1931,6 +2448,8 @@ _code_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 		ide.next_edit_immediate = true
 		if ide.ac_open && ide.ac_accept_len > 0 {
 			ide.ac_pending_accept = true
+		} else if ide.tabstop_active && ide.tabstop_count > 1 && ide.tabstop_idx + 1 < ide.tabstop_count {
+			ide.cmd_tabstop_advance = true
 		} else if ide.cmd_outdent_tab {
 			ide.cmd_outdent_tab = false
 			if data.Buf != nil && data.BufTextLen > 0 {
@@ -1987,25 +2506,118 @@ _code_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 		if ide.ac_pending_accept && ide.ac_accept_len > 0 {
 			ide.ac_pending_accept    = false
 			ide.next_edit_immediate  = true
-			cur_cpos := clamp(data.CursorPos, 0, data.BufTextLen)
-			data.CursorPos      = cur_cpos
-			data.SelectionStart = cur_cpos
-			data.SelectionEnd   = cur_cpos
-			rep_s := clamp(i32(ide.ac_replace_start), 0, cur_cpos)
-			del_n := cur_cpos - rep_s
+			rep_s := clamp(i32(ide.ac_replace_start), 0, data.BufTextLen)
+			raw_end := ide.ac_replace_end >= ide.ac_replace_start ? i32(ide.ac_replace_end) : data.CursorPos
+			rep_e := clamp(raw_end, rep_s, data.BufTextLen)
+			ide.ac_replace_end       = -1
+			data.CursorPos      = rep_e
+			data.SelectionStart = rep_e
+			data.SelectionEnd   = rep_e
+			del_n := rep_e - rep_s
 			if del_n > 0 {
 				im.InputTextCallbackData_DeleteChars(data, rep_s, del_n)
 			}
 			ide.ac_accept_text[min(ide.ac_accept_len, len(ide.ac_accept_text) - 1)] = 0
-			im.InputTextCallbackData_InsertChars(data, rep_s, cstring(raw_data(ide.ac_accept_text[:])))
-			new_cpos := clamp(rep_s + i32(ide.ac_accept_len), 0, data.BufTextLen)
-			data.CursorPos           = new_cpos
-			data.SelectionStart      = new_cpos
-			data.SelectionEnd        = new_cpos
+			raw_ins := string(ide.ac_accept_text[:ide.ac_accept_len])
+			cur_s_before := data.Buf != nil && data.BufTextLen > 0 ? string((cast([^]byte)data.Buf)[:data.BufTextLen]) : ""
+			ls_cur, _ := _line_bounds_at(cur_s_before, int(rep_s))
+			lead_ws := ""
+			if strings.contains_rune(raw_ins, '\n') && ls_cur <= int(rep_s) {
+				ws_end := ls_cur
+				for ws_end < len(cur_s_before) && (cur_s_before[ws_end] == ' ' || cur_s_before[ws_end] == '\t') {
+					ws_end += 1
+				}
+				if ws_end > ls_cur {
+					lead_ws = cur_s_before[ls_cur:ws_end]
+				}
+			}
+
+			exp_txt, ts_spans, ts_count := expand_snippet_tabstops(raw_ins, lead_ws, int(rep_s), context.temp_allocator)
+			c_exp := strings.clone_to_cstring(exp_txt, context.temp_allocator)
+			im.InputTextCallbackData_InsertChars(data, rep_s, c_exp)
+
+			new_cpos := clamp(rep_s + i32(len(exp_txt)), 0, data.BufTextLen)
+			data.SelectionStart = new_cpos
+			data.SelectionEnd   = new_cpos
+			if ts_count > 0 {
+				ide.tabstop_active = true
+				ide.tabstop_count  = ts_count
+				ide.tabstop_idx    = 0
+				for ti in 0 ..< ts_count {
+					ide.tabstop_spans[ti] = ts_spans[ti]
+				}
+				sp0 := ts_spans[0]
+				s0 := clamp(i32(sp0[0]), 0, data.BufTextLen)
+				e0 := clamp(i32(sp0[1]), s0, data.BufTextLen)
+				data.CursorPos      = e0
+				data.SelectionStart = s0
+				data.SelectionEnd   = e0
+				new_cpos = e0
+			} else {
+				ide.tabstop_active = false
+				ide.tabstop_count  = 0
+				// If accepted an import path inside `import "core:math|"`, step cleanly past closing `"`.
+				if int(new_cpos) < int(data.BufTextLen) && data.Buf != nil {
+					buf_bytes := cast([^]byte)data.Buf
+					if buf_bytes[new_cpos] == '"' && strings.has_prefix(exp_txt, "\"") {
+						new_cpos += 1
+					}
+				}
+				data.CursorPos      = new_cpos
+				data.SelectionStart = new_cpos
+				data.SelectionEnd   = new_cpos
+			}
+
+			// Optional Auto-Import when completing `math.*` / `linalg.*` / `hot.*` without import line
+			auto_imp := strings.trim_right_null(string(ide.ac_accept_auto_import[:]))
+			ide.ac_accept_auto_import[0] = 0
+			if auto_imp != "" && !ide.read_only_surface && data.Buf != nil {
+				cur_after := string((cast([^]byte)data.Buf)[:data.BufTextLen])
+				if upd, delta, imp_ok := insert_odin_import_at_top(cur_after, auto_imp, context.temp_allocator); imp_ok {
+					c_upd := strings.clone_to_cstring(upd, context.temp_allocator)
+					im.InputTextCallbackData_DeleteChars(data, 0, data.BufTextLen)
+					im.InputTextCallbackData_InsertChars(data, 0, c_upd)
+					adj := clamp(new_cpos + i32(delta), 0, data.BufTextLen)
+					data.CursorPos      = adj
+					data.SelectionStart = adj
+					data.SelectionEnd   = adj
+					new_cpos            = adj
+					if ide.tabstop_active {
+						for ti in 0 ..< ide.tabstop_count {
+							ide.tabstop_spans[ti][0] += delta
+							ide.tabstop_spans[ti][1] += delta
+						}
+					}
+				}
+			}
+
 			ide.ac_open              = false
 			ide.ac_popup_interacting = false
 			ide.ac_popup_dragging    = false
-			ide.ac_dismissed_pos     = int(new_cpos)
+			ide.ac_just_accepted     = true
+			// Keep autocomplete ready after `import ` or trailing `.` so follow-up completion opens immediately!
+			if strings.has_suffix(exp_txt, "import ") || strings.has_suffix(exp_txt, ".") {
+				ide.ac_dismissed_pos = -1
+			} else {
+				ide.ac_dismissed_pos = int(new_cpos)
+			}
+		}
+
+		// 4a-tabstop. Jump to next tabstop on `Tab`
+		if ide.cmd_tabstop_advance {
+			ide.cmd_tabstop_advance = false
+			if ide.tabstop_active && ide.tabstop_idx + 1 < ide.tabstop_count {
+				ide.tabstop_idx += 1
+				sp := ide.tabstop_spans[ide.tabstop_idx]
+				s0 := clamp(i32(sp[0]), 0, data.BufTextLen)
+				e0 := clamp(i32(sp[1]), s0, data.BufTextLen)
+				data.CursorPos      = e0
+				data.SelectionStart = s0
+				data.SelectionEnd   = e0
+				if ide.tabstop_idx >= ide.tabstop_count - 1 {
+					ide.tabstop_active = false
+				}
+			}
 		}
 
 		// 4a-bis. Context-menu Paste at saved caret / selection
@@ -2055,6 +2667,8 @@ _code_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 						data.CursorPos      = ins_pos
 						data.SelectionStart = ins_pos
 						data.SelectionEnd   = ins_pos
+						ide.cmd_auto_close_trig = true
+						ide.ac_dismissed_pos    = -1
 					}
 				}
 			}
@@ -2164,11 +2778,215 @@ _code_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 			ide.cmd_jump_offset = -1
 		}
 
+		// 4g. Multi-cursor text insert / backspace (`Ctrl+Shift+L`, `Alt+J`, `Ctrl+Alt+Up/Down`, `Alt+Click`)
+		if ide.mc_pending_char != 0 {
+			ch := ide.mc_pending_char
+			ide.mc_pending_char = 0
+			ide.next_edit_immediate = true
+			if data.Buf != nil && data.BufTextLen >= 0 {
+				rb, rn := utf8.encode_rune(ch)
+				ins := string(rb[:rn])
+				cur_s := string((cast([^]byte)data.Buf)[:data.BufTextLen])
+				upd, new_p, new_ex := apply_multicursor_insert(cur_s, int(data.CursorPos), int(data.SelectionStart), int(data.SelectionEnd), ide.extra_cursors[:], ins, context.temp_allocator)
+				c_upd := strings.clone_to_cstring(upd, context.temp_allocator)
+				im.InputTextCallbackData_DeleteChars(data, 0, data.BufTextLen)
+				im.InputTextCallbackData_InsertChars(data, 0, c_upd)
+				clamped := clamp(i32(new_p), 0, data.BufTextLen)
+				data.CursorPos      = clamped
+				data.SelectionStart = clamped
+				data.SelectionEnd   = clamped
+				prev_a := context.allocator
+				context.allocator = runtime.default_allocator()
+				clear(&ide.extra_cursors)
+				for ex in new_ex do append(&ide.extra_cursors, ex)
+				context.allocator = prev_a
+			}
+		}
+		if ide.mc_pending_backspace {
+			ide.mc_pending_backspace = false
+			ide.next_edit_immediate  = true
+			if data.Buf != nil && data.BufTextLen > 0 {
+				cur_s := string((cast([^]byte)data.Buf)[:data.BufTextLen])
+				upd, new_p, new_ex := apply_multicursor_backspace(cur_s, int(data.CursorPos), int(data.SelectionStart), int(data.SelectionEnd), ide.extra_cursors[:], context.temp_allocator)
+				c_upd := strings.clone_to_cstring(upd, context.temp_allocator)
+				im.InputTextCallbackData_DeleteChars(data, 0, data.BufTextLen)
+				im.InputTextCallbackData_InsertChars(data, 0, c_upd)
+				clamped := clamp(i32(new_p), 0, data.BufTextLen)
+				data.CursorPos      = clamped
+				data.SelectionStart = clamped
+				data.SelectionEnd   = clamped
+				prev_a := context.allocator
+				context.allocator = runtime.default_allocator()
+				clear(&ide.extra_cursors)
+				for ex in new_ex do append(&ide.extra_cursors, ex)
+				context.allocator = prev_a
+			}
+		}
+
+		// 4h. Smart Enter (`Ctrl+Shift+Enter`)
+		if ide.cmd_smart_enter {
+			ide.cmd_smart_enter     = false
+			ide.next_edit_immediate = true
+			if data.Buf != nil && data.BufTextLen >= 0 {
+				cur_s := string((cast([^]byte)data.Buf)[:data.BufTextLen])
+				if upd, new_c, ok_se := compute_smart_enter(cur_s, int(data.CursorPos), context.temp_allocator); ok_se {
+					c_upd := strings.clone_to_cstring(upd, context.temp_allocator)
+					im.InputTextCallbackData_DeleteChars(data, 0, data.BufTextLen)
+					im.InputTextCallbackData_InsertChars(data, 0, c_upd)
+					clamped := clamp(i32(new_c), 0, data.BufTextLen)
+					data.CursorPos      = clamped
+					data.SelectionStart = clamped
+					data.SelectionEnd   = clamped
+				}
+			}
+		}
+
+		// 4i. AST Expand / Shrink Selection (`Ctrl+W` / `Ctrl+Shift+W`)
+		if ide.cmd_set_sel_active {
+			ide.cmd_set_sel_active = false
+			s0 := clamp(i32(ide.cmd_set_sel_s), 0, data.BufTextLen)
+			e0 := clamp(i32(ide.cmd_set_sel_e), s0, data.BufTextLen)
+			data.SelectionStart = s0
+			data.SelectionEnd   = e0
+			data.CursorPos      = e0
+		}
+
 		ide.cursor_pos = int(data.CursorPos)
 		ide.sel_start  = int(data.SelectionStart)
 		ide.sel_end    = int(data.SelectionEnd)
 	}
 	return 0
+}
+
+// =============================================================================
+// Inline Semantic Rename (`Shift+F6`) & Extract Procedure (`Ctrl+Alt+M`) Bars
+// =============================================================================
+
+@(private = "file")
+_copy_str_into_carray :: proc(dst: []byte, s: string) {
+	if len(dst) == 0 do return
+	n := min(len(s), len(dst) - 1)
+	if n > 0 do copy(dst[:n], s[:n])
+	dst[n] = 0
+}
+
+@(private = "file")
+_draw_semantic_rename_bar :: proc(
+	ide:            ^_Surface_IDE_State,
+	buf:            ^[]byte,
+	active_file:    string,
+	is_scoped_body: bool,
+	undo:           ^Code_Undo_Stack,
+	dirty:          ^bool,
+	pkg_dir:        string,
+) -> (edited: bool) {
+	if !ide.rename_bar_open || buf == nil do return false
+	p := thm.palette()
+	src := _c_buf_string(buf^)
+	im.PushStyleColorImVec4(.ChildBg, p.is_light ? thm.lerp_col(p.bg_canvas, p.accent, 0.09) : thm.lerp_col(p.bg_canvas, p.accent, 0.16))
+	if im.BeginChild("##ide_semantic_rename_bar", {0, 32}, {.Borders}) {
+		widgets.text_coloredf(p.accent, "%s Rename `%s` (%s):", icons.ICON_MD_EDIT, ide.rename_old_sym, ide.rename_is_local ? "local" : "project")
+		im.SameLine()
+		if ide.rename_bar_focus {
+			im.SetKeyboardFocusHere()
+			ide.rename_bar_focus = false
+		}
+		im.SetNextItemWidth(190)
+		enter_ok := im.InputTextWithHint("##ide_rename_new", "New symbol name...", cstring(raw_data(ide.rename_buf[:])), len(ide.rename_buf), {.EnterReturnsTrue})
+		im.SameLine()
+		if im.SmallButton("Apply Rename") || enter_ok {
+			new_sym := strings.trim_space(_c_buf_string(ide.rename_buf[:]))
+			if new_sym != "" && new_sym != ide.rename_old_sym {
+				overlays := make([dynamic]Dirty_File_Overlay, 0, len(_studio.tabs), context.temp_allocator)
+				if !is_scoped_body {
+					for &tb in _studio.tabs {
+						append(&overlays, Dirty_File_Overlay{abs_path = tb.abs_path, code = _c_buf_string(tb.buf)})
+					}
+				}
+				edits, _, old_sym, _ := compute_semantic_rename_plan(active_file, src, ide.cursor_pos, new_sym, overlays[:], context.temp_allocator)
+				act_norm := _norm_slashes_alloc(active_file, context.temp_allocator)
+				for ed in edits {
+					ed_norm := _norm_slashes_alloc(ed.file_path, context.temp_allocator)
+					if is_scoped_body || strings.equal_fold(ed_norm, act_norm) {
+						c_jump := _clamp_utf8_boundary(ed.new_text, ide.cursor_pos)
+						_copy_to_c_buf_grow(buf, ed.new_text, is_scoped_body ? SCOPED_MIN_BUF_CAP : STUDIO_MIN_BUF_CAP)
+						_arm_ide_restore(ide, ed.new_text, c_jump)
+						if undo != nil do code_undo_record_edit(undo, ed.new_text, c_jump, im.GetTime(), true)
+						if dirty != nil do dirty^ = true
+						_notify_buffer_edited(ed.new_text, is_scoped_body, pkg_dir, false, active_file)
+						edited = true
+					} else {
+						for &tb in _studio.tabs {
+							if strings.equal_fold(_norm_slashes_alloc(tb.abs_path, context.temp_allocator), ed_norm) {
+								_copy_to_c_buf_grow(&tb.buf, ed.new_text, STUDIO_MIN_BUF_CAP)
+								tb.dirty = true
+								code_undo_record_edit(&tb.undo, ed.new_text, min(tb.cursor_pos, len(ed.new_text)), im.GetTime(), true)
+								break
+							}
+						}
+					}
+				}
+				if old_sym != "" do notify_semantic_rename_applied(active_file, old_sym, new_sym)
+			}
+			ide.rename_bar_open = false
+			ide.ac_refocus_input = true
+		}
+		im.SameLine()
+		if im.SmallButton(fmt.ctprintf("%s##close_rename", icons.ICON_MD_CLOSE)) {
+			ide.rename_bar_open = false
+			ide.ac_refocus_input = true
+		}
+	}
+	im.EndChild()
+	im.PopStyleColor()
+	return edited
+}
+
+@(private = "file")
+_draw_extract_proc_bar :: proc(
+	ide:            ^_Surface_IDE_State,
+	buf:            ^[]byte,
+	is_scoped_body: bool,
+	undo:           ^Code_Undo_Stack,
+	dirty:          ^bool,
+	pkg_dir:        string,
+) -> (edited: bool) {
+	if !ide.extract_popup_open || buf == nil do return false
+	p := thm.palette()
+	src := _c_buf_string(buf^)
+	im.PushStyleColorImVec4(.ChildBg, p.is_light ? thm.lerp_col(p.bg_canvas, p.accent, 0.09) : thm.lerp_col(p.bg_canvas, p.accent, 0.16))
+	if im.BeginChild("##ide_extract_proc_bar", {0, 32}, {.Borders}) {
+		widgets.text_coloredf(p.accent, "%s Extract Procedure:", icons.ICON_MD_FUNCTIONS)
+		im.SameLine()
+		if ide.extract_popup_focus {
+			im.SetKeyboardFocusHere()
+			ide.extract_popup_focus = false
+		}
+		im.SetNextItemWidth(190)
+		enter_ok := im.InputTextWithHint("##ide_extract_name", "extracted_step", cstring(raw_data(ide.extract_proc_buf[:])), len(ide.extract_proc_buf), {.EnterReturnsTrue})
+		im.SameLine()
+		if im.SmallButton("Extract") || enter_ok {
+			pname := strings.trim_space(_c_buf_string(ide.extract_proc_buf[:]))
+			if upd, new_c, ok_ext := compute_extract_procedure(src, ide.sel_start, ide.sel_end, pname, context.temp_allocator); ok_ext {
+				_copy_to_c_buf_grow(buf, upd, is_scoped_body ? SCOPED_MIN_BUF_CAP : STUDIO_MIN_BUF_CAP)
+				_arm_ide_restore(ide, upd, new_c)
+				if undo != nil do code_undo_record_edit(undo, upd, new_c, im.GetTime(), true)
+				if dirty != nil do dirty^ = true
+				_notify_buffer_edited(upd, is_scoped_body, pkg_dir)
+				edited = true
+			}
+			ide.extract_popup_open = false
+			ide.ac_refocus_input = true
+		}
+		im.SameLine()
+		if im.SmallButton(fmt.ctprintf("%s##close_extract", icons.ICON_MD_CLOSE)) {
+			ide.extract_popup_open = false
+			ide.ac_refocus_input = true
+		}
+	}
+	im.EndChild()
+	im.PopStyleColor()
+	return edited
 }
 
 // =============================================================================
@@ -2303,7 +3121,7 @@ _replace_all_matches :: proc(src, q, rep: string, case_sensitive: bool, allocato
 	return strings.to_string(sb), count
 }
 
-@(private = "file")
+@(private)
 _line_num_at_offset :: proc(src: string, off: int) -> int {
 	lim := clamp(off, 0, len(src))
 	ln := 1
@@ -2507,6 +3325,7 @@ Quick_Fix_Kind :: enum {
 	Rewrite_Immutable_Param_Pointer,
 	Fix_Package_Decl,
 	Insert_Package_Decl,
+	Fill_Exhaustive_Switch,
 }
 
 Quick_Fix_Action :: struct {
@@ -2543,7 +3362,7 @@ diagnostic_matches_active_file :: proc(diag_file, active_file: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private)
 _line_slice_1based :: proc(src: string, line_1based: int) -> (line_start, line_end: int, line_text: string) {
 	if line_1based <= 0 do return 0, 0, ""
 	cur_line := 1
@@ -2607,7 +3426,7 @@ _is_word_char :: #force_inline proc(b: byte) -> bool {
 }
 
 // Generates deterministic, JetBrains-style Quick-Fix actions for a source line & diagnostic.
-build_line_quick_fixes :: proc(src: string, line_1based: int, diag_msg: string, is_unused_import: bool, allocator := context.temp_allocator, active_file: string = "") -> []Quick_Fix_Action {
+build_line_quick_fixes :: proc(src: string, line_1based: int, diag_msg: string, is_unused_import: bool, allocator := context.temp_allocator, active_file: string = "", cursor_pos: int = 0) -> []Quick_Fix_Action {
 	if line_1based <= 0 do return nil
 	_, _, line_text := _line_slice_1based(src, line_1based)
 	trimmed := strings.trim_space(line_text)
@@ -2753,8 +3572,9 @@ build_line_quick_fixes :: proc(src: string, line_1based: int, diag_msg: string, 
 	// 4. Undeclared package alias (`math`, `linalg`, `engine`, `hot`, `physics3d`, etc.)
 	if strings.contains(msg_lo, "undeclared name:") || strings.contains(msg_lo, "undeclared identifier") {
 		undec := _extract_undeclared_ident(diag_msg)
+		matched_imp_cat := false
 		if undec != "" {
-			for spec in USING_SPACE_CATALOG {
+			for spec in get_using_space_catalog(context.temp_allocator) {
 				if spec.import_line == "" || strings.has_prefix(spec.id, "using_") do continue
 				alias_match := spec.pkg_alias == undec || (undec == "input_mgr" && spec.id == "input_manager")
 				if alias_match && !strings.contains(src, spec.import_line) {
@@ -2765,7 +3585,18 @@ build_line_quick_fixes :: proc(src: string, line_1based: int, diag_msg: string, 
 						spec_id     = strings.clone(spec.id, allocator),
 						target_line = line_1based,
 					})
+					matched_imp_cat = true
 					break
+				}
+			}
+			if !matched_imp_cat {
+				if pkg_s, imp_ln, ok_imp := lookup_import_for_symbol(undec, context.temp_allocator); ok_imp && !strings.contains(src, fmt.tprintf("\"%s\"", pkg_s)) {
+					append(&out, Quick_Fix_Action{
+						kind        = .Inject_Import,
+						label       = strings.clone(fmt.tprintf("Add `%s`", imp_ln), allocator),
+						replacement = strings.clone(imp_ln, allocator),
+						target_line = line_1based,
+					})
 				}
 			}
 		}
@@ -2823,6 +3654,18 @@ build_line_quick_fixes :: proc(src: string, line_1based: int, diag_msg: string, 
 		}
 	}
 
+	if sw_csv, sw_lbl, sw_close_ln, sw_ok := build_exhaustive_switch_fix(src, line_1based, allocator); sw_ok {
+		append(&out, Quick_Fix_Action{
+			kind        = .Fill_Exhaustive_Switch,
+			label       = sw_lbl,
+			replacement = sw_csv,
+			target_line = sw_close_ln,
+		})
+	}
+	for act in build_context_quick_actions(src, line_1based, cursor_pos, allocator) {
+		append(&out, act)
+	}
+
 	return out[:]
 }
 
@@ -2832,11 +3675,16 @@ _apply_quick_fix :: proc(src: string, act: Quick_Fix_Action) -> (updated: string
 	case .Open_Imports_Popup:
 		return "", 0, true, false
 	case .Inject_Import:
-		for spec in USING_SPACE_CATALOG {
+		for spec in get_using_space_catalog(context.temp_allocator) {
 			if spec.id == act.spec_id {
 				if new_src, changed := _inject_using_space_into_full_file(src, spec, context.temp_allocator); changed {
 					return new_src, min(len(new_src), 0), false, true
 				}
+			}
+		}
+		if act.replacement != "" {
+			if new_src, delta, ok_ins := insert_odin_import_at_top(src, act.replacement, context.temp_allocator); ok_ins {
+				return new_src, max(delta, 0), false, true
 			}
 		}
 		return "", 0, false, false
@@ -2883,12 +3731,29 @@ _apply_quick_fix :: proc(src: string, act: Quick_Fix_Action) -> (updated: string
 			eol += 1
 			has_nl = true
 		}
+		stmt_txt := act.old_ident == "__INSERT_DEFER_DELETE__" \
+			? fmt.tprintf("defer delete(%s)", act.replacement) \
+			: fmt.tprintf("_ = %s", act.replacement)
 		ins := has_nl \
-			? fmt.tprintf("%s_ = %s\n", line_txt[:indent_n], act.replacement) \
-			: fmt.tprintf("\n%s_ = %s\n", line_txt[:indent_n], act.replacement)
+			? fmt.tprintf("%s%s\n", line_txt[:indent_n], stmt_txt) \
+			: fmt.tprintf("\n%s%s\n", line_txt[:indent_n], stmt_txt)
 		out := strings.concatenate({src[:eol], ins, src[eol:]}, context.temp_allocator)
 		return out, eol + len(ins) - 1, false, true
 	case .Replace_Ident:
+		if act.old_ident == "__INVERT_IF__" {
+			u_if, c_if, ok_if := apply_invert_if_condition(src, act.target_line, context.temp_allocator)
+			return u_if, c_if, false, ok_if
+		}
+		if act.old_ident == "__STRUCT_LIT__" && act.replacement != "" {
+			ls, le, line_txt := _line_slice_1based(src, act.target_line)
+			if le <= ls do return "", 0, false, false
+			if br := strings.last_index(line_txt, "{}"); br >= 0 {
+				ins_at := ls + br + 1
+				out := strings.concatenate({src[:ins_at], act.replacement, src[ins_at:]}, context.temp_allocator)
+				return out, ins_at + len(act.replacement), false, true
+			}
+			return "", 0, false, false
+		}
 		if act.replacement == "" || act.old_ident == "" do return "", 0, false, false
 		ls, le, line_txt := _line_slice_1based(src, act.target_line)
 		if le <= ls do return "", 0, false, false
@@ -3022,6 +3887,9 @@ _apply_quick_fix :: proc(src: string, act: Quick_Fix_Action) -> (updated: string
 		ins := fmt.tprintf("package %s\n\n", act.replacement)
 		out := strings.concatenate({src[:ins_at], ins, src[ins_at:]}, context.temp_allocator)
 		return out, ins_at + len(ins), false, true
+	case .Fill_Exhaustive_Switch:
+		u, c, ok_s := apply_exhaustive_switch_fix(src, act.target_line, act.replacement, context.temp_allocator)
+		return u, c, false, ok_s
 	}
 	return "", 0, false, false
 }
@@ -3121,19 +3989,33 @@ _draw_syntax_code_surface :: proc(
 	st := thm.studio_tokens()
 	io := im.GetIO()
 
-	// Inline Find & Replace Bar (`Ctrl+F`) + Go-to-Line Bar (`Ctrl+G`)
+	// Inline Find & Replace Bar (`Ctrl+F`), Go-to-Line Bar (`Ctrl+G`), Rename (`Shift+F6`), Extract Proc (`Ctrl+Alt+M`)
 	discrete_replace := false
 	if _draw_find_replace_bar(ide, buf, scroll_to_line, undo) {
 		edited           = true
 		discrete_replace = true
 	}
 	_draw_goto_line_bar(ide, buf^, scroll_to_line)
+	if _draw_semantic_rename_bar(ide, buf, active_file, is_scoped_body, undo, dirty, pkg_dir) {
+		edited           = true
+		discrete_replace = true
+	}
+	if _draw_extract_proc_bar(ide, buf, is_scoped_body, undo, dirty, pkg_dir) {
+		edited           = true
+		discrete_replace = true
+	}
 
 	child_size := size
 	if ide.find_open && child_size.y > 40.0 {
 		child_size.y -= 36.0
 	}
 	if ide.goto_open && child_size.y > 40.0 {
+		child_size.y -= 36.0
+	}
+	if ide.rename_bar_open && child_size.y > 40.0 {
+		child_size.y -= 36.0
+	}
+	if ide.extract_popup_open && child_size.y > 40.0 {
 		child_size.y -= 36.0
 	}
 
@@ -3145,20 +4027,18 @@ _draw_syntax_code_surface :: proc(
 
 	im.PushStyleColorImVec4(.ChildBg, st.code_child_bg)
 	im.PushStyleVarImVec2(.WindowPadding, {0, 0})
-	// Disable wheel scrolling on the child container while `Ctrl` is held so `Ctrl + MouseWheel`
-	// zooms cleanly without jumping the vertical scrollbar!
-	child_win_flags: im.WindowFlags = {.HorizontalScrollbar}
-	if io.KeyCtrl {
-		child_win_flags += {.NoScrollWithMouse}
-	}
-	open := im.BeginChild(child_id, child_size, {.Borders}, child_win_flags)
+	outer_open := im.BeginChild(child_id, child_size, {.Borders}, {.NoScrollbar, .NoScrollWithMouse})
 	im.PopStyleVar()
 	im.PopStyleColor()
-	if !open {
+	if !outer_open {
 		im.EndChild()
 		im.PopFont()
 		return edited
 	}
+
+	outer_pos  := im.GetWindowPos()
+	outer_size := im.GetWindowSize()
+	outer_dl   := im.GetWindowDrawList()
 
 	// Handle `Ctrl + MouseWheel` and `Ctrl + =/- / 0` Zoom inside hovered/focused code surface!
 	surface_hovered := im.IsWindowHovered(im.HoveredFlags_ChildWindows | im.HoveredFlags_AllowWhenBlockedByActiveItem)
@@ -3166,6 +4046,119 @@ _draw_syntax_code_surface :: proc(
 	if surface_hovered && io.KeyCtrl && io.MouseWheel != 0 {
 		set_studio_code_zoom(_studio.code_zoom + io.MouseWheel * CODE_ZOOM_STEP)
 		io.MouseWheel = 0
+	}
+	if surface_focused && io.KeyShift && io.KeyAlt && !io.KeyCtrl && !read_only && im.IsKeyPressed(.F, false) {
+		if ide.surface_id_seq == 0 {
+			_studio.next_tab_uid += 1
+			ide.surface_id_seq = _studio.next_tab_uid
+		}
+		format_document_async_request(ide.surface_id_seq, ide.doc_edit_rev, _c_buf_string(buf^), false)
+	}
+	if !read_only && ide.surface_id_seq != 0 {
+		if fmt_ready, tid, f_rev, fmt_txt := format_document_async_poll(context.temp_allocator); fmt_ready && tid == ide.surface_id_seq && f_rev == ide.doc_edit_rev {
+			c_now := _clamp_utf8_boundary(fmt_txt, ide.cursor_pos)
+			_copy_to_c_buf_grow(buf, fmt_txt, is_scoped_body ? SCOPED_MIN_BUF_CAP : STUDIO_MIN_BUF_CAP)
+			_arm_ide_restore(ide, fmt_txt, c_now)
+			if undo != nil do code_undo_record_edit(undo, fmt_txt, c_now, im.GetTime(), true)
+			if dirty != nil do dirty^ = true
+			edited = true
+		}
+	}
+	if surface_focused && io.KeyShift && !io.KeyCtrl && !io.KeyAlt && im.IsKeyPressed(.F12, false) {
+		s_cur := _c_buf_string(buf^)
+		sym := extract_ident_at(s_cur, ide.cursor_pos)
+		if sym == "" && ide.cursor_pos > 0 do sym = extract_ident_at(s_cur, ide.cursor_pos - 1)
+		if sym != "" {
+			refs_search_request(sym, nil, open_tray = true)
+		}
+	}
+	poll_search_everywhere_shortcut(surface_focused)
+	if !read_only && surface_focused && io.KeyShift && !io.KeyCtrl && !io.KeyAlt && im.IsKeyPressed(.F6, false) {
+		s_cur := _c_buf_string(buf^)
+		_, _, old_sym, is_loc := compute_semantic_rename_plan(active_file, s_cur, ide.cursor_pos, "__TMP__", nil, context.temp_allocator)
+		if old_sym == "" && ide.cursor_pos > 0 {
+			_, _, old_sym, is_loc = compute_semantic_rename_plan(active_file, s_cur, ide.cursor_pos - 1, "__TMP__", nil, context.temp_allocator)
+		}
+		if old_sym == "" do old_sym = extract_ident_at(s_cur, ide.cursor_pos)
+		if old_sym != "" {
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			if ide.rename_old_sym != "" do delete(ide.rename_old_sym)
+			ide.rename_old_sym = strings.clone(old_sym)
+			context.allocator = prev_a
+			ide.rename_is_local = is_loc
+			_copy_str_into_carray(ide.rename_buf[:], old_sym)
+			ide.rename_bar_open  = true
+			ide.rename_bar_focus = true
+		}
+	}
+	if !read_only && surface_focused && io.KeyCtrl && io.KeyAlt && !io.KeyShift && im.IsKeyPressed(.M, false) {
+		if ide.sel_start != ide.sel_end {
+			_copy_str_into_carray(ide.extract_proc_buf[:], "extracted_step")
+			ide.extract_popup_open  = true
+			ide.extract_popup_focus = true
+		}
+	}
+	if surface_focused && io.KeyCtrl && !io.KeyAlt {
+		if !io.KeyShift && im.IsKeyPressed(.W, false) {
+			s_cur := _c_buf_string(buf^)
+			chain := compute_ast_selection_chain(s_cur, ide.cursor_pos, context.temp_allocator)
+			cur_lo := min(ide.sel_start, ide.sel_end)
+			cur_hi := max(ide.sel_start, ide.sel_end)
+			for r in chain {
+				if (r[1] - r[0]) > (cur_hi - cur_lo) && r[0] <= cur_lo && r[1] >= cur_hi {
+					prev_a := context.allocator
+					context.allocator = runtime.default_allocator()
+					append(&ide.expand_sel_stack, [2]int{cur_lo, cur_hi})
+					context.allocator = prev_a
+					ide.cmd_set_sel_active = true
+					ide.cmd_set_sel_s      = r[0]
+					ide.cmd_set_sel_e      = r[1]
+					break
+				}
+			}
+		} else if io.KeyShift && im.IsKeyPressed(.W, false) {
+			if len(ide.expand_sel_stack) > 0 {
+				prev_r := ide.expand_sel_stack[len(ide.expand_sel_stack) - 1]
+				pop(&ide.expand_sel_stack)
+				ide.cmd_set_sel_active = true
+				ide.cmd_set_sel_s      = prev_r[0]
+				ide.cmd_set_sel_e      = prev_r[1]
+			}
+		} else if !read_only && io.KeyShift && (im.IsKeyPressed(.Enter, false) || im.IsKeyPressed(.KeypadEnter, false)) {
+			ide.cmd_smart_enter = true
+		} else if !read_only && io.KeyShift && im.IsKeyPressed(.L, false) {
+			s_cur := _c_buf_string(buf^)
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			add_occurrence_cursors(s_cur, &ide.extra_cursors, ide.cursor_pos, ide.sel_start, ide.sel_end, true)
+			context.allocator = prev_a
+		}
+	}
+	if !read_only && surface_focused && io.KeyCtrl && io.KeyAlt && !io.KeyShift {
+		if im.IsKeyPressed(.UpArrow, false) {
+			s_cur := _c_buf_string(buf^)
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			add_vertical_cursor_point(s_cur, &ide.extra_cursors, ide.cursor_pos, ide.caret_line, ide.caret_col, -1)
+			context.allocator = prev_a
+		} else if im.IsKeyPressed(.DownArrow, false) {
+			s_cur := _c_buf_string(buf^)
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			add_vertical_cursor_point(s_cur, &ide.extra_cursors, ide.cursor_pos, ide.caret_line, ide.caret_col, 1)
+			context.allocator = prev_a
+		}
+	}
+	if !read_only && surface_focused && io.KeyAlt && !io.KeyCtrl && !io.KeyShift && im.IsKeyPressed(.J, false) {
+		s_cur := _c_buf_string(buf^)
+		prev_a := context.allocator
+		context.allocator = runtime.default_allocator()
+		add_occurrence_cursors(s_cur, &ide.extra_cursors, ide.cursor_pos, ide.sel_start, ide.sel_end, false)
+		context.allocator = prev_a
+	}
+	if !read_only && surface_focused && len(ide.extra_cursors) > 0 && im.IsKeyPressed(.Backspace, true) {
+		ide.mc_pending_backspace = true
 	}
 	if surface_focused && io.KeyCtrl {
 		if im.IsKeyPressed(.Equal, false) || im.IsKeyPressed(.KeypadAdd, false) {
@@ -3234,7 +4227,10 @@ _draw_syntax_code_surface :: proc(
 		ide.cmd_outdent_tab = true
 	}
 	if surface_focused && im.IsKeyPressed(.Escape, false) {
-		if ide.ac_open {
+		ide.tabstop_active = false
+		if len(ide.extra_cursors) > 0 {
+			clear(&ide.extra_cursors)
+		} else if ide.ac_open {
 			ide.ac_open              = false
 			ide.ac_force_open        = false
 			ide.ac_popup_interacting = false
@@ -3273,6 +4269,52 @@ _draw_syntax_code_surface :: proc(
 	}
 	ide.caret_line = caret_ln
 	ide.caret_col  = caret_col
+
+	diags_on_line := make(map[int][dynamic]Studio_Diagnostic, context.temp_allocator)
+	diag_by_line  := make(map[int]Studio_Diagnostic, context.temp_allocator)
+	for d in diags {
+		if !diagnostic_matches_active_file(d.file, active_file) do continue
+		arr, has_arr := diags_on_line[d.line]
+		if !has_arr {
+			arr = make([dynamic]Studio_Diagnostic, 0, 2, context.temp_allocator)
+		}
+		append(&arr, d)
+		diags_on_line[d.line] = arr
+		prev_d, existed := diag_by_line[d.line]
+		if !existed || (prev_d.is_warning && !d.is_warning) || (prev_d.is_stale && !d.is_stale) {
+			diag_by_line[d.line] = d
+		}
+	}
+
+	mpos_chip        := io.MousePos
+	allow_chip_hover := surface_hovered && !ide.ac_open
+	if !io.KeyCtrl && io.MouseWheel != 0 &&
+	   mpos_chip.x >= outer_pos.x && mpos_chip.x < outer_pos.x + gutter_w &&
+	   mpos_chip.y >= outer_pos.y && mpos_chip.y < outer_pos.y + outer_size.y {
+		ide.pending_scroll_y     = max(ide.last_scroll_y - io.MouseWheel * line_h * 3.0, 0.0)
+		ide.has_pending_scroll_y = true
+		io.MouseWheel            = 0
+	}
+
+	// Open independent scrollable code pane strictly to the right of the pinned gutter so
+	// horizontal scrolling / zoom NEVER overlaps line numbers or clips left-edge code characters.
+	im.SetCursorScreenPos({outer_pos.x + gutter_w, outer_pos.y})
+	im.PushStyleColorImVec4(.ChildBg, st.code_child_bg)
+	im.PushStyleVarImVec2(.WindowPadding, {0, 0})
+	code_win_flags: im.WindowFlags = {.HorizontalScrollbar}
+	if io.KeyCtrl {
+		code_win_flags += {.NoScrollWithMouse}
+	}
+	code_pane_w := max(outer_size.x - gutter_w, 32.0)
+	open_code := im.BeginChild("##code_text_pane", {code_pane_w, outer_size.y}, {}, code_win_flags)
+	im.PopStyleVar()
+	im.PopStyleColor()
+	if !open_code {
+		im.EndChild()
+		im.EndChild()
+		im.PopFont()
+		return edited
+	}
 
 	win_pos := im.GetWindowPos()
 	win_h   := im.GetWindowHeight()
@@ -3317,37 +4359,20 @@ _draw_syntax_code_surface :: proc(
 		}
 	}
 
-	diags_on_line := make(map[int][dynamic]Studio_Diagnostic, context.temp_allocator)
-	diag_by_line  := make(map[int]Studio_Diagnostic, context.temp_allocator)
-	for d in diags {
-		if !diagnostic_matches_active_file(d.file, active_file) do continue
-		arr, has_arr := diags_on_line[d.line]
-		if !has_arr {
-			arr = make([dynamic]Studio_Diagnostic, 0, 2, context.temp_allocator)
-		}
-		append(&arr, d)
-		diags_on_line[d.line] = arr
-		prev_d, existed := diag_by_line[d.line]
-		if !existed || (prev_d.is_warning && !d.is_warning) || (prev_d.is_stale && !d.is_stale) {
-			diag_by_line[d.line] = d
-		}
-	}
-
 	origin  := im.GetCursorScreenPos()
 	dl      := im.GetWindowDrawList()
 	avail   := im.GetContentRegionAvail()
 	total_h := max(f32(num_lines + 5) * line_h + pad_y * 2.0, avail.y)
 
 	char_adv_est := max(im.CalcTextSize("M").x, 7.0)
-	extra_lens_w := (_studio.show_error_lens && len(diags) > 0) ? f32(280.0) : f32(64.0)
-	max_line_px  := max(avail.x - gutter_w, f32(ide.cache_max_cols) * char_adv_est + extra_lens_w)
+	extra_lens_w := (_studio.show_error_lens && len(diags_on_line) > 0) ? f32(220.0) : f32(24.0)
+	max_line_px  := max(avail.x, f32(ide.cache_max_cols) * char_adv_est + extra_lens_w)
 	first_ln_i   := clamp(int(math.floor((win_pos.y - origin.y - pad_y) / max(line_h, 1.0))) - 2, 0, num_lines - 1)
 	last_ln_i    := clamp(int(math.ceil((win_pos.y + win_h - origin.y - pad_y) / max(line_h, 1.0))) + 2, first_ln_i, num_lines - 1)
+	top_vis_ln   := clamp(int(math.floor((win_pos.y - origin.y - pad_y) / max(line_h, 1.0))) + 1, 1, num_lines)
 
-	// 1. Active Caret Line Highlight, Flash Highlight & Error Line Tinting (clipped to visible viewport)
-	//    Note: The Line-Number Gutter itself is painted AFTER scrolled syntax spans, pinned horizontally to `win_pos.x`
-	//    so zooming in or scrolling horizontally NEVER clips or hides line numbers off the left edge!
-	gutter_x             := win_pos.x
+	// 1. Active Caret Line Highlight, Flash Highlight & Error Line Tinting (clipped to visible code pane)
+	code_x               := origin.x
 	qf_clicked_line      := 0
 	qf_clicked_anchor    := im.Vec2{}
 	gutter_tooltip_shown := false
@@ -3355,20 +4380,19 @@ _draw_syntax_code_surface :: proc(
 		ln := ln_i + 1
 		ly := origin.y + pad_y + f32(ln_i) * line_h
 		if ln == caret_ln && surface_focused {
-			im.DrawList_AddRectFilled(dl, {origin.x + gutter_w + 1, ly}, {origin.x + gutter_w + max_line_px, ly + line_h}, im.GetColorU32ImVec4(st.active_line_tint))
+			im.DrawList_AddRectFilled(dl, {code_x, ly}, {code_x + max_line_px, ly + line_h}, im.GetColorU32ImVec4(st.active_line_tint))
 		}
 		if ln == ide.flash_line && flash_alpha > 0.001 {
-			im.DrawList_AddRectFilled(dl, {origin.x + gutter_w + 1, ly}, {origin.x + gutter_w + max_line_px, ly + line_h}, im.GetColorU32ImVec4(thm.with_alpha(p.accent, flash_alpha)))
+			im.DrawList_AddRectFilled(dl, {code_x, ly}, {code_x + max_line_px, ly + line_h}, im.GetColorU32ImVec4(thm.with_alpha(p.accent, flash_alpha)))
 		}
 		if d, has_d := diag_by_line[ln]; has_d {
 			row_tint := d.is_warning ? st.diag_warn_row : st.diag_err_row
 			if d.is_stale do row_tint = thm.with_alpha(row_tint, row_tint.w * 0.45)
-			im.DrawList_AddRectFilled(dl, {origin.x + gutter_w + 1, ly}, {origin.x + gutter_w + max_line_px, ly + line_h}, im.GetColorU32ImVec4(row_tint))
+			im.DrawList_AddRectFilled(dl, {code_x, ly}, {code_x + max_line_px, ly + line_h}, im.GetColorU32ImVec4(row_tint))
 		}
 	}
 
 	// 2. Matching Bracket Highlight (`{}` / `()` / `[]`) — O(1) cached & fast-bailed when caret isn't adjacent to a bracket
-	code_x := origin.x + gutter_w
 	if surface_focused {
 		_is_br :: #force_inline proc(b: byte) -> bool {
 			return b == '{' || b == '}' || b == '(' || b == ')' || b == '[' || b == ']'
@@ -3435,7 +4459,7 @@ _draw_syntax_code_surface :: proc(
 		"##odin_code_input",
 		cstring(raw_data(buf^)),
 		uint(len(buf^)),
-		{max_line_px + 96.0, total_h},
+		{max_line_px, total_h},
 		in_flags,
 		_code_input_callback,
 		ide,
@@ -3467,6 +4491,7 @@ _draw_syntax_code_surface :: proc(
 	ide.cmd_restore_applied = false
 
 	if edited {
+		ide.doc_edit_rev += 1
 		cur_s := _c_buf_string(buf^)
 		if strings.contains_rune(cur_s, '\t') {
 			norm_tabs, _ := strings.replace_all(cur_s, "\t", "    ", context.temp_allocator)
@@ -3479,23 +4504,51 @@ _draw_syntax_code_surface :: proc(
 			code_undo_record_edit(undo, cur_s, ide.cursor_pos, im.GetTime(), discrete_replace || ide.next_edit_immediate)
 		}
 		ide.next_edit_immediate = false
-		ide.ac_dismissed_pos = -1 // Re-enable autocomplete on fresh edits
+		if !ide.ac_just_accepted {
+			ide.ac_dismissed_pos = -1 // Re-enable autocomplete on fresh manual edits
+		}
+		ide.ac_just_accepted = false
 	} else {
 		ide.next_edit_immediate = false
-		if ide.cursor_pos != prev_cursor && !ide.ac_open {
+		ide.ac_just_accepted    = false
+		if ide.cmd_auto_close_trig {
+			ide.cmd_auto_close_trig = false
+			ide.ac_dismissed_pos    = -1
+		} else if ide.cursor_pos != prev_cursor && !ide.ac_open {
 			ide.ac_dismissed_pos = ide.cursor_pos // Moving caret without typing doesn't randomly pop autocomplete
 		}
 	}
 
-	// 4. Paint cached `core:odin/tokenizer` Syntax Spans, Find Highlights, Diagnostic Underlines & Viewport-Clamped Error Lens
+	// 4. Paint cached `core:odin/tokenizer` Syntax Spans, Find Highlights, Occurrences, Inlay Hints & Error Lens
 	src_now := _c_buf_string(buf^)
 	_ensure_ide_surface_cache(ide, src_now)
 	ls_now := ide.cached_line_starts[:]
 	spans  := ide.cached_spans[:]
 
-	mpos_chip        := io.MousePos
-	allow_chip_hover := surface_hovered && !ide.ac_open
+	// Cached EOL Inlay Hints, Symbol Occurrences, Folds, Dataflow Inspections & CodeLens Badges (offloaded to IronLane)
+	if ide.surface_id_seq == 0 {
+		_studio.next_tab_uid += 1
+		ide.surface_id_seq = _studio.next_tab_uid
+	}
+	_poll_and_apply_intel_async(ide)
+	if ide.intel_cache_hash != ide.cache_hash {
+		_request_doc_intel_if_needed(ide.surface_id_seq, ide.cache_hash, ide.cursor_pos, src_now)
+	} else if ide.intel_occ_hash != ide.cache_hash || ide.intel_occ_cpos != ide.cursor_pos {
+		_request_occ_intel_if_needed(ide.surface_id_seq, ide.cache_hash, ide.cursor_pos, src_now)
+	}
+
+	mpos_chip        = io.MousePos
+	allow_chip_hover = surface_hovered && !ide.ac_open
 	find_q           := ide.find_open ? _c_buf_string(ide.find_buf[:]) : ""
+	find_lines       := make([dynamic]int, 0, 8, context.temp_allocator)
+	insp_lines       := make([dynamic]int, 0, len(ide.inspections), context.temp_allocator)
+	unreach_lines    := make(map[int]bool, 8, context.temp_allocator)
+	fold_by_start    := make(map[int]int, len(ide.fold_regions), context.temp_allocator)
+	for fr, fi in ide.fold_regions do fold_by_start[fr.start_line] = fi
+	for insp in ide.inspections {
+		append(&insp_lines, insp.line)
+		if insp.kind == .Unreachable_Code do unreach_lines[insp.line] = true
+	}
 
 	vis_first := clamp(first_ln_i, 0, max(len(ls_now) - 1, 0))
 	vis_last  := clamp(last_ln_i, vis_first, max(len(ls_now) - 1, 0))
@@ -3513,6 +4566,7 @@ _draw_syntax_code_surface :: proc(
 			f_off := 0
 			for f_off <= len(line_str) - len(find_q) {
 				if _matches_at(line_str, find_q, f_off, ide.find_case_sensitive) {
+					append(&find_lines, ln)
 					s0 := _clamp_utf8_boundary(line_str, f_off)
 					s1 := _clamp_utf8_boundary(line_str, f_off + len(find_q))
 					fx0 := s0 > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:s0])).x : 0.0
@@ -3530,7 +4584,21 @@ _draw_syntax_code_surface :: proc(
 			}
 		}
 
+		// Symbol Occurrence Highlighting (Soft blue reads / Amber writes)
+		for occ in ide.intel_occs {
+			if occ.line != ln do continue
+			s0 := _clamp_utf8_boundary(line_str, occ.col_start)
+			s1 := _clamp_utf8_boundary(line_str, occ.col_end)
+			if s1 <= s0 do continue
+			ox0 := s0 > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:s0])).x : 0.0
+			ox1 := im.CalcTextSize(fmt.ctprintf("%s", line_str[:s1])).x
+			ocol := occ.is_write ? thm.with_alpha(p.status_warning, 0.20) : thm.with_alpha(p.status_info, 0.16)
+			im.DrawList_AddRectFilled(dl, {base_x + ox0, ly}, {base_x + ox1, ly + line_h}, im.GetColorU32ImVec4(ocol), 2.0)
+		}
+
 		is_unused_imp := !is_scoped_body && _is_unused_import_line(ide, ln)
+		_, is_unreach := unreach_lines[ln]
+		cur_x: f32 = 0.0
 		if len(line_str) > 0 {
 			col_cursor := 0
 			for span_idx < len(spans) && spans[span_idx].line < ln {
@@ -3542,22 +4610,59 @@ _draw_syntax_code_surface :: proc(
 				cs := _clamp_utf8_boundary(line_str, clamp(sp.col_start, col_cursor, len(line_str)))
 				ce := _clamp_utf8_boundary(line_str, clamp(sp.col_end, cs, len(line_str)))
 				if cs > col_cursor {
-					x_off := col_cursor > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:col_cursor])).x : 0.0
 					plain_col := is_unused_imp ? p.text_muted : p.text_primary
-					im.DrawList_AddText(dl, {base_x + x_off, ly}, im.GetColorU32ImVec4(plain_col), fmt.ctprintf("%s", line_str[col_cursor:cs]))
+					if is_unreach do plain_col = thm.with_alpha(plain_col, 0.48)
+					seg_c := fmt.ctprintf("%s", line_str[col_cursor:cs])
+					im.DrawList_AddText(dl, {base_x + cur_x, ly}, im.GetColorU32ImVec4(plain_col), seg_c)
+					cur_x += im.CalcTextSize(seg_c).x
 				}
 				if ce > cs {
-					x_off := cs > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:cs])).x : 0.0
 					col := is_unused_imp ? p.text_muted : role_color(sp.role, &p)
-					im.DrawList_AddText(dl, {base_x + x_off, ly}, im.GetColorU32ImVec4(col), fmt.ctprintf("%s", line_str[cs:ce]))
+					if is_unreach do col = thm.with_alpha(col, 0.48)
+					tok_c := fmt.ctprintf("%s", line_str[cs:ce])
+					im.DrawList_AddText(dl, {base_x + cur_x, ly}, im.GetColorU32ImVec4(col), tok_c)
+					cur_x += im.CalcTextSize(tok_c).x
 				}
 				col_cursor = ce
 			}
 			if col_cursor < len(line_str) {
-				x_off := col_cursor > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:col_cursor])).x : 0.0
 				tail_col := is_unused_imp ? p.text_muted : p.text_primary
-				im.DrawList_AddText(dl, {base_x + x_off, ly}, im.GetColorU32ImVec4(tail_col), fmt.ctprintf("%s", line_str[col_cursor:]))
+				if is_unreach do tail_col = thm.with_alpha(tail_col, 0.48)
+				tail_c := fmt.ctprintf("%s", line_str[col_cursor:])
+				im.DrawList_AddText(dl, {base_x + cur_x, ly}, im.GetColorU32ImVec4(tail_col), tail_c)
+				cur_x += im.CalcTextSize(tail_c).x
 			}
+		}
+
+		// Secondary multi-cursor selection boxes & carets
+		for ex in ide.extra_cursors {
+			if ex.sel_end > ex.sel_start && ex.sel_start < le && ex.sel_end > ls {
+				sl := _clamp_utf8_boundary(line_str, max(ex.sel_start - ls, 0))
+				sr := _clamp_utf8_boundary(line_str, min(ex.sel_end - ls, len(line_str)))
+				if sr > sl {
+					sx0 := sl > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:sl])).x : 0.0
+					sx1 := im.CalcTextSize(fmt.ctprintf("%s", line_str[:sr])).x
+					im.DrawList_AddRectFilled(dl, {base_x + sx0, ly}, {base_x + sx1, ly + line_h}, im.GetColorU32ImVec4(thm.with_alpha(p.accent, 0.28)))
+				}
+			}
+			if ex.pos >= ls && ex.pos <= le {
+				cc := _clamp_utf8_boundary(line_str, ex.pos - ls)
+				cx := cc > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:cc])).x : 0.0
+				blink_on := (int(im.GetTime() * 2.0) % 2) == 0
+				if blink_on {
+					im.DrawList_AddLine(dl, {base_x + cx, ly}, {base_x + cx, ly + line_h}, im.GetColorU32ImVec4(p.accent), 1.8)
+				}
+			}
+		}
+
+		// Dataflow Inspections squiggles
+		for insp in ide.inspections {
+			if insp.line != ln do continue
+			c0 := _clamp_utf8_boundary(line_str, clamp(insp.col_start - 1, 0, len(line_str)))
+			c1 := _clamp_utf8_boundary(line_str, clamp(insp.col_end - 1, c0 + 1, len(line_str)))
+			x0 := c0 > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:c0])).x : 0.0
+			x1 := c1 > c0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str[:c1])).x : (x0 + max(char_adv_est, 10.0))
+			_draw_wavy_squiggle(dl, base_x + x0, base_x + max(x1, x0 + 8.0), ly + line_h - 1.5, im.GetColorU32ImVec4(thm.with_alpha(st.diag_warn_fg, 0.88)), _studio_zoom_val())
 		}
 
 		line_diags, has_line_diags := diags_on_line[ln]
@@ -3588,20 +4693,59 @@ _draw_syntax_code_surface :: proc(
 		}
 
 		d, has_d := diag_by_line[ln]
+		eol_extra_px := f32(12.0) * _studio_zoom_val()
+		line_end_x := cur_x
+		if fi_f, has_fold_here := fold_by_start[ln]; has_fold_here && ide.fold_regions[fi_f].collapsed {
+			fr_c := ide.fold_regions[fi_f]
+			pill_txt := fmt.ctprintf("{{ ... %d lines }}", max(fr_c.end_line - fr_c.start_line, 1))
+			pill_x := base_x + line_end_x + eol_extra_px
+			pill_sz := im.CalcTextSize(pill_txt)
+			im.DrawList_AddRectFilled(dl, {pill_x - 4.0, ly + 1.0}, {pill_x + pill_sz.x + 4.0, ly + line_h - 1.0}, im.GetColorU32ImVec4(thm.with_alpha(p.accent, 0.22)), 3.0)
+			im.DrawList_AddText(dl, {pill_x, ly}, im.GetColorU32ImVec4(p.accent), pill_txt)
+			eol_extra_px += pill_sz.x + 14.0 * _studio_zoom_val()
+		}
+		if !ide.hide_inlay_hints && !has_d && !is_unused_imp {
+			if hint_str, has_hint := ide.intel_inlay_hints[ln]; has_hint && hint_str != "" {
+				hc := fmt.ctprintf("%s", hint_str)
+				im.DrawList_AddText(dl, {base_x + line_end_x + eol_extra_px, ly}, im.GetColorU32ImVec4(thm.with_alpha(p.text_muted, 0.56)), hc)
+				eol_extra_px += im.CalcTextSize(hc).x + 12.0 * _studio_zoom_val()
+			}
+		}
+		if !ide.hide_codelens && !has_d && !is_unused_imp {
+			if cl_b, has_cl := ide.codelens[ln]; has_cl && cl_b.badge_txt != "" {
+				cl_col := cl_b.is_bp ? thm.with_alpha(p.accent, 0.85) : thm.with_alpha(p.text_muted, 0.70)
+				cl_u32 := im.GetColorU32ImVec4(cl_col)
+				cl_x   := base_x + line_end_x + eol_extra_px
+				if cl_b.icon != nil {
+					icon_font := widgets.base_font != nil ? widgets.base_font : im.GetFont()
+					icon_px   := max(line_h * 0.85, 11.0)
+					im.DrawList_AddTextImFontPtr(dl, icon_font, icon_px, {cl_x, ly + (line_h - icon_px) * 0.5}, cl_u32, cl_b.icon)
+					cl_x += icon_px + 3.0
+				}
+				im.DrawList_AddText(dl, {cl_x, ly}, cl_u32, fmt.ctprintf("%s", cl_b.badge_txt))
+			}
+		}
 		if _studio.show_error_lens && (has_d || (is_unused_imp && len(line_str) > 0)) {
 			d_msg := has_d ? d.message : "Unused import (press Alt+Enter to remove)"
-			line_end_x := len(line_str) > 0 ? im.CalcTextSize(fmt.ctprintf("%s", line_str)).x : 0.0
 			base_col := !has_d ? p.text_muted : (d.is_warning ? st.diag_warn_fg : st.diag_err_fg)
 			ghost_col := thm.with_alpha(base_col, (has_d && d.is_stale) ? 0.42 : 0.80)
 			icon_glyph := !has_d ? icons.ICON_MD_LIGHTBULB : (d.is_warning ? icons.ICON_MD_WARNING : icons.ICON_MD_ERROR)
+			icon_font  := widgets.base_font != nil ? widgets.base_font : im.GetFont()
+			icon_px    := max(line_h * 0.85, 11.0)
 
 			lens_pref := widgets.utf8_safe_prefix(d_msg, 88)
 			lens_msg  := len(lens_pref) < len(d_msg) ? fmt.tprintf("%s...", lens_pref) : d_msg
-			ghost_txt := fmt.ctprintf("// %s %s", icon_glyph, lens_msg)
+			pre_txt   := cstring("// ")
+			msg_txt   := fmt.ctprintf(" %s", lens_msg)
 			ghost_x   := base_x + line_end_x + 16.0 * _studio_zoom_val()
-			im.DrawList_AddText(dl, {ghost_x, ly}, im.GetColorU32ImVec4(ghost_col), ghost_txt)
+			pre_w     := im.CalcTextSize(pre_txt).x
+			msg_w     := im.CalcTextSize(msg_txt).x
+			col_u32   := im.GetColorU32ImVec4(ghost_col)
+			im.DrawList_AddText(dl, {ghost_x, ly}, col_u32, pre_txt)
+			im.DrawList_AddTextImFontPtr(dl, icon_font, icon_px, {ghost_x + pre_w, ly + (line_h - icon_px) * 0.5}, col_u32, fmt.ctprintf("%s", icon_glyph))
+			im.DrawList_AddText(dl, {ghost_x + pre_w + icon_px + 2.0, ly}, col_u32, msg_txt)
 
-			ghost_sz  := im.CalcTextSize(ghost_txt)
+			ghost_sz  := im.Vec2{pre_w + icon_px + 2.0 + msg_w, line_h}
 			ghost_hov := allow_chip_hover && mpos_chip.x >= ghost_x && mpos_chip.x <= ghost_x + ghost_sz.x && mpos_chip.y >= ly && mpos_chip.y <= ly + line_h
 			if ghost_hov {
 				gutter_tooltip_shown = true
@@ -3612,58 +4756,6 @@ _draw_syntax_code_surface :: proc(
 					qf_clicked_anchor = {ghost_x, ly + line_h + 2.0}
 				}
 			}
-		}
-	}
-
-	// 5. Viewport-Pinned Line-Number Gutter (always anchored to `gutter_x = win_pos.x` so horizontal scroll & zoom never clip digits!)
-	im.DrawList_AddRectFilled(dl, {gutter_x, win_pos.y}, {gutter_x + gutter_w, win_pos.y + win_h}, im.GetColorU32ImVec4(st.gutter_bg))
-	im.DrawList_AddLine(dl, {gutter_x + gutter_w, win_pos.y}, {gutter_x + gutter_w, win_pos.y + win_h}, im.GetColorU32ImVec4(p.border_subtle), 1.0)
-	for ln_i in vis_first ..= vis_last {
-		ln := ln_i + 1
-		ly := origin.y + pad_y + f32(ln_i) * line_h
-		if ly + line_h < win_pos.y || ly > win_pos.y + win_h do continue
-		d, has_d := diag_by_line[ln]
-		is_unused_imp_gutter := !is_scoped_body && _is_unused_import_line(ide, ln)
-		if has_d || is_unused_imp_gutter {
-			lb_base := has_d ? (d.is_warning ? st.diag_warn_fg : st.diag_err_fg) : p.text_muted
-			lb_col  := thm.with_alpha(lb_base, (has_d && d.is_stale) ? 0.50 : 0.96)
-			im.DrawList_AddText(dl, {gutter_x + 4.0, ly}, im.GetColorU32ImVec4(lb_col), icons.ICON_MD_LIGHTBULB)
-			drop_x := gutter_x + 4.0 + max(line_h * 0.78, 10.0)
-			im.DrawList_AddText(dl, {drop_x, ly}, im.GetColorU32ImVec4(thm.with_alpha(lb_col, 0.85)), icons.ICON_MD_ARROW_DROP_DOWN)
-
-			lb_hov := allow_chip_hover && mpos_chip.x >= gutter_x && mpos_chip.x < gutter_x + gutter_w && mpos_chip.y >= ly && mpos_chip.y < ly + line_h
-			if lb_hov {
-				gutter_tooltip_shown = true
-				im.SetMouseCursor(.Hand)
-				if has_d {
-					widgets.tooltip_unchecked(fmt.ctprintf("Line %d:%d — %s\n(Click lightbulb or press Alt+Enter for Quick Fixes)", d.line, d.column, d.message))
-				} else {
-					widgets.tooltip_unchecked(fmt.ctprintf("Line %d — Unused import\n(Click lightbulb or press Alt+Enter for Quick Fixes)", ln))
-				}
-				if im.IsMouseClicked(.Left) {
-					qf_clicked_line   = ln
-					qf_clicked_anchor = {gutter_x + lb_slot_w + 4.0, ly + line_h + 2.0}
-				}
-			}
-		}
-		num_col := ln == caret_ln ? p.accent : p.text_muted
-		num_txt := fmt.ctprintf("%d", ln)
-		num_sz  := im.CalcTextSize(num_txt)
-		num_x   := gutter_x + lb_slot_w + max(num_slot_w - num_sz.x, 4.0)
-		im.DrawList_AddText(dl, {num_x, ly}, im.GetColorU32ImVec4(num_col), num_txt)
-	}
-
-	// Scrollbar Overview Ruler diagnostic tick marks on right edge of viewport
-	if len(diags) > 0 && win_h > 36.0 {
-		ov_x0 := win_pos.x + win_w - 13.0
-		ov_x1 := win_pos.x + win_w - 4.0
-		ov_h  := max(win_h - 24.0, 20.0)
-		for d in diags {
-			if !diagnostic_matches_active_file(d.file, active_file) do continue
-			frac := f32(clamp(d.line - 1, 0, max(num_lines - 1, 1))) / f32(max(num_lines, 1))
-			ry := win_pos.y + 6.0 + frac * ov_h
-			rcol := d.is_warning ? st.diag_warn_fg : st.diag_err_fg
-			im.DrawList_AddRectFilled(dl, {ov_x0, ry}, {ov_x1, ry + 3.0}, im.GetColorU32ImVec4(thm.with_alpha(rcol, 0.90)), 1.0)
 		}
 	}
 
@@ -3711,6 +4803,21 @@ _draw_syntax_code_surface :: proc(
 							break
 						}
 					}
+					if !read_only && im.IsMouseClicked(.Left) {
+						if io.KeyAlt && !io.KeyCtrl {
+							c_off := _clamp_utf8_boundary(src_now, hls + clamp(hit_col >= 0 ? hit_col : len(hline), 0, len(hline)))
+							if c_off != ide.cursor_pos {
+								prev_a := context.allocator
+								context.allocator = runtime.default_allocator()
+								dup_mc := false
+								for ex in ide.extra_cursors do if ex.pos == c_off { dup_mc = true; break }
+								if !dup_mc do append(&ide.extra_cursors, Multi_Cursor_Point{pos = c_off, sel_start = c_off, sel_end = c_off})
+								context.allocator = prev_a
+							}
+						} else if !io.KeyAlt && len(ide.extra_cursors) > 0 {
+							clear(&ide.extra_cursors)
+						}
+					}
 					if ident, rec, ok := odin_ident_at(hline, hit_col); ok {
 						if io.KeyCtrl {
 							im.SetMouseCursor(.Hand)
@@ -3745,6 +4852,11 @@ _draw_syntax_code_surface :: proc(
 							hover_peek_str = base_info
 						} else if hover_unsafe_warn != nil {
 							hover_peek_str = fmt.tprintf("Odin Low-Level / Pointer Primitive: %s", ident)
+						}
+						if live_v, has_live := query_live_state_hover_value(ident, rec, context.temp_allocator); has_live {
+							hover_peek_str = hover_peek_str != "" \
+								? fmt.tprintf("%s\n[LIVE PLAY] = %s", hover_peek_str, live_v) \
+								: fmt.tprintf("%s\n[LIVE PLAY] = %s", ident, live_v)
 						}
 						hover_ident_hash = _fnv1a_src(ident) ~ (u64(h_ln_i + 1) << 32)
 					}
@@ -3842,7 +4954,75 @@ _draw_syntax_code_surface :: proc(
 	}
 
 	ide.last_scroll_y = im.GetScrollY()
-	im.EndChild()
+	draw_scrollbar_ticks(dl, win_pos, {win_w, win_h}, num_lines, diags, active_file, find_lines[:], ide.intel_occs[:], insp_lines[:])
+	im.EndChild() // end ##code_text_pane
+
+	// 5. Independent Reserved Left Gutter (zero overlap/clipping with horizontal code scrolling!)
+	gutter_x   := outer_pos.x
+	gutter_top := outer_pos.y
+	gutter_h   := outer_size.y
+	im.DrawList_PushClipRect(outer_dl, {gutter_x, gutter_top}, {gutter_x + gutter_w + 1.0, gutter_top + gutter_h}, true)
+	im.DrawList_AddRectFilled(outer_dl, {gutter_x, gutter_top}, {gutter_x + gutter_w, gutter_top + gutter_h}, im.GetColorU32ImVec4(st.gutter_bg))
+	im.DrawList_AddLine(outer_dl, {gutter_x + gutter_w, gutter_top}, {gutter_x + gutter_w, gutter_top + gutter_h}, im.GetColorU32ImVec4(p.border_subtle), 1.0)
+	for ln_i in vis_first ..= vis_last {
+		ln := ln_i + 1
+		ly := origin.y + pad_y + f32(ln_i) * line_h
+		if ly + line_h < gutter_top || ly > gutter_top + gutter_h do continue
+		d, has_d := diag_by_line[ln]
+		is_unused_imp_gutter := !is_scoped_body && _is_unused_import_line(ide, ln)
+		if has_d || is_unused_imp_gutter {
+			lb_base   := has_d ? (d.is_warning ? st.diag_warn_fg : st.diag_err_fg) : p.text_muted
+			lb_col    := thm.with_alpha(lb_base, (has_d && d.is_stale) ? 0.50 : 0.96)
+			icon_font := widgets.base_font != nil ? widgets.base_font : im.GetFont()
+			icon_px   := max(line_h * 0.85, 11.0)
+			icon_y    := ly + (line_h - icon_px) * 0.5
+			im.DrawList_AddTextImFontPtr(outer_dl, icon_font, icon_px, {gutter_x + 4.0, icon_y}, im.GetColorU32ImVec4(lb_col), icons.ICON_MD_LIGHTBULB)
+			drop_x := gutter_x + 4.0 + max(line_h * 0.78, 10.0)
+			im.DrawList_AddTextImFontPtr(outer_dl, icon_font, icon_px, {drop_x, icon_y}, im.GetColorU32ImVec4(thm.with_alpha(lb_col, 0.85)), icons.ICON_MD_ARROW_DROP_DOWN)
+
+			lb_hov := allow_chip_hover && mpos_chip.x >= gutter_x && mpos_chip.x < gutter_x + gutter_w && mpos_chip.y >= max(ly, gutter_top) && mpos_chip.y < min(ly + line_h, gutter_top + gutter_h)
+			if lb_hov {
+				gutter_tooltip_shown = true
+				im.SetMouseCursor(.Hand)
+				if has_d {
+					widgets.tooltip_unchecked(fmt.ctprintf("Line %d:%d — %s\n(Click lightbulb or press Alt+Enter for Quick Fixes)", d.line, d.column, d.message))
+				} else {
+					widgets.tooltip_unchecked(fmt.ctprintf("Line %d — Unused import\n(Click lightbulb or press Alt+Enter for Quick Fixes)", ln))
+				}
+				if im.IsMouseClicked(.Left) {
+					qf_clicked_line   = ln
+					qf_clicked_anchor = {gutter_x + lb_slot_w + 4.0, ly + line_h + 2.0}
+				}
+			}
+		}
+		num_col := ln == caret_ln ? p.accent : p.text_muted
+		num_txt := fmt.ctprintf("%d", ln)
+		num_sz  := im.CalcTextSize(num_txt)
+		num_x   := gutter_x + lb_slot_w + max(num_slot_w - num_sz.x, 4.0)
+		im.DrawList_AddText(outer_dl, {num_x, ly}, im.GetColorU32ImVec4(num_col), num_txt)
+
+		if fi_g, has_fg := fold_by_start[ln]; has_fg {
+			fr_g := &ide.fold_regions[fi_g]
+			chev: cstring = fr_g.collapsed ? icons.ICON_MD_CHEVRON_RIGHT : icons.ICON_MD_EXPAND_MORE
+			chev_x    := gutter_x + gutter_w - max(line_h * 0.72, 10.0)
+			icon_font := widgets.base_font != nil ? widgets.base_font : im.GetFont()
+			icon_px   := max(line_h * 0.85, 11.0)
+			im.DrawList_AddTextImFontPtr(outer_dl, icon_font, icon_px, {chev_x, ly + (line_h - icon_px) * 0.5}, im.GetColorU32ImVec4(fr_g.collapsed ? p.accent : thm.with_alpha(p.text_muted, 0.75)), chev)
+			if allow_chip_hover && mpos_chip.x >= chev_x - 4.0 && mpos_chip.x <= gutter_x + gutter_w && mpos_chip.y >= max(ly, gutter_top) && mpos_chip.y < min(ly + line_h, gutter_top + gutter_h) {
+				gutter_tooltip_shown = true
+				im.SetMouseCursor(.Hand)
+				if im.IsMouseClicked(.Left) {
+					fr_g.collapsed = !fr_g.collapsed
+				}
+			}
+		}
+	}
+	im.DrawList_PopClipRect(outer_dl)
+	// Sticky Scroll enclosing `proc` / `struct` header spans both pinned gutter + code pane cleanly
+	if sticky_jmp := draw_sticky_scroll_header(outer_dl, outer_pos, outer_size.x, gutter_w, line_h, top_vis_ln, ide.fold_regions[:], surface_hovered); sticky_jmp > 0 {
+		_jump_ide_to_line(ide, sticky_jmp)
+	}
+	im.EndChild() // end outer child_id
 	im.PopFont()
 
 	if qf_clicked_line > 0 {
@@ -3862,7 +5042,7 @@ _draw_syntax_code_surface :: proc(
 			d_qf, has_dqf := diag_by_line[ide.qf_line]
 			un_qf := !is_scoped_body && _is_unused_import_line(ide, ide.qf_line)
 			d_msg := has_dqf ? d_qf.message : (un_qf ? "Unused import" : "")
-			qf_list := build_line_quick_fixes(src_now, ide.qf_line, d_msg, un_qf, context.temp_allocator, active_file)
+			qf_list := build_line_quick_fixes(src_now, ide.qf_line, d_msg, un_qf, context.temp_allocator, active_file, ide.cursor_pos)
 			valid_qfs := make([dynamic]Quick_Fix_Action, 0, len(qf_list), context.temp_allocator)
 			for qf in qf_list {
 				if (qf.kind == .Inject_Import || qf.kind == .Open_Imports_Popup) && is_scoped_body {
@@ -3930,20 +5110,72 @@ _draw_syntax_code_surface :: proc(
 	keep_ac_for_popup := ide.ac_open && (ide.ac_popup_interacting || ide.ac_pending_accept)
 	caret_in_view := caret_bottom_y >= win_pos.y - line_h && caret_top_y <= win_pos.y + win_h + line_h
 	if (input_active || keep_ac_for_popup) && caret_in_view && ide.cursor_pos != ide.ac_dismissed_pos {
-		ac_items, rep_start := query_autocomplete_suggestions(src_now, ide.cursor_pos, pins, ide.ac_force_open, is_scoped_body, context.temp_allocator)
+		pub_rev := autocomplete_pub_revision()
+		_, _, _, cat_gen := engine.proc_catalog_stats()
+		cache_hit := ide.ac_cache_valid &&
+		             ide.ac_cache_hash == ide.cache_hash &&
+		             ide.ac_cache_cpos == ide.cursor_pos &&
+		             ide.ac_cache_force == ide.ac_force_open &&
+		             ide.ac_cache_scoped == is_scoped_body &&
+		             ide.ac_cache_pins_len == len(pins) &&
+		             ide.ac_cache_pub_rev == pub_rev &&
+		             ide.ac_cache_cat_gen == cat_gen
+		if !cache_hit {
+			query_changed := !ide.ac_cache_valid || ide.ac_cache_cpos != ide.cursor_pos || ide.ac_cache_hash != ide.cache_hash
+			fresh_items, fresh_rep_start := query_autocomplete_suggestions(src_now, ide.cursor_pos, pins, ide.ac_force_open, is_scoped_body, context.temp_allocator)
+			_clear_ide_ac_cache(ide)
+			prev_ac_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			for fi in fresh_items {
+				append(&ide.ac_cache_items, Autocomplete_Item{
+					label           = fi.label != ""           ? strings.clone(fi.label)           : "",
+					insert_text     = fi.insert_text != ""     ? strings.clone(fi.insert_text)     : "",
+					detail          = fi.detail != ""          ? strings.clone(fi.detail)          : "",
+					kind            = fi.kind,
+					score           = fi.score,
+					auto_import_pkg = fi.auto_import_pkg != "" ? strings.clone(fi.auto_import_pkg) : "",
+				})
+			}
+			context.allocator = prev_ac_a
+			ide.ac_cache_valid     = true
+			ide.ac_cache_hash      = ide.cache_hash
+			ide.ac_cache_cpos      = ide.cursor_pos
+			ide.ac_cache_force     = ide.ac_force_open
+			ide.ac_cache_scoped    = is_scoped_body
+			ide.ac_cache_pins_len  = len(pins)
+			ide.ac_cache_pub_rev   = pub_rev
+			ide.ac_cache_cat_gen   = cat_gen
+			ide.ac_cache_rep_start = fresh_rep_start
+			if query_changed {
+				ide.ac_selected_idx = 0
+			}
+		}
+		ac_items  := ide.ac_cache_items[:]
+		rep_start := ide.ac_cache_rep_start
 		if len(ac_items) > 0 {
-			ide.ac_open          = true
-			ide.ac_replace_start = rep_start
+			ide.ac_open = true
+			if !ide.ac_pending_accept {
+				ide.ac_replace_start = rep_start
+				ide.ac_replace_end   = ide.cursor_pos
+			}
 			if ide.ac_selected_idx < 0 {
 				ide.ac_selected_idx = len(ac_items) - 1
 			} else if ide.ac_selected_idx >= len(ac_items) {
 				ide.ac_selected_idx = 0
 			}
-			sel_ins := ac_items[ide.ac_selected_idx].insert_text
+			sel_item := ac_items[ide.ac_selected_idx]
+			sel_ins := sel_item.insert_text
 			n_ins := min(len(sel_ins), len(ide.ac_accept_text) - 1)
 			if n_ins > 0 do copy(ide.ac_accept_text[:n_ins], sel_ins[:n_ins])
 			ide.ac_accept_text[n_ins] = 0
 			ide.ac_accept_len = n_ins
+			if sel_item.auto_import_pkg != "" {
+				na := min(len(sel_item.auto_import_pkg), len(ide.ac_accept_auto_import) - 1)
+				if na > 0 do copy(ide.ac_accept_auto_import[:na], sel_item.auto_import_pkg[:na])
+				ide.ac_accept_auto_import[na] = 0
+			} else {
+				ide.ac_accept_auto_import[0] = 0
+			}
 
 			// JetBrains-style translucent inline ghost completion preview at the caret
 			if input_active && !read_only && sel_ins != "" && ide.caret_line >= 1 && ide.caret_line <= len(ls_now) {
@@ -3994,7 +5226,11 @@ _draw_syntax_code_surface :: proc(
 	}
 
 	if input_active {
-		if tip, has_tip := extract_call_tip_info(src_now, ide.cursor_pos, context.temp_allocator); has_tip {
+		if tip, has_tip := extract_call_tip_info(src_now, ide.cursor_pos, context.temp_allocator, ide.call_tip_overload_idx); has_tip {
+			if len(tip.overloads) > 1 && io.KeyAlt && !io.KeyCtrl {
+				if im.IsKeyPressed(.UpArrow, false) do ide.call_tip_overload_idx -= 1
+				else if im.IsKeyPressed(.DownArrow, false) do ide.call_tip_overload_idx += 1
+			}
 			prefer_above := !ac_active_drawn || !ac_placed_above
 			_draw_call_tip_pill(caret_screen_pos.x, caret_top_y, caret_bottom_y, prefer_above, tip)
 		}
@@ -4097,6 +5333,10 @@ _draw_call_tip_pill :: proc(caret_x, line_top_y, line_bottom_y: f32, prefer_abov
 			im.SameLine(0, 5)
 			im.TextColored(st.sig_return_fg, "%s", fmt.ctprintf("%s", tip.signature[ret_idx:]))
 		}
+		if len(tip.overloads) > 1 {
+			im.SameLine(0, 8)
+			widgets.text_disabledf("(%d/%d Alt+Up/Dn)", tip.active_overload + 1, len(tip.overloads))
+		}
 	}
 	im.End()
 	im.PopStyleVar(3)
@@ -4191,10 +5431,20 @@ _draw_autocomplete_popup :: proc(caret_x, line_top_y, line_bottom_y: f32, items:
 
 			if im.InvisibleButton(fmt.ctprintf("##ac_it_%d", idx), {avail_w, row_h}) {
 				ide.ac_selected_idx     = idx
+				if ide.ac_replace_end < ide.ac_replace_start {
+					ide.ac_replace_end = ide.ac_cache_valid ? ide.ac_cache_cpos : ide.cursor_pos
+				}
 				n_ins := min(len(item.insert_text), len(ide.ac_accept_text) - 1)
 				if n_ins > 0 do copy(ide.ac_accept_text[:n_ins], item.insert_text[:n_ins])
 				ide.ac_accept_text[n_ins] = 0
 				ide.ac_accept_len       = n_ins
+				if item.auto_import_pkg != "" {
+					na := min(len(item.auto_import_pkg), len(ide.ac_accept_auto_import) - 1)
+					if na > 0 do copy(ide.ac_accept_auto_import[:na], item.auto_import_pkg[:na])
+					ide.ac_accept_auto_import[na] = 0
+				} else {
+					ide.ac_accept_auto_import[0] = 0
+				}
 				ide.ac_pending_accept   = true
 				ide.next_edit_immediate = true
 				ide.ac_refocus_input    = true
@@ -4415,7 +5665,7 @@ _draw_using_spaces_popup :: proc(
 		}
 		terms := widgets.search_terms(sr.query)
 		im.Separator()
-		for spec in USING_SPACE_CATALOG {
+		for spec in get_using_space_catalog(context.temp_allocator) {
 			if !spec.hot_safe do continue
 			if len(terms) > 0 && !widgets.search_match(fmt.tprintf("%s %s %s", spec.label, spec.description, spec.pkg_alias), terms) {
 				continue
@@ -4472,7 +5722,7 @@ _draw_using_spaces_popup :: proc(
 	}
 	im.Separator()
 
-	for spec in USING_SPACE_CATALOG {
+	for spec in get_using_space_catalog(context.temp_allocator) {
 		if spec.id == "self" do continue
 		if len(terms) > 0 && !widgets.search_match(fmt.tprintf("%s %s %s", spec.label, spec.description, spec.pkg_alias), terms) {
 			continue
@@ -4509,7 +5759,7 @@ _draw_scoped_using_chip_bar :: proc(sc: ^_Scoped_Popup_State, popup_id: cstring,
 	}
 	widgets.tooltip("Select Odin `using` scopes and packages (`using self` Blueprint vars, `using math`, `using linalg`, `ease`, `rand`) without guessing imports!")
 
-	for spec in USING_SPACE_CATALOG {
+	for spec in get_using_space_catalog(context.temp_allocator) {
 		if !spec.hot_safe do continue
 		if sc.using_query_cb(spec.id, sc.commit_user_ptr) {
 			im.SameLine()
@@ -5412,12 +6662,23 @@ _walk_odin_dir :: proc(dir: string, repo_root: string, depth: int) {
 	if rerr != nil do return
 
 	for e in entries {
-		if strings.has_prefix(e.name, ".") || e.name == "external" || e.name == "library" do continue
+		if strings.has_prefix(e.name, ".") || e.name == "external" || e.name == "library" || e.name == "builds" do continue
 		full, _ := filepath.join({dir, e.name}, context.temp_allocator)
 		norm_full, _ := strings.replace_all(full, "\\", "/", context.temp_allocator)
 		if e.type == .Directory || (e.type == .Symlink && os.is_dir(full)) {
 			_walk_odin_dir(full, repo_root, depth + 1)
-		} else if strings.has_suffix(e.name, ".odin") || strings.has_suffix(e.name, ".bodin") {
+		} else if strings.has_suffix(e.name, ".odin") {
+			if strings.has_suffix(e.name, "_mhgraph_generated.odin") || e.name == "bp_nodes_wrappers_generated.odin" {
+				continue
+			}
+			prev_a := context.allocator
+			context.allocator = runtime.default_allocator()
+			append(&_studio.discovered_files, strings.clone(norm_full))
+			context.allocator = prev_a
+		} else if strings.has_suffix(e.name, ".bodin") {
+			// Skip binary/layout .bodin sidecar duplicate when sibling .odin exists cleanly.
+			sib_odin := engine.vg_bodin_sibling_odin_path(norm_full, context.temp_allocator)
+			if sib_odin != "" && os.exists(sib_odin) do continue
 			prev_a := context.allocator
 			context.allocator = runtime.default_allocator()
 			append(&_studio.discovered_files, strings.clone(norm_full))
@@ -5449,7 +6710,7 @@ _outline_symbol_visual :: proc(k: Outline_Symbol_Kind) -> (icon: cstring, col: i
 	return ic, scol
 }
 
-@(private = "file")
+@(private)
 _jump_to_tab_line :: proc(tab: ^_Tab_Doc, target_ln: int, target_col: int = 1) {
 	if tab == nil do return
 	src := _c_buf_string(tab.buf)
@@ -5841,7 +7102,7 @@ draw_micro_studio_window :: proc() {
 		paired_bodin = act_bp_tab.paired_bodin
 	}
 
-	bp_btn_w: f32 = is_bp_script ? 210.0 : (paired_bodin != "" ? 170.0 : 124.0)
+	bp_btn_w: f32 = is_bp_script ? 210.0 : (has_act_for_bp ? 270.0 : 124.0)
 	_toolbar_sameline_if_fits(bp_btn_w)
 	if is_bp_script {
 		im.PushStyleColorImVec4(.Button, st.compile_btn_bg)
@@ -5855,17 +7116,22 @@ draw_micro_studio_window :: proc() {
 		}
 		im.PopStyleColor(2)
 		widgets.tooltip("Switch back to visual node graph view for this `.bodin` Blueprint (`F12`)")
-	} else if has_act_for_bp && paired_bodin != "" {
-		if im.Button(fmt.ctprintf("%s Open %s", icons.ICON_MD_ACCOUNT_TREE, filepath.base(paired_bodin))) {
+	} else if has_act_for_bp {
+		view_tgt := paired_bodin != "" ? paired_bodin : act_path_bp
+		view_lbl := paired_bodin != "" ? fmt.ctprintf("%s Open %s (F12)", icons.ICON_MD_ACCOUNT_TREE, filepath.base(paired_bodin)) : fmt.ctprintf("%s Visual Graph (F12)", icons.ICON_MD_ACCOUNT_TREE)
+		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.accent, 0.24))
+		if im.Button(view_lbl) || (_studio.window_focused && im.IsKeyPressed(.F12, false)) {
 			if _studio.switch_to_bp_cb != nil {
-				_studio.switch_to_bp_cb(paired_bodin)
+				_studio.switch_to_bp_cb(view_tgt)
 			} else {
 				wnd.open("mh_visual_script")
 			}
 		}
-		widgets.tooltip("Open paired visual `.bodin` Blueprint graph for this script")
-	} else if has_act_for_bp {
-		if im.Button(fmt.ctprintf("%s + @(bp_node)", icons.ICON_MD_ACCOUNT_TREE)) {
+		im.PopStyleColor()
+		widgets.tooltip(paired_bodin != "" ? "Open paired visual `.bodin` Blueprint graph (`F12`)" : "Open this pure `.odin` script visually as node cards & event flows (`F12`, saves `.odin` only!)")
+
+		im.SameLine(0, 4)
+		if im.Button(fmt.ctprintf("%s + @(bp_node)", icons.ICON_MD_ADD)) {
 			act_t := &_studio.tabs[_studio.active_tab]
 			cur_s := _c_buf_string(act_t.buf)
 			sep := (cur_s != "" && !strings.has_suffix(cur_s, "\n")) ? "\n\n" : "\n"
@@ -5881,9 +7147,9 @@ draw_micro_studio_window :: proc() {
 		widgets.tooltip("Expose a pure `.odin` procedure as a visual Blueprint Studio node via `@(bp_node)`")
 	} else {
 		im.BeginDisabled()
-		im.Button(fmt.ctprintf("%s Blueprint Studio", icons.ICON_MD_ACCOUNT_TREE))
+		im.Button(fmt.ctprintf("%s Visual Graph", icons.ICON_MD_ACCOUNT_TREE))
 		im.EndDisabled()
-		widgets.tooltip("Open a `.bodin` file or create one from File Explorer to edit a visual Blueprint graph")
+		widgets.tooltip("Open any `.odin` or `.bodin` script to edit it visually as nodes")
 	}
 
 	if _studio.active_tab >= 0 && _studio.active_tab < len(_studio.tabs) {
@@ -6363,35 +7629,41 @@ draw_micro_studio_window :: proc() {
 					widgets.tooltip("One-click migrate legacy `moonhug:` imports in this file to `haati:` / `project:`")
 				}
 
-				if _studio.switch_to_bp_cb != nil && strings.has_suffix(strings.to_lower(act.abs_path, context.temp_allocator), ".bodin") {
+				act_lo := strings.to_lower(act.abs_path, context.temp_allocator)
+				if _studio.switch_to_bp_cb != nil && (strings.has_suffix(act_lo, ".bodin") || strings.has_suffix(act_lo, ".odin")) {
 					im.SameLine(0, 8)
 					im.PushStyleColorImVec4(.Button, thm.with_alpha(p.accent, 0.22))
 					im.PushStyleColorImVec4(.Text, p.accent)
-					if im.SmallButton(fmt.ctprintf("%s View in Blueprint Graph##bc_view_bp", icons.ICON_MD_ACCOUNT_TREE)) {
+					if im.SmallButton(fmt.ctprintf("%s Visual Graph##bc_view_bp", icons.ICON_MD_ACCOUNT_TREE)) {
 						_studio.switch_to_bp_cb(act.abs_path)
 					}
 					im.PopStyleColor(2)
 					if has_encl {
-						widgets.tooltip(fmt.ctprintf("Jump to Blueprint Graph view (`F12`) — currently inside `%s`", encl_name))
+						widgets.tooltip(fmt.ctprintf("View in Visual Graph (`F12`) — currently inside `%s`", encl_name))
 					} else {
-						widgets.tooltip("Jump to Blueprint Graph view (`F12`)")
+						widgets.tooltip("View in Visual Graph (`F12`)")
 					}
 				}
 			} else {
 				_draw_ide_footer_telemetry(&_studio.ide)
 			}
 
-			_ = _draw_sibling_diag_banner(snap.diagnostics, act.abs_path)
+			main_diags := (snap.checked_file == "" || engine.paths_equal(snap.checked_file, act.abs_path)) ? snap.diagnostics : nil
+			_ = _draw_sibling_diag_banner(main_diags, act.abs_path)
 			if is_core {
 				_draw_core_script_warning_banner(&act.core_warn_dismissed, false, "main_core")
 			}
 
 			// SEGMENT 2: Center Code Surface (`_studio.code_zoom`)
+			refs_h := refs_tray_is_open() ? f32(128.0) : f32(0.0)
 			prob_h := clamp(_studio.problems_height, 44.0, max(im.GetContentRegionAvail().y * 0.45, 56.0))
-			ed_h   := max(im.GetContentRegionAvail().y - prob_h - widgets.SPLITTER_SIZE - 4.0, 120.0)
+			ed_h   := max(im.GetContentRegionAvail().y - prob_h - refs_h - widgets.SPLITTER_SIZE - 4.0, 120.0)
 			im.PushIDInt(i32(act.uid))
-			main_surf_edited := _draw_syntax_code_surface("##main_studio_code", &act.buf, {0, ed_h}, snap.diagnostics, &_studio.ide, nil, false, &act.scroll_line, &act.undo, &act.dirty, act.pkg_dir, act.abs_path, false)
+			main_surf_edited := _draw_syntax_code_surface("##main_studio_code", &act.buf, {0, ed_h}, main_diags, &_studio.ide, nil, false, &act.scroll_line, &act.undo, &act.dirty, act.pkg_dir, act.abs_path, false)
 			im.PopID()
+			if refs_h > 0 {
+				draw_references_tray(refs_h)
+			}
 			act.cursor_pos = _studio.ide.cursor_pos
 			act.scroll_y   = _studio.ide.last_scroll_y
 			if main_surf_edited {
@@ -6424,12 +7696,12 @@ draw_micro_studio_window :: proc() {
 					_, _, _, _, hot_stderr := engine.hot_cartridge_status()
 					if snap.stage == .Pending_Syntax && hot_stderr == "" {
 						widgets.text_disabledf("Typing... waiting %.2fs idle before checking problems", get_problem_check_delay_sec())
-					} else if len(snap.diagnostics) == 0 && hot_stderr == "" && snap.stage != .Compiler_Error && snap.stage != .Syntax_Error {
+					} else if len(main_diags) == 0 && hot_stderr == "" && snap.stage != .Compiler_Error && snap.stage != .Syntax_Error {
 						im.TextColored(p.status_success, icons.ICON_MD_CHECK + " 0 Compiler Problems — Syntax & Types Clean")
-					} else if len(snap.diagnostics) == 0 && hot_stderr == "" {
+					} else if len(main_diags) == 0 && hot_stderr == "" {
 						im.TextColored(p.status_error, "%s", fmt.ctprintf("%s Typecheck Error — click status pill or Save & Check", icons.ICON_MD_ERROR))
 					} else if act != nil {
-						_draw_surface_diagnostics_panel("studio_diag", snap.diagnostics, &_studio.ide, act, hot_stderr, 84.0, true, true)
+						_draw_surface_diagnostics_panel("studio_diag", main_diags, &_studio.ide, act, hot_stderr, 84.0, true, true)
 					}
 				}
 				im.EndChild()
@@ -6445,6 +7717,58 @@ draw_micro_studio_window :: proc() {
 		}
 	}
 	im.EndChild()
+	draw_search_everywhere_modal()
+	if se_cmd := consume_search_everywhere_command(context.temp_allocator); se_cmd != "" {
+		has_act_cmd := _studio.active_tab >= 0 && _studio.active_tab < len(_studio.tabs)
+		switch se_cmd {
+		case "cmd:format":
+			if has_act_cmd {
+				act_t := &_studio.tabs[_studio.active_tab]
+				if _studio.ide.surface_id_seq == 0 {
+					_studio.next_tab_uid += 1
+					_studio.ide.surface_id_seq = _studio.next_tab_uid
+				}
+				format_document_async_request(_studio.ide.surface_id_seq, _studio.ide.doc_edit_rev, _c_buf_string(act_t.buf), false)
+			}
+		case "cmd:rename":
+			if has_act_cmd {
+				act_t := &_studio.tabs[_studio.active_tab]
+				s_cur := _c_buf_string(act_t.buf)
+				if sym := extract_ident_at(s_cur, _studio.ide.cursor_pos); sym != "" {
+					_, _, _, is_loc := compute_semantic_rename_plan(act_t.abs_path, s_cur, _studio.ide.cursor_pos, "__TMP__", nil, context.temp_allocator)
+					prev_a := context.allocator
+					context.allocator = runtime.default_allocator()
+					if _studio.ide.rename_old_sym != "" do delete(_studio.ide.rename_old_sym)
+					_studio.ide.rename_old_sym = strings.clone(sym)
+					context.allocator = prev_a
+					_studio.ide.rename_is_local = is_loc
+					_copy_str_into_carray(_studio.ide.rename_buf[:], sym)
+					_studio.ide.rename_bar_open  = true
+					_studio.ide.rename_bar_focus = true
+				}
+			}
+		case "cmd:find_refs":
+			if has_act_cmd {
+				act_t := &_studio.tabs[_studio.active_tab]
+				if sym := extract_ident_at(_c_buf_string(act_t.buf), _studio.ide.cursor_pos); sym != "" {
+					refs_search_request(sym, nil, open_tray = true)
+				}
+			}
+		case "cmd:extract_proc":
+			if has_act_cmd && _studio.ide.sel_start != _studio.ide.sel_end {
+				_copy_str_into_carray(_studio.ide.extract_proc_buf[:], "extracted_step")
+				_studio.ide.extract_popup_open  = true
+				_studio.ide.extract_popup_focus = true
+			}
+		case "cmd:toggle_inlay":
+			_studio.ide.hide_inlay_hints = !_studio.ide.hide_inlay_hints
+		case "cmd:toggle_lens":
+			_studio.show_error_lens = !_studio.show_error_lens
+			_studio.ide.hide_codelens = !_studio.ide.hide_codelens
+		case "cmd:hotswap":
+			engine.hot_cartridge_trigger_async_build(false)
+		}
+	}
 	_ = c.int(0)
 }
 
@@ -6802,7 +8126,7 @@ reload_file_tab_from_disk :: proc(abs_or_rel_path: string) {
 	}
 }
 
-draw_embedded_script_panel :: proc(abs_or_rel_path: string, size: im.Vec2 = {0, 0}) -> (req_save: bool, req_hotswap: bool) {
+draw_embedded_script_panel :: proc(abs_or_rel_path: string, size: im.Vec2 = {0, 0}, embedded_in_blueprint: bool = false) -> (req_save: bool, req_hotswap: bool) {
 	_ensure_zoom_init()
 	p  := thm.palette()
 	io := im.GetIO()
@@ -6845,40 +8169,55 @@ draw_embedded_script_panel :: proc(abs_or_rel_path: string, size: im.Vec2 = {0, 
 			_cycle_next_diagnostic(snap, io.KeyShift ? -1 : 1)
 		}
 		has_emb := emb_tab_idx >= 0 && emb_tab_idx < len(_studio.tabs)
-		if !has_emb do im.BeginDisabled()
-		if im.Button(fmt.ctprintf("%s Save File (Ctrl+S)", icons.ICON_MD_SAVE)) || (has_emb && _studio.emb_full_focused && io.KeyCtrl && im.IsKeyPressed(.S, false)) {
+		if embedded_in_blueprint {
+			if has_emb && _studio.emb_full_focused && io.KeyCtrl && im.IsKeyPressed(.S, false) {
+				req_save = true
+			}
+			if !has_emb do im.BeginDisabled()
 			if has_emb {
-				t := &_studio.tabs[emb_tab_idx]
-				disk_src := format_studio_buffer_for_disk(_c_buf_string(t.buf), t.uses_tabs, context.temp_allocator)
-				if os.write_entire_file(t.abs_path, transmute([]u8)disk_src) == nil {
-					t.dirty = false
-					req_save = true
-					_notify_buffer_edited(_c_buf_string(t.buf), false, t.pkg_dir, true, t.abs_path)
+				emb_t := &_studio.tabs[emb_tab_idx]
+				if _draw_snippets_toolbar_button("##emb_full_snippets_pop", &emb_t.buf, &_studio.embedded_ide, &emb_t.undo, &emb_t.dirty, emb_t.title, STUDIO_MIN_BUF_CAP) {
+					_notify_buffer_edited(_c_buf_string(emb_t.buf), false, emb_t.pkg_dir, false, emb_t.abs_path)
+				}
+				im.SameLine()
+			}
+			if !has_emb do im.EndDisabled()
+		} else {
+			if !has_emb do im.BeginDisabled()
+			if im.Button(fmt.ctprintf("%s Save File (Ctrl+S)", icons.ICON_MD_SAVE)) || (has_emb && _studio.emb_full_focused && io.KeyCtrl && im.IsKeyPressed(.S, false)) {
+				if has_emb {
+					t := &_studio.tabs[emb_tab_idx]
+					disk_src := format_studio_buffer_for_disk(_c_buf_string(t.buf), t.uses_tabs, context.temp_allocator)
+					if os.write_entire_file(t.abs_path, transmute([]u8)disk_src) == nil {
+						t.dirty = false
+						req_save = true
+						_notify_buffer_edited(_c_buf_string(t.buf), false, t.pkg_dir, true, t.abs_path)
+					}
 				}
 			}
-		}
-		im.SameLine()
-		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.accent, 0.28))
-		if im.Button(fmt.ctprintf("%s Save & Hot-Swap (F7)", icons.ICON_MD_BOLT)) {
-			if has_emb {
-				t := &_studio.tabs[emb_tab_idx]
-				disk_src := format_studio_buffer_for_disk(_c_buf_string(t.buf), t.uses_tabs, context.temp_allocator)
-				_ = os.write_entire_file(t.abs_path, transmute([]u8)disk_src)
-				t.dirty = false
-				_notify_buffer_edited(_c_buf_string(t.buf), false, t.pkg_dir, true, t.abs_path)
-			}
-			req_save = true
-			req_hotswap = true
-		}
-		im.PopStyleColor()
-		if has_emb {
 			im.SameLine()
-			emb_t := &_studio.tabs[emb_tab_idx]
-			if _draw_snippets_toolbar_button("##emb_full_snippets_pop", &emb_t.buf, &_studio.embedded_ide, &emb_t.undo, &emb_t.dirty, emb_t.title, STUDIO_MIN_BUF_CAP) {
-				_notify_buffer_edited(_c_buf_string(emb_t.buf), false, emb_t.pkg_dir, false, emb_t.abs_path)
+			im.PushStyleColorImVec4(.Button, thm.with_alpha(p.accent, 0.28))
+			if im.Button(fmt.ctprintf("%s Save & Hot-Swap (F7)", icons.ICON_MD_BOLT)) {
+				if has_emb {
+					t := &_studio.tabs[emb_tab_idx]
+					disk_src := format_studio_buffer_for_disk(_c_buf_string(t.buf), t.uses_tabs, context.temp_allocator)
+					_ = os.write_entire_file(t.abs_path, transmute([]u8)disk_src)
+					t.dirty = false
+					_notify_buffer_edited(_c_buf_string(t.buf), false, t.pkg_dir, true, t.abs_path)
+				}
+				req_save = true
+				req_hotswap = true
 			}
+			im.PopStyleColor()
+			if has_emb {
+				im.SameLine()
+				emb_t := &_studio.tabs[emb_tab_idx]
+				if _draw_snippets_toolbar_button("##emb_full_snippets_pop", &emb_t.buf, &_studio.embedded_ide, &emb_t.undo, &emb_t.dirty, emb_t.title, STUDIO_MIN_BUF_CAP) {
+					_notify_buffer_edited(_c_buf_string(emb_t.buf), false, emb_t.pkg_dir, false, emb_t.abs_path)
+				}
+			}
+			if !has_emb do im.EndDisabled()
 		}
-		if !has_emb do im.EndDisabled()
 
 		if has_emb {
 			act_emb := &_studio.tabs[emb_tab_idx]
@@ -6892,14 +8231,19 @@ draw_embedded_script_panel :: proc(abs_or_rel_path: string, size: im.Vec2 = {0, 
 					has_pending_scroll_y = true,
 				}
 				_studio.pending_emb_tab_uid = act_emb.uid
+				_notify_buffer_edited(_c_buf_string(act_emb.buf), false, act_emb.pkg_dir, false, act_emb.abs_path)
+			} else if _studio.emb_full_focused && snap.checked_file != "" && !engine.paths_equal(snap.checked_file, act_emb.abs_path) {
+				_notify_buffer_edited(_c_buf_string(act_emb.buf), false, act_emb.pkg_dir, false, act_emb.abs_path)
 			}
-			im.SameLine()
-			_draw_undo_redo_buttons(&act_emb.undo, &act_emb.buf, &_studio.embedded_ide, &act_emb.dirty, act_emb.pkg_dir, false, "emb_full")
+			if !embedded_in_blueprint {
+				im.SameLine()
+				_draw_undo_redo_buttons(&act_emb.undo, &act_emb.buf, &_studio.embedded_ide, &act_emb.dirty, act_emb.pkg_dir, false, "emb_full")
+			}
 		} else {
 			_studio.pending_emb_tab_uid = 0
 		}
 
-		im.SameLine()
+		if !embedded_in_blueprint { im.SameLine() }
 		if im.Button(fmt.ctprintf("%s Find (Ctrl+F)", icons.ICON_MD_SEARCH)) {
 			_studio.embedded_ide.find_open       = !_studio.embedded_ide.find_open
 			_studio.embedded_ide.find_focus_next = _studio.embedded_ide.find_open
@@ -6930,18 +8274,19 @@ draw_embedded_script_panel :: proc(abs_or_rel_path: string, size: im.Vec2 = {0, 
 				}
 			}
 
-			_ = _draw_sibling_diag_banner(snap.diagnostics, act.abs_path)
+			emb_diags := (snap.checked_file == "" || engine.paths_equal(snap.checked_file, act.abs_path)) ? snap.diagnostics : nil
+			_ = _draw_sibling_diag_banner(emb_diags, act.abs_path)
 			emb_is_core := is_protected_readonly_script_path(act.abs_path)
 			if emb_is_core {
 				_draw_core_script_warning_banner(&act.core_warn_dismissed, false, "emb_core")
 			}
 
 			_, _, _, _, hot_stderr := engine.hot_cartridge_status()
-			has_err_area := len(snap.diagnostics) > 0 || hot_stderr != ""
+			has_err_area := len(emb_diags) > 0 || hot_stderr != ""
 			err_h: f32 = has_err_area ? 116.0 : 28.0
 			ed_h := max(im.GetContentRegionAvail().y - err_h - 6.0, 120.0)
 			im.PushIDInt(i32(act.uid + 100000))
-			emb_surf_edited := _draw_syntax_code_surface("##emb_full_code_surf", &act.buf, {0, ed_h}, snap.diagnostics, &_studio.embedded_ide, nil, false, &act.scroll_line, &act.undo, &act.dirty, act.pkg_dir, act.abs_path, false)
+			emb_surf_edited := _draw_syntax_code_surface("##emb_full_code_surf", &act.buf, {0, ed_h}, emb_diags, &_studio.embedded_ide, nil, false, &act.scroll_line, &act.undo, &act.dirty, act.pkg_dir, act.abs_path, false)
 			im.PopID()
 			act.cursor_pos = _studio.embedded_ide.cursor_pos
 			act.scroll_y   = _studio.embedded_ide.last_scroll_y
@@ -6970,7 +8315,7 @@ draw_embedded_script_panel :: proc(abs_or_rel_path: string, size: im.Vec2 = {0, 
 			} else {
 				if im.BeginChild("##emb_full_diags", {0, 0}, {.Borders}) {
 					if act != nil {
-						_draw_surface_diagnostics_panel("emb_full_diag", snap.diagnostics, &_studio.embedded_ide, act, hot_stderr, 68.0, true, true)
+						_draw_surface_diagnostics_panel("emb_full_diag", emb_diags, &_studio.embedded_ide, act, hot_stderr, 68.0, true, true)
 					}
 				}
 				im.EndChild()

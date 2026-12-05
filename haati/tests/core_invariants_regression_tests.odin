@@ -1005,3 +1005,43 @@ test_invariant_asset_catalog_closure_failed_import_and_overwatch_tids :: proc(t:
 		}
 	}
 }
+
+@(test)
+test_time_scale_override_clear_and_pause_restore :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(common.TestCtx)
+	defer free(tc)
+	common.setup(tc)
+	context.user_ptr = &tc.uc
+	defer common.teardown(tc)
+
+	defer engine.reset_time_scale()
+
+	// 1. Runtime override of 0.0 must yield back to authored time_settings.time_scale once cleared.
+	engine.set_time_scale(0.0)
+	testing.expect_value(t, engine.time_scale(), f32(0.0))
+	engine.time_settings.time_scale = 1.0
+	engine.clear_time_scale_override()
+	testing.expect_value(t, engine.time_scale(), f32(1.0))
+
+	// 2. Starting Play with a frozen time_scale (0.0) must unfreeze to 1.0, toggle_pause must toggle cleanly,
+	//    and Stop must clear any runtime time_scale(0.0) set during Play.
+	dummy_hosts := [1]simulate.Host{{name = "TestHost"}}
+	simulate.install(simulate.Hooks{}, dummy_hosts[:])
+	defer simulate.shutdown()
+
+	engine.set_time_scale(0.0)
+	testing.expect(t, simulate.start(), "simulate.start must succeed with dummy host")
+	testing.expect_value(t, simulate.state(), simulate.State.Running)
+	testing.expect_value(t, engine.time_scale(), f32(1.0))
+
+	simulate.toggle_pause()
+	testing.expect_value(t, simulate.state(), simulate.State.Paused)
+	simulate.toggle_pause()
+	testing.expect_value(t, simulate.state(), simulate.State.Running)
+
+	engine.set_time_scale(0.0)
+	simulate.stop()
+	testing.expect_value(t, simulate.state(), simulate.State.Stopped)
+	testing.expect_value(t, engine.time_scale(), f32(1.0))
+}

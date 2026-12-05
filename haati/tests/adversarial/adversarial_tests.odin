@@ -150,7 +150,9 @@ adversarial_2000_entity_real_frame_spike_and_alloc_hunter :: proc(t: ^testing.T)
 
 	shm_req := fmt.tprintf("Local\\Haati_OW_AdvGate_%d", os.get_pid())
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
-	ow_out_dir, _ := filepath.join({repo_root, "builds", fmt.tprintf("_ow_adv_%d", os.get_pid())}, context.temp_allocator)
+	ow_out_dir_tmp, _ := filepath.join({repo_root, "builds", fmt.tprintf("_ow_adv_%d", os.get_pid())}, context.temp_allocator)
+	ow_out_dir := strings.clone(ow_out_dir_tmp, context.allocator)
+	defer delete(ow_out_dir, context.allocator)
 	_ = os.make_directory_all(ow_out_dir)
 	defer _ = os.remove_all(ow_out_dir)
 
@@ -393,7 +395,9 @@ adversarial_hostile_pak_scene_binary_and_ast_payloads :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
-	sandbox, _ := filepath.join({repo_root, "builds", fmt.tprintf("_adv_pak_%d", os.get_pid())}, context.temp_allocator)
+	sandbox_tmp, _ := filepath.join({repo_root, "builds", fmt.tprintf("_adv_pak_%d", os.get_pid())}, context.temp_allocator)
+	sandbox := strings.clone(sandbox_tmp, context.allocator)
+	defer delete(sandbox, context.allocator)
 	_ = os.remove_all(sandbox)
 	src_dir, _ := filepath.join({sandbox, "src"}, context.temp_allocator)
 	ext_dir, _ := filepath.join({sandbox, "extract"}, context.temp_allocator)

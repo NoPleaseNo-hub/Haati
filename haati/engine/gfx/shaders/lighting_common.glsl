@@ -671,6 +671,43 @@ float eval_sdf_segment_vis(vec3 p0, vec3 p1) {
     return smoothstep(0.03, 0.14, min_d);
 }
 
+// Probe visibility check that distinguishes self-occlusion on convex foreground props
+// (e.g. a camera-facing sphere in front of the room probe) from genuine wall dividers.
+float eval_probe_sdf_vis(vec3 world_pos, vec3 n, vec3 V_cam, vec3 probe_pos) {
+    vec3 vis_origin = world_pos + n * 0.08 + V_cam * 0.12;
+    float direct_vis = eval_sdf_segment_vis(vis_origin, probe_pos);
+    if (direct_vis >= 0.85) return direct_vis;
+
+    vec3 to_p = probe_pos - world_pos;
+    float dist = length(to_p);
+    if (dist <= 0.25) return 1.0;
+    vec3 dir = to_p / dist;
+
+    // Only attempt local prop-skirt bypass when the probe sits behind/beside the surface normal;
+    // a divider wall keeps all 0.85m local waypoints on the same side of the wall so leg 2 still hits it.
+    if (dot(n, dir) < 0.35) {
+        vec3 p_start = world_pos + n * 0.20 + V_cam * 0.14;
+        vec3 up_ref = abs(dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        vec3 t_horiz = normalize(cross(dir, up_ref));
+        vec3 cand[3] = vec3[3](
+            p_start + vec3(0.0, 0.85, 0.0),
+            p_start + t_horiz * 0.85,
+            p_start - t_horiz * 0.85
+        );
+        for (int k = 0; k < 3; ++k) {
+            if (sample_world_sdf(cand[k]) > 0.12) {
+                float v_leg1 = eval_sdf_segment_vis(p_start, cand[k]);
+                if (v_leg1 > 0.5) {
+                    float v_leg2 = eval_sdf_segment_vis(cand[k], probe_pos);
+                    direct_vis = max(direct_vis, min(v_leg1, v_leg2));
+                    if (direct_vis >= 0.9) break;
+                }
+            }
+        }
+    }
+    return direct_vis;
+}
+
 float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out vec3 out_spec, out vec3 out_diff, out float out_spec_cov) {
     out_spec = vec3(0.0);
     out_diff = vec3(0.0);
@@ -688,8 +725,6 @@ float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out
         if (n_probes > 0) {
             int idx[4] = int[4](-1, -1, -1, -1);
             float wts[4] = float[4](0.0, 0.0, 0.0, 0.0);
-            vec3 vis_origin = world_pos + n * 0.08 + V_cam * 0.12;
-
             for (int i = 0; i < n_probes; ++i) {
                 GpuProbe pr = probes[i];
                 float rad = pr.pos_radius.w;
@@ -714,8 +749,8 @@ float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out
                     w = w_box * clamp(w * 2.0, 0.0, 1.0);
                 }
                 if (w <= 1e-4) continue;
-                // Block probes located across solid wall dividers so reflective slabs never mirror behind walls.
-                float wall_vis = eval_sdf_segment_vis(vis_origin, pr.pos_radius.xyz);
+                // Block probes located across solid wall dividers without self-occluding curved foreground props.
+                float wall_vis = eval_probe_sdf_vis(world_pos, n, V_cam, pr.pos_radius.xyz);
                 w *= wall_vis;
                 if (w <= 1e-4) continue;
 

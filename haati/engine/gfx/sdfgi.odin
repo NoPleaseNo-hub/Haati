@@ -86,6 +86,12 @@ _sdfgi_create_atlas_tex :: proc(dim: u32) -> ^sdl.GPUTexture {
 }
 
 @(private)
+_sdfgi_ensure_init :: proc() -> bool {
+	if _sdfgi_gpu.initialized do return true
+	return _sdfgi_init()
+}
+
+@(private)
 _sdfgi_init :: proc() -> bool {
 	if _gfx.device == nil do return false
 
@@ -167,7 +173,8 @@ _sdfgi_hash_emitters :: proc(emitters: []Lumen_Emitter, void_mode: bool, sky_top
 
 @(private)
 _sdfgi_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
-	if cmd == nil || !_sdfgi_gpu.initialized || _sdfgi_gpu.update_pipe == nil do return
+	if cmd == nil do return
+	if !_sdfgi_ensure_init() || _sdfgi_gpu.update_pipe == nil do return
 
 	// Step the shared 3D world-space SDFGI cascades at most once per rendered frame so Scene3D + Game
 	// viewports never ping-pong `origin_cell` or `last_emit_hash` against each other!

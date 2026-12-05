@@ -11,6 +11,9 @@ import "../engine/input"
 import "haati:editor/icons"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
+import "undo"
+import "haati:editor/preview"
+import editor_visuals "haati:editor/editor_visuals"
 
 game_rt: ^gfx.Render_Target
 
@@ -107,11 +110,12 @@ game_min_scale :: proc(avail: im.Vec2) -> f32 {
 // Play focuses the view, a click on its image focuses it, a click anywhere
 // else unfocuses it. main.odin blocks the game's input reads while unfocused.
 game_view_focused: bool
+game_window_focused: bool
 
 // The image was under the mouse when it last drew. The focus decision uses
 // it at the START of the next frame, before the simulation ticks, so the
 // click that unfocuses the view never reaches the game.
-@(private = "file") _game_view_hovered:       bool
+_game_view_hovered:       bool
 @(private = "file") _game_rect_min:           im.Vec2
 @(private = "file") _game_rect_max:           im.Vec2
 @(private = "file") _game_was_open:           bool
@@ -169,6 +173,108 @@ game_label_pos :: proc(v: engine.Render_View, img_min, img_size: [2]f32, l: engi
 	p := img_min + px * (img_size / [2]f32{max(v.width, 1), max(v.height, 1)})
 	if p.x < img_min.x || p.y < img_min.y || p.x > img_min.x + img_size.x || p.y > img_min.y + img_size.y do return {}, false
 	return p + l.offset_px, true
+}
+
+_game_vis_cache: struct {
+	frame_idx:         u64,
+	frame_will_render: bool,
+	last_key:          u64,
+	last_w, last_h:    i32,
+	last_render_ns:    u64,
+	settle_frames:     int,
+	valid:             bool,
+}
+
+game_view_invalidate_rt :: proc() {
+	_game_vis_cache.valid = false
+	_game_vis_cache.settle_frames = max(_game_vis_cache.settle_frames, 3)
+}
+
+game_view_should_render_rt :: proc(w, h: i32) -> bool {
+	if w < 1 || h < 1 do return false
+	if _game_vis_cache.frame_idx == gfx.frame_index &&
+	   _game_vis_cache.last_w == w &&
+	   _game_vis_cache.last_h == h {
+		return _game_vis_cache.frame_will_render
+	}
+
+	must_flush := mcp_bridge_has_pending_work() ||
+	              (sim_is_active() && game_view_focused) ||
+	              ((game_view_focused || game_window_focused || _game_view_hovered) && im.IsAnyItemActive()) ||
+	              !_game_vis_cache.valid ||
+	              game_rt == nil ||
+	              game_rt.width != w ||
+	              game_rt.height != h
+
+	continuous_live := sim_is_active() ||
+	                   engine.gpu_vfx_has_active_work() ||
+	                   engine.reflection_probes_has_pending_work() ||
+	                   engine.world_sdf_has_pending_work() ||
+	                   preview.is_frame_active()
+
+	kh := u64(14695981039346656037)
+	mix :: #force_inline proc(a, b: u64) -> u64 { return (a ~ b) * 1099511628211 }
+	world := engine.ctx_world()
+	kh = mix(kh, u64(w))
+	kh = mix(kh, u64(h))
+	kh = mix(kh, u64(uintptr(world)))
+	kh = mix(kh, u64(uintptr(engine.sm_scene_get_active())))
+	kh = mix(kh, u64(engine.sm_loaded_scene_count()))
+	if world != nil {
+		kh = mix(kh, u64(world.transforms.count))
+	}
+	kh = mix(kh, engine.transform_mutation_generation())
+	kh = mix(kh, engine.wg_dirty_generation())
+	kh = mix(kh, undo.current_scene_mutation_seq())
+	kh = mix(kh, u64(len(engine.mesh_cache)))
+	kh = mix(kh, u64(len(engine.material_cache)))
+	kh = mix(kh, game_gizmos ? 1 : 0)
+	kh = mix(kh, engine.debug_draw_enabled ? 1 : 0)
+	cam := engine.camera_active()
+	kh = mix(kh, u64(uintptr(cam)))
+	if cam != nil {
+		kh = mix(kh, u64(transmute(u32)cam.fov))
+		kh = mix(kh, u64(transmute(u32)cam.near_clip))
+		kh = mix(kh, u64(transmute(u32)cam.far_clip))
+		kh = mix(kh, u64(cam.render_layer_mask))
+		kh = mix(kh, u64(cam.projection))
+		kh = mix(kh, u64(transmute(u32)cam.orthographic_size))
+		kh = mix(kh, u64(transmute(u32)cam.exposure))
+	}
+	_, hot_gen, _, _, _ := engine.hot_cartridge_status()
+	kh = mix(kh, u64(hot_gen))
+	kh = mix(kh, u64(engine.debug_print_hud_total_count()))
+
+	now_ns := sdl.GetTicksNS()
+	should := false
+	if must_flush || kh != _game_vis_cache.last_key || w != _game_vis_cache.last_w || h != _game_vis_cache.last_h {
+		_game_vis_cache.last_key       = kh
+		_game_vis_cache.last_w         = w
+		_game_vis_cache.last_h         = h
+		_game_vis_cache.valid          = true
+		_game_vis_cache.last_render_ns = now_ns
+		_game_vis_cache.settle_frames  = 2
+		should = true
+	} else if continuous_live {
+		is_unfocused := !game_view_focused && !game_window_focused && !_game_view_hovered
+		mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
+		if !is_unfocused || mode == .Always_Live {
+			_game_vis_cache.last_render_ns = now_ns
+			should = true
+		} else if mode == .Smart_30Hz {
+			if _game_vis_cache.last_render_ns == 0 || now_ns - _game_vis_cache.last_render_ns >= 33_333_333 {
+				_game_vis_cache.last_render_ns = now_ns
+				should = true
+			}
+		}
+	} else if _game_vis_cache.settle_frames > 0 {
+		_game_vis_cache.settle_frames -= 1
+		should = true
+	}
+
+	_game_vis_cache.frame_idx         = gfx.frame_index
+	_game_vis_cache.frame_will_render = should
+	return should
 }
 
 MAX_GAME_RT_DIM :: i32(4096)
@@ -265,6 +371,7 @@ draw_game_view :: proc() {
 	open := wnd.begin(icons.TITLE_GAME, &menu.show_game, {.NoCollapse, .NoScrollbar, .NoScrollWithMouse})
 	im.PopStyleVar()
 	_game_was_open = open
+	game_window_focused = open && im.IsWindowFocused(im.FocusedFlags_RootAndChildWindows)
 	if open {
 		wnd.decorate_floating_window(icons.TITLE_GAME, &menu.show_game)
 		content_min := im.GetCursorScreenPos()
@@ -304,6 +411,8 @@ draw_game_view :: proc() {
 		h := i32(avail.y)
 
 		if w > 0 && h > 0 {
+			_game_visible_frame = gfx.frame_index
+			_game_view_size     = {f32(w), f32(h)}
 			win_vp := im.GetWindowViewport()
 			drag_vp := viewport_active_dragged_os_viewport()
 			dragging_this := drag_vp != nil && win_vp != nil && win_vp.ID_ == drag_vp.ID_
@@ -320,7 +429,7 @@ draw_game_view :: proc() {
 				}
 			}
 			had_camera := _last_game_had_camera
-			if !skip_rt {
+			if !skip_rt && game_view_should_render_rt(w, h) {
 				had_camera = render_game_rt(w, h)
 				_last_game_had_camera = had_camera
 				_last_game_drag_render_ns = sdl.GetTicksNS()

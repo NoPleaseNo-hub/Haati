@@ -98,7 +98,8 @@ scene_view_pick_all :: proc(view: engine.Render_View, px, py: f32) -> []Scene_Hi
 
 	for ic in gizmos.icons(scene_gizmo_channels()) {
 		sp, ok := gizmos.helper_project_in(view, ic.pos)
-		if !ok || linalg.length(sp - [2]f32{px, py}) > ic.px * 0.5 do continue
+		half_px := ic.px * 0.5
+		if !ok || linalg.length2(sp - [2]f32{px, py}) > half_px * half_px do continue
 		append(&icons, Scene_Hit{ic.owner, linalg.dot(ic.pos - ray.origin, ray.direction)})
 	}
 

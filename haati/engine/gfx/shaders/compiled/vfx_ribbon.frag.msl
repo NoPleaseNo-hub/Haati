@@ -1,0 +1,40 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct RibbonFragUBO
+{
+    float4 params;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+    float4 out_albedo [[color(1)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+    float4 frag_color [[user(locn1)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant RibbonFragUBO& _30 [[buffer(0)]])
+{
+    main0_out out = {};
+    float v = abs((in.frag_uv.y * 2.0) - 1.0);
+    float edge = pow(fast::max(1.0 - v, 0.0), fast::max(_30.params.y, 1.39999997615814208984375));
+    float core = exp(((-v) * v) * 7.5) * _30.params.z;
+    float pulse = 0.85000002384185791015625 + (0.1500000059604644775390625 * sin((in.frag_uv.x * fast::max(_30.params.w, 12.0)) - (_30.params.x * 10.0)));
+    float alpha = fast::clamp((edge + (core * 0.5)) * in.frag_color.w, 0.0, 1.0);
+    if (alpha < 0.004999999888241291046142578125)
+    {
+        discard_fragment();
+    }
+    float3 rgb = (in.frag_color.xyz * (edge + core)) * pulse;
+    out.out_color = float4(rgb * alpha, alpha);
+    out.out_albedo = float4(0.0);
+    return out;
+}
+

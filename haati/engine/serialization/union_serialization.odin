@@ -18,7 +18,7 @@ asset_guid_marshal :: proc(w: io.Stream, v: any, opt: ^json.Marshal_Options) -> 
 	guid := (cast(^engine.Asset_GUID)v.data)^
 	buf: [uuid.EXPECTED_LENGTH]byte
 	s := uuid.to_string(uuid.Identifier(guid), buf[:])
-	if err := json.marshal_to_writer(w, s, opt); err != nil do return err
+	if err := json.marshal_to_writer(w, s, opt^); err != nil do return err
 	return nil
 }
 
@@ -100,7 +100,7 @@ asset_guid_unmarshal :: proc(p: ^json.Parser, v: any) -> json.Unmarshal_Error {
 mat4_marshal :: proc(w: io.Stream, v: any, opt: ^json.Marshal_Options) -> json.Marshal_Error {
 	m := (cast(^matrix[4, 4]f32)v.data)^
 	flat := transmute([16]f32)m
-	if err := json.marshal_to_writer(w, flat, opt); err != nil do return err
+	if err := json.marshal_to_writer(w, flat, opt^); err != nil do return err
 	return nil
 }
 
@@ -174,7 +174,7 @@ union_marshal :: proc(w: io.Stream, v: any, opt: ^json.Marshal_Options) -> json.
     _, e := io.write_string(w, "{\"__type_guid\":")
     if e != .None do return .Unsupported_Type
 
-    if err := json.marshal_to_writer(w, guid_str, opt); err != nil do return err
+    if err := json.marshal_to_writer(w, guid_str, opt^); err != nil do return err
 
     variant_any := any{v.data, tid}
     variant_bytes, marshal_err := json.marshal(variant_any, opt^, context.temp_allocator)

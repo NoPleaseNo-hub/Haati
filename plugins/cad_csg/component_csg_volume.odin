@@ -305,6 +305,7 @@ CSGVolume :: struct {
 	wrap_mode_used:              CSG_Mesh_Wrap_Mode          `inspect:"-"`,
 	recorded_blasts:             [dynamic]CSG_Recorded_Blast `inspect:"-"`,
 	faker_slice_planes:          [dynamic][4]f32             `inspect:"-"`, // Volume-local cut planes for sliced .fmesh pieces (dot(n, p) - d > 0 is carved away)
+	has_been_sliced:             bool                        `inspect:"-"`, // True once clipped/sliced in runtime/editor so hybrid primitives + CSG SDF path stays active
 
 	// Runtime Soft Deformer Coordinate-Offset Stamps (`p' = p + Δp(x, t)` in RAM while CSG collision stays unchanged!)
 	soft_deform_stamps:          [dynamic]CSG_Soft_Deform_Stamp `json:"-" inspect:"-"`,
@@ -447,6 +448,7 @@ reset_CSGVolume :: proc(vol: ^CSGVolume) {
 	vol.pending_lin_vel = {}
 	vol.pending_ang_vel = {}
 	vol.last_custom_mat_white = false
+	vol.has_been_sliced = false
 	vol.lazy_collider_tier = 0
 	vol.fused_into_ground = false
 	vol.debris_settle_timer = 0

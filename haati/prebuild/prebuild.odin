@@ -45,6 +45,7 @@ import _ "gizmos_gen"
 import _ "mcp_tool_gen"
 import _ "union_gen"
 import _ "hot_cartridge_gen"
+import _ "bp_catalog_gen"
 // Package-shipped generators (moonhug/packages/<name>/gen) are imported by
 // the generated package_gens_generated.odin next to this file.
 

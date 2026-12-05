@@ -8,6 +8,8 @@ import gfx "haati:engine/gfx"
 import common "haati:tests/common"
 import cad_csg "haati:packages/cad_csg"
 import cad_ed "haati:packages/cad_csg/editor"
+import physics3d "haati:packages/physics3d"
+import sdf "haati:packages/physics_sdf"
 
 @(test)
 cad_csg_small_radius_high_jaggedness_blast_no_plank_or_cube_loss_test :: proc(t: ^testing.T) {
@@ -202,5 +204,264 @@ test_csg_watertight_manifold_no_missing_corner_triangles :: proc(t: ^testing.T) 
 		cad_csg.csg_volume_rebuild(blk_vol)
 		tris, open := _count_open_edges(blk_vol)
 		testing.expectf(t, tris > 12 && open == 0, "diagonal cylinder subtract must remain watertight (tris=%d open=%d)", tris, open)
+	}
+}
+
+@(test)
+test_sliced_csg_volume_keeps_exact_convex_and_rests_flat :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(common.TestCtx)
+	defer free(tc)
+	common.setup(tc)
+	context.user_ptr = &tc.uc
+	defer common.teardown(tc)
+	defer cad_ed.release_cad_mode_memory_cache()
+	defer physics3d.physics_shutdown()
+
+	sw := physics3d.physics_world_sdf()
+	testing.expect(t, sw != nil, "physics_world_sdf must initialize")
+	if sw == nil do return
+	_ = sdf.sdf_add_plane(sw, {0, 1, 0}, 0.0)
+
+	check_body_exact_convex :: proc(t: ^testing.T, sw: ^sdf.SDF_World, vol: ^cad_csg.CSGVolume, label: string) -> u32 {
+		testing.expectf(t, physics3d.is_body_valid(vol.dynamic_body), "%s must have valid dynamic_body", label)
+		if !physics3d.is_body_valid(vol.dynamic_body) do return sdf.SDF_INVALID_BODY
+		sid := physics3d.body_id_to_sdf(vol.dynamic_body)
+		b := &sw.bodies[sid]
+		if b.shape.kind == .CSG_Convex {
+			testing.expect(t, b.shape.convex != nil && len(b.shape.convex.planes) >= 4, "CSG_Convex proxy must have >= 4 planes")
+		} else if b.shape.kind == .Compound && b.shape.compound != nil {
+			testing.expectf(t, !b.shape.compound.is_cube_array, "%s must NOT downgrade to coarse Cube_Array on clean slice", label)
+			has_convex := false
+			for &sub in b.shape.compound.subs {
+				if sub.shape.kind == .CSG_Convex do has_convex = true
+				if sub.shape.kind == .Box {
+					testing.expectf(t, sub.shape.radius <= 0.001, "%s must NOT use rolling mini-ball bevel radius=%v", label, sub.shape.radius)
+				}
+			}
+			testing.expectf(t, has_convex, "%s compound must contain exact CSG_Convex collider", label)
+		} else if b.shape.kind == .Box {
+			testing.expectf(t, false, "%s regressed to Box fallback instead of CSG_Convex (radius=%v)", label, b.shape.radius)
+		} else {
+			testing.expectf(t, false, "%s unexpected shape kind=%v (expected CSG_Convex)", label, b.shape.kind)
+		}
+		return sid
+	}
+
+	// Exercise BOTH a large 1.0m block AND a small 0.36m block (which used to downgrade to tier==1 mini-ball!)
+	sizes := [2]f32{1.0, 0.36}
+	xs    := [2]f32{-3.0, 3.0}
+	sids  := make([dynamic]u32, 0, 4)
+	defer delete(sids)
+
+	for i in 0 ..< 2 {
+		sz := sizes[i]
+		px := xs[i]
+		th := cad_ed.spawn_separate_csg_primitive_volume(.Box, {sz, sz, sz}, {px, sz * 0.5 + 0.05, 0})
+		_, vol := engine.transform_get_comp(th, cad_csg.CSGVolume)
+		testing.expect(t, vol != nil, "CSGVolume must spawn")
+		if vol == nil do continue
+		vol.is_dynamic_rigidbody = true
+		cad_csg.csg_volume_rebuild(vol)
+		cad_csg.csg_volume_sync_colliders_only(vol)
+
+		spawned := make([dynamic]engine.Transform_Handle, 0, 2, context.temp_allocator)
+		cnt := cad_csg.csg_volume_clip_by_plane(vol, {0, 1, 0}, 0.0, .Split_Both, 0.01, out_spawned = &spawned)
+		testing.expectf(t, cnt > 0 && len(spawned) == 1, "Split_Both must cleave dynamic CSG box into 2 halves (cnt=%d)", cnt)
+		if len(spawned) == 1 {
+			_, vol_back := engine.transform_get_comp(th, cad_csg.CSGVolume)
+			_, vol_top  := engine.transform_get_comp(spawned[0], cad_csg.CSGVolume)
+			testing.expect(t, vol_back != nil && vol_top != nil, "Both halves must carry CSGVolume")
+			if vol_back != nil && vol_top != nil {
+				sb := check_body_exact_convex(t, sw, vol_back, "CSG Back")
+				sf := check_body_exact_convex(t, sw, vol_top, "CSG Front")
+				if sdf.sdf_body_is_valid(sw, sb) do append(&sids, sb)
+				if sdf.sdf_body_is_valid(sw, sf) do append(&sids, sf)
+			}
+		}
+	}
+
+	testing.expect(t, len(sids) == 4, "All 4 sliced halves must have active SDF dynamic bodies")
+	for _ in 0 ..< 120 {
+		sdf.sdf_world_step(sw, 1.0 / 60.0)
+		free_all(context.temp_allocator)
+	}
+	for sid, idx in sids {
+		b := sw.bodies[sid]
+		testing.expectf(t, !math.is_nan(b.pos.y) && b.pos.y >= 0.04,
+			"Sliced CSG half[%d] sid=%d must stay resting on/above floor y=0 (pos=%v)", idx, sid, b.pos)
+		testing.expectf(t, linalg.length(b.ang_vel) < 0.5,
+			"Sliced CSG half must settle flat without rolling away like a ball (ang_vel=%v)", b.ang_vel)
+	}
+}
+
+@(test)
+test_sliced_hybrid_analytic_prims_partitions_untouched_and_csg_cut_zone :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(common.TestCtx)
+	defer free(tc)
+	common.setup(tc)
+	context.user_ptr = &tc.uc
+	defer common.teardown(tc)
+	defer cad_ed.release_cad_mode_memory_cache()
+	defer physics3d.physics_shutdown()
+
+	sw := physics3d.physics_world_sdf()
+	testing.expect(t, sw != nil, "physics_world_sdf must initialize")
+	if sw == nil do return
+
+	th := engine.transform_new("Hybrid_MultiPrim_Test", {})
+	engine.transform_set_world_position(th, {0, 2.0, 0})
+	_, comp := engine.transform_add_comp(th, .CSGVolume)
+	vol := cast(^cad_csg.CSGVolume)comp
+	testing.expect(t, vol != nil, "CSGVolume must be added")
+	if vol == nil do return
+
+	vol.is_dynamic_rigidbody = true
+	_ = cad_csg.csg_volume_add_brush(vol, "Body", .Add, .Box, {0, 0, 0}, {4.0, 1.0, 1.0})
+	// Simulate high-detail/curved untouched left & right ends + straddling middle primitive
+	append(&vol.analytic_prims,
+		cad_csg.CSG_Analytic_Prim{kind = .Sphere, local_pos = {-1.4, 0, 0}, local_rot = {0, 0, 0, 1}, radius = 0.45},
+		cad_csg.CSG_Analytic_Prim{kind = .Box,    local_pos = { 0.0, 0, 0}, local_rot = {0, 0, 0, 1}, half_extents = {0.4, 0.4, 0.4}},
+		cad_csg.CSG_Analytic_Prim{kind = .Sphere, local_pos = { 1.4, 0, 0}, local_rot = {0, 0, 0, 1}, radius = 0.45},
+	)
+	cad_csg.csg_volume_rebuild(vol)
+	cad_csg.csg_volume_sync_colliders_only(vol)
+
+	spawned := make([dynamic]engine.Transform_Handle, 0, 2, context.temp_allocator)
+	cnt := cad_csg.csg_volume_clip_by_plane(vol, {1, 0, 0}, 0.0, .Split_Both, 0.01, out_spawned = &spawned)
+	testing.expect(t, cnt > 0 && len(spawned) == 1, "Slicing multi-primitive CSGVolume must split into 2 halves")
+	if len(spawned) != 1 do return
+
+	_, vol_front := engine.transform_get_comp(spawned[0], cad_csg.CSGVolume)
+	testing.expect(t, vol.has_been_sliced && vol_front != nil && vol_front.has_been_sliced,
+		"Both sliced halves must mark has_been_sliced")
+	if vol_front == nil do return
+
+	testing.expectf(t, len(vol.analytic_prims) == 1 && vol.analytic_prims[0].kind == .Sphere,
+		"Back half must retain untouched left Sphere primitive (got %d)", len(vol.analytic_prims))
+	testing.expectf(t, len(vol_front.analytic_prims) == 1 && vol_front.analytic_prims[0].kind == .Sphere,
+		"Front half must retain untouched right Sphere primitive (got %d)", len(vol_front.analytic_prims))
+
+	verify_hybrid_body :: proc(t: ^testing.T, sw: ^sdf.SDF_World, v: ^cad_csg.CSGVolume, side: string) {
+		testing.expectf(t, physics3d.is_body_valid(v.dynamic_body), "%s hybrid body must be valid", side)
+		if !physics3d.is_body_valid(v.dynamic_body) do return
+		b := &sw.bodies[physics3d.body_id_to_sdf(v.dynamic_body)]
+		testing.expectf(t, b.shape.kind == .Compound && b.shape.compound != nil,
+			"%s hybrid collider must be Compound (Primitives + CSG_Convex)", side)
+		if b.shape.compound == nil do return
+		saw_sphere, saw_convex := false, false
+		for &sub in b.shape.compound.subs {
+			if sub.shape.kind == .Sphere do saw_sphere = true
+			if sub.shape.kind == .CSG_Convex do saw_convex = true
+		}
+		testing.expectf(t, saw_sphere && saw_convex,
+			"%s hybrid compound must combine untouched O(1) Sphere AND sliced CSG_Convex cut zone", side)
+	}
+	verify_hybrid_body(t, sw, vol, "Back")
+	verify_hybrid_body(t, sw, vol_front, "Front")
+}
+
+@(test)
+test_sliced_faker_mesh_builds_exact_convex_with_cut_plane_vertices :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := new(common.TestCtx)
+	defer free(tc)
+	common.setup(tc)
+	context.user_ptr = &tc.uc
+	defer common.teardown(tc)
+	defer cad_ed.release_cad_mode_memory_cache()
+	defer physics3d.physics_shutdown()
+
+	sw := physics3d.physics_world_sdf()
+	testing.expect(t, sw != nil, "physics_world_sdf must initialize")
+	if sw == nil do return
+	_ = sdf.sdf_add_plane(sw, {0, 1, 0}, 0.0)
+
+	// Build a watertight 1m x 1m x 1m procedural cube CPU mesh and register it as a Faker Mesh source.
+	v_pos := [8][3]f32{
+		{-0.5, -0.5, -0.5}, { 0.5, -0.5, -0.5}, { 0.5,  0.5, -0.5}, {-0.5,  0.5, -0.5},
+		{-0.5, -0.5,  0.5}, { 0.5, -0.5,  0.5}, { 0.5,  0.5,  0.5}, {-0.5,  0.5,  0.5},
+	}
+	verts: [8]gfx.Vertex
+	for p, i in v_pos {
+		verts[i] = gfx.Vertex{position = p, normal = linalg.normalize0(p), color = {1, 1, 1, 1}}
+	}
+	inds := [36]u32{
+		0, 2, 1, 0, 3, 2, // -Z
+		4, 5, 6, 4, 6, 7, // +Z
+		0, 1, 5, 0, 5, 4, // -Y
+		2, 3, 7, 2, 7, 6, // +Y
+		0, 4, 7, 0, 7, 3, // -X
+		1, 2, 6, 1, 6, 5, // +X
+	}
+	mesh_guid := engine.Asset_GUID{0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	_, up_ok := engine.mesh_upsert_procedural(mesh_guid, verts[:], inds[:], keep_cpu_buffers = true, mark_sdf_dirty = false)
+	testing.expect(t, up_ok, "Procedural cube CPU mesh upsert must succeed")
+	defer engine.mesh_remove_procedural(mesh_guid, mark_sdf_dirty = false)
+
+	bm := cad_csg.csg_get_or_bake_faker_mesh_sdf(mesh_guid)
+	testing.expect(t, bm != nil, "Faker mesh brickmap must bake from procedural CPU mesh")
+	if bm == nil do return
+
+	th := engine.transform_new("Faker_Slice_Test", {})
+	engine.transform_set_world_position(th, {0, 0.75, 0})
+	_, comp := engine.transform_add_comp(th, .CSGVolume)
+	vol := cast(^cad_csg.CSGVolume)comp
+	testing.expect(t, vol != nil, "CSGVolume must be added")
+	if vol == nil do return
+
+	vol.is_dynamic_rigidbody = true
+	vol.is_faker_mesh = true
+	vol.faker_mesh_guid = mesh_guid
+	vol.faker_mesh_scale = {1, 1, 1}
+	_ = cad_csg.csg_volume_add_brush(vol, "FakerEnv", .Add, .Box, {0, 0, 0}, {1.08, 1.08, 1.08})
+	cad_csg.csg_volume_rebuild(vol)
+	cad_csg.csg_volume_sync_colliders_only(vol)
+
+	spawned := make([dynamic]engine.Transform_Handle, 0, 2, context.temp_allocator)
+	diag := f32(0.70710678)
+	cnt := cad_csg.csg_volume_clip_by_plane(vol, {diag, diag, 0.0}, 0.0, .Split_Both, 0.01, out_spawned = &spawned)
+	testing.expect(t, cnt > 0 && len(spawned) == 1, "Slicing dynamic .fmesh must produce 2 halves")
+	if len(spawned) != 1 do return
+
+	_, vol_front := engine.transform_get_comp(spawned[0], cad_csg.CSGVolume)
+	testing.expect(t, vol_front != nil && len(vol.faker_slice_planes) == 1 && len(vol_front.faker_slice_planes) == 1,
+		"Both .fmesh halves must carry exact cut plane equations")
+	if vol_front == nil do return
+
+	verify_fmesh_convex :: proc(t: ^testing.T, sw: ^sdf.SDF_World, v: ^cad_csg.CSGVolume, side: string) -> u32 {
+		testing.expectf(t, physics3d.is_body_valid(v.dynamic_body), "%s .fmesh dynamic_body must be valid", side)
+		if !physics3d.is_body_valid(v.dynamic_body) do return sdf.SDF_INVALID_BODY
+		sid := physics3d.body_id_to_sdf(v.dynamic_body)
+		b := &sw.bodies[sid]
+		if b.shape.kind == .CSG_Convex {
+			testing.expect(t, b.shape.convex != nil && len(b.shape.convex.planes) >= 5, "Sliced .fmesh CSG_Convex must preserve cut face")
+		} else if b.shape.kind == .Compound && b.shape.compound != nil {
+			testing.expectf(t, !b.shape.compound.is_cube_array, "%s sliced .fmesh must NOT force coarse Cube_Array", side)
+			has_convex := false
+			for &sub in b.shape.compound.subs {
+				if sub.shape.kind == .CSG_Convex do has_convex = true
+			}
+			testing.expectf(t, has_convex, "%s sliced .fmesh compound must use CSG_Convex", side)
+		} else {
+			testing.expectf(t, false, "%s sliced .fmesh must build CSG_Convex (got kind=%v)", side, b.shape.kind)
+		}
+		return sid
+	}
+
+	sb := verify_fmesh_convex(t, sw, vol, "Back")
+	sf := verify_fmesh_convex(t, sw, vol_front, "Front")
+	for _ in 0 ..< 120 {
+		sdf.sdf_world_step(sw, 1.0 / 60.0)
+		free_all(context.temp_allocator)
+	}
+	if sdf.sdf_body_is_valid(sw, sb) {
+		testing.expectf(t, !math.is_nan(sw.bodies[sb].pos.y) && sw.bodies[sb].pos.y >= 0.05,
+			"Sliced .fmesh Back half must stay atop floor (y=%.4f)", sw.bodies[sb].pos.y)
+	}
+	if sdf.sdf_body_is_valid(sw, sf) {
+		testing.expectf(t, !math.is_nan(sw.bodies[sf].pos.y) && sw.bodies[sf].pos.y >= 0.05,
+			"Sliced .fmesh Front half must stay atop floor (y=%.4f)", sw.bodies[sf].pos.y)
 	}
 }

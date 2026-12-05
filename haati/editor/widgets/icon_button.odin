@@ -23,8 +23,10 @@ _tooltip :: tooltip
 // inside square and rectangular button frames at any scale.
 icon_draw_centered :: proc(glyph: cstring, rmin, rmax: im.Vec2, col_override: u32 = 0) {
 	sz := im.CalcTextSize(glyph, nil, false, -1)
-	cur_font := im.GetFont()
-	y_comp: f32 = (cur_font != nil && cur_font == dialog_icon_font) ? 0.0 : -1.0 * (im.GetFontSize() / 15.0)
+	// Compensates for the `{0, 2}` baseline `GlyphOffset` baked
+	// into merged Material/Phosphor icon fonts (`fonts.odin`) so icons sit dead-center
+	// inside square and rectangular button frames at any scale.
+	y_comp: f32 = -1.0 * (im.GetFontSize() / 15.0)
 	pos := im.Vec2{
 		math.round(rmin.x + (rmax.x - rmin.x - sz.x) * 0.5),
 		math.round(rmin.y + (rmax.y - rmin.y - sz.y) * 0.5 + y_comp),
@@ -165,10 +167,13 @@ ghost_icon_button :: proc(
 	return
 }
 
-// Composite Roboto + Phosphor font handle populated at startup by `editor_fonts_init`.
+// Merged Roboto + Material Symbols base UI font populated at startup by `editor_fonts_init`.
+base_font: ^im.Font
+
+// Standalone Phosphor Regular icon font handle populated at startup by `editor_fonts_init`.
 phosphor_font: ^im.Font
 
-// Monospace vector font + Material Symbols icon merge populated at startup by `editor_fonts_init`.
+// Monospace vector font populated at startup by `editor_fonts_init`.
 mono_font: ^im.Font
 
 // Pushes the Phosphor Regular composite font so `icons.ICON_PH_*` glyphs render cleanly.

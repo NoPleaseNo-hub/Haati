@@ -101,7 +101,7 @@ register_component_serializers :: proc() {
 gameplay_tag_marshal :: proc(w: io.Stream, v: any, opt: ^json.Marshal_Options) -> json.Marshal_Error {
 	tag := (cast(^engine.Gameplay_Tag)v.data)^
 	name := engine.gameplay_tag_name(tag)
-	return json.marshal_to_writer(w, name, opt)
+	return json.marshal_to_writer(w, name, opt^)
 }
 
 gameplay_tag_from_value :: proc(val: json.Value, v: any, allocator: runtime.Allocator) -> json.Unmarshal_Error {

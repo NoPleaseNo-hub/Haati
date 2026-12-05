@@ -1,11 +1,11 @@
 package hot_scripts
 
 // =============================================================================
-// MOONHUG HOT-SWAPPABLE GAMEPLAY & TRANSPILED VISUAL SCRIPTS (`hot_scripts`)
+// HAATI HOT-SWAPPABLE GAMEPLAY & TRANSPILED VISUAL SCRIPTS (`hot_scripts`)
 // =============================================================================
 // Procedures marked `@(hot_proc)` here (and transpiled `*_mhgraph_generated.odin`
 // visual scripts emitted next to this file) compile both:
-//   1. Statically into `MoonHug.exe` and standalone `app.exe` (100% native speed, zero DLL needed to ship), AND
+//   1. Statically into `Haati.exe` and standalone `app.exe` (100% native speed, zero DLL needed to ship), AND
 //   2. Dynamically into `builds/hot_cartridge_<N>.dll` (~130 ms background compile)
 //      for zero-flicker mid-frame hot-swapping inside the editor!
 

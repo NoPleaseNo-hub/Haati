@@ -410,6 +410,14 @@ Engine_Hot_API :: struct {
 	character_move:      proc "c" (target: Hot_Entity, horizontal_vel: [3]f32),
 	character_jump:      proc "c" (target: Hot_Entity, jump_speed: f32) -> bool,
 	character_get_state: proc "c" (target: Hot_Entity, out_vel: ^[3]f32, out_ground_normal: ^[3]f32) -> bool,
+
+	// V13: GPU-Only AAA SDF Particle Engine
+	vfx_emit_burst:    proc "c" (target: Hot_Entity, count: i32, pos_override: [3]f32, has_pos_override: bool),
+	vfx_set_rate:      proc "c" (target: Hot_Entity, spawn_rate: f32),
+	vfx_set_color:     proc "c" (target: Hot_Entity, color_start: [4]f32, color_end: [4]f32),
+	vfx_set_attractor: proc "c" (target: Hot_Entity, attractor_pos: [3]f32, strength: f32),
+	vfx_set_wind:      proc "c" (wind: [3]f32),
+	vfx_bind_contact:  proc "c" (target: Hot_Entity, proc_name: cstring),
 }
 
 // Canonical C-ABI entry signature for every hot-swappable procedure & transpiled `.mhgraph`.
@@ -1133,7 +1141,7 @@ bind_action_ctx :: proc(
 	a_buf, t_buf: [128]byte
 	return bind_action_api(api, self, _to_cstr(action_name, a_buf[:], api), _to_cstr(target_proc, t_buf[:], api), trigger, priority, consume)
 }
-bind_action :: proc{bind_action_api, bind_action_ctx}
+bind_action :: bind_action_ctx
 
 unbind_action_api :: #force_inline proc "c" (api: ^Engine_Hot_API, self: Hot_Entity, action_name: cstring) {
 	if api != nil && api.unbind_input_action != nil {
@@ -1201,7 +1209,7 @@ bind_debug_key_ctx :: proc(
 	t_buf: [128]byte
 	return bind_debug_key_api(api, self, key_code, _to_cstr(target_proc, t_buf[:], api), trigger)
 }
-bind_debug_key :: proc{bind_debug_key_api, bind_debug_key_ctx}
+bind_debug_key :: bind_debug_key_ctx
 
 unbind_debug_key_api :: #force_inline proc "c" (api: ^Engine_Hot_API, self: Hot_Entity, key_code: i32) {
 	if api != nil && api.unbind_debug_key != nil {
@@ -2386,3 +2394,70 @@ eqs_result_cast_slice :: #force_inline proc "contextless" (r: ^Hot_EQS_Result, $
 	if expected_tag != 0 && r.type_tag != 0 && r.type_tag != expected_tag do return nil, false
 	return ([^]T)(r.items_ptr)[:int(r.count)], true
 }
+
+// =============================================================================
+// V13 GPU VFX Procedural API
+// =============================================================================
+
+vfx_emit_burst_api :: #force_inline proc "c" (
+	api:              ^Engine_Hot_API,
+	target:           Hot_Entity,
+	count:            i32,
+	pos_override:     [3]f32 = {},
+	has_pos_override: bool = false,
+) {
+	if api != nil && api.vfx_emit_burst != nil {
+		api.vfx_emit_burst(target, count, pos_override, has_pos_override)
+	}
+}
+vfx_emit_burst_ctx :: #force_inline proc(
+	target:           Hot_Entity,
+	count:            i32,
+	pos_override:     [3]f32 = {},
+	has_pos_override: bool = false,
+) {
+	vfx_emit_burst_api(current_api(), target, count, pos_override, has_pos_override)
+}
+vfx_emit_burst :: proc{vfx_emit_burst_api, vfx_emit_burst_ctx}
+
+vfx_set_rate_api :: #force_inline proc "c" (api: ^Engine_Hot_API, target: Hot_Entity, spawn_rate: f32) {
+	if api != nil && api.vfx_set_rate != nil do api.vfx_set_rate(target, spawn_rate)
+}
+vfx_set_rate_ctx :: #force_inline proc(target: Hot_Entity, spawn_rate: f32) {
+	vfx_set_rate_api(current_api(), target, spawn_rate)
+}
+vfx_set_rate :: proc{vfx_set_rate_api, vfx_set_rate_ctx}
+
+vfx_set_color_api :: #force_inline proc "c" (api: ^Engine_Hot_API, target: Hot_Entity, color_start, color_end: [4]f32) {
+	if api != nil && api.vfx_set_color != nil do api.vfx_set_color(target, color_start, color_end)
+}
+vfx_set_color_ctx :: #force_inline proc(target: Hot_Entity, color_start, color_end: [4]f32) {
+	vfx_set_color_api(current_api(), target, color_start, color_end)
+}
+vfx_set_color :: proc{vfx_set_color_api, vfx_set_color_ctx}
+
+vfx_set_attractor_api :: #force_inline proc "c" (api: ^Engine_Hot_API, target: Hot_Entity, attractor_pos: [3]f32, strength: f32) {
+	if api != nil && api.vfx_set_attractor != nil do api.vfx_set_attractor(target, attractor_pos, strength)
+}
+vfx_set_attractor_ctx :: #force_inline proc(target: Hot_Entity, attractor_pos: [3]f32, strength: f32) {
+	vfx_set_attractor_api(current_api(), target, attractor_pos, strength)
+}
+vfx_set_attractor :: proc{vfx_set_attractor_api, vfx_set_attractor_ctx}
+
+vfx_set_wind_api :: #force_inline proc "c" (api: ^Engine_Hot_API, wind: [3]f32) {
+	if api != nil && api.vfx_set_wind != nil do api.vfx_set_wind(wind)
+}
+vfx_set_wind_ctx :: #force_inline proc(wind: [3]f32) {
+	vfx_set_wind_api(current_api(), wind)
+}
+vfx_set_wind :: proc{vfx_set_wind_api, vfx_set_wind_ctx}
+
+vfx_bind_contact_api :: #force_inline proc "c" (api: ^Engine_Hot_API, target: Hot_Entity, proc_name: cstring) {
+	if api != nil && api.vfx_bind_contact != nil do api.vfx_bind_contact(target, proc_name)
+}
+vfx_bind_contact_ctx :: proc(target: Hot_Entity, proc_name: string) {
+	api := current_api()
+	buf: [192]byte
+	vfx_bind_contact_api(api, target, _to_cstr(proc_name, buf[:], api))
+}
+vfx_bind_contact :: proc{vfx_bind_contact_api, vfx_bind_contact_ctx}

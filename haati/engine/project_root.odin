@@ -8,6 +8,7 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:time"
 import "log"
 
@@ -307,6 +308,14 @@ project_roots_shutdown :: proc() {
         delete(_cached_engine_root, runtime.default_allocator())
         _cached_engine_root = ""
     }
+    sync.rw_mutex_lock(&_odin_tc_mu)
+    if _odin_tc_custom_path != "" {
+        delete(_odin_tc_custom_path, runtime.default_allocator())
+        _odin_tc_custom_path = ""
+    }
+    _odin_tc_mode = .Auto_Bundled_First
+    _odin_tc_setup_done = false
+    sync.rw_mutex_unlock(&_odin_tc_mu)
     if _active_project_root != "" {
         delete(_active_project_root, runtime.default_allocator())
         _active_project_root = ""
@@ -364,15 +373,48 @@ Launcher_Recent_Entry :: struct {
 }
 
 Launcher_Config :: struct {
-    last_project_path:    string,
-    custom_workspace_dir: string,
-    hub_zoom:             f32,
-    hub_nav_width:        f32,
-    hub_left_ratio:       f32,
-    hub_lists_ratio:      f32,
-    hub_right_top_ratio:  f32,
-    recent_projects:      [dynamic]Launcher_Recent_Entry,
+    last_project_path:         string,
+    custom_workspace_dir:      string,
+    hub_zoom:                  f32,
+    hub_nav_width:             f32,
+    hub_left_ratio:            f32,
+    hub_lists_ratio:           f32,
+    hub_right_top_ratio:       f32,
+    recent_projects:           [dynamic]Launcher_Recent_Entry,
+    odin_toolchain_mode:       int,
+    custom_odin_path:          string,
+    odin_toolchain_setup_done: bool,
 }
+
+Odin_Toolchain_Mode :: enum u8 {
+    Auto_Bundled_First = 0, // Bundled tools/odin -> Custom path -> System PATH -> ODIN_ROOT
+    Custom_Path        = 1, // User-configured folder or odin[.exe] path only
+    System_PATH        = 2, // System PATH / ODIN_ROOT (skips bundled tools/odin)
+}
+
+Odin_Toolchain_Source :: enum u8 {
+    None = 0,
+    Bundled,
+    Custom,
+    System_PATH,
+    Env_Odin_Root,
+}
+
+Odin_Toolchain_Info :: struct {
+    exe_path:    string,
+    root_dir:    string, // Directory containing base/, core/, vendor/
+    version_str: string, // Optional, populated when run_version_check == true
+    source:      Odin_Toolchain_Source,
+    has_base:    bool,
+    has_core:    bool,
+    has_vendor:  bool,
+    ok:          bool,
+}
+
+@(private = "file") _odin_tc_mu:         sync.RW_Mutex
+@(private = "file") _odin_tc_mode:       Odin_Toolchain_Mode = .Auto_Bundled_First
+@(private = "file") _odin_tc_custom_path: string
+@(private = "file") _odin_tc_setup_done: bool
 
 @(private = "file")
 _launcher_config_path :: proc(custom_config_path := "") -> string {
@@ -387,6 +429,9 @@ launcher_free_config :: proc(cfg: ^Launcher_Config, allocator := context.allocat
     }
     if cfg.custom_workspace_dir != "" {
         delete(cfg.custom_workspace_dir, allocator)
+    }
+    if cfg.custom_odin_path != "" {
+        delete(cfg.custom_odin_path, allocator)
     }
     for e in cfg.recent_projects {
         if e.name != "" do delete(e.name, allocator)
@@ -414,11 +459,16 @@ launcher_load_config :: proc(custom_config_path := "", allocator := context.allo
     if parsed.custom_workspace_dir != "" {
         cfg.custom_workspace_dir = _norm_slashes(parsed.custom_workspace_dir, allocator)
     }
-    cfg.hub_zoom            = parsed.hub_zoom
-    cfg.hub_nav_width       = parsed.hub_nav_width
-    cfg.hub_left_ratio      = parsed.hub_left_ratio
-    cfg.hub_lists_ratio     = parsed.hub_lists_ratio
-    cfg.hub_right_top_ratio = parsed.hub_right_top_ratio
+    cfg.hub_zoom                  = parsed.hub_zoom
+    cfg.hub_nav_width             = parsed.hub_nav_width
+    cfg.hub_left_ratio            = parsed.hub_left_ratio
+    cfg.hub_lists_ratio           = parsed.hub_lists_ratio
+    cfg.hub_right_top_ratio       = parsed.hub_right_top_ratio
+    cfg.odin_toolchain_mode       = parsed.odin_toolchain_mode
+    cfg.odin_toolchain_setup_done = parsed.odin_toolchain_setup_done
+    if parsed.custom_odin_path != "" {
+        cfg.custom_odin_path = _norm_slashes(parsed.custom_odin_path, allocator)
+    }
     for entry in parsed.recent_projects {
         if entry.path == "" do continue
         norm_p := _norm_slashes(entry.path, context.temp_allocator)
@@ -902,8 +952,242 @@ editor_boot_resolve_roots :: proc(args: []string, custom_launcher_path := "") ->
     return "", true
 }
 
+// Sets active in-memory Odin toolchain resolution policy & optional custom root/binary path.
+odin_toolchain_set_config :: proc(mode: Odin_Toolchain_Mode, custom_path: string, setup_done := true) {
+    norm := _norm_slashes(strings.trim_space(custom_path), context.temp_allocator)
+    sync.rw_mutex_lock(&_odin_tc_mu)
+    defer sync.rw_mutex_unlock(&_odin_tc_mu)
+    _odin_tc_mode = mode
+    _odin_tc_setup_done = setup_done
+    if _odin_tc_custom_path != "" {
+        delete(_odin_tc_custom_path, runtime.default_allocator())
+        _odin_tc_custom_path = ""
+    }
+    if norm != "" {
+        _odin_tc_custom_path = strings.clone(norm, runtime.default_allocator())
+    }
+}
+
+// Returns active in-memory Odin toolchain resolution policy & custom path.
+odin_toolchain_get_config :: proc(allocator := context.temp_allocator) -> (mode: Odin_Toolchain_Mode, custom_path: string, setup_done: bool) {
+    sync.rw_mutex_shared_lock(&_odin_tc_mu)
+    defer sync.rw_mutex_shared_unlock(&_odin_tc_mu)
+    mode = _odin_tc_mode
+    setup_done = _odin_tc_setup_done
+    if _odin_tc_custom_path != "" {
+        custom_path, _ = strings.clone(_odin_tc_custom_path, allocator)
+    }
+    return
+}
+
+// Loads Odin toolchain policy & custom path from `<engine_root>/UserSettings/launcher.json`.
+odin_toolchain_load_from_launcher :: proc(custom_config_path := "") {
+    alloc := runtime.default_allocator()
+    cfg := launcher_load_config(custom_config_path, alloc)
+    defer launcher_free_config(&cfg, alloc)
+    m := Odin_Toolchain_Mode(clamp(cfg.odin_toolchain_mode, 0, 2))
+    odin_toolchain_set_config(m, cfg.custom_odin_path, cfg.odin_toolchain_setup_done)
+}
+
+// Persists Odin toolchain policy & custom path to `<engine_root>/UserSettings/launcher.json` and updates active config.
+odin_toolchain_save_to_launcher :: proc(
+    mode:               Odin_Toolchain_Mode,
+    custom_path:        string,
+    mark_setup_done :=  true,
+    custom_config_path := "",
+) -> bool {
+    alloc := runtime.default_allocator()
+    cfg := launcher_load_config(custom_config_path, alloc)
+    defer launcher_free_config(&cfg, alloc)
+    cfg.odin_toolchain_mode = int(mode)
+    if mark_setup_done {
+        cfg.odin_toolchain_setup_done = true
+    }
+    if cfg.custom_odin_path != "" {
+        delete(cfg.custom_odin_path, alloc)
+        cfg.custom_odin_path = ""
+    }
+    trimmed := _norm_slashes(strings.trim_space(custom_path), context.temp_allocator)
+    if trimmed != "" {
+        cfg.custom_odin_path = strings.clone(trimmed, alloc)
+    }
+    odin_toolchain_set_config(mode, trimmed, cfg.odin_toolchain_setup_done)
+    return launcher_save_config(&cfg, custom_config_path)
+}
+
+odin_toolchain_free_info :: proc(info: ^Odin_Toolchain_Info, allocator := context.allocator) {
+    if info == nil do return
+    if info.exe_path != ""    do delete(info.exe_path, allocator)
+    if info.root_dir != ""    do delete(info.root_dir, allocator)
+    if info.version_str != "" do delete(info.version_str, allocator)
+    info^ = {}
+}
+
+@(private = "file")
+_probe_odin_version_line :: proc(exe_path: string, allocator := context.temp_allocator) -> string {
+    if exe_path == "" || !os.exists(exe_path) || os.is_dir(exe_path) do return ""
+    repo_root := resolve_repo_root(context.temp_allocator)
+    probe_dir, _ := filepath.join({repo_root, "builds"}, context.temp_allocator)
+    if probe_dir == "" || !os.is_dir(probe_dir) {
+        if cwd, cerr := os.get_working_directory(context.temp_allocator); cerr == nil {
+            probe_dir = cwd
+        }
+    }
+    _ = os.make_directory_all(probe_dir)
+    stamp := time.now()._nsec
+    log_path, _ := filepath.join({probe_dir, fmt.tprintf(".odin_ver_probe_%d.tmp", stamp)}, context.temp_allocator)
+    defer _ = os.remove(log_path)
+
+    cmd := [?]string{exe_path, "version"}
+    p, started := bg_process_start_to_file(filepath.dir(exe_path), cmd[:], nil, log_path)
+    if !started do return ""
+    exited, code := bg_process_wait(&p, 3500)
+    if !exited || code != 0 do return ""
+    raw, rerr := os.read_entire_file(log_path, context.temp_allocator)
+    if rerr != nil || len(raw) == 0 do return ""
+    for raw_ln in strings.split_lines(string(raw), context.temp_allocator) {
+        ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
+        if ln != "" {
+            res, _ := strings.clone(ln, allocator)
+            return res
+        }
+    }
+    return ""
+}
+
+// Validates a candidate Odin directory (`C:/Odin`) or binary (`C:/Odin/odin.exe`) and inspects stdlib folders.
+validate_odin_toolchain :: proc(
+    path_or_dir:       string,
+    run_version_check := false,
+    allocator := context.temp_allocator,
+) -> Odin_Toolchain_Info {
+    info: Odin_Toolchain_Info
+    clean := _norm_slashes(strings.trim_space(path_or_dir), context.temp_allocator)
+    if clean == "" do return info
+
+    exe_ext :: ".exe" when ODIN_OS == .Windows else ""
+    bin_name := strings.concatenate({"odin", exe_ext}, context.temp_allocator)
+
+    cand_exe := ""
+    cand_root := ""
+    if os.is_dir(clean) {
+        cand_root = clean
+        cand_exe, _ = filepath.join({clean, bin_name}, context.temp_allocator)
+    } else {
+        cand_exe = clean
+        cand_root = filepath.dir(clean)
+    }
+    cand_exe = _norm_slashes(cand_exe, context.temp_allocator)
+    cand_root = _norm_slashes(cand_root, context.temp_allocator)
+
+    if !os.exists(cand_exe) || os.is_dir(cand_exe) {
+        return info
+    }
+
+    b_dir, _ := filepath.join({cand_root, "base"}, context.temp_allocator)
+    c_dir, _ := filepath.join({cand_root, "core"}, context.temp_allocator)
+    v_dir, _ := filepath.join({cand_root, "vendor"}, context.temp_allocator)
+
+    info.exe_path, _ = strings.clone(cand_exe, allocator)
+    info.root_dir, _ = strings.clone(cand_root, allocator)
+    info.has_base    = os.is_dir(b_dir)
+    info.has_core    = os.is_dir(c_dir)
+    info.has_vendor  = os.is_dir(v_dir)
+    info.ok          = true
+    if run_version_check {
+        info.version_str = _probe_odin_version_line(cand_exe, allocator)
+    }
+    return info
+}
+
+// Returns true when bundled `<engine_root>/tools/odin/odin[.exe]` is present.
+resolve_odin_bundled_available :: proc() -> bool {
+    exe_ext :: ".exe" when ODIN_OS == .Windows else ""
+    bin_name := strings.concatenate({"odin", exe_ext}, context.temp_allocator)
+    repo_root := resolve_repo_root(context.temp_allocator)
+    if repo_root == "" do return false
+    bundled, _ := filepath.join({repo_root, "tools", "odin", bin_name}, context.temp_allocator)
+    return os.exists(bundled) && !os.is_dir(bundled)
+}
+
+// Finds an external Odin compiler from system PATH or `ODIN_ROOT` env var (excluding bundled tools/odin).
+resolve_odin_system_path :: proc(allocator := context.temp_allocator) -> (exe_path: string, ok: bool) {
+    exe_ext :: ".exe" when ODIN_OS == .Windows else ""
+    bin_name := strings.concatenate({"odin", exe_ext}, context.temp_allocator)
+    repo_root := resolve_repo_root(context.temp_allocator)
+    bundled_dir, _ := filepath.join({repo_root, "tools", "odin"}, context.temp_allocator)
+
+    if env_root, eok := os.lookup_env("ODIN_ROOT", context.temp_allocator); eok && env_root != "" {
+        if !paths_equal(env_root, bundled_dir) {
+            cand, _ := filepath.join({env_root, bin_name}, context.temp_allocator)
+            if os.exists(cand) && !os.is_dir(cand) {
+                return _norm_slashes(cand, allocator), true
+            }
+        }
+    }
+    if path_env, found := os.lookup_env("PATH", context.temp_allocator); found {
+        sep := ";" when ODIN_OS == .Windows else ":"
+        for dir in strings.split(path_env, sep, context.temp_allocator) {
+            if dir == "" || paths_equal(dir, bundled_dir) do continue
+            p, perr := filepath.join({dir, bin_name}, context.temp_allocator)
+            if perr == nil && os.exists(p) && !os.is_dir(p) {
+                return _norm_slashes(p, allocator), true
+            }
+        }
+    }
+    return "", false
+}
+
+// Resolves the active Odin compiler executable & stdlib root according to user toolchain settings.
+resolve_odin_toolchain :: proc(allocator := context.temp_allocator) -> Odin_Toolchain_Info {
+    mode, custom_path, _ := odin_toolchain_get_config(context.temp_allocator)
+    repo_root := resolve_repo_root(context.temp_allocator)
+    bundled_dir, _ := filepath.join({repo_root, "tools", "odin"}, context.temp_allocator)
+
+    try_candidate :: proc(path_or_dir: string, src: Odin_Toolchain_Source, alloc: runtime.Allocator) -> (Odin_Toolchain_Info, bool) {
+        if path_or_dir == "" do return {}, false
+        v := validate_odin_toolchain(path_or_dir, false, alloc)
+        if !v.ok do return {}, false
+        v.source = src
+        return v, true
+    }
+
+    switch mode {
+    case .Auto_Bundled_First:
+        if info, ok := try_candidate(bundled_dir, .Bundled, allocator); ok do return info
+        if info, ok := try_candidate(custom_path, .Custom, allocator); ok do return info
+        if sys_exe, sok := resolve_odin_system_path(context.temp_allocator); sok {
+            if info, ok := try_candidate(sys_exe, .System_PATH, allocator); ok do return info
+        }
+        if info, ok := try_candidate(ODIN_ROOT, .Env_Odin_Root, allocator); ok do return info
+
+    case .Custom_Path:
+        if info, ok := try_candidate(custom_path, .Custom, allocator); ok do return info
+        return Odin_Toolchain_Info{}
+
+    case .System_PATH:
+        if sys_exe, sok := resolve_odin_system_path(context.temp_allocator); sok {
+            if info, ok := try_candidate(sys_exe, .System_PATH, allocator); ok do return info
+        }
+        if !paths_equal(ODIN_ROOT, bundled_dir) {
+            if info, ok := try_candidate(ODIN_ROOT, .Env_Odin_Root, allocator); ok do return info
+        }
+        return Odin_Toolchain_Info{}
+    }
+    return Odin_Toolchain_Info{}
+}
+
+// Resolves the Odin root directory containing `base/`, `core/`, `vendor/` for the active toolchain.
+resolve_odin_root :: proc(allocator := context.temp_allocator) -> (root: string, ok: bool) {
+    info := resolve_odin_toolchain(context.temp_allocator)
+    if !info.ok || (!info.has_core && !info.has_base) do return "", false
+    r, _ := strings.clone(info.root_dir, allocator)
+    return r, true
+}
+
 // resolve_host_tool locates a bundled/env/PATH CLI binary in deterministic priority order:
-// `<repo_root>/<bundled_rel_dir>/<name>[.exe]` -> `$env_var/<name>[.exe]` -> `ODIN_ROOT` (for "odin") -> `PATH`.
+// For `"odin"`, honors `resolve_odin_toolchain`; for other tools:
+// `<repo_root>/<bundled_rel_dir>/<name>[.exe]` -> `$env_var/<name>[.exe]` -> `PATH`.
 resolve_host_tool :: proc(
     name: string,
     bundled_rel_dir: string,
@@ -911,6 +1195,19 @@ resolve_host_tool :: proc(
     fallback_bare := true,
     allocator := context.temp_allocator,
 ) -> (string, bool) {
+    if name == "odin" {
+        info := resolve_odin_toolchain(context.temp_allocator)
+        if info.ok && info.exe_path != "" {
+            r, _ := strings.clone(info.exe_path, allocator)
+            return r, true
+        }
+        if fallback_bare {
+            r, _ := strings.clone(name, allocator)
+            return r, false
+        }
+        return "", false
+    }
+
     exe_ext :: ".exe" when ODIN_OS == .Windows else ""
     bin_name := strings.concatenate({name, exe_ext}, context.temp_allocator)
 
@@ -929,13 +1226,6 @@ resolve_host_tool :: proc(
                 r, _ := strings.clone(cand, allocator)
                 return r, true
             }
-        }
-    }
-    if name == "odin" {
-        root_odin, rerr := filepath.join({ODIN_ROOT, bin_name}, context.temp_allocator)
-        if rerr == nil && os.exists(root_odin) && !os.is_dir(root_odin) {
-            r, _ := strings.clone(root_odin, allocator)
-            return r, true
         }
     }
     if path_env, found := os.lookup_env("PATH", context.temp_allocator); found {

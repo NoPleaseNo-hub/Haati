@@ -1454,7 +1454,7 @@ _smart_trace_fit_spine_and_head :: proc(
 			if curr == bones.head {
 				hp := engine.transform_world_position(bones.head)
 				pp := engine.transform_world_position(parent_h)
-				if linalg.distance(hp, pp) < 0.065 && parent_h != bones.pelvis && parent_h != bones.chest {
+				if linalg.length2(hp - pp) < 0.065 * 0.065 && parent_h != bones.pelvis && parent_h != bones.chest {
 					curr = parent_h
 					continue
 				}
@@ -2754,7 +2754,7 @@ smart_collider_build_ghoul_csg_from_bone :: proc(
 				if w_val >= 0.18 {
 					wp := world_verts[v_i].position
 					lp := (inv_bone * [4]f32{wp.x, wp.y, wp.z, 1.0}).xyz
-					if linalg.length(lp - col_center) <= max_reach {
+					if linalg.length2(lp - col_center) <= max_reach * max_reach {
 						append(&skin_pts, lp)
 					}
 				}

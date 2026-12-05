@@ -48,13 +48,20 @@ Present_Mode_Choice :: enum {
 	Immediate_Uncapped  = 2,
 }
 
+Viewport_Unfocused_Mode :: enum {
+	Smart_30Hz  = 0,
+	Always_Live = 1,
+	Strict_Idle = 2,
+}
+
 Editor_Appearance_Settings :: struct {
-	ui_scale:                 f32                 `decor:header("Display & Tooltips") decor:range(0.75, 1.75) decor:tooltip(desc="Global font & widget scale across editor panels.")`,
-	tooltip_idle_delay_sec:   f32                 `decor:range(0.10, 2.00) decor:tooltip(desc="Seconds the mouse must rest calmly before showing IDE/Graph hover tooltips.")`,
-	present_mode:             Present_Mode_Choice `decor:header("Multi-Window & Frame Pacing") decor:tooltip(desc="Swapchain presentation mode. VSync locks to display refresh by default to avoid runaway GPU load and coil whine.")`,
-	foreground_fps_cap:       int                 `decor:range(0, 500) decor:tooltip(desc="Active foreground FPS cap when Present Mode is Mailbox or Immediate (default 240 for hardware safety; set 0 for Unlimited).")`,
-	keep_secondary_alive_min: bool                `decor:tooltip(desc="Keep popped-out secondary OS windows live when the main editor window is minimized.")`,
-	background_fps_cap:       int                 `decor:range(15, 144) decor:tooltip(desc="Frame pacing cap (FPS) when minimized or unfocused.")`,
+	ui_scale:                 f32                     `decor:header("Display & Tooltips") decor:range(0.75, 1.75) decor:tooltip(desc="Global font & widget scale across editor panels.")`,
+	tooltip_idle_delay_sec:   f32                     `decor:range(0.10, 2.00) decor:tooltip(desc="Seconds the mouse must rest calmly before showing IDE/Graph hover tooltips.")`,
+	present_mode:             Present_Mode_Choice     `decor:header("Multi-Window & Frame Pacing") decor:tooltip(desc="Swapchain presentation mode. VSync locks to display refresh by default to avoid runaway GPU load and coil whine.")`,
+	foreground_fps_cap:       int                     `decor:range(0, 500) decor:tooltip(desc="Active foreground FPS cap when Present Mode is Mailbox or Immediate (default 240 for hardware safety; set 0 for Unlimited).")`,
+	viewport_unfocused_mode:  Viewport_Unfocused_Mode `decor:tooltip(desc="How visible 3D Scene/Game viewports behave while you work in another panel (Blueprint/Code Studio): Smart 30Hz paces continuous live VFX/probes at ~30 FPS while flushing hot-reloads/edits immediately; Hidden viewports always cost 0%.")`,
+	keep_secondary_alive_min: bool                    `decor:tooltip(desc="Keep popped-out secondary OS windows live when the main editor window is minimized.")`,
+	background_fps_cap:       int                     `decor:range(15, 144) decor:tooltip(desc="Frame pacing cap (FPS) when minimized or unfocused.")`,
 }
 
 @(project_settings={name="Editor & Appearance"})
@@ -63,6 +70,7 @@ appearance_settings := Editor_Appearance_Settings{
 	tooltip_idle_delay_sec   = 0.55,
 	present_mode             = .VSync,
 	foreground_fps_cap       = 240,
+	viewport_unfocused_mode  = .Smart_30Hz,
 	keep_secondary_alive_min = true,
 	background_fps_cap       = 60,
 }
@@ -189,13 +197,11 @@ get_all_folder_colors :: proc() -> []Folder_Color_Entry {
 	return _folder_colors[:]
 }
 
-// Bundled high-compatibility TrueType font for plugins and editor widgets
-SEGOE_UI_TTF_DATA := #load("assets/fonts/segoeui.ttf")
-
+// Bundled font removed (`segoeui.ttf` was 952 KB and unused; editor uses Roboto-Medium).
 get_shared_font_data :: proc() -> []byte {
-	return SEGOE_UI_TTF_DATA
+	return nil
 }
 
 get_shared_font_name :: proc() -> string {
-	return "Segoe UI"
+	return "Roboto-Medium"
 }

@@ -29,7 +29,7 @@ main :: proc() {
     crash_journal.init()
     defer engine.vfs_unmount()
 
-    // Normalize the runtime cwd to moonhug/ when launched inside a checkout, or
+    // Normalize the runtime cwd to Haati_Engine/ when launched inside a checkout, or
     // to the executable directory when shipped standalone.
     in_repo := false
     if cwd, cerr := os.get_working_directory(context.temp_allocator); cerr == nil {

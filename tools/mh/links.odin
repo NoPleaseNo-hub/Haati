@@ -123,24 +123,6 @@ ensure_package_links :: proc() -> bool {
 				all_ok = false
 			}
 		}
-
-		// Link sample sub-plugins (`animation_sample`, `timeline_sample`, `particles_sample`) when present
-		samples_dir := fmt.tprintf("plugins/%s/samples", e.name)
-		if sh, serr2 := os.open(samples_dir); serr2 == nil {
-			if sentries, srerr := os.read_dir(sh, -1, context.temp_allocator); srerr == nil {
-				for se in sentries {
-					if strings.has_prefix(se.name, ".") || !strings.has_suffix(se.name, "_sample") do continue
-					// Only link top-level samples that were enabled in standard setups (animation & particles samples)
-					if e.name != "animation" && e.name != "particles" do continue
-					s_src := fmt.tprintf("plugins/%s/samples/%s", e.name, se.name)
-					s_dst := fmt.tprintf("%s/%s", PACKAGES_DIR, se.name)
-					if info2, sterr := os.stat(s_src, context.temp_allocator); sterr == nil && info2.type == .Directory && !os.is_dir(s_dst) {
-						_ = _create_dir_link(s_dst, s_src, fmt.tprintf("../../plugins/%s/samples/%s", e.name, se.name))
-					}
-				}
-			}
-			os.close(sh)
-		}
 	}
 	return all_ok
 }

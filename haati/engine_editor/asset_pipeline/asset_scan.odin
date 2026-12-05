@@ -7,6 +7,7 @@ package asset_pipeline
 // stay in the engine; this file is the driver that fills them from the tree.
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:os"
 import "core:path/filepath"
@@ -23,11 +24,29 @@ _refresh_active: bool
 @(private = "file")
 _async_walk: ^_Async_Walk
 
+_Walk_Bucket :: struct {
+	root_dir: string,
+	files:    map[string]engine.Asset_File_Stamp,
+	metas:    [dynamic]string,
+}
+
 _Async_Walk :: struct {
-	files:         map[string]engine.Asset_File_Stamp,
-	metas:         [dynamic]string,
-	package_roots: [dynamic]string,
-	root_path:     string,
+	buckets:   []_Walk_Bucket,
+	files:     map[string]engine.Asset_File_Stamp,
+	metas:     [dynamic]string,
+	root_path: string,
+}
+
+@(private = "file")
+_free_bucket :: proc(b: ^_Walk_Bucket) {
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	for k, _ in b.files do delete(k)
+	delete(b.files)
+	for m in b.metas do delete(m)
+	delete(b.metas)
+	if b.root_dir != "" do delete(b.root_dir)
 }
 
 @(private = "file")
@@ -36,18 +55,14 @@ _free_async_walk :: proc(w: ^_Async_Walk) {
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
-	for k, _ in w.files {
-		delete(k)
+	for &b in w.buckets {
+		_free_bucket(&b)
 	}
+	delete(w.buckets)
+	for k, _ in w.files do delete(k)
 	delete(w.files)
-	for m in w.metas {
-		delete(m)
-	}
+	for m in w.metas do delete(m)
 	delete(w.metas)
-	for r in w.package_roots {
-		delete(r)
-	}
-	delete(w.package_roots)
 	delete(w.root_path)
 }
 
@@ -68,7 +83,7 @@ _is_scene_tree_asset :: proc(name: string) -> bool {
 }
 
 @(private = "file")
-_async_db_walk :: proc(dir_path: string, walk: ^_Async_Walk) {
+_walk_dir_into_bucket :: proc(dir_path: string, b: ^_Walk_Bucket) {
 	handle, err := os.open(dir_path)
 	if err != nil do return
 	defer os.close(handle)
@@ -90,18 +105,18 @@ _async_db_walk :: proc(dir_path: string, walk: ^_Async_Walk) {
 		full_path := slashpath.join({dir_path, entry.name}, context.allocator)
 		if entry.type == .Directory {
 			if scene_tree || _is_scene_or_level_tree(full_path) {
-				_async_db_walk(full_path, walk)
+				_walk_dir_into_bucket(full_path, b)
 				delete(full_path)
 			} else {
-				walk.files[full_path] = {}
-				_async_db_walk(full_path, walk)
+				b.files[full_path] = {}
+				_walk_dir_into_bucket(full_path, b)
 			}
 		} else if strings.has_suffix(entry.name, ".meta") {
 			if scene_tree && !_is_scene_tree_asset(strings.trim_suffix(entry.name, ".meta")) {
 				delete(full_path)
 				continue
 			}
-			append(&walk.metas, full_path)
+			append(&b.metas, full_path)
 		} else {
 			if scene_tree && !_is_scene_tree_asset(entry.name) {
 				delete(full_path)
@@ -113,26 +128,21 @@ _async_db_walk :: proc(dir_path: string, walk: ^_Async_Walk) {
 				stamp.meta_mtime, stamp.meta_size = m.modification_time, m.size
 			}
 			delete(meta_key)
-			walk.files[full_path] = stamp
+			b.files[full_path] = stamp
 		}
 	}
 }
 
 @(private = "file")
-_async_refresh_worker_proc :: proc(data: rawptr) {
+_async_bucket_worker_proc :: proc(data: rawptr) {
 	context.allocator = runtime.default_allocator()
-	defer free_all(context.temp_allocator)
-	w := cast(^_Async_Walk)data
-	if w == nil do return
-
-	_async_db_walk(w.root_path, w)
-	for root in w.package_roots {
-		_async_db_walk(root, w)
-	}
+	b := cast(^_Walk_Bucket)data
+	if b == nil || b.root_dir == "" do return
+	_walk_dir_into_bucket(b.root_dir, b)
 }
 
-// Asynchronously refreshes the asset database on the `.Background` job lane.
-// Used when the window regains focus so that disk scanning never pauses the main render loop.
+// Asynchronously refreshes the asset database across all CPU cores on `.Background`.
+// Used both on warm editor boot and when the window regains focus.
 asset_db_refresh_async :: proc() {
 	if engine.asset_db.pipeline == .Catalog do return
 	if _refresh_active do return // already running
@@ -141,24 +151,53 @@ asset_db_refresh_async :: proc() {
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
 
+	pkg_roots := engine.asset_db_package_roots()
+	n_roots := 1 + len(pkg_roots)
+
 	w := new(_Async_Walk, runtime.default_allocator())
 	w.files = make(map[string]engine.Asset_File_Stamp, runtime.default_allocator())
 	w.metas = make([dynamic]string, runtime.default_allocator())
-	w.package_roots = make([dynamic]string, runtime.default_allocator())
 	w.root_path = strings.clone(engine.asset_db.root_path, runtime.default_allocator())
+	w.buckets = make([]_Walk_Bucket, n_roots, runtime.default_allocator())
 
-	for root in engine.asset_db_package_roots() {
-		append(&w.package_roots, strings.clone(root.assets_path, runtime.default_allocator()))
+	w.buckets[0] = _Walk_Bucket{
+		root_dir = strings.clone(w.root_path, runtime.default_allocator()),
+		files    = make(map[string]engine.Asset_File_Stamp, runtime.default_allocator()),
+		metas    = make([dynamic]string, runtime.default_allocator()),
+	}
+	for root, idx in pkg_roots {
+		w.buckets[idx + 1] = _Walk_Bucket{
+			root_dir = strings.clone(root.assets_path, runtime.default_allocator()),
+			files    = make(map[string]engine.Asset_File_Stamp, runtime.default_allocator()),
+			metas    = make([dynamic]string, runtime.default_allocator()),
+		}
 	}
 
 	_async_walk = w
 	_refresh_active = true
-	engine.job_dispatch(_async_refresh_worker_proc, w, &_refresh_fence, lane = .Background)
+	for i in 0 ..< len(w.buckets) {
+		engine.job_dispatch(_async_bucket_worker_proc, &w.buckets[i], &_refresh_fence, lane = .Background)
+	}
 }
 
-// Polled once per frame on the main thread. When the async worker finishes,
-// diffs the file tree in-memory in fractions of a millisecond with zero frame hitch.
-// Returns true if any files or directories were created, modified, or deleted.
+@(private = "file")
+_merge_walk_buckets :: proc(buckets: []_Walk_Bucket, out_files: ^map[string]engine.Asset_File_Stamp, out_metas: ^[dynamic]string, map_alloc := context.allocator) {
+	for &b in buckets {
+		for k, v in b.files {
+			if prev, exists := out_files[k]; exists {
+				_ = prev
+				continue
+			}
+			out_files[strings.clone(k, map_alloc)] = v
+		}
+		for m in b.metas {
+			append(out_metas, strings.clone(m, map_alloc))
+		}
+	}
+}
+
+// Polled once per frame on the main thread. When all parallel walk jobs finish,
+// diffs the file tree in-memory and applies changes incrementally.
 asset_db_refresh_tick :: proc() -> bool {
 	if !_refresh_active do return false
 	if !engine.job_fence_is_done(&_refresh_fence) do return false
@@ -168,6 +207,7 @@ asset_db_refresh_tick :: proc() -> bool {
 
 	any_changes := false
 	if _async_walk != nil {
+		_merge_walk_buckets(_async_walk.buckets, &_async_walk.files, &_async_walk.metas, runtime.default_allocator())
 		any_changes = _apply_walk_diff(_async_walk.files, _async_walk.metas[:])
 		_free_async_walk(_async_walk)
 		free(_async_walk, runtime.default_allocator())
@@ -188,11 +228,22 @@ asset_db_refresh_shutdown :: proc() {
 	}
 }
 
-// Incremental refresh (Unity model): enumerate the tree (stat only), diff
-// against file_state, and process only the deltas — new assets get metas +
-// registration, changed scene assets re-index, deleted assets unregister and
-// their orphaned metas are removed. Renames arrive as delete+create; the meta
-// travels with the file (project view moves it), so the guid stays stable.
+@(private = "file")
+_Sync_Walk_Ctx :: struct {
+	buckets: []_Walk_Bucket,
+}
+
+@(private = "file")
+_sync_walk_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
+	ctx := (^_Sync_Walk_Ctx)(user_data)
+	context.allocator = runtime.default_allocator()
+	for i in start_idx ..< end_idx {
+		_walk_dir_into_bucket(ctx.buckets[i].root_dir, &ctx.buckets[i])
+	}
+}
+
+// Incremental refresh (Unity model): walks `assets/` + all package roots in parallel across
+// all CPU cores, diffs against file_state, and processes only the deltas.
 asset_db_refresh :: proc() {
 	if engine.asset_db.pipeline == .Catalog do return
 	if _refresh_active {
@@ -200,17 +251,36 @@ asset_db_refresh :: proc() {
 		_ = asset_db_refresh_tick()
 	}
 
-	walk: _Db_Walk
-	walk.files = make(map[string]engine.Asset_File_Stamp, context.temp_allocator)
-	walk.metas = make([dynamic]string, context.temp_allocator)
-	_db_walk(engine.asset_db.root_path, &walk)
-	// Installed packages: each packages/<name>/assets is a further root,
-	// scanned by the same machinery (docs/Plugins.md).
-	for root in engine.asset_db_package_roots() {
-		_db_walk(root.assets_path, &walk)
+	pkg_roots := engine.asset_db_package_roots()
+	n_roots := 1 + len(pkg_roots)
+
+	def_alloc := runtime.default_allocator()
+	buckets := make([]_Walk_Bucket, n_roots, def_alloc)
+	defer {
+		for &b in buckets do _free_bucket(&b)
+		delete(buckets, def_alloc)
+	}
+	buckets[0] = _Walk_Bucket{
+		root_dir = strings.clone(engine.asset_db.root_path, def_alloc),
+		files    = make(map[string]engine.Asset_File_Stamp, def_alloc),
+		metas    = make([dynamic]string, def_alloc),
+	}
+	for root, idx in pkg_roots {
+		buckets[idx + 1] = _Walk_Bucket{
+			root_dir = strings.clone(root.assets_path, def_alloc),
+			files    = make(map[string]engine.Asset_File_Stamp, def_alloc),
+			metas    = make([dynamic]string, def_alloc),
+		}
 	}
 
-	_apply_walk_diff(walk.files, walk.metas[:])
+	sync_ctx := _Sync_Walk_Ctx{buckets = buckets}
+	engine.job_parallel_for(len(buckets), 1, _sync_walk_worker, &sync_ctx, lane = .Background)
+
+	files := make(map[string]engine.Asset_File_Stamp, context.temp_allocator)
+	metas := make([dynamic]string, context.temp_allocator)
+	_merge_walk_buckets(buckets, &files, &metas, context.temp_allocator)
+
+	_apply_walk_diff(files, metas[:])
 }
 
 @(private = "file")
@@ -243,6 +313,56 @@ _apply_walk_diff :: proc(files: map[string]engine.Asset_File_Stamp, metas: []str
 		deleted += 1
 	}
 
+	// Parallel `.meta` I/O + GUID pre-parse across all CPU cores before main-thread registration.
+	_Meta_Prefetch :: struct {
+		path:         string,
+		meta_path:    string,
+		guid_ok:      bool,
+		guid:         uuid.Identifier,
+		has_importer: bool,
+	}
+	delta_paths := make([dynamic]string, 0, len(files), context.temp_allocator)
+	for path, stamp in files {
+		old, existed := engine.asset_db.file_state[path]
+		if !existed || old != stamp {
+			append(&delta_paths, path)
+		}
+	}
+	prefetched := make(map[string]_Meta_Prefetch, len(delta_paths), context.temp_allocator)
+	if len(delta_paths) >= 16 {
+		_Prefetch_Ctx :: struct {
+			items: []_Meta_Prefetch,
+		}
+		items := make([]_Meta_Prefetch, len(delta_paths), context.temp_allocator)
+		for dp, idx in delta_paths {
+			items[idx].path = dp
+			items[idx].meta_path = strings.concatenate({dp, ".meta"}, context.temp_allocator)
+		}
+		pctx := _Prefetch_Ctx{items = items}
+		engine.job_parallel_for(len(items), 8, proc(start_idx, end_idx: int, ud: rawptr) {
+			c := (^_Prefetch_Ctx)(ud)
+			def_alloc := runtime.default_allocator()
+			for i in start_idx ..< end_idx {
+				it := &c.items[i]
+				data, err := os.read_entire_file(it.meta_path, def_alloc)
+				if err != nil do continue
+				it.has_importer = strings.contains(string(data), "\"importer\"")
+				mf: engine.MetaFile
+				if json.unmarshal(data, &mf, allocator = def_alloc) == nil && mf.guid != "" {
+					if g, perr := uuid.read(mf.guid); perr == nil {
+						it.guid = g
+						it.guid_ok = true
+					}
+				}
+				delete(mf.guid, def_alloc)
+				delete(data, def_alloc)
+			}
+		}, &pctx, lane = .Background)
+		for it in items {
+			prefetched[it.path] = it
+		}
+	}
+
 	// Creations and modifications: REGISTER first, INDEX second. Indexing a
 	// variant flattens it, which resolves its BASE by guid->path — if the base
 	// hasn't been registered yet (map iteration order is random), the flatten
@@ -251,7 +371,27 @@ _apply_walk_diff :: proc(files: map[string]engine.Asset_File_Stamp, metas: []str
 	for path, stamp in files {
 		old, existed := engine.asset_db.file_state[path]
 		if !existed {
-			wrote_meta := _ensure_meta(path)
+			pf, has_pf := prefetched[path]
+			wrote_meta := false
+			if has_pf && pf.guid_ok {
+				ext := strings.to_lower(filepath.ext(path), context.temp_allocator)
+				if !(is_importable_extension(ext) || ext == ".glb" || ext == ".gltf") || !pf.has_importer {
+					if pf.has_importer || !(is_importable_extension(ext) || ext == ".glb" || ext == ".gltf") {
+						engine._register_asset(path, pf.guid)
+					} else {
+						wrote_meta = _ensure_meta(path)
+					}
+				} else {
+					// Fast path only needs full parse for .glb/.gltf sub-clips; non-mesh importables already have guid + importer on disk!
+					if ext == ".glb" || ext == ".gltf" {
+						wrote_meta = _ensure_meta(path)
+					} else {
+						engine._register_asset(path, pf.guid)
+					}
+				}
+			} else {
+				wrote_meta = _ensure_meta(path)
+			}
 			final_stamp := (wrote_meta || (stamp.meta_mtime == {} && stamp.meta_size == 0)) ? _with_meta_stamp(path, stamp) : stamp
 			engine.asset_db.file_state[strings.clone(path)] = final_stamp
 			append(&changed, path)
@@ -304,50 +444,12 @@ _apply_walk_diff :: proc(files: map[string]engine.Asset_File_Stamp, metas: []str
 		// Keep the in-place catalog current (asset_catalog_auto): every app
 		// run and every run config stages from it.
 		engine._asset_catalog_auto_write()
+		if engine.asset_db.root_path == "assets" {
+			_ = engine.asset_db_save_binary_cache()
+		}
 		return true
 	}
 	return false
-}
-
-_Db_Walk :: struct {
-	files: map[string]engine.Asset_File_Stamp, // temp; folders carry a zero stamp
-	metas: [dynamic]string,                    // temp
-}
-
-_db_walk :: proc(dir_path: string, walk: ^_Db_Walk) {
-	handle, err := os.open(dir_path)
-	if err != nil do return
-	defer os.close(handle)
-
-	entries, read_err := os.read_dir(handle, -1, context.temp_allocator)
-	if read_err != nil do return
-	defer os.file_info_slice_delete(entries, context.temp_allocator)
-
-	scene_tree := _is_scene_or_level_tree(dir_path)
-	metas := make(map[string]os.File_Info, context.temp_allocator)
-	for entry in entries {
-		if strings.has_suffix(entry.name, ".meta") do metas[entry.name] = entry
-	}
-	for entry in entries {
-		if strings.has_prefix(entry.name, ".") do continue
-		full_path := slashpath.join({dir_path, entry.name}, context.temp_allocator)
-		if entry.type == .Directory {
-			if !scene_tree && !_is_scene_or_level_tree(full_path) {
-				walk.files[full_path] = {}
-			}
-			_db_walk(full_path, walk)
-		} else if strings.has_suffix(entry.name, ".meta") {
-			if scene_tree && !_is_scene_tree_asset(strings.trim_suffix(entry.name, ".meta")) do continue
-			append(&walk.metas, full_path)
-		} else {
-			if scene_tree && !_is_scene_tree_asset(entry.name) do continue
-			stamp := engine.Asset_File_Stamp{mtime = entry.modification_time, size = entry.size}
-			if meta, has := metas[strings.concatenate({entry.name, ".meta"}, context.temp_allocator)]; has {
-				stamp.meta_mtime, stamp.meta_size = meta.modification_time, meta.size
-			}
-			walk.files[full_path] = stamp
-		}
-	}
 }
 
 @(private = "file")

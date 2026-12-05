@@ -537,8 +537,8 @@ _fbm_noise2d :: proc(x, y: f32, octaves: i32, seed: u32) -> f32 {
 _voronoi_edge2d :: proc(x, y: f32, seed: u32) -> (f1, edge_dist, cell_id: f32) {
 	ix := i32(math.floor(x))
 	iy := i32(math.floor(y))
-	d1: f32 = 1e9
-	d2: f32 = 1e9
+	d1_sq: f32 = 1e18
+	d2_sq: f32 = 1e18
 	best_id: f32 = 0.5
 	for dy in -1 ..= 1 {
 		for dx in -1 ..= 1 {
@@ -546,35 +546,46 @@ _voronoi_edge2d :: proc(x, y: f32, seed: u32) -> (f1, edge_dist, cell_id: f32) {
 			cy := iy + i32(dy)
 			px := f32(cx) + _hash2d(cx, cy, seed + 17)
 			py := f32(cy) + _hash2d(cx, cy, seed + 53)
-			dist := math.sqrt((x - px) * (x - px) + (y - py) * (y - py))
-			if dist < d1 {
-				d2 = d1
-				d1 = dist
+			ddx := x - px
+			ddy := y - py
+			dist_sq := ddx * ddx + ddy * ddy
+			if dist_sq < d1_sq {
+				d2_sq = d1_sq
+				d1_sq = dist_sq
 				best_id = _hash2d(cx, cy, seed + 99)
-			} else if dist < d2 {
-				d2 = dist
+			} else if dist_sq < d2_sq {
+				d2_sq = dist_sq
 			}
 		}
 	}
+	d1 := math.sqrt(d1_sq)
+	d2 := math.sqrt(d2_sq)
 	return d1, max(d2 - d1, 0.0), best_id
 }
 
-// Generates an RGBA8 pixel buffer (`width * height * 4` bytes) from `params`.
-csg_generate_procedural_texture_rgba :: proc(
+@(private = "file")
+_CSG_Proc_Tex_Job :: struct {
 	params: CSG_Proc_Texture_Params,
-	alloc  := context.temp_allocator,
-) -> []u8 {
-	w := clamp(params.width, 16, 1024)
-	h := clamp(params.height, 16, 1024)
-	pixels := make([]u8, int(w * h * 4), alloc)
+	pixels: []u8,
+	w, h:   int,
+	scale:  f32,
+	thick:  f32,
+	frost:  f32,
+}
 
-	c1 := params.primary_color
-	c2 := params.secondary_color
-	scale := max(params.scale, 0.25)
-	thick := clamp(params.line_thickness, 0.005, 0.45)
-	frost := clamp(params.roughness_frost, 0.0, 1.0)
+@(private = "file")
+_csg_proc_tex_rows_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
+	ctx    := cast(^_CSG_Proc_Tex_Job)user_data
+	params := ctx.params
+	w      := ctx.w
+	h      := ctx.h
+	c1     := params.primary_color
+	c2     := params.secondary_color
+	scale  := ctx.scale
+	thick  := ctx.thick
+	frost  := ctx.frost
 
-	for iy in 0 ..< h {
+	for iy in start_idx ..< end_idx {
 		v := (f32(iy) + 0.5) / f32(h)
 		for ix in 0 ..< w {
 			u := (f32(ix) + 0.5) / f32(w)
@@ -584,10 +595,14 @@ csg_generate_procedural_texture_rgba :: proc(
 			case .Glass_Frosted_Streaks:
 				// 1. Subtle clear architectural glass reflection ribbons + secondary faint echo
 				diag1 := u * 0.72 + v * 0.68
-				band_main := 0.22 * math.exp(-math.pow((diag1 - 0.52) / max(thick * 2.2, 0.08), 2.0))
-				core_main := 0.30 * math.exp(-math.pow((diag1 - 0.49) / max(thick * 0.55, 0.018), 2.0))
-				band_sec  := 0.18 * math.exp(-math.pow((diag1 - 0.68) / max(thick * 0.75, 0.025), 2.0))
-				band_far  := 0.10 * math.exp(-math.pow((diag1 - 1.02) / max(thick * 1.4, 0.045), 2.0))
+				t0 := (diag1 - 0.52) / max(thick * 2.2, 0.08)
+				t1 := (diag1 - 0.49) / max(thick * 0.55, 0.018)
+				t2 := (diag1 - 0.68) / max(thick * 0.75, 0.025)
+				t3 := (diag1 - 1.02) / max(thick * 1.4, 0.045)
+				band_main := 0.22 * math.exp(-(t0 * t0))
+				core_main := 0.30 * math.exp(-(t1 * t1))
+				band_sec  := 0.18 * math.exp(-(t2 * t2))
+				band_far  := 0.10 * math.exp(-(t3 * t3))
 				sheen := clamp(band_main + core_main + band_sec + band_far, 0.0, 1.0)
 
 				// 2. Subtle vertical sky-to-ground gradient
@@ -620,7 +635,8 @@ csg_generate_procedural_texture_rgba :: proc(
 				is_wire := clamp(1.0 - wire_d / max(thick, 0.02), 0.0, 1.0)
 
 				diag := math.mod(u + v * 0.8, 1.0)
-				glint := 0.45 * math.exp(-math.pow((diag - 0.38) / 0.05, 2.0))
+				tg := (diag - 0.38) / 0.05
+				glint := 0.45 * math.exp(-(tg * tg))
 				out_col.rgb = linalg.lerp(c1.rgb + [3]f32{glint, glint, glint}, c2.rgb, is_wire)
 				out_col.a   = clamp(linalg.lerp(c1.a + glint * 0.35, c2.a, is_wire), 0.12, 0.98)
 
@@ -701,12 +717,33 @@ csg_generate_procedural_texture_rgba :: proc(
 			}
 
 			base := (iy * w + ix) * 4
-			pixels[base + 0] = u8(clamp(out_col.r * 255.0, 0.0, 255.0))
-			pixels[base + 1] = u8(clamp(out_col.g * 255.0, 0.0, 255.0))
-			pixels[base + 2] = u8(clamp(out_col.b * 255.0, 0.0, 255.0))
-			pixels[base + 3] = u8(clamp(out_col.a * 255.0, 0.0, 255.0))
+			ctx.pixels[base + 0] = u8(clamp(out_col.r * 255.0, 0.0, 255.0))
+			ctx.pixels[base + 1] = u8(clamp(out_col.g * 255.0, 0.0, 255.0))
+			ctx.pixels[base + 2] = u8(clamp(out_col.b * 255.0, 0.0, 255.0))
+			ctx.pixels[base + 3] = u8(clamp(out_col.a * 255.0, 0.0, 255.0))
 		}
 	}
+}
+
+// Generates an RGBA8 pixel buffer (`width * height * 4` bytes) from `params` across all CPU cores.
+csg_generate_procedural_texture_rgba :: proc(
+	params: CSG_Proc_Texture_Params,
+	alloc  := context.temp_allocator,
+) -> []u8 {
+	w := clamp(params.width, 16, 1024)
+	h := clamp(params.height, 16, 1024)
+	pixels := make([]u8, int(w * h * 4), alloc)
+
+	job := _CSG_Proc_Tex_Job{
+		params = params,
+		pixels = pixels,
+		w      = int(w),
+		h      = int(h),
+		scale  = max(params.scale, 0.25),
+		thick  = clamp(params.line_thickness, 0.005, 0.45),
+		frost  = clamp(params.roughness_frost, 0.0, 1.0),
+	}
+	engine.job_parallel_for(int(h), 8, _csg_proc_tex_rows_worker, &job)
 	return pixels
 }
 

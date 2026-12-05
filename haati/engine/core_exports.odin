@@ -145,3 +145,7 @@ job_flush_commits          :: core.job_flush_commits
 buf_str                    :: core.buf_str
 buf_set                    :: core.buf_set
 buf_clear                  :: core.buf_clear
+
+// Fast sRGB -> linear helpers (`haati/engine/core/math_fast.odin`).
+srgb_to_linear_f32         :: core.srgb_to_linear_f32
+srgb_to_linear_rgb         :: core.srgb_to_linear_rgb

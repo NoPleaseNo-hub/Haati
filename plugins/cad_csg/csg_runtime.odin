@@ -886,11 +886,7 @@ _csg_ddgi_emissive_collector :: proc(cam_pos: [3]f32, out: ^[dynamic]engine.DDGI
 				if em_c == {0, 0, 0} {
 					em_c = {m.color.r, m.color.g, m.color.b}
 				}
-				bcol^ = {
-					math.pow(max(em_c.r, 0), f32(2.2)),
-					math.pow(max(em_c.g, 0), f32(2.2)),
-					math.pow(max(em_c.b, 0), f32(2.2)),
-				}
+				bcol^ = engine.srgb_to_linear_rgb(em_c)
 			}
 		}
 		_check_mat(vol.custom_material_guid, &max_p, &best_col)
@@ -1017,19 +1013,21 @@ _csg_world_sdf_collector :: proc(out_hulls: ^[dynamic]gfx.SDF_Hull, out_planes: 
 		}
 		if vol_mat != {} {
 			if m, mok := &engine.material_cache[vol_mat]; mok {
+				albedo_lin := engine.srgb_to_linear_rgb(m.color.rgb)
 				mat_albedo = {
-					math.pow(max(m.color.r, 0), f32(2.2)),
-					math.pow(max(m.color.g, 0), f32(2.2)),
-					math.pow(max(m.color.b, 0), f32(2.2)),
+					albedo_lin.x,
+					albedo_lin.y,
+					albedo_lin.z,
 					clamp(m.roughness, 0.04, 1.0),
 				}
 				if m.emission_intensity > 0.01 {
 					ec := m.emission_color
 					if ec == {0, 0, 0} do ec = {m.color.r, m.color.g, m.color.b}
+					em_lin := engine.srgb_to_linear_rgb(ec) * (m.emission_intensity * 2.0)
 					mat_emis = {
-						math.pow(max(ec.r, 0), f32(2.2)) * m.emission_intensity * 2.0,
-						math.pow(max(ec.g, 0), f32(2.2)) * m.emission_intensity * 2.0,
-						math.pow(max(ec.b, 0), f32(2.2)) * m.emission_intensity * 2.0,
+						em_lin.x,
+						em_lin.y,
+						em_lin.z,
 						1.0,
 					}
 				}
@@ -2600,8 +2598,32 @@ csg_volume_clip_by_plane :: proc(
 					new_vol.collision_channel          = vol_re.collision_channel
 					new_vol.blocks_channels            = vol_re.blocks_channels
 					new_vol.collision_mask             = vol_re.collision_mask
+					new_vol.wrap_mode_used             = vol_re.wrap_mode_used
 					new_vol.preserve_craters_on_rebuild = true
 					vol_re.preserve_craters_on_rebuild  = true
+					vol_re.has_been_sliced             = true
+					new_vol.has_been_sliced            = true
+					if len(vol_re.analytic_prims) > 0 {
+						orig_prims := make([]CSG_Analytic_Prim, len(vol_re.analytic_prims), context.temp_allocator)
+						copy(orig_prims, vol_re.analytic_prims[:])
+						clear(&vol_re.analytic_prims)
+						clear(&new_vol.analytic_prims)
+						half_gap := clamp(split_gap * 0.5, f32(0.0), f32(0.5))
+						csg_partition_analytic_prims_by_plane(
+							orig_prims,
+							vol_re.is_faker_mesh,
+							orig_faker_offset,
+							vol_re.faker_mesh_scale,
+							vol_re.faker_mesh_rot_deg,
+							local_normal,
+							local_dist,
+							half_gap,
+							back_pivot,
+							front_pivot,
+							&vol_re.analytic_prims,
+							&new_vol.analytic_prims,
+						)
+					}
 					if vol_re.is_faker_mesh {
 						orig_planes := make([][4]f32, len(vol_re.faker_slice_planes), context.temp_allocator)
 						copy(orig_planes, vol_re.faker_slice_planes[:])
@@ -2716,12 +2738,59 @@ csg_volume_clip_by_plane :: proc(
 		} else if len(back_hulls) > 0 {
 			delete(front_hulls)
 			vol.runtime_hulls = back_hulls
+			if sliced_count > 0 {
+				vol.has_been_sliced = true
+				if len(vol.analytic_prims) > 0 {
+					orig_prims := make([]CSG_Analytic_Prim, len(vol.analytic_prims), context.temp_allocator)
+					copy(orig_prims, vol.analytic_prims[:])
+					clear(&vol.analytic_prims)
+					half_gap := clamp(split_gap * 0.5, f32(0.0), f32(0.5))
+					csg_partition_analytic_prims_by_plane(
+						orig_prims, vol.is_faker_mesh, vol.faker_mesh_offset,
+						vol.faker_mesh_scale, vol.faker_mesh_rot_deg,
+						local_normal, local_dist, half_gap, {}, {},
+						&vol.analytic_prims, nil,
+					)
+				}
+			}
 		} else {
 			delete(back_hulls)
 			vol.runtime_hulls = front_hulls
+			if sliced_count > 0 {
+				vol.has_been_sliced = true
+				if len(vol.analytic_prims) > 0 {
+					orig_prims := make([]CSG_Analytic_Prim, len(vol.analytic_prims), context.temp_allocator)
+					copy(orig_prims, vol.analytic_prims[:])
+					clear(&vol.analytic_prims)
+					half_gap := clamp(split_gap * 0.5, f32(0.0), f32(0.5))
+					csg_partition_analytic_prims_by_plane(
+						orig_prims, vol.is_faker_mesh, vol.faker_mesh_offset,
+						vol.faker_mesh_scale, vol.faker_mesh_rot_deg,
+						local_normal, local_dist, half_gap, {}, {},
+						nil, &vol.analytic_prims,
+					)
+				}
+			}
 		}
 	} else {
 		sliced_count = csg_clip_hull_list_by_plane(&vol.runtime_hulls, local_normal, local_dist, eff_mode, split_gap, alloc, cap_slot, cap_col)
+		if sliced_count > 0 {
+			vol.has_been_sliced = true
+			if len(vol.analytic_prims) > 0 {
+				orig_prims := make([]CSG_Analytic_Prim, len(vol.analytic_prims), context.temp_allocator)
+				copy(orig_prims, vol.analytic_prims[:])
+				clear(&vol.analytic_prims)
+				half_gap := clamp(split_gap * 0.5, f32(0.0), f32(0.5))
+				keep_back := eff_mode == .Keep_Back
+				csg_partition_analytic_prims_by_plane(
+					orig_prims, vol.is_faker_mesh, vol.faker_mesh_offset,
+					vol.faker_mesh_scale, vol.faker_mesh_rot_deg,
+					local_normal, local_dist, half_gap, {}, {},
+					&vol.analytic_prims if keep_back else nil,
+					nil if keep_back else &vol.analytic_prims,
+				)
+			}
+		}
 		if vol.is_faker_mesh && sliced_count > 0 {
 			n_sl := linalg.normalize0(local_normal)
 			if linalg.length2(n_sl) > 0.5 {
@@ -3594,19 +3663,19 @@ _apply_faker_cut64_blast :: proc(
 }
 
 // Classifies a world-scaled dynamic piece extent into Collider LOD tier:
-//   0 = Full convex / 14-DOP collider
-//   1 = Lazy primitive Box collider (small blocks or thin slabs)
-//   2 = Lazy primitive Sphere/Box on `LAYER_DEBRIS_COSMETIC` (tiny shards eligible for ground-fuse)
+//   0 = Standard dynamic piece
+//   1 = Small dynamic piece (< 0.45m or thin slab) — still uses exact `CSG_Convex` collider
+//   2 = Tiny cosmetic crumb (< 0.14m) on `LAYER_DEBRIS_COSMETIC` (eligible for minimal-embed ground-fuse)
 csg_classify_lazy_collider_tier :: proc(ext: [3]f32) -> u8 {
 	max_e := max(ext.x, max(ext.y, ext.z))
 	min_e := min(ext.x, min(ext.y, ext.z))
-	if max_e < 0.16 do return 2
+	if max_e < 0.14 do return 2
 	if max_e < 0.45 || (min_e < 0.06 && max_e < 0.75) do return 1
 	return 0
 }
 
-// Retires a small settled debris volume from dynamic physics simulation so it stays
-// visually rendered at zero physics cost, subtly bedded into its resting surface.
+// Retires a tiny settled crumb volume from dynamic physics simulation so it stays
+// visually rendered at zero physics cost with negligible (<= 2mm) resting offset.
 csg_fuse_debris_into_ground :: proc(vol: ^CSGVolume) -> bool {
 	if vol == nil || vol.fused_into_ground do return false
 	_csg_remove_sdf_body(&vol.dynamic_body)
@@ -3622,10 +3691,10 @@ csg_fuse_debris_into_ground :: proc(vol: ^CSGVolume) -> bool {
 	vol.debris_settle_timer = 0
 	if vol.owner != {} {
 		tw := engine.transform_world(vol.owner)
-		embed := f32(0.006)
+		embed := f32(0.001)
 		if vlo, vhi, vok := csg_volume_local_aabb(vol); vok {
 			ext_y := (vhi.y - vlo.y) * abs(tw.scale.y)
-			embed = clamp(ext_y * 0.18, f32(0.004), f32(0.014))
+			embed = clamp(ext_y * 0.03, f32(0.001), f32(0.002))
 		}
 		engine.transform_set_world_position(vol.owner, {tw.position.x, tw.position.y - embed, tw.position.z})
 		vol.last_physics_pos = {tw.position.x, tw.position.y - embed, tw.position.z}
@@ -3830,14 +3899,12 @@ _build_greedy_cube_array_subs :: proc(
 	out_ext = ext
 	max_e := max(ext.x, max(ext.y, ext.z))
 
-	if max_e < 0.16 || len(pts_scaled) <= 6 {
+	if max_e < 0.14 || len(pts_scaled) <= 6 {
 		he := [3]f32{max(ext.x * 0.5, f32(0.014)), max(ext.y * 0.5, f32(0.014)), max(ext.z * 0.5, f32(0.014))}
-		min_he := min(he.x, min(he.y, he.z))
-		bev := clamp(min_he * 0.55, f32(0.004), f32(0.028))
 		sh := sdf.SDF_Shape{
 			kind           = .Box,
 			half_extents   = he,
-			radius         = bev,
+			radius         = 0.0,
 			local_aabb_min = -he,
 			local_aabb_max = he,
 		}
@@ -3957,12 +4024,10 @@ _build_greedy_cube_array_subs :: proc(
 			max((rb.hi.y - rb.lo.y) * 0.5, f32(0.014)),
 			max((rb.hi.z - rb.lo.z) * 0.5, f32(0.014)),
 		}
-		min_he := min(he.x, min(he.y, he.z))
-		bev := clamp(min_he * 0.25, f32(0.002), f32(0.005))
 		sh := sdf.SDF_Shape{
 			kind           = .Box,
 			half_extents   = he,
-			radius         = bev,
+			radius         = 0.0,
 			local_aabb_min = -he,
 			local_aabb_max = he,
 		}
@@ -4041,6 +4106,40 @@ _build_dynamic_faker_mesh_convex_subs :: proc(
 			s_step := max(len(bm.surface_samples) / 192, 1)
 			add_bm_pts(bm.surface_samples[:], s_step, rot_q, fscale, vol.faker_mesh_offset, eff_s, vol.faker_slice_planes[:], g64, has_g64, &surv_local, &surv_scaled)
 		}
+		// Exact cut-plane edge intersection sampling so slicing long-edge meshes (crates, beams, blades)
+		// places exact support vertices right on every slice plane even when no original vertices sit near it!
+		if len(vol.faker_slice_planes) > 0 && len(bm.surface_edges) > 0 && len(bm.surface_verts) > 0 {
+			e_step := max(len(bm.surface_edges) / 640, 1)
+			for ei := 0; ei < len(bm.surface_edges); ei += e_step {
+				e := bm.surface_edges[ei]
+				if int(e[0]) >= len(bm.surface_verts) || int(e[1]) >= len(bm.surface_verts) do continue
+				pa := linalg.quaternion128_mul_vector3(rot_q, bm.surface_verts[e[0]] * fscale) + vol.faker_mesh_offset
+				pb := linalg.quaternion128_mul_vector3(rot_q, bm.surface_verts[e[1]] * fscale) + vol.faker_mesh_offset
+				for sp, spi in vol.faker_slice_planes {
+					da := sp.x * pa.x + sp.y * pa.y + sp.z * pa.z - sp.w
+					db := sp.x * pb.x + sp.y * pb.y + sp.z * pb.z - sp.w
+					if (da <= 2e-3) == (db <= 2e-3) || abs(da - db) <= 1e-6 do continue
+					t := clamp(da / (da - db), f32(0.0), f32(1.0))
+					pc := pa + (pb - pa) * t
+					valid_cut := true
+					for osp, ospi in vol.faker_slice_planes {
+						if ospi == spi do continue
+						if osp.x * pc.x + osp.y * pc.y + osp.z * pc.z - osp.w > 3e-3 {
+							valid_cut = false
+							break
+						}
+					}
+					if !valid_cut do continue
+					if has_g64 {
+						if sd_c, is_c := csg_voxel64_sample_cut_sdf_trilinear(g64, pc); is_c && sd_c > 0.0 {
+							continue
+						}
+					}
+					append(&surv_local, pc)
+					append(&surv_scaled, pc * eff_s)
+				}
+			}
+		}
 	}
 
 	// 0. Untouched `.fmesh` sphere / capsule / cylinder / box auto-upgrade:
@@ -4054,28 +4153,12 @@ _build_dynamic_faker_mesh_convex_subs :: proc(
 		}
 	}
 
-	// Sliced, blasted, concave, or compact `.fmesh` pieces use our Jolt-style 1..8 SIMD Cube_Array / Lazy Sphere-Box!
-	if len(surv_scaled) > 0 {
-		use_cube_array := len(vol.faker_slice_planes) > 0 || (vol.faker_cut_grid64 != nil && vol.faker_cut_grid64.has_cuts)
-		if !use_cube_array {
-			pmin := surv_scaled[0]
-			pmax := surv_scaled[0]
-			for p in surv_scaled[1:] {
-				pmin = linalg.min(pmin, p)
-				pmax = linalg.max(pmax, p)
-			}
-			ext := pmax - pmin
-			max_e := max(ext.x, max(ext.y, ext.z))
-			aabb_vol := max(ext.x, 1e-3) * max(ext.y, 1e-3) * max(ext.z, 1e-3)
-			solid_vol := (bm.volume * fscale.x * fscale.y * fscale.z * eff_s.x * eff_s.y * eff_s.z) if bm != nil else aabb_vol
-			if max_e < 0.65 || aabb_vol > solid_vol * 2.0 {
-				use_cube_array = true
-			}
-		}
-		if use_cube_array {
-			if ca_ok, _ := _build_greedy_cube_array_subs(surv_scaled[:], subs); ca_ok {
-				return true
-			}
+	// Only use SIMD `Cube_Array` for actual concave blasted craters (`faker_cut_grid64`).
+	// Sliced pieces ALWAYS proceed to exact Primitives + `CSG_Convex` (14-DOP + exact cut planes)!
+	use_cube_array := vol.faker_cut_grid64 != nil && vol.faker_cut_grid64.has_cuts
+	if use_cube_array && len(surv_scaled) > 0 {
+		if ca_ok, _ := _build_greedy_cube_array_subs(surv_scaled[:], subs); ca_ok {
+			return true
 		}
 	}
 
@@ -4183,8 +4266,55 @@ _build_dynamic_faker_mesh_convex_subs :: proc(
 
 	idq: quaternion128 = quaternion(x = f32(0), y = f32(0), z = f32(0), w = f32(1))
 
-	// Concave / L-shaped unsliced `.fmesh` auto-compound (2..6 octant 14-DOP convex proxies):
-	if len(vol.faker_slice_planes) == 0 && len(hulls) == 1 && len(surv_local) >= 24 && bm != nil && bm.volume > 1e-5 {
+	// Hybrid Primitives + CSG SDF path for sliced `.fmesh` with surviving untouched analytical primitives:
+	// keeps O(1) primitives on high-density/curved uncut regions and emits an exact sliced `CSG_Convex` for the cut zone!
+	if len(vol.analytic_prims) > 0 && len(vol.faker_slice_planes) > 0 {
+		inv_rot_q := conj(rot_q)
+		inv_fscale := [3]f32{1.0 / fscale.x, 1.0 / fscale.y, 1.0 / fscale.z}
+		for pr in vol.analytic_prims {
+			sub := csg_analytic_prim_to_sdf_sub(pr, eff_s * fscale)
+			sub.local_pos = linalg.quaternion128_mul_vector3(rot_q, pr.local_pos * fscale) * eff_s + vol.faker_mesh_offset * eff_s
+			sub.local_rot = linalg.normalize(rot_q * sub.local_rot)
+			append(subs, sub)
+		}
+		cut_pts := make([dynamic][3]f32, 0, len(surv_local), context.temp_allocator)
+		for p in surv_local {
+			near_cut := false
+			for sp in vol.faker_slice_planes {
+				if abs(sp.x*p.x + sp.y*p.y + sp.z*p.z - sp.w) <= 0.04 {
+					near_cut = true
+					break
+				}
+			}
+			if !near_cut {
+				p_mesh := linalg.quaternion128_mul_vector3(inv_rot_q, p - vol.faker_mesh_offset) * inv_fscale
+				if csg_point_inside_analytic_prims(vol.analytic_prims[:], p_mesh, 0.008) {
+					continue
+				}
+			}
+			append(&cut_pts, p)
+		}
+		if len(cut_pts) >= 4 {
+			if cp := make_dop14_proxy(cut_pts[:], hulls[0], eff_s, inv_s, vol.faker_slice_planes[:], alloc); cp != nil {
+				append(subs, sdf.SDF_Sub_Shape{
+					local_pos = {0, 0, 0},
+					local_rot = idq,
+					density   = 1.0,
+					shape     = sdf.SDF_Shape{
+						kind           = .CSG_Convex,
+						convex         = cp,
+						owns_convex    = true,
+						local_aabb_min = cp.aabb_min,
+						local_aabb_max = cp.aabb_max,
+					},
+				})
+			}
+		}
+		if len(subs^) > 0 do return true
+	}
+
+	// Concave / L-shaped `.fmesh` (both unsliced & sliced) auto-compound (2..6 octant 14-DOP convex proxies):
+	if len(hulls) == 1 && len(surv_local) >= 24 && bm != nil && bm.volume > 1e-5 {
 		pmin := surv_local[0]
 		pmax := surv_local[0]
 		for p in surv_local[1:] {
@@ -4228,7 +4358,7 @@ _build_dynamic_faker_mesh_convex_subs :: proc(
 			if pop_cnt >= 2 && pop_cnt <= 8 {
 				for oi in 0 ..< 8 {
 					if len(oct_pts[oi]) < 4 do continue
-					if cp := make_dop14_proxy(oct_pts[oi][:], hulls[0], eff_s, inv_s, nil, alloc); cp != nil {
+					if cp := make_dop14_proxy(oct_pts[oi][:], hulls[0], eff_s, inv_s, vol.faker_slice_planes[:], alloc); cp != nil {
 						append(subs, sdf.SDF_Sub_Shape{
 							local_pos = {0, 0, 0},
 							local_rot = idq,
@@ -4360,68 +4490,53 @@ _sync_volume_dynamic_body :: proc(vol: ^CSGVolume, force_rebuild_shape := false)
 		tier = csg_classify_lazy_collider_tier(smax - smin)
 	}
 
-	// 2. Tiered 3-Level Collider Hierarchy for CSG pieces (`CSG u64 / Convex -> Greedy Cube_Array -> Lazy Sphere-Box`):
+	// 2. Plain CSG (including sliced pieces & small tier-1/2 pieces): ALWAYS preserve exact `CSG_Convex` hulls!
+	//    When sliced with surviving untouched `analytic_prims`, emit a Hybrid Primitives + `CSG_Convex` compound.
 	if !is_fm && !has_bend_deform && !has_non_bend_deform {
 		if vlo, vhi, vok := csg_volume_local_aabb(vol); vok {
 			abs_sc := [3]f32{abs(tw.scale.x), abs(tw.scale.y), abs(tw.scale.z)}
 			ext := (vhi - vlo) * abs_sc
 			tier = csg_classify_lazy_collider_tier(ext)
-			if tier == 2 {
-				// Tier 2 (< 0.16m): Tight Lazy Sphere-Box (8 rounded corner spheres enclose 100% of shard, zero rolling capsules!)
-				center_p := (vlo + vhi) * 0.5 * tw.scale
-				half_ext := [3]f32{
-					max(ext.x * 0.5, f32(0.014)),
-					max(ext.y * 0.5, f32(0.014)),
-					max(ext.z * 0.5, f32(0.014)),
-				}
-				min_he := min(half_ext.x, min(half_ext.y, half_ext.z))
-				bev := clamp(min_he * 0.55, f32(0.004), f32(0.028))
-				sh := sdf.SDF_Shape{
-					kind           = .Box,
-					half_extents   = half_ext,
-					radius         = bev,
-					local_aabb_min = -half_ext,
-					local_aabb_max = half_ext,
-				}
-				append(&subs, sdf.SDF_Sub_Shape{local_pos = center_p, local_rot = idq, density = 1.0, shape = sh})
-			} else if tier == 1 {
-				// Tier 1 (0.16m .. 0.45m or thin slabs): Sample actual CSG hull vertices into a 1..8 box SIMD Cube_Array!
-				hull_pts := make([dynamic][3]f32, 0, 128, context.temp_allocator)
-				gather_hull_pts :: proc(hs: []CSG_Convex, sc: [3]f32, out_p: ^[dynamic][3]f32) {
-					faces := make([dynamic]CSG_Face_Poly, 0, 16, context.temp_allocator)
-					for h in hs {
-						clear(&faces)
-						convex_extract_faces(h, &faces, context.temp_allocator)
-						for f in faces {
-							for v in f.verts {
-								append(out_p, v * sc)
-							}
+		}
+	}
+	vol.lazy_collider_tier = tier
+
+	if !is_fm && !has_bend_deform && !has_non_bend_deform && vol.has_been_sliced && len(vol.analytic_prims) > 0 {
+		for pr in vol.analytic_prims {
+			append(&subs, csg_analytic_prim_to_sdf_sub(pr, tw.scale))
+		}
+		h_verts := make([dynamic][3]f32, 0, 24, context.temp_allocator)
+		outer_hybrid: for _, ch in vol.chunks {
+			if ch == nil do continue
+			for pass in 0 ..< 2 {
+				slice_h := ch.destructible_hulls[:] if pass == 0 else ch.indestructible_hulls[:]
+				for h in slice_h {
+					clear(&h_verts)
+					convex_extract_vertices(h, &h_verts)
+					all_covered := len(h_verts) > 0
+					for v in h_verts {
+						if !csg_point_inside_analytic_prims(vol.analytic_prims[:], v, 0.01) {
+							all_covered = false
+							break
 						}
 					}
-				}
-				for _, ch in vol.chunks {
-					if ch == nil do continue
-					gather_hull_pts(ch.destructible_hulls[:], tw.scale, &hull_pts)
-					gather_hull_pts(ch.indestructible_hulls[:], tw.scale, &hull_pts)
-				}
-				if len(hull_pts) == 0 && len(vol.runtime_hulls) > 0 {
-					gather_hull_pts(vol.runtime_hulls[:], tw.scale, &hull_pts)
-				}
-				if len(hull_pts) >= 4 {
-					_, _ = _build_greedy_cube_array_subs(hull_pts[:], &subs)
-				}
-				if len(subs) == 0 {
-					center_p := (vlo + vhi) * 0.5 * tw.scale
-					half_ext := [3]f32{max(ext.x * 0.5, f32(0.015)), max(ext.y * 0.5, f32(0.015)), max(ext.z * 0.5, f32(0.015))}
-					min_he := min(half_ext.x, min(half_ext.y, half_ext.z))
-					bev := clamp(min_he * 0.35, f32(0.003), f32(0.012))
-					sh := sdf.SDF_Shape{kind = .Box, half_extents = half_ext, radius = bev, local_aabb_min = -half_ext, local_aabb_max = half_ext}
-					append(&subs, sdf.SDF_Sub_Shape{local_pos = center_p, local_rot = idq, density = 1.0, shape = sh})
+					if all_covered do continue
+					cp := _csg_hull_to_sdf_proxy(h, tw.scale, nil, alloc)
+					if cp != nil {
+						sh := sdf.SDF_Shape{
+							kind           = .CSG_Convex,
+							convex         = cp,
+							owns_convex    = true,
+							local_aabb_min = cp.aabb_min,
+							local_aabb_max = cp.aabb_max,
+						}
+						append(&subs, sdf.SDF_Sub_Shape{local_pos = {0, 0, 0}, local_rot = idq, density = 1.0, shape = sh})
+						if len(subs) >= 32 do break outer_hybrid
+					}
 				}
 			}
 		}
 	}
-	vol.lazy_collider_tier = tier
 
 	if len(subs) == 0 {
 		outer_chunks: for _, ch in vol.chunks {
@@ -4456,6 +4571,18 @@ _sync_volume_dynamic_body :: proc(vol: ^CSGVolume, force_rebuild_shape := false)
 				}
 			}
 		}
+		}
+	}
+
+	// Degenerate sliver fallback only: flat crisp OBB Box (`radius = 0.0`, never rounded rolling mini-ball!)
+	if len(subs) == 0 && !is_fm {
+		if vlo, vhi, vok := csg_volume_local_aabb(vol); vok {
+			abs_sc := [3]f32{abs(tw.scale.x), abs(tw.scale.y), abs(tw.scale.z)}
+			ext := (vhi - vlo) * abs_sc
+			center_p := (vlo + vhi) * 0.5 * tw.scale
+			half_ext := [3]f32{max(ext.x * 0.5, f32(0.014)), max(ext.y * 0.5, f32(0.014)), max(ext.z * 0.5, f32(0.014))}
+			sh := sdf.SDF_Shape{kind = .Box, half_extents = half_ext, radius = 0.0, local_aabb_min = -half_ext, local_aabb_max = half_ext}
+			append(&subs, sdf.SDF_Sub_Shape{local_pos = center_p, local_rot = idq, density = 1.0, shape = sh})
 		}
 	}
 
@@ -4528,16 +4655,6 @@ _sync_volume_dynamic_body :: proc(vol: ^CSGVolume, force_rebuild_shape := false)
 	}
 	b.linear_damping = lin_damp
 	b.angular_damping = ang_damp
-	if b.shape.kind == .Compound && b.shape.compound != nil && len(b.shape.compound.subs) > 0 {
-		c_min := [3]f32{ 1e30,  1e30,  1e30}
-		c_max := [3]f32{-1e30, -1e30, -1e30}
-		for &sub in b.shape.compound.subs {
-			c_min = linalg.min(c_min, sub.local_pos + sub.shape.local_aabb_min)
-			c_max = linalg.max(c_max, sub.local_pos + sub.shape.local_aabb_max)
-		}
-		b.shape.local_aabb_min = c_min
-		b.shape.local_aabb_max = c_max
-	}
 	_csg_attach_deform_warps_to_sdf_body(vol, b, tw.scale, alloc)
 	vol.dynamic_body = physics3d.body_id_from_sdf(sid)
 	physics3d._state.body_owner[vol.dynamic_body] = vol.owner
@@ -5732,26 +5849,17 @@ csg_fixed_step :: proc(fixed_dt: f32) {
 					}
 				}
 
-				// Tiny/small settled shards smoothly fuse into the ground (zero physics cost, visual mesh stays!).
-				if vol.lazy_collider_tier >= 1 && sdf.sdf_body_is_valid(sw, sid) {
-					should_check_fuse := vol.lazy_collider_tier == 2
-					if !should_check_fuse {
-						if vlo, vhi, vok := csg_volume_local_aabb(vol); vok {
-							ext := (vhi - vlo) * [3]f32{abs(tw_cur.scale.x), abs(tw_cur.scale.y), abs(tw_cur.scale.z)}
-							should_check_fuse = max(ext.x, max(ext.y, ext.z)) < 0.28
+				// Only tiny settled crumbs (`tier == 2`, < 0.14m) retire into the ground after resting cleanly.
+				if vol.lazy_collider_tier == 2 && sdf.sdf_body_is_valid(sw, sid) {
+					lv, av, _ := sdf.sdf_body_get_velocity(sw, sid)
+					resting := sw.bodies[sid].sleeping || (linalg.length2(lv) < 0.08 * 0.08 && linalg.length2(av) < 0.15 * 0.15)
+					if resting {
+						vol.debris_settle_timer += fixed_dt
+						if vol.debris_settle_timer >= 2.0 {
+							_ = csg_fuse_debris_into_ground(vol)
 						}
-					}
-					if should_check_fuse {
-						lv, av, _ := sdf.sdf_body_get_velocity(sw, sid)
-						resting := sw.bodies[sid].sleeping || (linalg.length2(lv) < 0.08 * 0.08 && linalg.length2(av) < 0.15 * 0.15)
-						if resting {
-							vol.debris_settle_timer += fixed_dt
-							if vol.debris_settle_timer >= 1.2 {
-								_ = csg_fuse_debris_into_ground(vol)
-							}
-						} else {
-							vol.debris_settle_timer = 0
-						}
+					} else {
+						vol.debris_settle_timer = 0
 					}
 				}
 			}

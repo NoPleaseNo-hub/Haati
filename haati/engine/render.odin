@@ -363,8 +363,50 @@ render_collect_probe_meshes :: proc(view_kind: View_Kind, out: ^[dynamic]Render_
 	}
 }
 
+@(private = "file")
+_Filter_Probe_Ctx :: struct {
+	view:     Render_View,
+	all_cmds: []Render_Command,
+	keep:     []u8,
+}
+
+@(private = "file")
+_filter_probe_cmd_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
+	ctx := (^_Filter_Probe_Ctx)(user_data)
+	for i in start_idx ..< end_idx {
+		cmd := &ctx.all_cmds[i]
+		dm, is_mesh := cmd.variant.(Draw_Mesh)
+		if !is_mesh do continue
+		if dm.skinned == nil && ctx.view.has_frustum && len(mesh_cache) > 0 {
+			if m, ok := &mesh_cache[Mesh_Key{dm.mesh, dm.part}]; ok {
+				if m.aabb_max != m.aabb_min {
+					if !render_view_frustum_test_aabb(ctx.view, m.aabb_min, m.aabb_max, dm.model) {
+						continue
+					}
+				}
+			}
+		}
+		ctx.keep[i] = 1
+	}
+}
+
 // Filters pre-collected `all_cmds` against `view`'s frustum into `out`.
 render_filter_probe_commands :: proc(view: Render_View, all_cmds: []Render_Command, out: ^[dynamic]Render_Command) {
+	if len(all_cmds) >= 24 && view.has_frustum && len(mesh_cache) > 0 && job_system_worker_count() > 1 {
+		keep := make([]u8, len(all_cmds), context.temp_allocator)
+		fctx := _Filter_Probe_Ctx{
+			view     = view,
+			all_cmds = all_cmds,
+			keep     = keep,
+		}
+		job_parallel_for(len(all_cmds), 8, _filter_probe_cmd_worker, &fctx)
+		for k, i in keep {
+			if k != 0 {
+				append(out, all_cmds[i])
+			}
+		}
+		return
+	}
 	for &cmd in all_cmds {
 		dm, is_mesh := cmd.variant.(Draw_Mesh)
 		if !is_mesh do continue
@@ -466,7 +508,7 @@ _collect_mesh_renderers :: proc(view: Render_View, out: ^[dynamic]Render_Command
 		})
 	}
 
-	if len(items) < 64 || job_system_worker_count() <= 1 {
+	if len(items) < 16 || job_system_worker_count() <= 1 {
 		for item in items {
 			if cmd, ok := _build_mesh_render_command(view, item); ok {
 				append(out, cmd)
@@ -483,7 +525,7 @@ _collect_mesh_renderers :: proc(view: Render_View, out: ^[dynamic]Render_Command
 		out_cmds = out_cmds,
 		out_vis  = out_vis,
 	}
-	job_parallel_for(len(items), 16, _collect_mesh_worker, &cctx)
+	job_parallel_for(len(items), 8, _collect_mesh_worker, &cctx)
 
 	for v, i in out_vis {
 		if v != 0 {
@@ -752,16 +794,45 @@ render_sort_commands :: proc(commands: []Render_Command, cam_pos: [3]f32) {
 	}
 
 	slots := make([]_Cmd_Sort_Slot, n, context.temp_allocator)
-	for &cmd, i in commands {
-		s := &slots[i]
-		s.idx = u32(i)
-		if dm, is_mesh := cmd.variant.(Draw_Mesh); is_mesh {
-			s.is_mesh = true
-			s.mat0 = len(dm.materials) > 0 ? transmute(u128)dm.materials[0] : 0
-			s.mesh = transmute(u128)dm.mesh
-			s.part = dm.part
-			dp := [3]f32{dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]} - cam_pos
-			s.dist_sq = dp.x*dp.x + dp.y*dp.y + dp.z*dp.z
+	if n >= 48 && job_system_worker_count() > 1 {
+		_Sort_Slot_Build_Ctx :: struct {
+			commands: []Render_Command,
+			slots:    []_Cmd_Sort_Slot,
+			cam_pos:  [3]f32,
+		}
+		sctx := _Sort_Slot_Build_Ctx{
+			commands = commands,
+			slots    = slots,
+			cam_pos  = cam_pos,
+		}
+		job_parallel_for(n, 16, proc(start_idx, end_idx: int, ud: rawptr) {
+			ctx := (^_Sort_Slot_Build_Ctx)(ud)
+			for i in start_idx ..< end_idx {
+				cmd := &ctx.commands[i]
+				s := &ctx.slots[i]
+				s.idx = u32(i)
+				if dm, is_mesh := cmd.variant.(Draw_Mesh); is_mesh {
+					s.is_mesh = true
+					s.mat0 = len(dm.materials) > 0 ? transmute(u128)dm.materials[0] : 0
+					s.mesh = transmute(u128)dm.mesh
+					s.part = dm.part
+					dp := [3]f32{dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]} - ctx.cam_pos
+					s.dist_sq = dp.x*dp.x + dp.y*dp.y + dp.z*dp.z
+				}
+			}
+		}, &sctx)
+	} else {
+		for &cmd, i in commands {
+			s := &slots[i]
+			s.idx = u32(i)
+			if dm, is_mesh := cmd.variant.(Draw_Mesh); is_mesh {
+				s.is_mesh = true
+				s.mat0 = len(dm.materials) > 0 ? transmute(u128)dm.materials[0] : 0
+				s.mesh = transmute(u128)dm.mesh
+				s.part = dm.part
+				dp := [3]f32{dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]} - cam_pos
+				s.dist_sq = dp.x*dp.x + dp.y*dp.y + dp.z*dp.z
+			}
 		}
 	}
 

@@ -67,7 +67,7 @@ utf8_safe_prefix :: proc(s: string, max_bytes: int) -> string {
 }
 
 // Splits `ident` on `_` and camelCase/PascalCase boundaries into temporary word slices.
-@(private = "file")
+@(private)
 _split_ident_words :: proc(s: string, allocator := context.temp_allocator) -> []string {
 	out := make([dynamic]string, 0, 8, allocator)
 	start := 0
@@ -182,21 +182,5 @@ humanize_label :: proc(ident: string, allocator := context.temp_allocator) -> st
 // Low-LOC token heuristic identifying color-valued `[3]f32` / `[4]f32` fields
 // without false positives on scalar/spatial modifiers like `color_scale` or `emissive_intensity`.
 is_color_field_name :: proc(name: string) -> bool {
-	if name == "" do return false
-	has_color_tok := false
-	for w in _split_ident_words(name, context.temp_allocator) {
-		lw := strings.to_lower(w, context.temp_allocator)
-		switch lw {
-		case "scale", "offset", "dir", "direction", "pos", "position", "vel", "velocity",
-		     "size", "extents", "bounds", "uv", "normal", "rot", "rotation", "angle",
-		     "euler", "quat", "speed", "index", "count", "mode", "mask", "intensity",
-		     "power", "strength", "weight", "radius", "range", "distance", "threshold",
-		     "factor", "bias":
-			return false
-		case "color", "colour", "tint", "albedo", "emissive", "emission",
-		     "ambient", "diffuse", "specular", "rgba", "rgb":
-			has_color_tok = true
-		}
-	}
-	return has_color_tok
+	return field_semantic_is_color(infer_field_semantic(name, .Vec4))
 }

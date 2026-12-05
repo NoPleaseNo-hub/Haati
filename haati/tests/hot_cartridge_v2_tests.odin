@@ -141,9 +141,10 @@ _v2_unit_proc_gen2 :: proc "c" (_api: ^hot.Engine_Hot_API, _self: hot.Hot_Entity
 @(test)
 test_v2_hot_state_field_migration_and_tag_defaults :: proc(t: ^testing.T) {
 	uc: engine.UserContext
-	w:  engine.World
-	engine.w_init(&w)
-	uc.world = &w
+	w := new(engine.World)
+	defer free(w)
+	engine.w_init(w)
+	uc.world = w
 	prev_uptr := context.user_ptr
 	context.user_ptr = &uc
 	defer {
@@ -151,7 +152,7 @@ test_v2_hot_state_field_migration_and_tag_defaults :: proc(t: ^testing.T) {
 		engine.hot_cartridge_unload_all()
 		engine.hot_cartridge_clear_faults()
 		engine.hot_cartridge_clear_status()
-		engine.world_destroy_all(&w)
+		engine.world_destroy_all(w)
 		context.user_ptr = prev_uptr
 	}
 
@@ -204,9 +205,10 @@ test_v2_hot_state_field_migration_and_tag_defaults :: proc(t: ^testing.T) {
 @(test)
 test_v2_shadow_preflight_blocks_crashing_swap_before_commit :: proc(t: ^testing.T) {
 	uc: engine.UserContext
-	w:  engine.World
-	engine.w_init(&w)
-	uc.world = &w
+	w := new(engine.World)
+	defer free(w)
+	engine.w_init(w)
+	uc.world = w
 	prev_uptr := context.user_ptr
 	context.user_ptr = &uc
 	defer {
@@ -214,7 +216,7 @@ test_v2_shadow_preflight_blocks_crashing_swap_before_commit :: proc(t: ^testing.
 		engine.hot_cartridge_unload_all()
 		engine.hot_cartridge_clear_faults()
 		engine.hot_cartridge_clear_status()
-		engine.world_destroy_all(&w)
+		engine.world_destroy_all(w)
 		context.user_ptr = prev_uptr
 	}
 
@@ -268,9 +270,10 @@ test_v2_shadow_preflight_blocks_crashing_swap_before_commit :: proc(t: ^testing.
 @(test)
 test_v2_wolfguard_probation_auto_rollback_and_state_restore :: proc(t: ^testing.T) {
 	uc: engine.UserContext
-	w:  engine.World
-	engine.w_init(&w)
-	uc.world = &w
+	w := new(engine.World)
+	defer free(w)
+	engine.w_init(w)
+	uc.world = w
 	prev_uptr := context.user_ptr
 	context.user_ptr = &uc
 	defer {
@@ -278,7 +281,7 @@ test_v2_wolfguard_probation_auto_rollback_and_state_restore :: proc(t: ^testing.
 		engine.hot_cartridge_unload_all()
 		engine.hot_cartridge_clear_faults()
 		engine.hot_cartridge_clear_status()
-		engine.world_destroy_all(&w)
+		engine.world_destroy_all(w)
 		context.user_ptr = prev_uptr
 	}
 

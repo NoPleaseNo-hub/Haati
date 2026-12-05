@@ -892,6 +892,7 @@ sequencer_preview_apply :: proc() {
 		_sq_preview_end()
 		return
 	}
+	preview.mark_frame_active()
 
 	playing_step := _sq.playing
 	if playing_step {

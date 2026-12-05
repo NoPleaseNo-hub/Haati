@@ -14,7 +14,7 @@ set -eu
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 cd "$REPO_ROOT"
 
-ODIN_RELEASE_TAG="${HAATI_ODIN_TAG:-dev-2026-04}"
+ODIN_RELEASE_TAG="${HAATI_ODIN_TAG:-dev-2026-12}"
 
 download_portable_odin() {
 	OS_NAME="$(uname -s)"

@@ -4323,8 +4323,10 @@ _toggle_sketch_point_curve_mode :: proc(idx: int) {
 	chord := next_uv - prev_uv
 	chord_len := linalg.length(chord)
 	tan_dir := (chord / chord_len) if chord_len > 1e-4 else [2]f32{1, 0}
-	d_prev := linalg.length(pt.uv - prev_uv) if linalg.length(pt.uv - prev_uv) > 1e-4 else f32(0.8)
-	d_next := linalg.length(next_uv - pt.uv) if linalg.length(next_uv - pt.uv) > 1e-4 else f32(0.8)
+	lp := linalg.length(pt.uv - prev_uv)
+	ln := linalg.length(next_uv - pt.uv)
+	d_prev := lp if lp > 1e-4 else f32(0.8)
+	d_next := ln if ln > 1e-4 else f32(0.8)
 	scale := (1.0 - clamp(_ed.sketch_tension, 0.0, 0.85)) * 0.38
 	h_len := clamp(min(d_prev, d_next) * scale, 0.18, 2.5)
 	pt.tangent_out_uv = tan_dir * h_len

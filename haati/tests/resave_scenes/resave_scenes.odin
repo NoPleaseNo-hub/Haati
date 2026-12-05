@@ -5,9 +5,9 @@ package resave_scenes
 // field on SceneFile / NestedScene / a component). Load->save is the byte-stable
 // fixed point the package tests assert, so this is exactly what they expect.
 //
-//   odin run moonhug/tests/resave_scenes -collection:moonhug=moonhug -ignore-unknown-attributes
+//   .\tools\odin\odin.exe run haati/tests/resave_scenes -collection:haati=haati -ignore-unknown-attributes
 //
-// Run from the REPO ROOT. Scenes are re-saved in place — commit the result as
+// Run from `Haati_Engine/`. Scenes are re-saved in place — commit the result as
 // its own reviewed change, and check the diff: only the new keys should appear.
 // A changed value or a new override in a scene that is NOT in SKIP is a real
 // bug, not migration.
@@ -22,11 +22,6 @@ import common "haati:tests/common"
 // lookups resolve within the same root the editor would use.
 ROOTS :: []string{
 	"haati/packages/app/assets",
-	"haati/packages/animation_sample/assets",
-	"haati/packages/timeline_sample/assets",
-	"haati/packages/particles_sample/assets",
-	"haati/packages/physics2d/samples/physics2d_sample/assets",
-	"haati/packages/physics3d/samples/physics3d_sample/assets",
 	"haati/tests/fixtures/prefabs_chain",
 }
 

@@ -2,6 +2,7 @@ package inspector
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:reflect"
 import "core:path/filepath"
@@ -1061,6 +1062,78 @@ set_current_comp_filter_name :: proc(name: string) -> string {
     return prev
 }
 
+vec3_gizmo_icon_for_semantic :: proc(sem: widgets.Field_Semantic) -> string {
+    #partial switch sem {
+    case .Direction:      return icons.ICON_MD_LINE_END_ARROW_NOTCH
+    case .Scale:          return icons.ICON_MD_OPEN_IN_FULL
+    case .Rotation_Euler: return icons.ICON_MD_ROTATE_RIGHT
+    case .Position:       return icons.ICON_MD_DIAMOND
+    case .Color_RGB, .Color_RGBA: return icons.ICON_MD_PALETTE
+    }
+    return icons.ICON_MD_TUNE
+}
+
+draw_vec_semantic_popup :: proc(
+    popup_id:    cstring,
+    override_id: u64,
+    is_vec4:     bool,
+    cur_sem:     widgets.Field_Semantic,
+    auto_sem:    widgets.Field_Semantic,
+    pin_id:      u64,
+) -> (sem_changed: bool, new_sem: widgets.Field_Semantic, normalize_clicked: bool) {
+    if !im.BeginPopup(popup_id) do return false, cur_sem, false
+    pal := thm.palette()
+    im.TextColoredUnformatted(pal.accent, "Vector Field Mode")
+    im.Separator()
+
+    if is_vec4 {
+        modes := [3]widgets.Field_Semantic{.Generic, .Color_RGBA, .Rotation_Quat}
+        for m in modes {
+            lbl := fmt.ctprintf("%s%s", widgets.field_semantic_label(m), m == auto_sem ? " (auto)" : "")
+            if im.MenuItem(lbl, "", cur_sem == m) {
+                field_set_semantic_override_id(override_id, m)
+                sem_changed = true
+                new_sem = m
+            }
+        }
+    } else {
+        modes := [6]widgets.Field_Semantic{.Position, .Direction, .Scale, .Rotation_Euler, .Color_RGB, .Generic}
+        for m in modes {
+            lbl := fmt.ctprintf("%s %s%s", vec3_gizmo_icon_for_semantic(m), widgets.field_semantic_label(m), m == auto_sem ? " (auto)" : "")
+            if im.MenuItem(lbl, "", cur_sem == m) {
+                field_set_semantic_override_id(override_id, m)
+                vec3_gizmo_set_semantic(pin_id, m)
+                sem_changed = true
+                new_sem = m
+            }
+        }
+        if cur_sem == .Direction {
+            im.Separator()
+            if im.MenuItem("Normalize to Unit Vector") {
+                normalize_clicked = true
+            }
+        }
+        if pin := vec3_gizmo_find(pin_id); pin != nil && (cur_sem == .Position || cur_sem == .Direction) {
+            im.Separator()
+            sp_lbl := pin.local_space ? "Space: Local Offset -> Switch to World" : "Space: World -> Switch to Local"
+            if im.MenuItem(fmt.ctprintf("%s", sp_lbl)) {
+                vec3_gizmo_toggle_space(pin_id)
+            }
+        }
+    }
+    if cur_sem != auto_sem {
+        im.Separator()
+        if im.MenuItem("Reset Mode to Auto") {
+            field_clear_semantic_override_id(override_id)
+            vec3_gizmo_set_semantic(pin_id, auto_sem)
+            sem_changed = true
+            new_sem = auto_sem
+        }
+    }
+    im.EndPopup()
+    return
+}
+
 @(private = "file")
 _draw_field_trailing_actions :: proc(
     owner_tid:     typeid,
@@ -1071,8 +1144,9 @@ _draw_field_trailing_actions :: proc(
     field_name:    string,
     display_name:  string,
     is_mod:        bool,
+    sem:           widgets.Field_Semantic,
+    auto_sem:      widgets.Field_Semantic,
     show_col_btn:  bool,
-    is_col_mode:   bool,
     show_vec3_pin: bool,
     owner_handle:  engine.Handle,
     show_reset:    bool,
@@ -1080,6 +1154,11 @@ _draw_field_trailing_actions :: proc(
     fh := im.GetFrameHeight()
     sz := im.Vec2{fh, fh}
     pal := thm.palette()
+    is_col_mode := widgets.field_semantic_is_color(sem)
+    is_vec4 := field_tid == typeid_of([4]f32)
+    override_id := u64(uintptr(field_ptr))
+    pin_id := vec3_gizmo_make_id(current_entity_owner, owner_handle, full_path)
+    sem_popup := fmt.ctprintf("##SemPop_%s_%x", field_name, override_id)
 
     if show_col_btn {
         im.SameLine(0, 2)
@@ -1091,14 +1170,16 @@ _draw_field_trailing_actions :: proc(
             im.PushStyleColorImVec4(.Text, pal.text_muted)
         }
         if im.Button(fmt.ctprintf("%s##ColTog_%s", icons.ICON_MD_PALETTE, field_name), sz) {
-            field_toggle_color_mode(field_ptr, is_col_mode)
+            field_toggle_color_mode(field_ptr, is_col_mode, is_vec4)
         }
         im.PopStyleColor(2)
-        widgets.tooltip(is_col_mode ? "Switch to Raw XYZ/XYZW Vector Floats" : "Switch to Color Swatch Picker")
+        if im.IsItemClicked(.Right) {
+            im.OpenPopup(sem_popup)
+        }
+        widgets.tooltip(is_col_mode ? "Switch to Raw Vector Floats (Right-click for mode menu)" : "Switch to Color Swatch Picker (Right-click for mode menu)")
     }
 
     if show_vec3_pin {
-        pin_id := vec3_gizmo_make_id(current_entity_owner, owner_handle, full_path)
         pinned := vec3_gizmo_is_pinned(pin_id)
         active_pin := pinned && vec3_gizmo_selected() == pin_id
         im.SameLine(0, 2)
@@ -1115,25 +1196,42 @@ _draw_field_trailing_actions :: proc(
             im.PushStyleColorImVec4(.ButtonHovered, pal.bg_hover)
             im.PushStyleColorImVec4(.Text, pal.text_muted)
         }
-        if im.Button(fmt.ctprintf("%s##VecPin_%s", icons.ICON_MD_DIAMOND, field_name), sz) {
+        btn_icon := vec3_gizmo_icon_for_semantic(sem)
+        if im.Button(fmt.ctprintf("%s##VecPin_%s", btn_icon, field_name), sz) {
+            giz_sem := widgets.field_semantic_is_gizmoable(sem) ? sem : widgets.Field_Semantic.Position
+            if !widgets.field_semantic_is_gizmoable(sem) {
+                field_set_semantic_override_id(override_id, .Position)
+            }
             vec3_gizmo_toggle_component(
                 current_entity_owner,
                 owner_handle,
                 full_path,
                 display_name,
                 vec3_gizmo_default_local_space(field_name),
+                giz_sem,
             )
         }
         im.PopStyleColor(3)
-        if pinned && im.IsItemClicked(.Right) {
-            vec3_gizmo_toggle_space(pin_id)
+        if im.IsItemClicked(.Right) {
+            im.OpenPopup(sem_popup)
         }
         if pin := vec3_gizmo_find(pin_id); pin != nil {
-            sp_lbl := pin.local_space ? "Local Offset" : "World Position"
+            sp_lbl := pin.local_space ? "Local Space" : "World Space"
             state_lbl := active_pin ? "ACTIVE" : "PINNED"
-            widgets.tooltip(fmt.ctprintf("3D Vector Gizmo %s (%s)\nClick or drag diamond in Scene 3D.\nClick entity, empty space, or Esc to move other objects while keeping diamond visible.\nClick here: Hide | Right-click: Toggle Local/World", state_lbl, sp_lbl))
+            widgets.tooltip(fmt.ctprintf("3D %s Gizmo %s (%s)\nClick: Hide | Right-click: Change Mode / Space", widgets.field_semantic_label(pin.semantic), state_lbl, sp_lbl))
         } else {
-            widgets.tooltip("Toggle 3D Vector Gizmo in Scene Viewport\nPlaces a clickable 3D diamond handle so you can position this vector directly in 3D space.")
+            widgets.tooltip(fmt.ctprintf("Toggle 3D %s Gizmo in Scene Viewport\nClick: Pin 3D Gizmo | Right-click: Switch Mode (Pos / Dir / Scale / Rot / Color / Raw)", widgets.field_semantic_label(sem)))
+        }
+    }
+
+    _, _, norm_clicked := draw_vec_semantic_popup(sem_popup, override_id, is_vec4, sem, auto_sem, pin_id)
+    if norm_clicked && field_tid == typeid_of([3]f32) && field_ptr != nil {
+        vp := cast(^[3]f32)field_ptr
+        l := math.sqrt(vp.x * vp.x + vp.y * vp.y + vp.z * vp.z)
+        if l > 1e-6 {
+            vp^ = {vp.x / l, vp.y / l, vp.z / l}
+            record_nested_override(field_ptr, field_tid, full_path, true)
+            mark_inspector_changed()
         }
     }
 
@@ -1234,7 +1332,12 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     fh := im.GetFrameHeight()
     btn_step := fh + 2.0
     explicit_decor_color := strings.contains(string(field_info.tag), "decor:color")
-    is_col_mode, auto_col := field_is_color_mode(field_ptr, field_name, field_info.tag)
+    val_kind := widgets.Field_Value_Kind.Other
+    if field_type.id == typeid_of([3]f32) do val_kind = .Vec3
+    else if field_type.id == typeid_of([4]f32) do val_kind = .Vec4
+    sem, auto_sem := field_semantic_for_id(u64(uintptr(field_ptr)), field_name, val_kind, field_info.tag)
+    is_col_mode := widgets.field_semantic_is_color(sem)
+    auto_col := widgets.field_semantic_is_color(auto_sem)
     show_col_btn := !explicit_decor_color && (field_type.id == typeid_of([3]f32) || field_type.id == typeid_of([4]f32)) && (auto_col || is_col_mode)
     owner_info, owner_ok := undo.current_owner()
     show_vec3_pin := field_type.id == typeid_of([3]f32) && !is_col_mode && current_entity_owner != {} && owner_ok && owner_info.kind == .Pooled
@@ -1309,7 +1412,7 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
                 _draw_field_trailing_actions(
                     tid, field_ptr, field_type.id, field_info.offset, full_path,
                     field_name, display_name, is_mod,
-                    show_col_btn, is_col_mode, show_vec3_pin, owner_info.handle, show_reset,
+                    sem, auto_sem, show_col_btn, show_vec3_pin, owner_info.handle, show_reset,
                 )
             }
             if open_exp {
@@ -1346,7 +1449,8 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
                 _draw_field_trailing_actions(
                     tid, field_ptr, field_type.id, field_info.offset, full_path,
                     field_name, display_name, is_mod,
-                    false, false, false, owner_info.handle, true,
+                    widgets.Field_Semantic.Generic, widgets.Field_Semantic.Generic,
+                    false, false, owner_info.handle, true,
                 )
             }
             row_popup_done = true
@@ -1396,7 +1500,8 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             _draw_field_trailing_actions(
                 tid, field_ptr, field_type.id, field_info.offset, full_path,
                 field_name, display_name, is_mod,
-                false, false, false, owner_info.handle, true,
+                widgets.Field_Semantic.Generic, widgets.Field_Semantic.Generic,
+                false, false, owner_info.handle, true,
             )
         }
     }

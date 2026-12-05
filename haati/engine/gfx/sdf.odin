@@ -78,7 +78,8 @@ _sdf_gpu: struct {
 	plane_buf:        ^sdl.GPUBuffer,
 	cut_buf:          ^sdl.GPUBuffer,
 	transfer:         ^sdl.GPUTransferBuffer,
-	fallback_cleared: bool,
+	fallback_1x1_cleared: bool,
+	fallback_cleared:     bool,
 	has_baked:        [2]bool,
 	uploaded_gen:     u64,
 	uploaded_counts:  [4]int,
@@ -92,8 +93,84 @@ sdf_reset_gpu_state :: proc() {
 }
 
 @(private)
+_sdf_init_fallbacks :: proc() -> bool {
+	if _gfx.device == nil do return false
+	if _sdf_gpu.fallback_tex == nil {
+		_sdf_gpu.fallback_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type                 = .D3,
+			format               = .R16_FLOAT,
+			usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+			width                = 1,
+			height               = 1,
+			layer_count_or_depth = 1,
+			num_levels           = 1,
+		})
+	}
+	if _sdf_gpu.rad_fallback_tex == nil {
+		_sdf_gpu.rad_fallback_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type                 = .D3,
+			format               = .R16G16B16A16_FLOAT,
+			usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+			width                = 1,
+			height               = 1,
+			layer_count_or_depth = 1,
+			num_levels           = 1,
+		})
+	}
+	if _sdf_gpu.norm_fallback_tex == nil {
+		_sdf_gpu.norm_fallback_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type                 = .D3,
+			format               = .R8G8B8A8_UNORM,
+			usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+			width                = 1,
+			height               = 1,
+			layer_count_or_depth = 1,
+			num_levels           = 1,
+		})
+	}
+	return _sdf_gpu.fallback_tex != nil && _sdf_gpu.rad_fallback_tex != nil && _sdf_gpu.norm_fallback_tex != nil
+}
+
+@(private)
+_sdf_clear_1x1_fallbacks :: proc(cmd: ^sdl.GPUCommandBuffer) {
+	if _sdf_gpu.fallback_1x1_cleared || _pass.active || cmd == nil || _gfx.device == nil do return
+	if !_sdf_init_fallbacks() do return
+	_sdf_gpu.fallback_1x1_cleared = true
+	// Zero/transition the three 1x1x1 D3 fallback textures once via CopyPass (no compute shader needed).
+	tb := sdl.CreateGPUTransferBuffer(_gfx.device, {usage = .UPLOAD, size = 16})
+	if tb == nil do return
+	defer sdl.ReleaseGPUTransferBuffer(_gfx.device, tb)
+	mapped := sdl.MapGPUTransferBuffer(_gfx.device, tb, false)
+	if mapped == nil do return
+	// 8 bytes zero for R16G16B16A16_FLOAT, [2]u8 for R16_FLOAT (0x5640 = +100.0 in f16) at offset 8
+	bytes := (cast(^[16]u8)mapped)
+	bytes^ = {}
+	bytes[8] = 0x40
+	bytes[9] = 0x56
+	bytes[10] = 128
+	bytes[11] = 255
+	bytes[12] = 128
+	bytes[13] = 255
+	sdl.UnmapGPUTransferBuffer(_gfx.device, tb)
+
+	cp := sdl.BeginGPUCopyPass(cmd)
+	if cp == nil do return
+	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 8, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.fallback_tex, w = 1, h = 1, d = 1}, false)
+	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 0, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.rad_fallback_tex, w = 1, h = 1, d = 1}, false)
+	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 10, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.norm_fallback_tex, w = 1, h = 1, d = 1}, false)
+	sdl.EndGPUCopyPass(cp)
+}
+
+@(private)
+_sdf_ensure_init :: proc() -> bool {
+	if _sdf_gpu.pipe != nil && _sdf_gpu.tex_near != nil && _sdf_gpu.transfer != nil do return true
+	return _sdf_init()
+}
+
+@(private)
 _sdf_init :: proc() -> bool {
 	if _gfx.device == nil do return false
+	if !_sdf_init_fallbacks() do return false
 
 	formats := sdl.GetGPUShaderFormats(_gfx.device)
 	info := sdl.GPUComputePipelineCreateInfo{
@@ -144,26 +221,8 @@ _sdf_init :: proc() -> bool {
 	}
 	_sdf_gpu.tex_near = sdl.CreateGPUTexture(_gfx.device, vol_info)
 	_sdf_gpu.tex_far  = sdl.CreateGPUTexture(_gfx.device, vol_info)
-	_sdf_gpu.fallback_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D3,
-		format               = .R16_FLOAT,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = 1,
-		height               = 1,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
 	_sdf_gpu.rad_near = sdl.CreateGPUTexture(_gfx.device, rad_info)
 	_sdf_gpu.rad_far  = sdl.CreateGPUTexture(_gfx.device, rad_info)
-	_sdf_gpu.rad_fallback_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D3,
-		format               = .R16G16B16A16_FLOAT,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = 1,
-		height               = 1,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
 	norm_info := sdl.GPUTextureCreateInfo{
 		type                 = .D3,
 		format               = .R8G8B8A8_UNORM,
@@ -175,15 +234,6 @@ _sdf_init :: proc() -> bool {
 	}
 	_sdf_gpu.norm_near = sdl.CreateGPUTexture(_gfx.device, norm_info)
 	_sdf_gpu.norm_far  = sdl.CreateGPUTexture(_gfx.device, norm_info)
-	_sdf_gpu.norm_fallback_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D3,
-		format               = .R8G8B8A8_UNORM,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = 1,
-		height               = 1,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
 	_sdf_gpu.obb_buf   = sdl.CreateGPUBuffer(_gfx.device, {usage = {.COMPUTE_STORAGE_READ}, size = _SDF_OBB_BYTES})
 	_sdf_gpu.hull_buf  = sdl.CreateGPUBuffer(_gfx.device, {usage = {.COMPUTE_STORAGE_READ}, size = _SDF_HULL_BYTES})
 	_sdf_gpu.plane_buf = sdl.CreateGPUBuffer(_gfx.device, {usage = {.COMPUTE_STORAGE_READ}, size = _SDF_PLANE_BYTES})
@@ -226,7 +276,8 @@ _sdf_shutdown :: proc() {
 
 @(private)
 _sdf_ensure_fallback_initialized :: proc(cmd: ^sdl.GPUCommandBuffer) {
-	if _sdf_gpu.fallback_cleared || cmd == nil || _sdf_gpu.pipe == nil || _sdf_gpu.fallback_tex == nil do return
+	if _sdf_gpu.fallback_cleared || cmd == nil do return
+	if !_sdf_ensure_init() do return
 	_sdf_gpu.fallback_cleared = true
 	inputs := [4]^sdl.GPUBuffer{_sdf_gpu.obb_buf, _sdf_gpu.hull_buf, _sdf_gpu.plane_buf, _sdf_gpu.cut_buf}
 	for tex in ([3]struct {s: ^sdl.GPUTexture, r: ^sdl.GPUTexture, n: ^sdl.GPUTexture, d: u32}{
@@ -332,7 +383,8 @@ sdf_bake_cascade :: proc(
 	cuts: []SDF_Cut_Sphere = nil,
 	prim_gen: u64 = 0,
 ) {
-	if _pass.active || _gfx.cmd == nil || _gfx.device == nil || _sdf_gpu.pipe == nil do return
+	if _pass.active || _gfx.cmd == nil || _gfx.device == nil do return
+	if !_sdf_ensure_init() do return
 	if cascade_idx < 0 || cascade_idx > 1 do return
 	dst_sdf  := cascade_idx == 0 ? _sdf_gpu.tex_near : _sdf_gpu.tex_far
 	dst_rad  := cascade_idx == 0 ? _sdf_gpu.rad_near : _sdf_gpu.rad_far

@@ -236,6 +236,14 @@ _emit_pin_default_expr :: proc(p: engine.VG_Pin_Def, g: ^engine.Visual_Graph = n
 			}
 			return fmt.tprintf("%s(0)", ename)
 		}
+		if p.enum_variants != "" {
+			vars := strings.split(p.enum_variants, ",", context.temp_allocator)
+			if len(vars) > 0 {
+				idx_raw := p.default_u64 != 0 ? int(p.default_u64) : max(int(p.default_int), 0)
+				vi := clamp(idx_raw, 0, len(vars) - 1)
+				return fmt.tprintf(".%s", sanitize_odin_ident(strings.trim_space(vars[vi]), context.temp_allocator))
+			}
+		}
 		return p.custom_type_name != "" ? fmt.tprintf("%s(0)", sanitize_odin_ident(p.custom_type_name, context.temp_allocator)) : "u8(0)"
 	case .BitSet_U8:
 		bs_type := _pin_odin_type_in_graph(g, p, context.temp_allocator)
@@ -805,6 +813,26 @@ _transpile_pure_expr :: proc(g: ^engine.Visual_Graph, clean_graph: string, node_
 		}
 		return fmt.tprintf("_out_%d_%d", n.uid, out_pin)
 
+	case .Call_Proc:
+		if n.is_pure {
+			sb := strings.builder_make(context.temp_allocator)
+			if n.call_import_alias != "" {
+				fmt.sbprintf(&sb, "%s.%s(", n.call_import_alias, sanitize_odin_ident(n.hot_proc_target, context.temp_allocator))
+			} else {
+				fmt.sbprintf(&sb, "%s(", sanitize_odin_ident(n.hot_proc_target, context.temp_allocator))
+			}
+			first := true
+			for ip, ipi in n.inputs {
+				if ip.pin_type == .Exec || ip.split_parent_name != "" do continue
+				if !first do strings.write_string(&sb, ", ")
+				first = false
+				strings.write_string(&sb, _transpile_input_expr(g, clean_graph, n, ipi, depth + 1))
+			}
+			strings.write_byte(&sb, ')')
+			return strings.to_string(sb)
+		}
+		return fmt.tprintf("_out_%d_%d", n.uid, out_pin)
+
 	case .Set_Variable, .Set_Transform_Pos, .Branch_If, .Set_Time_Scale,
 	     .Or_Branch, .Delay_Timer, .Cooldown_Gate, .Spawn_Prefab,
 	     .Physics_Raycast, .Physics_Overlap_Sphere, .Character_Jump, .CSG_Brush_Stamp,
@@ -891,6 +919,8 @@ _node_emits_out_var :: proc(n: ^engine.VG_Node, out_pin: int) -> bool {
 		return true
 	case .Call_Hot_Proc:
 		return len(n.inputs) > 0 && n.inputs[0].pin_type == .Exec
+	case .Call_Proc:
+		return !n.is_pure
 	case .BitSet_Op:
 		m := engine.VG_BitSet_Op_Mode(n.sub_op)
 		return m != .Has_Flag && m != .Is_Empty
@@ -1129,7 +1159,7 @@ _emit_exec_chain :: proc(b: ^strings.Builder, g: ^engine.Visual_Graph, clean_gra
 		case .Bind_Input_Action:
 			tsym := _resolve_transpiled_delegate_sym(g, clean_graph, n, 1)
 			if tsym != "" && n.action_name != "" {
-				fmt.sbprintf(b, "%shot.bind_action(api, self, %q, %q, .%v, %d, %v)\n", indent, n.action_name, tsym, n.trigger_edge, n.input_priority, n.consume_input)
+				fmt.sbprintf(b, "%s_ = hot.bind_action_api(api, self, %q, %q, .%v, %d, %v)\n", indent, n.action_name, tsym, n.trigger_edge, n.input_priority, n.consume_input)
 			}
 
 		case .Unbind_Input_Action:
@@ -1149,7 +1179,7 @@ _emit_exec_chain :: proc(b: ^strings.Builder, g: ^engine.Visual_Graph, clean_gra
 		case .Bind_Debug_Key:
 			tsym := _resolve_transpiled_delegate_sym(g, clean_graph, n, 1)
 			if tsym != "" && n.debug_key_code > 0 {
-				fmt.sbprintf(b, "%shot.bind_debug_key(api, self, %d, %q, .%v)\n", indent, n.debug_key_code, tsym, n.trigger_edge)
+				fmt.sbprintf(b, "%s_ = hot.bind_debug_key_api(api, self, %d, %q, .%v)\n", indent, n.debug_key_code, tsym, n.trigger_edge)
 			}
 
 		case .Unbind_Debug_Key:
@@ -1728,6 +1758,38 @@ _emit_exec_chain :: proc(b: ^strings.Builder, g: ^engine.Visual_Graph, clean_gra
 			for on in out_names {
 				fmt.sbprintf(b, "%s_ = %s\n", indent, on)
 			}
+
+		case .Call_Proc:
+			_emit_unwired_ref_scratches(b, g, n, indent)
+			out_names := make([dynamic]string, context.temp_allocator)
+			for po, oi in n.outputs {
+				if po.pin_type == .Exec || po.split_parent_name != "" do continue
+				append(&out_names, fmt.tprintf("_out_%d_%d", n.uid, oi))
+			}
+			fmt.sbprintf(b, "%s", indent)
+			if len(out_names) > 0 {
+				for on, idx in out_names {
+					if idx > 0 do strings.write_string(b, ", ")
+					strings.write_string(b, on)
+				}
+				strings.write_string(b, " := ")
+			}
+			if n.call_import_alias != "" {
+				fmt.sbprintf(b, "%s.%s(", n.call_import_alias, sanitize_odin_ident(n.hot_proc_target, context.temp_allocator))
+			} else {
+				fmt.sbprintf(b, "%s(", sanitize_odin_ident(n.hot_proc_target, context.temp_allocator))
+			}
+			first_arg := true
+			for ip, ipi in n.inputs {
+				if ip.pin_type == .Exec || ip.split_parent_name != "" do continue
+				if !first_arg do strings.write_string(b, ", ")
+				first_arg = false
+				strings.write_string(b, _transpile_input_expr(g, clean_graph, n, ipi, 0))
+			}
+			strings.write_string(b, ")\n")
+			for on in out_names {
+				fmt.sbprintf(b, "%s_ = %s\n", indent, on)
+			}
 		}
 	}
 
@@ -1828,8 +1890,7 @@ _emit_user_types_and_helpers :: proc(b: ^strings.Builder, g: ^engine.Visual_Grap
 				has_member = true
 			}
 			for f in sd.fields {
-				ft_pin := engine.VG_Pin_Def{pin_type = f.pin_type, custom_type_name = f.custom_type}
-				fmt.sbprintf(b, "\t%s: %s,\n", sanitize_odin_ident(f.name, context.temp_allocator), _pin_odin_type_in_graph(g, ft_pin, context.temp_allocator))
+				fmt.sbprintf(b, "\t%s: %s,\n", sanitize_odin_ident(f.name, context.temp_allocator), engine.vg_struct_field_odin_type(g, f, context.temp_allocator))
 				has_member = true
 			}
 			if !has_member {
@@ -1843,8 +1904,14 @@ _emit_user_types_and_helpers :: proc(b: ^strings.Builder, g: ^engine.Visual_Grap
 			fmt.sbprintf(b, "_bp_make_%s_%s :: #force_inline proc(", clean_name, sname)
 			for f, fi in fl {
 				if fi > 0 do strings.write_string(b, ", ")
-				ft_pin := engine.VG_Pin_Def{pin_type = f.pin_type, custom_type_name = f.custom_type}
-				fmt.sbprintf(b, "f_%s: %s", sanitize_odin_ident(f.name, context.temp_allocator), _pin_odin_type_in_graph(g, ft_pin, context.temp_allocator))
+				sf_t := engine.vg_struct_field_odin_type(g, engine.VG_Struct_Field{
+					name           = f.name,
+					pin_type       = f.pin_type,
+					container_kind = f.container_kind,
+					fixed_len      = f.fixed_len,
+					custom_type    = f.custom_type,
+				}, context.temp_allocator)
+				fmt.sbprintf(b, "f_%s: %s", sanitize_odin_ident(f.name, context.temp_allocator), sf_t)
 			}
 			fmt.sbprintf(b, ") -> (res: %s) {{\n", sname)
 			for f in fl {
@@ -1982,6 +2049,25 @@ transpile_graph_zone2 :: proc(
 	}
 	if !strings.contains(zone1_src, "hot \"haati:engine/hot_api\"") {
 		strings.write_string(&b, "@(require) import hot \"haati:engine/hot_api\"\n")
+	}
+	extra_z2_imps := make(map[string]bool, 8, context.temp_allocator)
+	extra_z2_imps["core:math"]            = true
+	extra_z2_imps["core:math/linalg"]     = true
+	extra_z2_imps["core:math/ease"]       = true
+	extra_z2_imps["core:math/rand"]       = true
+	extra_z2_imps["core:fmt"]             = true
+	extra_z2_imps["base:runtime"]         = true
+	extra_z2_imps["haati:engine/hot_api"] = true
+	for n in g.nodes {
+		if !n.enabled || n.kind != .Call_Proc || n.call_import_path == "" do continue
+		if extra_z2_imps[n.call_import_path] do continue
+		if strings.contains(zone1_src, fmt.tprintf("%q", n.call_import_path)) do continue
+		extra_z2_imps[n.call_import_path] = true
+		if n.call_import_alias != "" {
+			fmt.sbprintf(&b, "@(require) import %s %q\n", n.call_import_alias, n.call_import_path)
+		} else {
+			fmt.sbprintf(&b, "@(require) import %q\n", n.call_import_path)
+		}
 	}
 	strings.write_byte(&b, '\n')
 
@@ -2548,8 +2634,44 @@ _v2_clean_pure_expr :: proc(g: ^engine.Visual_Graph, n: ^engine.VG_Node, out_pin
 		return fmt.tprintf("[2]f32{{%s, %s}}", _v2_clean_input_expr(g, n, 0, depth + 1), _v2_clean_input_expr(g, n, 1, depth + 1))
 	case .Make_Vec3:
 		return fmt.tprintf("[3]f32{{%s, %s, %s}}", _v2_clean_input_expr(g, n, 0, depth + 1), _v2_clean_input_expr(g, n, 1, depth + 1), _v2_clean_input_expr(g, n, 2, depth + 1))
+	case .Make_Vec4:
+		return fmt.tprintf("[4]f32{{%s, %s, %s, %s}}", _v2_clean_input_expr(g, n, 0, depth + 1), _v2_clean_input_expr(g, n, 1, depth + 1), _v2_clean_input_expr(g, n, 2, depth + 1), _v2_clean_input_expr(g, n, 3, depth + 1))
+	case .Call_Proc:
+		if n.is_pure {
+			return _v2_format_call_proc_expr(g, n, depth + 1)
+		}
+		return fmt.tprintf("res_%d_%d", n.uid, out_pin)
 	}
 	return fmt.tprintf("val_%d", n.uid)
+}
+
+@(private = "file")
+_v2_output_is_wired :: proc(g: ^engine.Visual_Graph, uid, out_pin: int) -> bool {
+	if g == nil do return false
+	for w in g.wires {
+		if w.from_uid == uid && w.from_pin == out_pin do return true
+	}
+	return false
+}
+
+@(private = "file")
+_v2_format_call_proc_expr :: proc(g: ^engine.Visual_Graph, n: ^engine.VG_Node, depth: int) -> string {
+	sb := strings.builder_make(0, 96, context.temp_allocator)
+	pname := sanitize_odin_ident(n.hot_proc_target, context.temp_allocator)
+	if n.call_import_alias != "" {
+		fmt.sbprintf(&sb, "%s.%s(", n.call_import_alias, pname)
+	} else {
+		fmt.sbprintf(&sb, "%s(", pname)
+	}
+	first := true
+	for ip, ipi in n.inputs {
+		if ip.pin_type == .Exec || ip.split_parent_name != "" do continue
+		if !first do strings.write_string(&sb, ", ")
+		first = false
+		strings.write_string(&sb, _v2_clean_input_expr(g, n, ipi, depth))
+	}
+	strings.write_byte(&sb, ')')
+	return strings.to_string(sb)
 }
 
 @(private = "file")
@@ -2622,12 +2744,27 @@ _v2_clean_input_expr :: proc(g: ^engine.Visual_Graph, dst: ^engine.VG_Node, pin_
 	}
 	#partial switch p.pin_type {
 	case .Float:  return fmt.tprintf("%g", p.default_f32)
+	case .F64:    return fmt.tprintf("f64(%g)", p.default_f64 != 0 ? p.default_f64 : f64(p.default_f32))
 	case .Int:    return fmt.tprintf("%d", p.default_int)
+	case .Int64:  return fmt.tprintf("%d", p.default_i64)
+	case .U8, .U16, .U32, .U64:
+		uv := p.default_u64 != 0 ? p.default_u64 : u64(max(p.default_int, 0))
+		return fmt.tprintf("%d", uv)
 	case .Bool:   return p.default_bool ? "true" : "false"
 	case .String: return fmt.tprintf("%q", p.default_str)
+	case .Entity: return "self"
 	case .Vec2:   return fmt.tprintf("[2]f32{{%g, %g}}", p.default_vec2.x, p.default_vec2.y)
 	case .Vec3:   return fmt.tprintf("[3]f32{{%g, %g, %g}}", p.default_vec3.x, p.default_vec3.y, p.default_vec3.z)
 	case .Vec4:   return fmt.tprintf("[4]f32{{%g, %g, %g, %g}}", p.default_vec4.x, p.default_vec4.y, p.default_vec4.z, p.default_vec4.w)
+	case .Enum_U8:
+		if p.enum_variants != "" {
+			vars := strings.split(p.enum_variants, ",", context.temp_allocator)
+			if len(vars) > 0 {
+				idx_raw := p.default_u64 != 0 ? int(p.default_u64) : max(int(p.default_int), 0)
+				vi := clamp(idx_raw, 0, len(vars) - 1)
+				return fmt.tprintf(".%s", sanitize_odin_ident(strings.trim_space(vars[vi]), context.temp_allocator))
+			}
+		}
 	}
 	return _emit_pin_default_expr(p, g)
 }
@@ -2738,6 +2875,16 @@ _v2_emit_clean_exec_chain :: proc(b: ^strings.Builder, g: ^engine.Visual_Graph, 
 			msg := _v2_clean_input_expr(g, n, 1, 0)
 			fmt.sbprintf(b, "%shot.print(%s)\n", indent, msg)
 
+		case .Print_String_3D:
+			txt_e := _v2_clean_input_expr(g, n, 1, 0)
+			pos_e := _v2_clean_input_expr(g, n, 2, 0)
+			scr_e := _v2_clean_input_expr(g, n, 3, 0)
+			log_e := _v2_clean_input_expr(g, n, 4, 0)
+			dur_e := _v2_clean_input_expr(g, n, 5, 0)
+			col_e := _v2_clean_input_expr(g, n, 6, 0)
+			fsc_e := _v2_clean_input_expr(g, n, 7, 0)
+			fmt.sbprintf(b, "%shot.print_3d(%s, %s, %s, %s, f32(%s), %s, f32(%s))\n", indent, txt_e, pos_e, scr_e, log_e, dur_e, col_e, fsc_e)
+
 		case .Set_Transform_Pos:
 			pos_e := _v2_clean_input_expr(g, n, 1, 0)
 			fmt.sbprintf(b, "%shot.set_pos(self, %s)\n", indent, pos_e)
@@ -2765,10 +2912,69 @@ _v2_emit_clean_exec_chain :: proc(b: ^strings.Builder, g: ^engine.Visual_Graph, 
 				fmt.sbprintf(b, "%s_ = hot.bind_action(self, %q, %q, .%v, %d, %v)\n", indent, n.action_name, tsym, n.trigger_edge, n.input_priority, n.consume_input)
 			}
 
+		case .Unbind_Input_Action:
+			if n.action_name != "" {
+				fmt.sbprintf(b, "%shot.unbind_action(self, %q)\n", indent, n.action_name)
+			}
+
 		case .Bind_Input_Vector:
 			tsym := _v2_resolve_clean_delegate_name(g, n, 1)
 			if tsym != "" {
 				fmt.sbprintf(b, "%s_ = hot.bind_vector(self, %v, %q, %d, %v)\n", indent, n.is_look_vector, tsym, n.input_priority, n.consume_input)
+			}
+
+		case .Unbind_Input_Vector:
+			fmt.sbprintf(b, "%shot.unbind_vector(self, %v)\n", indent, n.is_look_vector)
+
+		case .Bind_Debug_Key:
+			tsym := _v2_resolve_clean_delegate_name(g, n, 1)
+			if tsym != "" {
+				fmt.sbprintf(b, "%s_ = hot.bind_debug_key(self, %d, %q, .%v)\n", indent, n.debug_key_code, tsym, n.trigger_edge)
+			}
+
+		case .Unbind_Debug_Key:
+			fmt.sbprintf(b, "%shot.unbind_debug_key(self, %d)\n", indent, n.debug_key_code)
+
+		case .Unbind_All_Inputs:
+			fmt.sbprintf(b, "%shot.unbind_all(self)\n", indent)
+
+		case .Call_Blueprint_Proc:
+			pnm := sanitize_odin_ident(n.hot_proc_target != "" ? n.hot_proc_target : "On_Action", context.temp_allocator)
+			if pnm != "" {
+				fmt.sbprintf(b, "%s%s(", indent, pnm)
+				if len(g.variables) > 0 do strings.write_string(b, "st")
+				strings.write_string(b, ")\n")
+			}
+
+		case .Call_Proc:
+			call_e := _v2_format_call_proc_expr(g, n, 0)
+			out_idxs := make([dynamic]int, 0, len(n.outputs), context.temp_allocator)
+			any_wired := false
+			for op, oi in n.outputs {
+				if op.pin_type == .Exec || op.split_parent_name != "" do continue
+				append(&out_idxs, oi)
+				if _v2_output_is_wired(g, n.uid, oi) do any_wired = true
+			}
+			if len(out_idxs) == 0 {
+				fmt.sbprintf(b, "%s%s\n", indent, call_e)
+			} else if !any_wired {
+				strings.write_string(b, indent)
+				for _, ri in out_idxs {
+					if ri > 0 do strings.write_string(b, ", ")
+					strings.write_byte(b, '_')
+				}
+				fmt.sbprintf(b, " = %s\n", call_e)
+			} else {
+				strings.write_string(b, indent)
+				for oi, ri in out_idxs {
+					if ri > 0 do strings.write_string(b, ", ")
+					if _v2_output_is_wired(g, n.uid, oi) {
+						fmt.sbprintf(b, "res_%d_%d", n.uid, oi)
+					} else {
+						strings.write_byte(b, '_')
+					}
+				}
+				fmt.sbprintf(b, " := %s\n", call_e)
 			}
 
 		case .Spawn_Prefab:
@@ -2794,6 +3000,9 @@ _v2_emit_state_struct_decl :: proc(g: ^engine.Visual_Graph, state_name: string =
 	b := strings.builder_make(0, 256, allocator)
 	sn := state_name != "" ? state_name : "State"
 	fmt.sbprintf(&b, "%s :: struct {{\n", sn)
+	if len(g.variables) == 0 {
+		strings.write_string(&b, "\t// Add persistent fields via My Blueprint -> Structs & Fields or right here.\n")
+	}
 	for v in g.variables {
 		vname := sanitize_odin_ident(v.name, context.temp_allocator)
 		vtype := engine.vg_var_odin_type_ex(g, v, context.temp_allocator)
@@ -2930,8 +3139,9 @@ _v2_emit_odin_fn_node_decl :: proc(g: ^engine.Visual_Graph, n: ^engine.VG_Node, 
 
 @(private = "file")
 _V2_Named_Decl :: struct {
-	name: string,
-	code: string,
+	root_uid: int,
+	name:     string,
+	code:     string,
 }
 
 @(private = "file")
@@ -2969,9 +3179,21 @@ _v2_build_event_decls :: proc(g: ^engine.Visual_Graph, kind: engine.VG_Node_Kind
 		}
 
 		decl_s := fmt.tprintf("@(event = %q)\n%s :: proc(%s) {{\n%s}}", ev_tag, pnm, strings.to_string(sig_b), body_str)
-		append(out, _V2_Named_Decl{name = pnm, code = decl_s})
+		append(out, _V2_Named_Decl{root_uid = n.uid, name = pnm, code = decl_s})
 		if kind != .Custom_Proc_Entry do break
 	}
+}
+
+@(private = "file")
+_struct_field_odin_type :: proc(g: ^engine.Visual_Graph, f: engine.VG_Struct_Field, allocator := context.temp_allocator) -> string {
+	v := engine.VG_Var_Decl{
+		pin_type         = f.pin_type,
+		custom_type_name = f.custom_type,
+		is_array         = f.container_kind != .Single,
+		container_kind   = f.container_kind,
+		array_count      = int(f.fixed_len),
+	}
+	return engine.vg_var_odin_type_ex(g, v, allocator)
 }
 
 // Emits clean, 100% pure idiomatic `.odin` V2 source (zero ABI glue, zero JSON).
@@ -3008,21 +3230,67 @@ transpile_graph_to_clean_v2_odin :: proc(
 	_v2_build_event_decls(g, .Event_On_Trigger,  "trigger", "on_trigger", state_sym, 0, clean_pref, &ev_decls)
 	_v2_build_event_decls(g, .Custom_Proc_Entry, "custom",  "",           state_sym, 1, clean_pref, &ev_decls)
 
+	_V2_Import_Spec :: struct {
+		alias: string,
+		path:  string,
+	}
+	collect_needed_imports :: proc(g: ^engine.Visual_Graph, body_src: string, alloc := context.temp_allocator) -> []_V2_Import_Spec {
+		out := make([dynamic]_V2_Import_Spec, 0, 8, alloc)
+		seen_paths := make(map[string]bool, 8, context.temp_allocator)
+		add_imp :: proc(out: ^[dynamic]_V2_Import_Spec, seen: ^map[string]bool, alias, path: string) {
+			if path == "" || seen[path] do return
+			seen[path] = true
+			append(out, _V2_Import_Spec{alias = alias, path = path})
+		}
+		if _v2_ident_used_in_src(body_src, "math") {
+			add_imp(&out, &seen_paths, "math", "core:math")
+		}
+		if _v2_ident_used_in_src(body_src, "linalg") {
+			add_imp(&out, &seen_paths, "linalg", "core:math/linalg")
+		}
+		if _v2_ident_used_in_src(body_src, "hot") {
+			add_imp(&out, &seen_paths, "hot", "haati:engine/hot_api")
+		}
+		for n in g.nodes {
+			if !n.enabled || n.kind != .Call_Proc || n.call_import_path == "" do continue
+			if n.call_import_alias == "" || _v2_ident_used_in_src(body_src, n.call_import_alias) {
+				add_imp(&out, &seen_paths, n.call_import_alias, n.call_import_path)
+			}
+		}
+		return out[:]
+	}
+	format_import_line :: proc(spec: _V2_Import_Spec, alloc := context.temp_allocator) -> string {
+		clean_p := spec.path
+		if col := strings.index_byte(clean_p, ':'); col >= 0 && col + 1 < len(clean_p) {
+			clean_p = clean_p[col + 1:]
+		}
+		pkg_base := filepath.base(clean_p)
+		if spec.alias == "" || spec.alias == pkg_base {
+			return fmt.aprintf("import %q\n", spec.path, allocator = alloc)
+		}
+		return fmt.aprintf("import %s %q\n", spec.alias, spec.path, allocator = alloc)
+	}
+
 	// Non-destructive span patching when updating an existing `.odin` file:
-	// preserves user imports (`core:mem`, etc.), comments, and hand-written helper procs byte-for-byte!
+	// preserves user imports (`core:mem`, etc.), comments, and untouched decls byte-for-byte!
 	if strings.trim_space(existing_odin) != "" && !strings.contains(existing_odin, engine.BODIN_GENERATED_BEGIN) {
 		cur := strings.clone(existing_odin, context.temp_allocator)
+		any_decl_patched := false
 		for ed in g.enums {
 			if ed.name == "" do continue
+			if ed.code_authored && engine.vg_hash_enum_decl(ed) == ed.lifted_hash do continue
 			enm := sanitize_odin_ident(ed.name, context.temp_allocator)
 			eb := strings.builder_make(0, 128, context.temp_allocator)
 			fmt.sbprintf(&eb, "%s :: enum u8 {{\n", enm)
 			for v, vi in ed.variants do fmt.sbprintf(&eb, "\t%s = %d,\n", sanitize_odin_ident(v, context.temp_allocator), vi)
 			strings.write_string(&eb, "}")
 			cur, _ = engine.vg_patch_odin_decl_non_destructive(cur, enm, strings.to_string(eb), context.temp_allocator)
+			any_decl_patched = true
 		}
 		for sd in g.structs {
 			if sd.name == "" do continue
+			if sd.code_authored && engine.vg_hash_struct_decl(sd) == sd.lifted_hash do continue
+			if sd.has_rich_odin_syntax do continue
 			snm := sanitize_odin_ident(sd.name, context.temp_allocator)
 			sb := strings.builder_make(0, 160, context.temp_allocator)
 			fmt.sbprintf(&sb, "%s :: struct {{\n", snm)
@@ -3030,72 +3298,110 @@ transpile_graph_to_clean_v2_odin :: proc(
 				fmt.sbprintf(&sb, "\tusing _base: %s,\n", sanitize_odin_ident(sd.using_parent_name, context.temp_allocator))
 			}
 			for f in sd.fields {
-				ft := _pin_odin_type_in_graph(g, engine.VG_Pin_Def{pin_type = f.pin_type, custom_type_name = f.custom_type}, context.temp_allocator)
+				ft := _struct_field_odin_type(g, f, context.temp_allocator)
 				fmt.sbprintf(&sb, "\t%s: %s,\n", sanitize_odin_ident(f.name, context.temp_allocator), ft)
 			}
 			strings.write_string(&sb, "}")
 			cur, _ = engine.vg_patch_odin_decl_non_destructive(cur, snm, strings.to_string(sb), context.temp_allocator)
+			any_decl_patched = true
 		}
-		if len(g.variables) > 0 {
+		state_dirty := !(g.code_authored_source && engine.vg_hash_variables(g.variables[:]) == g.lifted_state_hash)
+		if state_dirty && (len(g.variables) > 0 || strings.contains(cur, fmt.tprintf("%s :: struct", state_sym))) {
 			st_decl := _v2_emit_state_struct_decl(g, state_sym, context.temp_allocator)
 			cur, _ = engine.vg_patch_odin_decl_non_destructive(cur, state_sym, st_decl, context.temp_allocator)
+			any_decl_patched = true
 		}
 		for &n in g.nodes {
 			if n.kind != .Odin_Function_Node || !n.enabled || engine.vg_is_inline_odin_stmt_node(&n) do continue
+			if n.code_authored && engine.vg_hash_odin_fn_node(&n) == n.lifted_hash do continue
 			fn_nm := sanitize_odin_ident(n.title, context.temp_allocator)
-			decl_s := _v2_emit_odin_fn_node_decl(g, &n, state_sym, context.temp_allocator)
-			cur, _ = engine.vg_patch_odin_decl_non_destructive(cur, fn_nm, decl_s, context.temp_allocator)
+			if n.has_rich_odin_syntax {
+				if patched_b, ok_pb := engine.vg_patch_odin_proc_body_only(cur, fn_nm, n.odin_body, context.temp_allocator); ok_pb {
+					cur = patched_b
+					any_decl_patched = true
+				}
+			} else {
+				decl_s := _v2_emit_odin_fn_node_decl(g, &n, state_sym, context.temp_allocator)
+				cur, _ = engine.vg_patch_odin_decl_non_destructive(cur, fn_nm, decl_s, context.temp_allocator)
+				any_decl_patched = true
+			}
 		}
 		for ev in ev_decls {
+			if ev_root := engine.vg_find_node(g, ev.root_uid); ev_root != nil && ev_root.code_authored && engine.vg_hash_event_chain(g, ev_root.uid) == ev_root.lifted_hash {
+				continue
+			}
 			cur, _ = engine.vg_patch_odin_decl_non_destructive(cur, ev.name, ev.code, context.temp_allocator)
+			any_decl_patched = true
+		}
+		if !any_decl_patched {
+			return strings.clone(existing_odin, allocator)
+		}
+		// Inject any missing imports introduced by patched declarations without disturbing user imports.
+		req_imps := collect_needed_imports(g, cur, context.temp_allocator)
+		missing_imp_b := strings.builder_make(0, 128, context.temp_allocator)
+		for imp in req_imps {
+			if !strings.contains(cur, fmt.tprintf("%q", imp.path)) {
+				strings.write_string(&missing_imp_b, format_import_line(imp, context.temp_allocator))
+			}
+		}
+		if strings.builder_len(missing_imp_b) > 0 {
+			if pkg_nl := strings.index_byte(cur, '\n'); pkg_nl >= 0 {
+				cur = strings.concatenate({cur[:pkg_nl + 1], "\n", strings.to_string(missing_imp_b), cur[pkg_nl + 1:]}, context.temp_allocator)
+			}
 		}
 		return strings.clone(cur, allocator)
 	}
 
-	b := strings.builder_make(0, 1024, allocator)
-	fmt.sbprintf(&b, "package %s\n\n", resolved_pkg)
-	strings.write_string(&b, "@(require) import \"core:math\"\n")
-	strings.write_string(&b, "@(require) import hot \"haati:engine/hot_api\"\n\n")
+	// Build body declarations first so only genuinely referenced packages are imported!
+	body_b := strings.builder_make(0, 1024, context.temp_allocator)
 
 	// 1. User Enums & Structs
 	for ed in g.enums {
 		if ed.name == "" do continue
-		fmt.sbprintf(&b, "%s :: enum u8 {{\n", sanitize_odin_ident(ed.name, context.temp_allocator))
-		for v, vi in ed.variants do fmt.sbprintf(&b, "\t%s = %d,\n", sanitize_odin_ident(v, context.temp_allocator), vi)
-		strings.write_string(&b, "}\n\n")
+		fmt.sbprintf(&body_b, "%s :: enum u8 {{\n", sanitize_odin_ident(ed.name, context.temp_allocator))
+		for v, vi in ed.variants do fmt.sbprintf(&body_b, "\t%s = %d,\n", sanitize_odin_ident(v, context.temp_allocator), vi)
+		strings.write_string(&body_b, "}\n\n")
 	}
 	for sd in g.structs {
 		if sd.name == "" do continue
-		fmt.sbprintf(&b, "%s :: struct {{\n", sanitize_odin_ident(sd.name, context.temp_allocator))
+		fmt.sbprintf(&body_b, "%s :: struct {{\n", sanitize_odin_ident(sd.name, context.temp_allocator))
 		if sd.using_parent_name != "" {
-			fmt.sbprintf(&b, "\tusing _base: %s,\n", sanitize_odin_ident(sd.using_parent_name, context.temp_allocator))
+			fmt.sbprintf(&body_b, "\tusing _base: %s,\n", sanitize_odin_ident(sd.using_parent_name, context.temp_allocator))
 		}
 		for f in sd.fields {
-			ft := _pin_odin_type_in_graph(g, engine.VG_Pin_Def{pin_type = f.pin_type, custom_type_name = f.custom_type}, context.temp_allocator)
-			fmt.sbprintf(&b, "\t%s: %s,\n", sanitize_odin_ident(f.name, context.temp_allocator), ft)
+			ft := _struct_field_odin_type(g, f, context.temp_allocator)
+			fmt.sbprintf(&body_b, "\t%s: %s,\n", sanitize_odin_ident(f.name, context.temp_allocator), ft)
 		}
-		strings.write_string(&b, "}\n\n")
+		strings.write_string(&body_b, "}\n\n")
 	}
 
-	// 2. Clean `State` struct (single source of truth for variables & savegame layout)
-	if len(g.variables) > 0 {
-		strings.write_string(&b, _v2_emit_state_struct_decl(g, state_sym, context.temp_allocator))
-		strings.write_string(&b, "\n\n")
-	}
+	// 2. Clean `State` struct (always emitted so IDE users can edit fields immediately)
+	strings.write_string(&body_b, _v2_emit_state_struct_decl(g, state_sym, context.temp_allocator))
+	strings.write_string(&body_b, "\n\n")
 
 	// 3. Clean `@(pure)` / `@(node)` Odin procs
 	for &n in g.nodes {
 		if n.kind != .Odin_Function_Node || !n.enabled || engine.vg_is_inline_odin_stmt_node(&n) do continue
-		strings.write_string(&b, _v2_emit_odin_fn_node_decl(g, &n, state_sym, context.temp_allocator))
-		strings.write_string(&b, "\n\n")
+		strings.write_string(&body_b, _v2_emit_odin_fn_node_decl(g, &n, state_sym, context.temp_allocator))
+		strings.write_string(&body_b, "\n\n")
 	}
 
 	// 4. Clean `@(event = "...")` procs synced with visual node chains
 	for ev in ev_decls {
-		strings.write_string(&b, ev.code)
-		strings.write_string(&b, "\n\n")
+		strings.write_string(&body_b, ev.code)
+		strings.write_string(&body_b, "\n\n")
 	}
 
+	body_str := strings.to_string(body_b)
+	req_imps := collect_needed_imports(g, body_str, context.temp_allocator)
+
+	b := strings.builder_make(0, len(body_str) + 256, allocator)
+	fmt.sbprintf(&b, "package %s\n\n", resolved_pkg)
+	for imp in req_imps {
+		strings.write_string(&b, format_import_line(imp, context.temp_allocator))
+	}
+	if len(req_imps) > 0 do strings.write_byte(&b, '\n')
+	strings.write_string(&b, body_str)
 	return strings.to_string(b)
 }
 
@@ -3163,4 +3469,68 @@ save_bodin_v2_clean_pair :: proc(
 	cs.reload_file_tab_from_disk(o_p)
 	engine.visual_script_invalidate_cached_graph(base_rel_or_abs_path)
 	return strings.clone(o_p, context.temp_allocator), strings.clone(b_p, context.temp_allocator), true
+}
+
+// Saves a plain `.odin` script visually WITHOUT creating any `.bodin` sidecar next to it.
+// Only modifies `.odin` when declarations actually changed, and persists pan/zoom, comments,
+// and loose unwired WIP `BP_NODES` asynchronously under `library/graph_layout/`.
+save_pure_odin_only :: proc(
+	g:                    ^engine.Visual_Graph,
+	odin_rel_or_abs_path: string,
+	custom_odin_override: string = "",
+	pan:                  [2]f32 = {},
+	zoom:                 f32 = 1.0,
+	wire_style:           int = 0,
+) -> (odin_abs: string, ok: bool) {
+	if g == nil || odin_rel_or_abs_path == "" do return "", false
+	abs_base := _vs_resolve_graph_path(odin_rel_or_abs_path, context.temp_allocator)
+	sib_odin := engine.vg_bodin_sibling_odin_path(abs_base, context.temp_allocator)
+	if sib_odin == "" do return "", false
+
+	existing_odin := ""
+	if open_txt, is_open := cs.get_open_tab_text(sib_odin, context.temp_allocator); is_open {
+		existing_odin = open_txt
+	} else if os.exists(sib_odin) {
+		if raw, rerr := os.read_entire_file(sib_odin, context.temp_allocator); rerr == nil {
+			existing_odin = string(raw)
+		}
+	}
+
+	target_odin := custom_odin_override
+	if strings.trim_space(target_odin) == "" {
+		target_dir := filepath.dir(sib_odin)
+		dir_pkg, _ := engine.expected_odin_package_for_dir(target_dir, sib_odin, context.temp_allocator)
+		sym_pref := ""
+		if strings.trim_space(existing_odin) == "" && engine.dir_has_sibling_odin_decl(target_dir, sib_odin, {"State", "on_init", "on_tick"}) {
+			sym_pref = sanitize_odin_ident(g.name != "" ? g.name : strings.trim_suffix(filepath.base(sib_odin), ".odin"), context.temp_allocator)
+		}
+		target_odin = transpile_graph_to_clean_v2_odin(g, existing_odin, context.temp_allocator, dir_pkg, sym_pref)
+	}
+
+	disk_existing := ""
+	if os.exists(sib_odin) {
+		if raw_d, derr := os.read_entire_file(sib_odin, context.temp_allocator); derr == nil {
+			disk_existing = string(raw_d)
+		}
+	}
+
+	if !os.exists(sib_odin) || target_odin != disk_existing {
+		if dir := filepath.dir(sib_odin); dir != "" && dir != "." {
+			_ = os.make_directory_all(dir)
+		}
+		if werr := os.write_entire_file(sib_odin, transmute([]u8)target_odin); werr != nil {
+			return "", false
+		}
+		cs.reload_file_tab_from_disk(sib_odin)
+
+		prev_snap := engine.vg_clone_graph(g)
+		defer engine.vg_destroy_graph(&prev_snap)
+		if _, lift_ok := engine.vg_lift_odin_source_to_graph(g, target_odin, g.name, context.temp_allocator); lift_ok {
+			_, _ = engine.vg_transfer_graph_layout_preserving_renames(g, &prev_snap)
+		}
+	}
+
+	engine.vg_save_local_layout_cache_async(sib_odin, g, pan, zoom, wire_style)
+	engine.visual_script_invalidate_cached_graph(odin_rel_or_abs_path)
+	return strings.clone(sib_odin, context.temp_allocator), true
 }

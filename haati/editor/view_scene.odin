@@ -1,6 +1,7 @@
 package editor
 
 import "base:runtime"
+import sdl "vendor:sdl3"
 import gfx "../engine/gfx"
 import input "../engine/input"
 import im "haati:external/odin-imgui"
@@ -21,6 +22,8 @@ import wnd "haati:editor/window"
 import editor_visuals "haati:editor/editor_visuals"
 import "haati:editor/handles"
 import cad_csg_editor "haati:packages/cad_csg/editor"
+import "undo"
+import "haati:editor/preview"
 
 scene_rt: ^gfx.Render_Target
 
@@ -51,6 +54,7 @@ _orbit_active: bool
 _orbit_pivot: [3]f32
 
 scene_view_hovered: bool
+scene_view_focused: bool
 scene_view_hover_frame: u64
 scene_flythrough_active: bool
 
@@ -305,6 +309,7 @@ init_scene_view :: proc() {
 }
 
 shutdown_scene_view :: proc() {
+	_scene_cached_labels_clear()
 	gizmo_shutdown()
 	_band_shutdown()
 	delete(_pick_menu)
@@ -736,6 +741,234 @@ render_scene_rt :: proc(w, h: i32) {
 	gfx.pass_end()
 }
 
+@(private = "file")
+_Scene_Visual_Cache :: struct {
+	frame_idx:            u64,
+	frame_will_render:    bool,
+	last_key:             u64,
+	last_w, last_h:       i32,
+	last_render_ns:       u64,
+	settle_frames:        int,
+	valid:                bool,
+	last_mouse_in_scene:  im.Vec2,
+}
+
+@(private = "file")
+_scene_vis_cache: _Scene_Visual_Cache
+
+@(private = "file")
+_scene_cached_labels: [dynamic]engine.Gizmo_Label
+
+@(private = "file")
+_scene_cached_labels_clear :: proc() {
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+	for l in _scene_cached_labels {
+		if l.text != "" do delete(l.text)
+	}
+	delete(_scene_cached_labels)
+	_scene_cached_labels = nil
+}
+
+@(private = "file")
+_scene_cached_labels_capture :: proc(lbls: []engine.Gizmo_Label) {
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+	for l in _scene_cached_labels {
+		if l.text != "" do delete(l.text)
+	}
+	clear(&_scene_cached_labels)
+	for l in lbls {
+		cp := l
+		cp.text = l.text != "" ? strings.clone(l.text) : ""
+		append(&_scene_cached_labels, cp)
+	}
+}
+
+@(private = "file")
+_fnv_mix_u64 :: #force_inline proc(h, v: u64) -> u64 {
+	return (h ~ v) * 1099511628211
+}
+
+@(private = "file")
+_fnv_mix_bytes :: #force_inline proc(h: u64, ptr: rawptr, n: int) -> u64 {
+	res := h
+	bs := ([^]u8)(ptr)[:n]
+	for b in bs {
+		res = (res ~ u64(b)) * 1099511628211
+	}
+	return res
+}
+
+scene_view_invalidate_rt :: proc() {
+	_scene_vis_cache.valid = false
+	_scene_vis_cache.settle_frames = max(_scene_vis_cache.settle_frames, 3)
+}
+
+@(private = "file")
+_compute_scene_visual_key :: proc(w, h: i32) -> (key: u64, must_flush: bool, continuous_live: bool) {
+	scene_active_ui := scene_view_focused || scene_view_hovered
+	if handles.dragging() ||
+	   scene_flythrough_active ||
+	   _frame_tween_active ||
+	   _band_active ||
+	   mcp_bridge_has_pending_work() ||
+	   (scene_2d_ruler_active && (_ruler_dragging || scene_view_hovered)) ||
+	   (scene_active_ui && im.IsAnyItemActive()) {
+		must_flush = true
+	}
+	if sim_is_active() ||
+	   engine.gpu_vfx_has_active_work() ||
+	   engine.reflection_probes_has_pending_work() ||
+	   engine.world_sdf_has_pending_work() ||
+	   thumbnails_has_pending_work() ||
+	   preview.is_frame_active() ||
+	   _speed_hud_timer > 0 ||
+	   _2d_depth_pulse_timer > 0 {
+		continuous_live = true
+	}
+
+	if scene_view_hovered {
+		mp := im.GetMousePos()
+		io := im.GetIO()
+		if mp.x != _scene_vis_cache.last_mouse_in_scene.x ||
+		   mp.y != _scene_vis_cache.last_mouse_in_scene.y ||
+		   im.IsMouseClicked(.Left) || im.IsMouseClicked(.Right) || im.IsMouseClicked(.Middle) ||
+		   im.IsMouseReleased(.Left) || im.IsMouseReleased(.Right) ||
+		   io.MouseWheel != 0 {
+			_scene_vis_cache.last_mouse_in_scene = mp
+			must_flush = true
+		}
+	}
+
+	kh := u64(14695981039346656037)
+	kh = _fnv_mix_u64(kh, u64(w))
+	kh = _fnv_mix_u64(kh, u64(h))
+
+	world := engine.ctx_world()
+	kh = _fnv_mix_u64(kh, u64(uintptr(world)))
+	kh = _fnv_mix_u64(kh, u64(uintptr(engine.sm_scene_get_active())))
+	kh = _fnv_mix_u64(kh, u64(engine.sm_loaded_scene_count()))
+	if world != nil {
+		kh = _fnv_mix_u64(kh, u64(world.transforms.count))
+	}
+
+	// Camera parameters
+	cam_pos := scene_cam_pos
+	cam_yaw := scene_cam_yaw
+	cam_pitch := scene_cam_pitch
+	cam_dist := scene_cam_dist
+	cam_fov := scene_cam_fov_deg
+	cam_ortho := scene_cam_ortho
+	cam_2d := scene_2d_mode
+	cam_ang := scene_2d_angle
+	kh = _fnv_mix_bytes(kh, &cam_pos, size_of(cam_pos))
+	kh = _fnv_mix_bytes(kh, &cam_yaw, size_of(cam_yaw))
+	kh = _fnv_mix_bytes(kh, &cam_pitch, size_of(cam_pitch))
+	kh = _fnv_mix_bytes(kh, &cam_dist, size_of(cam_dist))
+	kh = _fnv_mix_bytes(kh, &cam_fov, size_of(cam_fov))
+	kh = _fnv_mix_u64(kh, cam_ortho ? 1 : 0)
+	kh = _fnv_mix_u64(kh, cam_2d ? 1 : 0)
+	kh = _fnv_mix_u64(kh, u64(cam_ang))
+
+	// World, assets, scripts & undo generations
+	kh = _fnv_mix_u64(kh, engine.transform_mutation_generation())
+	kh = _fnv_mix_u64(kh, engine.wg_dirty_generation())
+	kh = _fnv_mix_u64(kh, undo.current_scene_mutation_seq())
+	kh = _fnv_mix_u64(kh, u64(len(engine.mesh_cache)))
+	kh = _fnv_mix_u64(kh, u64(len(engine.material_cache)))
+	_, hot_gen, _, _, _ := engine.hot_cartridge_status()
+	kh = _fnv_mix_u64(kh, u64(hot_gen))
+	kh = _fnv_mix_u64(kh, u64(engine.debug_print_hud_total_count()))
+
+	// Selection & editor visualization flags
+	sel := sel_scene_items()
+	kh = _fnv_mix_u64(kh, u64(len(sel)))
+	for sh in sel {
+		kh = _fnv_mix_u64(kh, transmute(u64)sh)
+	}
+	kh = _fnv_mix_u64(kh, u64(gizmo_mode))
+	kh = _fnv_mix_u64(kh, u64(gizmo_space))
+	kh = _fnv_mix_u64(kh, u64(gizmo_pivot))
+	kh = _fnv_mix_u64(kh, scene_gizmos ? 1 : 0)
+
+	gs := grid_settings
+	kh = _fnv_mix_bytes(kh, &gs, size_of(gs))
+	nd := nav_debug
+	kh = _fnv_mix_bytes(kh, &nd, size_of(nd))
+	pd := probe_debug
+	kh = _fnv_mix_bytes(kh, &pd, size_of(pd))
+
+	lmode := engine.render_effective_scene_lighting_mode()
+	kh = _fnv_mix_u64(kh, u64(lmode))
+	fl := engine.fake_light_settings
+	kh = _fnv_mix_bytes(kh, &fl, size_of(fl))
+	gfxs := engine.graphics_settings
+	kh = _fnv_mix_bytes(kh, &gfxs, size_of(gfxs))
+	gip := engine.gi_probe_settings
+	kh = _fnv_mix_bytes(kh, &gip, size_of(gip))
+
+	oc := editor_visuals.get_outline_color()
+	oscl := editor_visuals.get_outline_scale()
+	othk := editor_visuals.get_outline_thickness()
+	kh = _fnv_mix_bytes(kh, &oc, size_of(oc))
+	kh = _fnv_mix_bytes(kh, &oscl, size_of(oscl))
+	kh = _fnv_mix_bytes(kh, &othk, size_of(othk))
+	return kh, must_flush, continuous_live
+}
+
+scene_view_should_render_rt :: proc(w, h: i32) -> bool {
+	if w < 1 || h < 1 do return false
+	if _scene_vis_cache.frame_idx == gfx.frame_index &&
+	   _scene_vis_cache.last_w == w &&
+	   _scene_vis_cache.last_h == h {
+		return _scene_vis_cache.frame_will_render
+	}
+
+	key, must_flush, continuous_live := _compute_scene_visual_key(w, h)
+	dirty := !_scene_vis_cache.valid ||
+	         must_flush ||
+	         w != _scene_vis_cache.last_w ||
+	         h != _scene_vis_cache.last_h ||
+	         key != _scene_vis_cache.last_key ||
+	         scene_rt == nil ||
+	         scene_rt.width != w ||
+	         scene_rt.height != h
+
+	now_ns := sdl.GetTicksNS()
+	should := false
+	if dirty {
+		_scene_vis_cache.last_key       = key
+		_scene_vis_cache.last_w         = w
+		_scene_vis_cache.last_h         = h
+		_scene_vis_cache.valid          = true
+		_scene_vis_cache.last_render_ns = now_ns
+		_scene_vis_cache.settle_frames  = 2
+		should = true
+	} else if continuous_live {
+		is_unfocused := !scene_view_focused && !scene_view_hovered && !handles.dragging() && !scene_flythrough_active
+		mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
+		if !is_unfocused || mode == .Always_Live {
+			_scene_vis_cache.last_render_ns = now_ns
+			should = true
+		} else if mode == .Smart_30Hz {
+			if _scene_vis_cache.last_render_ns == 0 || now_ns - _scene_vis_cache.last_render_ns >= 33_333_333 {
+				_scene_vis_cache.last_render_ns = now_ns
+				should = true
+			}
+		}
+	} else if _scene_vis_cache.settle_frames > 0 {
+		_scene_vis_cache.settle_frames -= 1
+		should = true
+	}
+
+	_scene_vis_cache.frame_idx         = gfx.frame_index
+	_scene_vis_cache.frame_will_render = should
+	return should
+}
+
 // Orange wireframe on the selected object: mesh → its local AABB edges
 // through the world transform; a package renderer → the quad it draws (a
 // sprite), or the box around its quads when it draws several (particles);
@@ -997,8 +1230,10 @@ draw_scene_view :: proc() {
 	open := wnd.begin(scene_title, &menu.show_scene, scene_flags)
 	im.PopStyleVar()
 	scene_view_hovered = false
+	scene_view_focused = false
 	if open {
 		_scene_was_docked = im.IsWindowDocked()
+		scene_view_focused = im.IsWindowFocused(im.FocusedFlags_RootAndChildWindows)
 		wnd.decorate_floating_window(scene_title, &menu.show_scene)
 		if _scene_2d_pending {
 			_scene_2d_pending = false
@@ -1018,8 +1253,13 @@ draw_scene_view :: proc() {
 		h := i32(avail.y)
 
 		if w > 0 && h > 0 {
-			if !viewport_should_skip_rt_render(im.GetWindowViewport(), scene_rt, w, h) {
+			_scene_visible_frame = gfx.frame_index
+			_scene_view_size     = {f32(w), f32(h)}
+			rendered_now := false
+			if !viewport_should_skip_rt_render(im.GetWindowViewport(), scene_rt, w, h) &&
+			   scene_view_should_render_rt(w, h) {
 				render_scene_rt(w, h)
+				rendered_now = true
 			}
 			tex_id := im.TextureID(uintptr(gfx.rt_imgui_id(scene_rt)))
 			im.SetCursorScreenPos({content_min.x + bar_l, content_min.y + bar_t})
@@ -1044,10 +1284,20 @@ draw_scene_view :: proc() {
 			// Gizmo labels (anchor percentages and such) over the image,
 			// shadowed so they read on any background.
 			dl := im.GetWindowDrawList()
-			for l in gizmos.labels(scene_gizmo_channels()) {
-				px, ok := gizmos.helper_project_in(_scene_view_last, l.pos)
-				if !ok do continue
-				_draw_handle_label(dl, _scene_img_min + px + l.offset_px, l)
+			if rendered_now {
+				lbls := gizmos.labels(scene_gizmo_channels())
+				_scene_cached_labels_capture(lbls)
+				for l in lbls {
+					px, ok := gizmos.helper_project_in(_scene_view_last, l.pos)
+					if !ok do continue
+					_draw_handle_label(dl, _scene_img_min + px + l.offset_px, l)
+				}
+			} else {
+				for l in _scene_cached_labels {
+					px, ok := gizmos.helper_project_in(_scene_view_last, l.pos)
+					if !ok do continue
+					_draw_handle_label(dl, _scene_img_min + px + l.offset_px, l)
+				}
 			}
 			overlays_draw(_scene_img_min, _scene_img_min + avail, content_min, content_max)
 			tl_off, tr_off := overlays_side_top_offsets()

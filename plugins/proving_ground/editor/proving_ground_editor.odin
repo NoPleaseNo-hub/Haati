@@ -50,3 +50,19 @@ menu_spawn_pbr_pavilion_only :: proc() {
 	sc.dirty = true
 	engine.inspector_request_select(h)
 }
+
+@(menu_item={path="Tools/Testing/Spawn SDF GPU VFX Sanctuary Only", order=68})
+menu_spawn_sdf_vfx_sanctuary_only :: proc() {
+	sc := engine.sm_scene_get_active()
+	if sc == nil do return
+	root_h := engine.Transform_Handle(sc.root.handle)
+	h := engine.transform_new("SDF_GPU_VFX_Sanctuary", root_h)
+	if h == {} do return
+	engine.transform_ensure_unique_name(h)
+	_, c_raw := engine.transform_add_comp(h, .SDFVFXSanctuary)
+	if c := cast(^pg.SDFVFXSanctuary)c_raw; c != nil {
+		pg.pg_btn_vfx_build(c)
+	}
+	sc.dirty = true
+	engine.inspector_request_select(h)
+}

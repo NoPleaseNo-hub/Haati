@@ -257,6 +257,7 @@ void main() {
                 bool sil_edge = false;
                 vec3 N_full = reconstruct_view_normal_comp(full_px, P_full, sil_edge);
                 float full_key = clamp(max(-P_full.z, 0.15) / 100.0, 0.0, 1.0);
+                float up_depth_sig = mix(3.2, 40.0, clamp(abs(N_full.z), 0.0, 1.0));
                 float plane_sig = max(abs(P_full.z) * 0.032, 0.04);
                 float inv_plane_sig2 = 1.0 / (plane_sig * plane_sig);
                 vec3 surf_albedo = pow(max(alb_rough.rgb, vec3(0.0)), vec3(2.2));
@@ -299,7 +300,7 @@ void main() {
                             float plane_dist = abs(dot(P_tap - P_full, N_full));
                             float w_plane = exp(-(plane_dist * plane_dist) * inv_plane_sig2);
                             float rel_dz = abs(s.g - full_key) / max(full_key, 0.015);
-                            float w = max(wx * wy, 1e-4) * exp(-rel_dz * rel_dz * 40.0) * w_plane;
+                            float w = max(wx * wy, 1e-4) * exp(-rel_dz * rel_dz * up_depth_sig) * w_plane;
                             tap_acc.x += s.r * w;
                             tap_acc.y += s.b * w;
                             tap_acc.z += w;
@@ -325,7 +326,7 @@ void main() {
                             float plane_dist = abs(dot(P_tap - P_full, N_full));
                             float w_plane = exp(-(plane_dist * plane_dist) * inv_plane_sig2);
                             float rel_dz = abs(sg.a - full_key) / max(full_key, 0.015);
-                            float w = max(wx * wy, 1e-4) * exp(-rel_dz * rel_dz * 40.0) * w_plane;
+                            float w = max(wx * wy, 1e-4) * exp(-rel_dz * rel_dz * up_depth_sig) * w_plane;
                             ssgi_acc.rgb += max(sg.rgb, vec3(0.0)) * w;
                             ssgi_acc.a   += w;
                         }

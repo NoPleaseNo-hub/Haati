@@ -1,0 +1,248 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wunused-variable"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+#include <metal_atomic>
+
+using namespace metal;
+
+struct GpuVfxCounters
+{
+    uint alive_count;
+    uint next_alive_count;
+    int dead_count;
+    uint alive_parity;
+    uint draw_sprite_add;
+    uint draw_sprite_alpha;
+    uint draw_smoke_alpha;
+    uint ribbon_add_count;
+    uint ribbon_alpha_count;
+    uint sub_spawn_count;
+    uint contact_count;
+    uint telemetry_collisions;
+    uint telemetry_p2p_pairs;
+    uint telemetry_hash_overflows;
+    uint telemetry_hash_inserts;
+    uint pad0;
+    uint ribbon_add_list[1024];
+    uint ribbon_alpha_list[1024];
+    uint ribbon_head[1024];
+    uint ribbon_len[1024];
+};
+
+struct CountersBuf
+{
+    GpuVfxCounters ctr;
+};
+
+struct AliveInBuf
+{
+    uint alive_in[1];
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct GpuParticle_1
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float4 aux;
+};
+
+struct ParticlesBuf
+{
+    GpuParticle_1 particles[1];
+};
+
+struct GpuVfxEmitter
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct GpuVfxEmitter_1
+{
+    float4 pos_radius;
+    float4 dir_spread;
+    float4 vel_life;
+    float4 size_rot;
+    float4 color_start;
+    float4 color_end;
+    float4 physics;
+    float4 turbulence;
+    float4 sdf_params;
+    float4 p2p_params;
+    float4 p2p_extra;
+    float4 render_params;
+    float4 attractor_pos;
+    uint4 flags;
+};
+
+struct EmittersBuf
+{
+    GpuVfxEmitter_1 emitters[1];
+};
+
+struct HashBuildUBO
+{
+    float4 params;
+};
+
+struct HashCntBuf
+{
+    uint hash_counts[1];
+};
+
+struct HashSlotsBuf
+{
+    uint hash_slots[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(128u, 1u, 1u);
+
+static inline __attribute__((always_inline))
+uint vfx_meta_emitter(thread const uint& m)
+{
+    return m & 1023u;
+}
+
+static inline __attribute__((always_inline))
+uint vfx_spatial_cell_hash(thread const int3& c)
+{
+    uint h = ((uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u)) ^ (uint(c.z) * 83492791u);
+    return h & 65535u;
+}
+
+kernel void main0(device CountersBuf& _77 [[buffer(0)]], const device ParticlesBuf& _109 [[buffer(0)]], constant HashBuildUBO& _235 [[buffer(0)]], const device AliveInBuf& _91 [[buffer(1)]], device HashCntBuf& _249 [[buffer(1)]], const device EmittersBuf& _160 [[buffer(2)]], device HashSlotsBuf& _270 [[buffer(2)]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    threadgroup uint wg_inserts;
+    threadgroup uint wg_overflows;
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        wg_inserts = 0u;
+        wg_overflows = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint thread_i = gl_GlobalInvocationID.x;
+    uint alive_n = _77.ctr.alive_count;
+    if (thread_i < alive_n)
+    {
+        uint p_idx = _91.alive_in[thread_i];
+        if (p_idx < 262144u)
+        {
+            GpuParticle p;
+            p.pos_age = _109.particles[p_idx].pos_age;
+            p.vel_life = _109.particles[p_idx].vel_life;
+            p.col = _109.particles[p_idx].col;
+            p.aux = _109.particles[p_idx].aux;
+            bool _131 = p.pos_age.w >= 0.0;
+            bool _139;
+            if (_131)
+            {
+                _139 = p.pos_age.w < p.vel_life.w;
+            }
+            else
+            {
+                _139 = _131;
+            }
+            if (_139)
+            {
+                uint meta = as_type<uint>(p.aux.w);
+                uint param = meta;
+                uint e_idx = min(vfx_meta_emitter(param), 255u);
+                GpuVfxEmitter em;
+                em.pos_radius = _160.emitters[e_idx].pos_radius;
+                em.dir_spread = _160.emitters[e_idx].dir_spread;
+                em.vel_life = _160.emitters[e_idx].vel_life;
+                em.size_rot = _160.emitters[e_idx].size_rot;
+                em.color_start = _160.emitters[e_idx].color_start;
+                em.color_end = _160.emitters[e_idx].color_end;
+                em.physics = _160.emitters[e_idx].physics;
+                em.turbulence = _160.emitters[e_idx].turbulence;
+                em.sdf_params = _160.emitters[e_idx].sdf_params;
+                em.p2p_params = _160.emitters[e_idx].p2p_params;
+                em.p2p_extra = _160.emitters[e_idx].p2p_extra;
+                em.render_params = _160.emitters[e_idx].render_params;
+                em.attractor_pos = _160.emitters[e_idx].attractor_pos;
+                em.flags = _160.emitters[e_idx].flags;
+                bool _209 = em.p2p_params.x > 0.5;
+                bool _217;
+                if (!_209)
+                {
+                    _217 = p.aux.z > 0.0500000007450580596923828125;
+                }
+                else
+                {
+                    _217 = _209;
+                }
+                bool _224;
+                if (!_217)
+                {
+                    _224 = em.turbulence.w > 0.0500000007450580596923828125;
+                }
+                else
+                {
+                    _224 = _217;
+                }
+                bool needs_hash = _224;
+                if (needs_hash)
+                {
+                    int3 cell = int3(floor(p.pos_age.xyz * _235.params.x));
+                    int3 param_1 = cell;
+                    uint bucket = vfx_spatial_cell_hash(param_1);
+                    if (_249.hash_counts[bucket] >= 16u)
+                    {
+                        uint _257 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_overflows, 1u, memory_order_relaxed);
+                    }
+                    else
+                    {
+                        uint _262 = atomic_fetch_add_explicit((device atomic_uint*)&_249.hash_counts[bucket], 1u, memory_order_relaxed);
+                        uint slot = _262;
+                        if (slot < 16u)
+                        {
+                            _270.hash_slots[(bucket * 16u) + slot] = p_idx;
+                            uint _277 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_inserts, 1u, memory_order_relaxed);
+                        }
+                        else
+                        {
+                            uint _279 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_overflows, 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        if (wg_inserts > 0u)
+        {
+            uint _291 = atomic_fetch_add_explicit((device atomic_uint*)&_77.ctr.telemetry_hash_inserts, wg_inserts, memory_order_relaxed);
+        }
+        if (wg_overflows > 0u)
+        {
+            uint _298 = atomic_fetch_add_explicit((device atomic_uint*)&_77.ctr.telemetry_hash_overflows, wg_overflows, memory_order_relaxed);
+        }
+    }
+}
+

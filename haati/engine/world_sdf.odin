@@ -126,6 +126,13 @@ _world_sdf: struct {
 	has_static_bounds:     bool,
 	static_bmin:          [3]f32,
 	static_bmax:          [3]f32,
+	has_fast_geom_cache:   bool,
+	last_xform_mut_gen:    u64,
+	last_xform_count:      int,
+	last_mr_count:         int,
+	last_mesh_cache_len:   int,
+	last_csg_collectors_len: int,
+	last_csg_hash:         u64,
 }
 
 world_sdf_register_csg_collector :: proc(cb: World_SDF_CSG_Collector) {
@@ -175,10 +182,18 @@ world_sdf_register_dynamic_filter :: proc(cb: World_SDF_Dynamic_Filter_Proc) {
 world_sdf_mark_dirty :: proc() {
 	_world_sdf.dirty = true
 	_world_sdf.explicit_dirty = true
+	_world_sdf.has_fast_geom_cache = false
 	_world_sdf.geom_pending_dirty = false
 	_world_sdf.geom_debounce_frames = 0
 	_world_sdf.burst_pending_dirty = false
 	_world_sdf.burst_debounce_frames = 0
+}
+
+// True when the 2-cascade World SDF has an initial build or dirty/debounced rebuild pending.
+world_sdf_has_pending_work :: proc() -> bool {
+	sdf_needed := (graphics_settings.world_sdf_enabled && graphics_settings.dfao_intensity > 1e-4) || gi_any_sdf_gi_is_active()
+	if !sdf_needed do return false
+	return !_world_sdf.has_init || _world_sdf.dirty || _world_sdf.explicit_dirty || _world_sdf.geom_pending_dirty || _world_sdf.burst_pending_dirty
 }
 
 world_sdf_mark_dirty_debounced :: proc(delay_frames: int = 12) {
@@ -214,6 +229,7 @@ world_sdf_reset :: proc() {
 	_world_sdf.has_rad_hash = false
 	_world_sdf.rebuild_gen = 0
 	_world_sdf.has_geom_hash = false
+	_world_sdf.has_fast_geom_cache = false
 	_world_sdf.using_test_primitives = false
 	_world_sdf.explicit_dirty = false
 	_world_sdf.geom_pending_dirty = false
@@ -563,7 +579,7 @@ world_sdf_eval_primitives_analytical :: proc(
 		ad := [3]f32{abs(p.x - c.x) - ex, abs(p.y - c.y) - ey, abs(p.z - c.z) - ez}
 		if max(ad.x, max(ad.y, ad.z)) >= best {
 			out_v := [3]f32{max(ad.x, f32(0)), max(ad.y, f32(0)), max(ad.z, f32(0))}
-			if linalg.length(out_v) >= best do continue
+			if best <= 0 || linalg.dot(out_v, out_v) >= best * best do continue
 		}
 		od, og := world_sdf_eval_obb_grad(p, obb)
 		if od < best {
@@ -664,8 +680,9 @@ world_sdf_relocate_probe :: proc(pos: [3]f32, max_offset: f32) -> (new_pos: [3]f
 		push := min(target_clear - d + 0.02, max_offset)
 		cand := cur + grad * push
 		delta := cand - pos
-		if linalg.length(delta) > max_offset && linalg.length(delta) > 1e-5 {
-			cand = pos + linalg.normalize0(delta) * max_offset
+		d2 := linalg.dot(delta, delta)
+		if d2 > max_offset * max_offset && d2 > 1e-10 {
+			cand = pos + delta * (max_offset / math.sqrt(d2))
 		}
 		cur = cand
 	}
@@ -803,19 +820,21 @@ _sdf_material_radiance :: proc(materials: []Asset_GUID) -> (albedo_rough: [4]f32
 	for mg in materials {
 		if mg == {} do continue
 		if m, ok := &material_cache[mg]; ok {
+			albedo_lin := srgb_to_linear_rgb(m.color.rgb)
 			albedo_rough = {
-				math.pow(max(m.color.r, 0), f32(2.2)),
-				math.pow(max(m.color.g, 0), f32(2.2)),
-				math.pow(max(m.color.b, 0), f32(2.2)),
+				albedo_lin.x,
+				albedo_lin.y,
+				albedo_lin.z,
 				clamp(m.roughness, 0.04, 1.0),
 			}
 			if m.emission_intensity > 0.01 {
 				ec := m.emission_color
 				if ec == {0, 0, 0} do ec = {m.color.r, m.color.g, m.color.b}
+				em_lin := srgb_to_linear_rgb(ec) * (m.emission_intensity * 2.0)
 				emissive_pow = {
-					math.pow(max(ec.r, 0), f32(2.2)) * m.emission_intensity * 2.0,
-					math.pow(max(ec.g, 0), f32(2.2)) * m.emission_intensity * 2.0,
-					math.pow(max(ec.b, 0), f32(2.2)) * m.emission_intensity * 2.0,
+					em_lin.x,
+					em_lin.y,
+					em_lin.z,
 					1.0,
 				}
 			}
@@ -999,6 +1018,12 @@ lumen_collect_dynamic_emitters :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen
 
 	// 2. Active emissive MeshRenderers within 48m (collected with area-weighted radiance)
 	if _material_cache_ready {
+		_Emissive_Cand :: struct {
+			owner:     Transform_Handle,
+			materials: []Asset_GUID,
+			tw:        Transform_World,
+		}
+		cands := make([dynamic]_Emissive_Cand, 0, 32, context.temp_allocator)
 		it := pool_iterator(mesh_renderers(w))
 		for mr, _ in pool_next(&it) {
 			if !mr.enabled || len(mr.materials) == 0 do continue
@@ -1014,31 +1039,74 @@ lumen_collect_dynamic_emitters :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen
 			if !transform_active_in_hierarchy(mr.owner) do continue
 			tw := transform_world(mr.owner)
 			if linalg.length2(tw.position - cam_pos) > 48.0 * 48.0 do continue
-			_, em := _sdf_material_radiance(mr.materials[:])
-			if em.r + em.g + em.b <= 0.05 do continue
-			full_sz := linalg.max([3]f32{abs(tw.scale.x), abs(tw.scale.y), abs(tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
-			epos := tw.position
-			if _, mf := transform_get_comp(mr.owner, MeshFilter); mf != nil && mf.mesh.guid != {} {
+			append(&cands, _Emissive_Cand{
+				owner     = mr.owner,
+				materials = mr.materials[:],
+				tw        = tw,
+			})
+		}
+
+		eval_emissive_cand :: proc(c: _Emissive_Cand) -> (_Emissive_Piece, bool) {
+			_, em := _sdf_material_radiance(c.materials)
+			if em.r + em.g + em.b <= 0.05 do return {}, false
+			full_sz := linalg.max([3]f32{abs(c.tw.scale.x), abs(c.tw.scale.y), abs(c.tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
+			epos := c.tw.position
+			if _, mf := transform_get_comp(c.owner, MeshFilter); mf != nil && mf.mesh.guid != {} {
 				if m, mok := _world_sdf_lookup_mesh(mf); mok && m.aabb_max != m.aabb_min {
 					msz := linalg.max(m.aabb_max - m.aabb_min, [3]f32{0.02, 0.02, 0.02})
-					full_sz = linalg.max(msz * [3]f32{abs(tw.scale.x), abs(tw.scale.y), abs(tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
+					full_sz = linalg.max(msz * [3]f32{abs(c.tw.scale.x), abs(c.tw.scale.y), abs(c.tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
 				}
 			}
 			surf_area := 2.0 * (full_sz.x * full_sz.y + full_sz.y * full_sz.z + full_sz.z * full_sz.x)
 			area_scale := surf_area > 2.5 ? clamp(math.sqrt(surf_area / 2.5), 1.0, 2.2) : clamp(surf_area / 2.5, 0.002, 1.0)
 			scaled_em := [3]f32{em.r, em.g, em.b} * area_scale
-			if scaled_em.r + scaled_em.g + scaled_em.b <= 0.02 do continue
+			if scaled_em.r + scaled_em.g + scaled_em.b <= 0.02 do return {}, false
 			eff_rad := clamp(math.sqrt(surf_area / (4.0 * math.PI)), 0.04, 6.0)
 			he := full_sz * 0.5
-			append(&pieces, _Emissive_Piece{
-				owner     = mr.owner,
+			return _Emissive_Piece{
+				owner     = c.owner,
 				pos       = epos,
 				rad       = scaled_em,
 				eff_rad   = eff_rad,
 				surf_area = surf_area,
 				bmin      = epos - he,
 				bmax      = epos + he,
-			})
+			}, true
+		}
+
+		if len(cands) >= 16 && job_system_worker_count() > 1 {
+			_Lumen_Piece_Ctx :: struct {
+				cands:     []_Emissive_Cand,
+				eval_fn:   proc(c: _Emissive_Cand) -> (_Emissive_Piece, bool),
+				out_piece: []_Emissive_Piece,
+				out_valid: []u8,
+			}
+			out_pieces := make([]_Emissive_Piece, len(cands), context.temp_allocator)
+			out_valid  := make([]u8, len(cands), context.temp_allocator)
+			lctx := _Lumen_Piece_Ctx{
+				cands     = cands[:],
+				eval_fn   = eval_emissive_cand,
+				out_piece = out_pieces,
+				out_valid = out_valid,
+			}
+			job_parallel_for(len(cands), 8, proc(start_idx, end_idx: int, ud: rawptr) {
+				ctx := (^_Lumen_Piece_Ctx)(ud)
+				for i in start_idx ..< end_idx {
+					if piece, ok := ctx.eval_fn(ctx.cands[i]); ok {
+						ctx.out_piece[i] = piece
+						ctx.out_valid[i] = 1
+					}
+				}
+			}, &lctx)
+			for v, i in out_valid {
+				if v != 0 do append(&pieces, out_pieces[i])
+			}
+		} else {
+			for c in cands {
+				if piece, ok := eval_emissive_cand(c); ok {
+					append(&pieces, piece)
+				}
+			}
 		}
 	}
 
@@ -1178,18 +1246,14 @@ lumen_collect_dynamic_emitters :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen
 		eff_r := max(sb.radius * max(abs(tw.scale.x), max(abs(tw.scale.y), abs(tw.scale.z))), 0.25)
 		em_col: [3]f32
 		if has_direct_em {
-			em_col += {
-				math.pow(max(sb.emissive_color.r, 0), f32(2.2)) * sb.emissive_intensity * 2.0,
-				math.pow(max(sb.emissive_color.g, 0), f32(2.2)) * sb.emissive_intensity * 2.0,
-				math.pow(max(sb.emissive_color.b, 0), f32(2.2)) * sb.emissive_intensity * 2.0,
-			}
+			em_col += srgb_to_linear_rgb(sb.emissive_color.rgb) * (sb.emissive_intensity * 2.0)
 		}
 		if has_refl_em {
-			bc := [3]f32{
-				math.pow(max(sb.base_color.r, 0.1), f32(2.2)),
-				math.pow(max(sb.base_color.g, 0.1), f32(2.2)),
-				math.pow(max(sb.base_color.b, 0.1), f32(2.2)),
-			}
+			bc := srgb_to_linear_rgb({
+				max(sb.base_color.r, 0.1),
+				max(sb.base_color.g, 0.1),
+				max(sb.base_color.b, 0.1),
+			})
 			em_col += bc * sb.reflection_strength * sb.reflection_emissive_boost * 0.85
 		}
 		if em_col.r + em_col.g + em_col.b <= 0.05 do continue
@@ -1262,33 +1326,62 @@ world_sdf_update :: proc(cam_pos: [3]f32, view_kind: View_Kind = .Game) {
 	_world_sdf.last_rad_hash = rhash
 	_world_sdf.has_rad_hash = true
 
-	// Lightweight geometry fingerprint: catches lazy mesh loads, transform drags/scales, and CSG additions/compiles.
-	ghash := u64(len(mesh_cache)) * 1315423911 + u64(len(_world_sdf.csg_collectors)) * 2654435761
-	if w := ctx_world(); w != nil {
-		it_m := pool_iterator(mesh_renderers(w))
-		for mr, _ in pool_next(&it_m) {
-			if !mr.enabled || mr.mobility != .Static || !transform_active_in_hierarchy(mr.owner) do continue
-			if _, nav := transform_get_comp(mr.owner, NavMeshAgent); nav != nil do continue
-			if _world_sdf.dynamic_filter != nil && _world_sdf.dynamic_filter(mr.owner) do continue
-			_, mf := transform_get_comp(mr.owner, MeshFilter)
-			m, mok := _world_sdf_lookup_mesh(mf)
-			if !mok || m.aabb_max == m.aabb_min do continue
-			tw := transform_world(mr.owner)
-			ghash = ghash * 1315423911 + u64(mr.owner.index) * 31 + u64(mr.owner.generation)
-			ghash ~= q_hash(tw.position.x) * 73856093
-			ghash ~= q_hash(tw.position.y) * 19349663
-			ghash ~= q_hash(tw.position.z) * 83492791
-			ghash ~= q_hash(tw.scale.x) * 31 + q_hash(tw.scale.y) * 17 + q_hash(tw.scale.z) * 13
-		}
-	}
+	// Fast O(1) skip of the O(N) mesh_renderers pool walk when transforms, component counts, mesh cache, and CSG state are unchanged.
+	csg_hash := u64(0)
 	for hcb in _world_sdf.csg_hash_providers {
 		if hcb != nil {
-			ghash = ghash * 1315423911 ~ hcb()
+			csg_hash = csg_hash * 1315423911 ~ hcb()
 		}
 	}
-	geom_changed_now := _world_sdf.has_geom_hash && _world_sdf.last_geom_hash != ghash
-	_world_sdf.last_geom_hash = ghash
-	_world_sdf.has_geom_hash = true
+	w := ctx_world()
+	xform_gen := transform_mutation_generation()
+	xform_cnt := w != nil ? w.transforms.count : 0
+	mr_cnt    := w != nil ? mesh_renderers(w).count : 0
+
+	geom_changed_now := false
+	if _world_sdf.has_fast_geom_cache &&
+	   _world_sdf.has_geom_hash &&
+	   !_world_sdf.dirty &&
+	   !_world_sdf.explicit_dirty &&
+	   xform_gen == _world_sdf.last_xform_mut_gen &&
+	   xform_cnt == _world_sdf.last_xform_count &&
+	   mr_cnt == _world_sdf.last_mr_count &&
+	   len(mesh_cache) == _world_sdf.last_mesh_cache_len &&
+	   len(_world_sdf.csg_collectors) == _world_sdf.last_csg_collectors_len &&
+	   csg_hash == _world_sdf.last_csg_hash {
+		geom_changed_now = false
+	} else {
+		// Lightweight geometry fingerprint: catches lazy mesh loads, transform drags/scales, and CSG additions/compiles.
+		ghash := u64(len(mesh_cache)) * 1315423911 + u64(len(_world_sdf.csg_collectors)) * 2654435761
+		if w != nil {
+			it_m := pool_iterator(mesh_renderers(w))
+			for mr, _ in pool_next(&it_m) {
+				if !mr.enabled || mr.mobility != .Static || !transform_active_in_hierarchy(mr.owner) do continue
+				if _, nav := transform_get_comp(mr.owner, NavMeshAgent); nav != nil do continue
+				if _world_sdf.dynamic_filter != nil && _world_sdf.dynamic_filter(mr.owner) do continue
+				_, mf := transform_get_comp(mr.owner, MeshFilter)
+				m, mok := _world_sdf_lookup_mesh(mf)
+				if !mok || m.aabb_max == m.aabb_min do continue
+				tw := transform_world(mr.owner)
+				ghash = ghash * 1315423911 + u64(mr.owner.index) * 31 + u64(mr.owner.generation)
+				ghash ~= q_hash(tw.position.x) * 73856093
+				ghash ~= q_hash(tw.position.y) * 19349663
+				ghash ~= q_hash(tw.position.z) * 83492791
+				ghash ~= q_hash(tw.scale.x) * 31 + q_hash(tw.scale.y) * 17 + q_hash(tw.scale.z) * 13
+			}
+		}
+		ghash = ghash * 1315423911 ~ csg_hash
+		geom_changed_now = _world_sdf.has_geom_hash && _world_sdf.last_geom_hash != ghash
+		_world_sdf.last_geom_hash = ghash
+		_world_sdf.has_geom_hash = true
+		_world_sdf.last_xform_mut_gen = transform_mutation_generation()
+		_world_sdf.last_xform_count = w != nil ? w.transforms.count : 0
+		_world_sdf.last_mr_count = mr_cnt
+		_world_sdf.last_mesh_cache_len = len(mesh_cache)
+		_world_sdf.last_csg_collectors_len = len(_world_sdf.csg_collectors)
+		_world_sdf.last_csg_hash = csg_hash
+		_world_sdf.has_fast_geom_cache = true
+	}
 
 	// Debounce continuous gizmo/transform drags on Static objects (once every 4 frames while dragging,
 	// flush immediately on the first stationary frame); explicit world_sdf_mark_dirty() always bypasses.

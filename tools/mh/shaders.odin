@@ -49,6 +49,16 @@ SHADERS := []string{
 	"lumen_sp_gather.frag",
 	"rc_cascade.comp",
 	"rc_resolve.frag",
+	"vfx_init.comp",
+	"vfx_spawn.comp",
+	"vfx_hash_clear.comp",
+	"vfx_hash_build.comp",
+	"vfx_sim.comp",
+	"vfx_finalize.comp",
+	"vfx_particle.vert",
+	"vfx_particle.frag",
+	"vfx_ribbon.vert",
+	"vfx_ribbon.frag",
 }
 
 cmd_shaders :: proc(args: []string) -> int {

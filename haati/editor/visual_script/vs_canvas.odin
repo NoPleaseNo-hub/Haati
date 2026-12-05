@@ -905,13 +905,7 @@ _draw_pin_drop_context_popup :: proc() {
 			}
 		}
 
-		if compat_count == 0 {
-			if !is_delegate_pin {
-				im.TextDisabled("No built-in BP_Nodes match this pin type.")
-			} else if is_delegate_in && len(del_targets) == 0 && q_raw != "" {
-				im.TextDisabled("No Custom Events or @(hot_proc) targets match your filter.")
-			}
-		} else {
+		if compat_count > 0 {
 			if _draw_namespace_palette_filtered(
 				items[:],
 				spawn_pos,
@@ -920,10 +914,28 @@ _draw_pin_drop_context_popup :: proc() {
 				auto_expand_max = 14,
 				tree_prefix = "pdrop_ns",
 				auto_wire_pin_drop = true,
-				empty_search_msg = "No compatible BP_Nodes match your search.",
+				empty_search_msg = "",
 			) {
 				_vs.pin_drop_pending = false
 			}
+			im.Separator()
+		}
+		pin_filter := engine.Proc_Catalog_Search_Filter{
+			has_pin_filter = true,
+			drag_from_out  = _vs.pin_drop_from_out,
+			pin_type       = _vs.pin_drop_pin_def.pin_type,
+			is_array       = _vs.pin_drop_pin_def.is_array,
+			custom_type    = _vs.pin_drop_pin_def.custom_type_name,
+		}
+		if _draw_proc_catalog_palette_section(
+			spawn_pos,
+			q_raw,
+			pin_filter,
+			auto_wire_pin_drop = true,
+			id_tag = "pdrop",
+			expanded_by_default = true,
+		) {
+			_vs.pin_drop_pending = false
 		}
 	}
 	im.EndChild()
@@ -1229,10 +1241,6 @@ _draw_bp_odin_code_panel :: proc() {
 		}
 		im.PopStyleColor()
 	}
-	im.SameLine(0, 10)
-	if im.SmallButton(fmt.ctprintf("%s Full Code (F12)##bp_code_max", icons.ICON_MD_OPEN_IN_FULL)) {
-		_enter_full_odin_script_mode()
-	}
 	im.Separator()
 
 	rem := im.GetContentRegionAvail()
@@ -1279,7 +1287,7 @@ _draw_bp_odin_code_panel :: proc() {
 					}
 				}
 			}
-			req_save, req_hs := cs.draw_embedded_script_panel(sib_rel, rem)
+			req_save, req_hs := cs.draw_embedded_script_panel(sib_rel, rem, true)
 			if req_save {
 				_ = compile_and_save_v2(false)
 			} else if req_hs {
@@ -1349,6 +1357,36 @@ draw_visual_script_studio_window :: proc() {
 
 	// Single Merged Blueprint Toolbar
 	_draw_blueprint_top_toolbar()
+
+	// Continuous Async `.odin` <-> Blueprint RAM Live Sync (zero UI stalls, no Compile needed!)
+	if _vs.graph_rel_path != "" {
+		abs_bp := _vs_resolve_graph_path(_vs.graph_rel_path, context.temp_allocator)
+		sib_odin := engine.vg_bodin_sibling_odin_path(abs_bp, context.temp_allocator)
+		if sib_odin != "" {
+			cur_rev := cs.dirty_tabs_revision()
+			if open_ram, is_open := cs.get_open_tab_text(sib_odin, context.temp_allocator); is_open && strings.trim_space(open_ram) != "" {
+				if cur_rev != _vs.async_sync_dirty_rev || !engine.paths_equal(sib_odin, _vs.async_sync_last_path) {
+					_vs.async_sync_dirty_rev = cur_rev
+					if !engine.paths_equal(sib_odin, _vs.async_sync_last_path) {
+						pa := context.allocator
+						context.allocator = runtime.default_allocator()
+						if _vs.async_sync_last_path != "" do delete(_vs.async_sync_last_path)
+						_vs.async_sync_last_path = strings.clone(sib_odin)
+						context.allocator = pa
+					}
+					if !strings.contains(open_ram, engine.BODIN_GENERATED_BEGIN) {
+						bodin_async_sync_notify_edit(sib_odin, _vs.graph.name, open_ram, &_vs.graph, immediate = false)
+					}
+				}
+			}
+			if applied, _, _, _ := bodin_async_sync_poll_and_apply(&_vs.graph, sib_odin, context.temp_allocator); applied {
+				_sync_graph_to_canvas_comments()
+				_vs.preview_bb.initialized = false
+				_sync_ide_blueprint_context()
+			}
+		}
+	}
+
 	im.Separator()
 	cs.draw_sandbox_fault_banner()
 	if _vs.lift_diag_summary != "" {
@@ -1485,6 +1523,33 @@ draw_visual_script_studio_window :: proc() {
 			} else {
 				canvas_h := max(rem_avail.y, 120.0)
 				if im.BeginChild("##bp_canvas_split_top", {0, canvas_h}) {
+					if _vs.canvas_needs_auto_frame {
+						c_avail := im.GetContentRegionAvail()
+						if c_avail.x > 64.0 && c_avail.y > 64.0 {
+							min_x := f32(1e9)
+							min_y := f32(1e9)
+							max_x := f32(-1e9)
+							max_y := f32(-1e9)
+							vis_cnt := 0
+							for &n, ni in _vs.graph.nodes {
+								if !_is_node_visible_in_subgraph(&n) do continue
+								sz := nc.canvas_get_node_size(&_vs.canvas, ni, {280, 100})
+								if n.pos.x < min_x do min_x = n.pos.x
+								if n.pos.y < min_y do min_y = n.pos.y
+								if n.pos.x + sz.x > max_x do max_x = n.pos.x + sz.x
+								if n.pos.y + sz.y > max_y do max_y = n.pos.y + sz.y
+								vis_cnt += 1
+							}
+							if vis_cnt > 0 {
+								cx := (min_x + max_x) * 0.5
+								cy := (min_y + max_y) * 0.5
+								zm_f := clamp(_vs.canvas.zoom, 0.5, 2.0)
+								_vs.canvas.zoom = zm_f
+								_vs.canvas.pan = im.Vec2{c_avail.x * 0.5, c_avail.y * 0.5} / zm_f - im.Vec2{cx, cy}
+							}
+							_vs.canvas_needs_auto_frame = false
+						}
+					}
 					_vs.canvas.wire_style = nc.global_wire_style
 					if nc.canvas_begin(&_vs.canvas, "##mh_visual_script_canvas") {
 						dl             := im.GetWindowDrawList()
@@ -1508,7 +1573,12 @@ draw_visual_script_studio_window :: proc() {
 						// Interactive Comment Boxes (`C` shortcut)
 						nc.canvas_update_and_draw_comments(&_vs.canvas, pos_arr, 0)
 						if _sync_canvas_to_graph_comments(&_vs.graph) {
-							_vs.dirty_unbaked = true
+							if _vs.pure_odin_mode {
+								_vs.layout_cache_dirty       = true
+								_vs.layout_cache_dirty_since = im.GetTime()
+							} else {
+								_vs.dirty_unbaked = true
+							}
 						}
 						comment_moved := false
 						for &n, i in _vs.graph.nodes {
@@ -1522,7 +1592,12 @@ draw_visual_script_studio_window :: proc() {
 								vs_push_undo()
 								_vs.drag_undo_armed = true
 							}
-							_vs.dirty_unbaked = true
+							if _vs.pure_odin_mode {
+								_vs.layout_cache_dirty       = true
+								_vs.layout_cache_dirty_since = im.GetTime()
+							} else {
+								_vs.dirty_unbaked = true
+							}
 						}
 						for &n, i in _vs.graph.nodes {
 							if _is_node_visible_in_subgraph(&n) {
@@ -1592,16 +1667,18 @@ draw_visual_script_studio_window :: proc() {
 						// 2. Draw Visible Graph BP_Nodes as Auto-Sizing Namespace-Styled Module Blocks!
 						delete_node_uid    := 0
 						recreate_var_uid   := 0
-						create_evt_for_uid := 0
-						hovered_doc_uid  := 0
-						hovered_doc_txt  := ""
-						hovered_hdr_drag := false
-						all_actions      := _merged_input_actions(context.temp_allocator)
+						create_evt_for_uid    := 0
+						create_proc_str_uid   := 0
+						create_proc_str_pin   := -1
+						hovered_doc_uid       := 0
+						hovered_doc_txt       := ""
+						hovered_hdr_drag      := false
+						all_actions           := _merged_input_actions(context.temp_allocator)
 
 						for &n, ni in _vs.graph.nodes {
 							if !_is_node_visible_in_subgraph(&n) do continue
 
-							hint := n.hot_proc_target != "" ? n.hot_proc_target : n.title
+							hint := n.kind == .Call_Proc ? (n.call_import_alias != "" ? n.call_import_alias : "local") : (n.hot_proc_target != "" ? n.hot_proc_target : n.title)
 							cat, col := _node_category_and_color(n.kind, hint)
 							miss_vn, is_miss_var := vg_node_missing_var_name(&_vs.graph, &n)
 							if is_miss_var {
@@ -1643,7 +1720,12 @@ draw_visual_script_studio_window :: proc() {
 									vs_push_undo()
 									_vs.drag_undo_armed = true
 								}
-								_vs.dirty_unbaked = true
+								if _vs.pure_odin_mode {
+									_vs.layout_cache_dirty       = true
+									_vs.layout_cache_dirty_since = im.GetTime()
+								} else {
+									_vs.dirty_unbaked = true
+								}
 							}
 							n.pos       = {npos.x, npos.y}
 							pos_arr[ni] = npos
@@ -1756,13 +1838,19 @@ draw_visual_script_studio_window :: proc() {
 										}
 										if wired_inputs[_Pin_Key{n.uid, ipi}] do continue
 										nc.canvas_bp_node_param(&b, fmt.ctprintf("%s", ip.name))
+										inline_ce := false
 										if _draw_default_value_widgets(
 											&_vs.graph, fmt.tprintf("inl_%d_%d", n.uid, ipi), ip.pin_type, ip.custom_type_name,
 											&ip.default_bool, &ip.default_int, &ip.default_i64, &ip.default_u64,
 											&ip.default_f32, &ip.default_f64, &ip.default_vec2, &ip.default_vec3, &ip.default_vec4,
-											&ip.default_str, "", 138.0 * zm, compact = true, is_color = widgets.is_color_field_name(ip.name),
+											&ip.default_str, "", 138.0 * zm, compact = true,
+											pin_name = ip.name, enum_variants = ip.enum_variants, create_event_clicked = &inline_ce,
 										) {
 											_vs.dirty_unbaked = true
+										}
+										if inline_ce {
+											create_proc_str_uid = n.uid
+											create_proc_str_pin = ipi
 										}
 										inl_cnt += 1
 									}
@@ -2079,6 +2167,20 @@ draw_visual_script_studio_window :: proc() {
 								_create_and_wire_custom_event_for_node(create_evt_for_uid, 1, {max(dn.pos.x - 320.0, 20.0), dn.pos.y + 180.0})
 							}
 						}
+						if create_proc_str_uid != 0 && create_proc_str_pin >= 0 {
+							if dn := engine.vg_find_node(&_vs.graph, create_proc_str_uid); dn != nil {
+								ev_nm := _next_unique_custom_event_name("On_Custom_Event", context.temp_allocator)
+								_ = _spawn_graph_node(.Custom_Proc_Entry, {max(dn.pos.x - 320.0, 20.0), dn.pos.y + 180.0}, ev_nm)
+								if dn2 := engine.vg_find_node(&_vs.graph, create_proc_str_uid); dn2 != nil && create_proc_str_pin < len(dn2.inputs) {
+									prev_alloc := context.allocator
+									context.allocator = runtime.default_allocator()
+									if dn2.inputs[create_proc_str_pin].default_str != "" do delete(dn2.inputs[create_proc_str_pin].default_str)
+									dn2.inputs[create_proc_str_pin].default_str = strings.clone(ev_nm)
+									context.allocator = prev_alloc
+									_vs.dirty_unbaked = true
+								}
+							}
+						}
 
 						// Keep `_vs.selected_node_uid` synced with marquee / click selection in `_vs.canvas`
 						if _vs.canvas.sel >= 0 && _vs.canvas.sel < len(_vs.graph.nodes) && _is_node_visible_in_subgraph(&_vs.graph.nodes[_vs.canvas.sel]) {
@@ -2293,12 +2395,12 @@ draw_visual_script_studio_window :: proc() {
 										to_pin   := _vs.drag_from_out ? cand.pin_idx      : _vs.drag_pin_idx
 										_connect_vg_wire_checked(from_uid, from_pin, to_uid, to_pin, push_undo = true)
 									}
-								} else if _vs.drag_mouse_btn == .Right && linalg.length(io.MousePos - _vs.drag_start_screen) < 5.0 {
+								} else if drag_d2 := linalg.length2(io.MousePos - _vs.drag_start_screen); _vs.drag_mouse_btn == .Right && drag_d2 < 25.0 {
 									_vs.pin_ctx_uid    = _vs.drag_node_uid
 									_vs.pin_ctx_idx    = _vs.drag_pin_idx
 									_vs.pin_ctx_is_out = _vs.drag_from_out
 									im.OpenPopup("##vs_pin_context_popup")
-								} else if linalg.length(io.MousePos - _vs.drag_start_screen) >= 5.0 {
+								} else if drag_d2 >= 25.0 {
 									drop_c := (io.MousePos - _vs.canvas.origin) / max(_vs.canvas.zoom, 0.2) - _vs.canvas.pan
 									_vs.pin_drop_pending       = true
 									_vs.pin_drop_from_uid      = _vs.drag_node_uid
@@ -2507,6 +2609,9 @@ draw_visual_script_studio_window :: proc() {
 						}
 					}
 					nc.canvas_end(&_vs.canvas, nil, 0)
+					if jmp_ln := draw_bodin_async_sync_overlay(_vs.canvas.origin, _vs.canvas.origin + _vs.canvas.size); jmp_ln > 0 {
+						_jump_to_bodin_line(jmp_ln)
+					}
 				}
 				im.EndChild()
 			}

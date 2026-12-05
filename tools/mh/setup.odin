@@ -34,6 +34,17 @@ _effective_odin_root :: proc() -> string {
 	return ODIN_ROOT
 }
 
+@(private = "file")
+_WIN_BUILD_BAT := [3]string{"cmd", "/C", "build.bat"}
+@(private = "file")
+_UNIX_BUILD_STB := [2]string{"sh", "build_stb.sh"}
+@(private = "file")
+_UNIX_BUILD_CGLTF := [2]string{"sh", "build_cgltf.sh"}
+@(private = "file")
+_UNIX_BUILD_BOX2D := [2]string{"bash", "build_box2d.sh"}
+@(private = "file")
+_WIN_PREBUILT_NOTE := [4]string{"cmd", "/C", "echo", "prebuilt on Windows"}
+
 vendor_libs :: proc() -> []Vendor_Lib {
 	stb_art:   string
 	cgltf_art: string
@@ -60,8 +71,8 @@ vendor_libs :: proc() -> []Vendor_Lib {
 			name          = "stb",
 			artifacts     = stb_arts,
 			dir           = odin_vendor("stb", "src"),
-			unix_cmd      = {"sh", "build_stb.sh"},
-			win_cmd       = {"cmd", "/C", "build.bat"},
+			unix_cmd      = _UNIX_BUILD_STB[:],
+			win_cmd       = _WIN_BUILD_BAT[:],
 			note          = "image & font decoding",
 			ensure_subdir = ODIN_OS == .Darwin ? odin_vendor("stb", "lib", "darwin") : odin_vendor("stb", "lib"),
 		},
@@ -69,8 +80,8 @@ vendor_libs :: proc() -> []Vendor_Lib {
 			name          = "cgltf",
 			artifacts     = cgltf_arts,
 			dir           = odin_vendor("cgltf", "src"),
-			unix_cmd      = {"sh", "build_cgltf.sh"},
-			win_cmd       = {"cmd", "/C", "build.bat"},
+			unix_cmd      = _UNIX_BUILD_CGLTF[:],
+			win_cmd       = _WIN_BUILD_BAT[:],
 			note          = "glTF mesh import",
 			ensure_subdir = ODIN_OS == .Darwin ? odin_vendor("cgltf", "lib", "darwin") : odin_vendor("cgltf", "lib"),
 		},
@@ -95,8 +106,8 @@ vendor_libs :: proc() -> []Vendor_Lib {
 			name          = "box2d",
 			artifacts     = b2_arts[:],
 			dir           = odin_vendor("box2d"),
-			unix_cmd      = {"bash", "build_box2d.sh"},
-			win_cmd       = {"cmd", "/C", "echo", "prebuilt on Windows"},
+			unix_cmd      = _UNIX_BUILD_BOX2D[:],
+			win_cmd       = _WIN_PREBUILT_NOTE[:],
 			note          = "2D physics",
 			ensure_subdir = odin_vendor("box2d", "lib"),
 		})

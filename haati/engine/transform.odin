@@ -1,5 +1,6 @@
 package engine
 
+import "base:intrinsics"
 import "core:math"
 import "core:math/linalg"
 import "core:strings"
@@ -310,6 +311,14 @@ _quat_safe :: proc(q: [4]f32) -> [4]f32 {
     return linalg.normalize(scaled)
 }
 
+@(private = "file")
+_transform_mutation_gen: u64
+
+// Monotonic lock-free generation bumped whenever any transform's cached world TRS changes.
+transform_mutation_generation :: proc() -> u64 {
+    return intrinsics.atomic_load_explicit(&_transform_mutation_gen, .Acquire)
+}
+
 _transform_store_cache :: proc(
     t:               ^Transform,
     tw:              Transform_World,
@@ -332,6 +341,7 @@ _transform_store_cache :: proc(
     t._cached_world            = tw
     t._world_ver              += 1
     if t._world_ver == 0 do t._world_ver = 1
+    intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
 }
 
 _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle, depth := 0) -> (Transform_World, u32) {
@@ -483,13 +493,13 @@ _transform_wave_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
 }
 
 // Updates every dirty Transform world cache in depth-first waves across the
-// multi-core job pool when `w.transforms.count >= 64`. Each parent wave completes
+// multi-core job pool when `w.transforms.count >= 24`. Each parent wave completes
 // before child waves start, eliminating parent-slot write races.
 transform_update_world_parallel :: proc(w: ^World = nil) {
     world := w != nil ? w : ctx_world()
     if world == nil || world.transforms.count == 0 do return
 
-    if world.transforms.count < 64 || job_system_worker_count() <= 1 {
+    if world.transforms.count < 24 || job_system_worker_count() <= 1 {
         it := pool_iterator(&world.transforms)
         for _, h in pool_next(&it) {
             _transform_world_with_ver(world, Transform_Handle(h))
@@ -512,7 +522,7 @@ transform_update_world_parallel :: proc(w: ^World = nil) {
     defer if burst_started do job_burst_end()
     for depth := 0; len(wave) > 0 && depth < 256; depth += 1 {
         visited += len(wave)
-        if len(wave) >= 32 {
+        if len(wave) >= 12 {
             if !burst_started {
                 job_burst_begin()
                 burst_started = true
@@ -521,7 +531,7 @@ transform_update_world_parallel :: proc(w: ^World = nil) {
                 world = world,
                 nodes = wave[:],
             }
-            job_parallel_for(len(wave), 16, _transform_wave_worker, &wctx)
+            job_parallel_for(len(wave), 8, _transform_wave_worker, &wctx)
         } else {
             for h in wave {
                 _transform_update_node_from_parent(world, h)
