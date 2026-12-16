@@ -16,6 +16,7 @@ package overwatch_app
 
 import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:sync"
 import "core:thread"
@@ -279,6 +280,7 @@ _pdh_read_array :: proc(p: ^_PDH_State, counter: rawptr) -> []_PDH_FMT_COUNTERVA
 		resize(&p.scratch_buf, int(buf_sz) + 256)
 		context.allocator = prev_a
 	}
+	buf_sz = win32.DWORD(len(p.scratch_buf))
 	st = p.get_fmt_array(counter, _PDH_FMT_DOUBLE, &buf_sz, &cnt, raw_data(p.scratch_buf))
 	if st != 0 || cnt == 0 do return nil
 	items := cast([^]_PDH_FMT_COUNTERVALUE_ITEM_W)raw_data(p.scratch_buf)
@@ -316,7 +318,8 @@ _pdh_sample_gpu :: proc(p: ^_PDH_State, engine_pid: u32, snap: ^Sysmon_Snapshot)
 			cs := it.FmtValue.CStatus
 			if cs != _PDH_CSTATUS_OK && cs != _PDH_CSTATUS_NEW do continue
 			v := it.FmtValue.doubleValue
-			if v <= 0.0 || v > 100.0 do continue
+			if math.is_nan(v) || v <= 0.0 || v > 110.0 do continue
+			v = min(v, 100.0)
 			nm := _wstr_to_temp_utf8(it.szName)
 			is_eng, ek := sysmon_parse_pdh_gpu_instance(nm, pid_pref)
 			switch ek {
@@ -432,30 +435,6 @@ _Thread_Sample_Slot :: struct {
 }
 
 @(private = "file")
-_Sysmon_Worker :: struct {
-	mu:              sync.Mutex,
-	started:         bool,
-	stop_req:        bool,
-	thr:             ^thread.Thread,
-
-	// Requested targets (updated by Overwatch main loop)
-	target_pid:      u32,
-	target_main_tid: u32,
-	target_wcount:   u32,
-	target_wtids:    [64]u32,
-	want_cpu:        bool,
-	want_threads:    bool,
-	want_gpu:        bool,
-	want_mem:        bool,
-
-	// Published snapshot read by Overwatch GDI paint & autopsy writer
-	pub:             Sysmon_Snapshot,
-}
-
-@(private = "file")
-_sm: _Sysmon_Worker
-
-@(private = "file")
 _close_thread_slot :: proc(slot: ^_Thread_Sample_Slot) {
 	if slot.handle != nil {
 		win32.CloseHandle(slot.handle)
@@ -491,7 +470,7 @@ _sample_thread_slot :: proc(slot: ^_Thread_Sample_Slot, want_tid: u32, wall_100n
 	return pct
 }
 
-@(private = "file")
+@(private = "package")
 _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 	_ = t
 	context = runtime.default_context()
@@ -513,6 +492,7 @@ _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 	local.sys_ram_total_mb   = sys_ram_total_mb
 
 	pdh: _PDH_State
+	pdh_fail_count := 0
 	defer _pdh_shutdown(&pdh)
 
 	proc_pid:      u32 = 0
@@ -649,8 +629,10 @@ _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 
 		// 4. GPU Utilization % & VRAM via WDDM PDH (1 Hz = every 2nd 500 ms tick)
 		if want_gpu || want_mem {
-			if !pdh.ok {
-				_ = _pdh_init(&pdh)
+			if !pdh.ok && pdh_fail_count < 3 {
+				if !_pdh_init(&pdh) {
+					pdh_fail_count += 1
+				}
 			}
 			if pdh.ok && (gpu_tick_div % 2 == 0 || !pdh.primed) {
 				_pdh_sample_gpu(&pdh, proc_pid, &local)
@@ -658,95 +640,6 @@ _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 			gpu_tick_div += 1
 		}
 
-		// Append rolling sparkline sample
-		local.hist_engine_cpu[local.hist_head]  = local.engine_cpu_pct
-		local.hist_sys_cpu[local.hist_head]     = local.sys_cpu_pct
-		local.hist_main_thread[local.hist_head] = local.main_thread_pct
-		local.hist_engine_gpu[local.hist_head]  = local.engine_gpu_pct
-		local.hist_sys_gpu[local.hist_head]     = local.sys_gpu_pct
-		local.hist_head = (local.hist_head + 1) % SYSMON_HIST_CAP
-		if local.hist_count < SYSMON_HIST_CAP do local.hist_count += 1
-		local.sample_seq += 1
-		local.valid = true
-
-		sync.mutex_lock(&_sm.mu)
-		_sm.pub = local
-		sync.mutex_unlock(&_sm.mu)
-
-		free_all(context.temp_allocator)
-		// Sleep 500 ms in small 50 ms slices so stop exits immediately!
-		for _ in 0 ..< 10 {
-			sync.mutex_lock(&_sm.mu)
-			s_now := _sm.stop_req
-			sync.mutex_unlock(&_sm.mu)
-			if s_now do break
-			time.sleep(50 * time.Millisecond)
-		}
+		_sysmon_publish_and_sleep(&local)
 	}
-}
-
-sysmon_start :: proc(engine_pid: u32) {
-	sync.mutex_lock(&_sm.mu)
-	defer sync.mutex_unlock(&_sm.mu)
-	_sm.target_pid   = engine_pid
-	_sm.want_cpu     = true
-	_sm.want_threads = true
-	_sm.want_gpu     = true
-	_sm.want_mem     = true
-	if _sm.started do return
-	_sm.stop_req = false
-	_sm.started  = true
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_a
-	t := thread.create(_sysmon_thread_proc)
-	if t != nil {
-		thread.start(t)
-		_sm.thr = t
-	}
-}
-
-sysmon_stop :: proc() {
-	sync.mutex_lock(&_sm.mu)
-	if !_sm.started {
-		sync.mutex_unlock(&_sm.mu)
-		return
-	}
-	_sm.stop_req = true
-	th := _sm.thr
-	_sm.thr = nil
-	_sm.started = false
-	sync.mutex_unlock(&_sm.mu)
-	if th != nil {
-		thread.join(th)
-		thread.destroy(th)
-	}
-}
-
-sysmon_update_targets :: proc(
-	engine_pid:   u32,
-	main_tid:     u32,
-	worker_count: u32,
-	worker_tids:  [64]u32,
-	want_cpu:     bool,
-	want_threads: bool,
-	want_gpu:     bool,
-	want_mem:     bool,
-) {
-	sync.mutex_lock(&_sm.mu)
-	_sm.target_pid      = engine_pid
-	_sm.target_main_tid = main_tid
-	_sm.target_wcount   = worker_count
-	_sm.target_wtids    = worker_tids
-	_sm.want_cpu        = want_cpu
-	_sm.want_threads    = want_threads
-	_sm.want_gpu        = want_gpu
-	_sm.want_mem        = want_mem
-	sync.mutex_unlock(&_sm.mu)
-}
-
-sysmon_read_snapshot :: proc() -> Sysmon_Snapshot {
-	sync.mutex_lock(&_sm.mu)
-	defer sync.mutex_unlock(&_sm.mu)
-	return _sm.pub
 }

@@ -156,7 +156,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant ProbePrefilterUBO& v
             int param_3 = 0;
             float3 param_4 = L;
             float2 uv = probe_atlas_uv_for_dir(param_2, param_3, param_4, v_307);
-            float3 c = u_probe_atlas.sample(u_probe_atlasSmplr, uv).xyz;
+            float3 c = u_probe_atlas.sample(u_probe_atlasSmplr, uv, level(0.0)).xyz;
             acc += (c * cos_t);
             w_sum += cos_t;
         }
@@ -174,7 +174,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant ProbePrefilterUBO& v
             int param_6 = 1;
             float3 param_7 = L_1;
             float2 uv_1 = probe_atlas_uv_for_dir(param_5, param_6, param_7, v_307);
-            float3 c_1 = u_probe_atlas.sample(u_probe_atlasSmplr, uv_1).xyz;
+            float3 c_1 = u_probe_atlas.sample(u_probe_atlasSmplr, uv_1, level(0.0)).xyz;
             acc += c_1;
             w_sum += 1.0;
         }

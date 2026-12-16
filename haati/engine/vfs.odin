@@ -1,20 +1,22 @@
 package engine
 
 import "base:runtime"
+import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "catalog"
 import "log"
 
-// Read-only thread-safe Virtual File System backed by a mounted `.pak` archive.
-// Positional `os.read_at` reads inside `catalog.pak_read_entry` combined with
-// a RW mutex allow concurrent job threads to read entries without extraction
-// or mutating shared file offsets.
+// Read-only thread-safe Virtual File System backed by a mounted memory-mapped `.pak` archive.
+// Read-only mmap inside `catalog.pak_read_entry` combined with a RW mutex and O(1) lowercase
+// index allows lock-free concurrent job-thread reads with zero OS seek races.
 
-@(private = "file") _vfs_mu:      sync.RW_Mutex
-@(private = "file") _vfs_pak:     catalog.Pak_Archive
-@(private = "file") _vfs_mounted: bool
+@(private = "file") _vfs_mu:         sync.RW_Mutex
+@(private = "file") _vfs_pak:        catalog.Pak_Archive
+@(private = "file") _vfs_lower_keys: map[string]string
+@(private = "file") _vfs_mounted:    bool
 
 @(private = "file")
 _vfs_strip_prefix_ci :: proc(path, prefix: string) -> (rest: string, stripped: bool) {
@@ -81,23 +83,26 @@ vfs_normalize_path :: proc(path: string, allocator := context.temp_allocator) ->
 	slashed, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
 	cleaned := _vfs_collapse_segments(slashed, context.temp_allocator)
 
-	// Strip active project / engine / cwd prefix if path is absolute or root-qualified.
-	roots := [4]string{
-		active_project_root(),
-		engine_haati_dir(context.temp_allocator),
-		engine_root(context.temp_allocator),
-		"",
-	}
-	if cwd, err := os.get_working_directory(context.temp_allocator); err == nil {
-		cwds, _ := strings.replace_all(cwd, "\\", "/", context.temp_allocator)
-		roots[3] = strings.trim_right(cwds, "/")
-	}
-	for r in roots {
-		if r == "" do continue
-		rclean := _vfs_collapse_segments(r, context.temp_allocator)
-		if trimmed, ok := _vfs_strip_prefix_ci(cleaned, rclean); ok {
-			cleaned = trimmed
-			break
+	// Only query roots/CWD when path is absolute or drive-qualified (avoids per-call CWD syscall).
+	is_abs := (len(cleaned) >= 1 && cleaned[0] == '/') || (len(cleaned) >= 2 && cleaned[1] == ':')
+	if is_abs {
+		roots := [4]string{
+			active_project_root(),
+			engine_haati_dir(context.temp_allocator),
+			engine_root(context.temp_allocator),
+			"",
+		}
+		if cwd, err := os.get_working_directory(context.temp_allocator); err == nil {
+			cwds, _ := strings.replace_all(cwd, "\\", "/", context.temp_allocator)
+			roots[3] = strings.trim_right(cwds, "/")
+		}
+		for r in roots {
+			if r == "" do continue
+			rclean := _vfs_collapse_segments(r, context.temp_allocator)
+			if trimmed, ok := _vfs_strip_prefix_ci(cleaned, rclean); ok {
+				cleaned = trimmed
+				break
+			}
 		}
 	}
 
@@ -117,11 +122,21 @@ _vfs_lookup_key_locked :: proc(norm_path: string) -> (key: string, found: bool) 
 	if strings.has_prefix(norm_path, "haati/") {
 		stripped := norm_path[len("haati/"):]
 		if stripped in _vfs_pak.entries do return stripped, true
+		low_s := strings.to_lower(stripped, context.temp_allocator)
+		if orig, ok := _vfs_lower_keys[low_s]; ok do return orig, true
 	}
-	for k in _vfs_pak.entries {
-		if strings.equal_fold(k, norm_path) do return k, true
-	}
+	low := strings.to_lower(norm_path, context.temp_allocator)
+	if orig, ok := _vfs_lower_keys[low]; ok do return orig, true
 	return "", false
+}
+
+@(private = "file")
+_vfs_clear_lower_keys_locked :: proc() {
+	for k in _vfs_lower_keys {
+		delete(k, runtime.default_allocator())
+	}
+	delete(_vfs_lower_keys)
+	_vfs_lower_keys = nil
 }
 
 // Resolves mixed-case asset paths on case-sensitive Linux filesystems (`"Assets/Wood.png"` -> `"assets/wood.png"`)
@@ -180,12 +195,25 @@ vfs_mount_pak :: proc(pak_path: string) -> bool {
 	ar, ok := catalog.pak_open(pak_path, runtime.default_allocator())
 	if !ok do return false
 
+	alloc := runtime.default_allocator()
+	lower_keys := make(map[string]string, len(ar.entries), alloc)
+	for k in ar.entries {
+		lk := strings.to_lower(k, alloc)
+		if lk in lower_keys {
+			delete(lk, alloc)
+		} else {
+			lower_keys[lk] = k
+		}
+	}
+
 	sync.rw_mutex_lock(&_vfs_mu)
 	if _vfs_mounted {
+		_vfs_clear_lower_keys_locked()
 		catalog.pak_close(&_vfs_pak)
 		_vfs_mounted = false
 	}
 	_vfs_pak = ar
+	_vfs_lower_keys = lower_keys
 	_vfs_mounted = true
 	count := len(_vfs_pak.entries)
 	sync.rw_mutex_unlock(&_vfs_mu)
@@ -198,10 +226,38 @@ vfs_mount_pak :: proc(pak_path: string) -> bool {
 vfs_unmount :: proc() {
 	sync.rw_mutex_lock(&_vfs_mu)
 	if _vfs_mounted {
+		_vfs_clear_lower_keys_locked()
 		catalog.pak_close(&_vfs_pak)
 		_vfs_mounted = false
 	}
 	sync.rw_mutex_unlock(&_vfs_mu)
+}
+
+// Lists all `.pak` entry paths under `dir_prefix` matching optional `suffix` (sorted).
+// Enables `.pak`-safe directory scanning for `.mhpose` profiles and asset folders.
+vfs_list_dir :: proc(dir_prefix: string, suffix: string = "", allocator := context.temp_allocator) -> []string {
+	norm_dir := strings.trim_right(vfs_normalize_path(dir_prefix, context.temp_allocator), "/")
+	low_dir := strings.to_lower(norm_dir, context.temp_allocator)
+	low_suf := strings.to_lower(suffix, context.temp_allocator)
+
+	sync.rw_mutex_shared_lock(&_vfs_mu)
+	if !_vfs_mounted {
+		sync.rw_mutex_shared_unlock(&_vfs_mu)
+		return nil
+	}
+	out := make([dynamic]string, 0, 16, allocator)
+	for k in _vfs_pak.entries {
+		lk := strings.to_lower(k, context.temp_allocator)
+		if low_dir != "" {
+			if !strings.has_prefix(lk, low_dir) do continue
+			if len(lk) <= len(low_dir) || lk[len(low_dir)] != '/' do continue
+		}
+		if low_suf != "" && !strings.has_suffix(lk, low_suf) do continue
+		append(&out, strings.clone(k, allocator))
+	}
+	sync.rw_mutex_shared_unlock(&_vfs_mu)
+	slice.sort(out[:])
+	return out[:]
 }
 
 // Returns true when a `.pak` archive is currently mounted.
@@ -228,7 +284,53 @@ vfs_exists :: proc(path: string) -> bool {
 	return ok
 }
 
-// Reads `path` from the mounted `.pak` VFS first; falls back to `os.read_entire_file` (with Linux case fallback).
+// Returns a zero-copy read-only byte slice into the mounted `.pak`'s memory map if mapped
+// (valid until `vfs_unmount()` — ideal for zero-RAM-copy streaming audio from `.pak` archives).
+vfs_mmap_slice :: proc(path: string) -> (bytes: []u8, ok: bool) {
+	if path == "" do return nil, false
+	norm := vfs_normalize_path(path, context.temp_allocator)
+	sync.rw_mutex_shared_lock(&_vfs_mu)
+	defer sync.rw_mutex_shared_unlock(&_vfs_mu)
+	key, in_pak := _vfs_lookup_key_locked(norm)
+	if !in_pak do return nil, false
+	return catalog.pak_entry_slice_mmap(&_vfs_pak, key)
+}
+
+@(private = "file")
+_vfs_read_disk_file_aligned :: proc(path: string, allocator: runtime.Allocator) -> (bytes: []u8, err: os.Error) {
+	f, oerr := os.open(path)
+	if oerr != nil do return nil, oerr
+	defer os.close(f)
+
+	sz, serr := os.file_size(f)
+	if serr != nil || sz < 0 {
+		return os.read_entire_file(path, allocator)
+	}
+	if sz == 0 {
+		return make([]u8, 0, allocator), nil
+	}
+	if u64(sz) > u64(max(int)) {
+		return nil, os.General_Error.Invalid_File
+	}
+	// 16-byte alignment guarantees typed binary artifact views remain valid even on bump/temp arenas.
+	buf, aerr := mem.alloc_bytes(int(sz), alignment = 16, allocator = allocator)
+	if aerr != nil do return nil, aerr
+	off := 0
+	for off < len(buf) {
+		n, rerr := os.read(f, buf[off:])
+		if n > 0 do off += n
+		if rerr != nil {
+			if rerr == .EOF do break
+			delete(buf, allocator)
+			return nil, rerr
+		}
+		if n == 0 do break
+	}
+	return buf[:off], nil
+}
+
+// Reads `path` from the mounted `.pak` VFS first; falls back to disk (with Linux case fallback).
+// Returned slices are 16-byte aligned so binary artifact parsers can cast typed views safely on any allocator.
 vfs_read_entire_file :: proc(path: string, allocator := context.allocator) -> (bytes: []u8, err: os.Error) {
 	if path == "" do return nil, os.General_Error.Invalid_Path
 	norm := vfs_normalize_path(path, context.temp_allocator)
@@ -246,7 +348,7 @@ vfs_read_entire_file :: proc(path: string, allocator := context.allocator) -> (b
 	sync.rw_mutex_shared_unlock(&_vfs_mu)
 
 	if resolved, rok := vfs_resolve_disk_path(path, context.temp_allocator); rok {
-		return os.read_entire_file(resolved, allocator)
+		return _vfs_read_disk_file_aligned(resolved, allocator)
 	}
-	return os.read_entire_file(path, allocator)
+	return _vfs_read_disk_file_aligned(path, allocator)
 }

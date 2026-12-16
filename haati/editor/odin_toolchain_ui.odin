@@ -1,14 +1,11 @@
 package editor
 
 import "base:runtime"
-import "core:c"
 import "core:fmt"
-import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sync"
-import sdl "vendor:sdl3"
 import im "haati:external/odin-imgui"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
@@ -16,41 +13,91 @@ import "haati:editor/widgets"
 import wnd "haati:editor/window"
 import cs "haati:editor/code_studio"
 import "../engine"
-import gfx "../engine/gfx"
 
 @(private = "file")
-_tc_picker: struct {
-	mu:    sync.Mutex,
-	open:  bool,
-	ready: bool,
-	path:  string,
-}
+_tc_picker: _Async_Folder_Picker
 
 @(private = "file")
 _tc_ui: struct {
-	initialized:   bool,
-	custom_buf:    [512]u8,
-	mode:          engine.Odin_Toolchain_Mode,
-	probe_mu:      sync.Mutex,
-	probe_fence:   engine.Job_Fence,
-	probe_in_flight: bool,
-	probed_exe:    string,
-	probed_ver:    string,
-	banner_dismissed: bool,
+	initialized:          bool,
+	custom_buf:           [512]u8,
+	mode:                 engine.Odin_Toolchain_Mode,
+	probe_mu:             sync.Mutex,
+	probe_fence:          engine.Job_Fence,
+	probe_in_flight:      bool,
+	probed_exe:           string,
+	probed_ver:           string,
+	banner_dismissed:     bool,
 	trigger_on_pick_save: bool,
+
+	// Cached toolchain resolution (refreshed on init/apply/typing, zero per-frame PATH walks)
+	cache_valid:          bool,
+	cached_info:          engine.Odin_Toolchain_Info,
+	cached_bundled_avail: bool,
+	cached_has_sys:       bool,
+	cached_sys_exe:       string,
+	cached_setup_done:    bool,
+	cached_cand_valid:    bool,
+	cached_cand_key:      string,
+	cached_cand_info:     engine.Odin_Toolchain_Info,
 }
 
 @(private = "file")
-_tc_set_buf :: proc(buf: []u8, text: string) {
-	mem.zero(raw_data(buf), len(buf))
-	if text == "" || len(buf) <= 1 do return
-	n := min(len(text), len(buf) - 1)
-	copy(buf[:n], text[:n])
+_tc_free_info :: proc(info: ^engine.Odin_Toolchain_Info, alloc: runtime.Allocator) {
+	if info.exe_path != ""    do delete(info.exe_path, alloc)
+	if info.root_dir != ""    do delete(info.root_dir, alloc)
+	if info.version_str != "" do delete(info.version_str, alloc)
+	info^ = {}
+}
+
+@(private = "file")
+_tc_clone_info :: proc(src: engine.Odin_Toolchain_Info, alloc: runtime.Allocator) -> engine.Odin_Toolchain_Info {
+	out := src
+	out.exe_path    = src.exe_path != ""    ? strings.clone(src.exe_path, alloc)    : ""
+	out.root_dir    = src.root_dir != ""    ? strings.clone(src.root_dir, alloc)    : ""
+	out.version_str = src.version_str != "" ? strings.clone(src.version_str, alloc) : ""
+	return out
+}
+
+@(private = "file")
+_tc_refresh_cache :: proc() {
+	def_alloc := runtime.default_allocator()
+	_tc_free_info(&_tc_ui.cached_info, def_alloc)
+	if _tc_ui.cached_sys_exe != "" {
+		delete(_tc_ui.cached_sys_exe, def_alloc)
+		_tc_ui.cached_sys_exe = ""
+	}
+	_, _, setup_done := engine.odin_toolchain_get_config(context.temp_allocator)
+	_tc_ui.cached_setup_done    = setup_done
+	_tc_ui.cached_info          = _tc_clone_info(engine.resolve_odin_toolchain(context.temp_allocator), def_alloc)
+	_tc_ui.cached_bundled_avail = engine.resolve_odin_bundled_available()
+	sys_exe, has_sys := engine.resolve_odin_system_path(context.temp_allocator)
+	_tc_ui.cached_has_sys = has_sys
+	if has_sys && sys_exe != "" {
+		_tc_ui.cached_sys_exe = strings.clone(sys_exe, def_alloc)
+	}
+	_tc_ui.cache_valid = true
+}
+
+@(private = "file")
+_tc_get_cached_cand :: proc(typed: string) -> engine.Odin_Toolchain_Info {
+	if !_tc_ui.cached_cand_valid || _tc_ui.cached_cand_key != typed {
+		def_alloc := runtime.default_allocator()
+		if _tc_ui.cached_cand_key != "" {
+			delete(_tc_ui.cached_cand_key, def_alloc)
+			_tc_ui.cached_cand_key = ""
+		}
+		_tc_free_info(&_tc_ui.cached_cand_info, def_alloc)
+		_tc_ui.cached_cand_key   = strings.clone(typed, def_alloc)
+		_tc_ui.cached_cand_info  = _tc_clone_info(engine.validate_odin_toolchain(typed, false, context.temp_allocator), def_alloc)
+		_tc_ui.cached_cand_valid = true
+	}
+	return _tc_ui.cached_cand_info
 }
 
 @(private = "file")
 _tc_buf_str :: proc(buf: []u8) -> string {
-	return strings.trim_space(string(cstring(raw_data(buf))))
+	return strings.trim_space(widgets.buf_str(buf))
 }
 
 @(private = "file")
@@ -59,71 +106,15 @@ _tc_ensure_init :: proc() {
 	_tc_ui.initialized = true
 	m, cp, _ := engine.odin_toolchain_get_config(context.temp_allocator)
 	_tc_ui.mode = m
-	_tc_set_buf(_tc_ui.custom_buf[:], cp)
-}
-
-@(private = "file")
-_tc_store_picked_folder :: proc(raw_s: string) {
-	sync.mutex_lock(&_tc_picker.mu)
-	defer sync.mutex_unlock(&_tc_picker.mu)
-	_tc_picker.open = false
-	if raw_s != "" {
-		if _tc_picker.path != "" {
-			delete(_tc_picker.path, runtime.default_allocator())
-			_tc_picker.path = ""
-		}
-		trimmed := strings.trim_right(raw_s, "/\\")
-		norm, was_alloc := strings.replace_all(trimmed, "\\", "/", runtime.default_allocator())
-		if !was_alloc {
-			norm = strings.clone(trimmed, runtime.default_allocator())
-		}
-		_tc_picker.path = norm
-		_tc_picker.ready = true
-	}
-}
-
-@(private = "file")
-_tc_folder_dialog_cb :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: c.int) {
-	_ = filter
-	context = runtime.default_context()
-	if userdata != nil {
-		delete(string(cstring(userdata)), runtime.default_allocator())
-	}
-	raw_s := ""
-	if filelist != nil && filelist[0] != nil {
-		raw_s = string(filelist[0])
-	}
-	_tc_store_picked_folder(raw_s)
-}
-
-@(private = "file")
-_tc_native_folder_dialog_cb :: proc(userdata: rawptr, selected_dir: string) {
-	_ = userdata
-	_tc_store_picked_folder(selected_dir)
+	widgets.buf_set(_tc_ui.custom_buf[:], cp)
+	_tc_refresh_cache()
 }
 
 @(private = "file")
 _tc_open_folder_picker :: proc(default_dir: string, auto_save_on_pick: bool) {
 	_tc_ensure_init()
-	sync.mutex_lock(&_tc_picker.mu)
-	already := _tc_picker.open
-	if !already {
-		_tc_picker.open  = true
-		_tc_picker.ready = false
+	if _async_folder_picker_open(&_tc_picker, default_dir, "Select Odin Toolchain Folder (containing base/, core/, vendor/)") {
 		_tc_ui.trigger_on_pick_save = auto_save_on_pick
-	}
-	sync.mutex_unlock(&_tc_picker.mu)
-	if already do return
-
-	when ODIN_OS == .Windows {
-		hwnd := sdl.GetPointerProperty(sdl.GetWindowProperties(gfx.window()), sdl.PROP_WINDOW_WIN32_HWND_POINTER, nil)
-		engine.os_pick_folder_async(hwnd, default_dir, "Select Odin Toolchain Folder (containing base/, core/, vendor/)", _tc_native_folder_dialog_cb, nil)
-	} else {
-		loc: cstring = nil
-		if default_dir != "" && os.is_dir(default_dir) {
-			loc = strings.clone_to_cstring(default_dir, runtime.default_allocator())
-		}
-		sdl.ShowOpenFolderDialog(_tc_folder_dialog_cb, rawptr(loc), gfx.window(), loc, false)
 	}
 }
 
@@ -185,7 +176,7 @@ _tc_get_cached_version :: proc(exe_path: string, allocator := context.temp_alloc
 @(private = "file")
 _tc_apply_and_refresh :: proc(mode: engine.Odin_Toolchain_Mode, custom_path: string) {
 	_tc_ui.mode = mode
-	_tc_set_buf(_tc_ui.custom_buf[:], custom_path)
+	widgets.buf_set(_tc_ui.custom_buf[:], custom_path)
 	_ = engine.odin_toolchain_save_to_launcher(mode, custom_path, mark_setup_done = true)
 	sync.mutex_lock(&_tc_ui.probe_mu)
 	if _tc_ui.probed_exe != "" {
@@ -193,6 +184,7 @@ _tc_apply_and_refresh :: proc(mode: engine.Odin_Toolchain_Mode, custom_path: str
 		_tc_ui.probed_exe = ""
 	}
 	sync.mutex_unlock(&_tc_ui.probe_mu)
+	_tc_refresh_cache()
 	_tc_on_toolchain_changed()
 }
 
@@ -204,24 +196,14 @@ _tc_on_toolchain_changed :: proc() {
 
 @(private = "file")
 _tc_poll_folder_picker :: proc() {
-	picked := ""
-	do_save := false
-	sync.mutex_lock(&_tc_picker.mu)
-	if _tc_picker.ready {
-		picked = _tc_picker.path
-		_tc_picker.path = ""
-		_tc_picker.ready = false
-		do_save = _tc_ui.trigger_on_pick_save
-		_tc_ui.trigger_on_pick_save = false
-	}
-	sync.mutex_unlock(&_tc_picker.mu)
-
-	if picked != "" {
-		defer delete(picked, runtime.default_allocator())
-		_tc_set_buf(_tc_ui.custom_buf[:], picked)
-		if do_save {
-			_tc_apply_and_refresh(.Custom_Path, picked)
-		}
+	picked, ok := _async_folder_picker_take(&_tc_picker, runtime.default_allocator())
+	if !ok do return
+	defer delete(picked, runtime.default_allocator())
+	do_save := _tc_ui.trigger_on_pick_save
+	_tc_ui.trigger_on_pick_save = false
+	widgets.buf_set(_tc_ui.custom_buf[:], picked)
+	if do_save {
+		_tc_apply_and_refresh(.Custom_Path, picked)
 	}
 }
 
@@ -235,7 +217,8 @@ draw_odin_toolchain_settings_card :: proc() {
 	im.TextColoredUnformatted(p.accent, "Odin Compiler & Stdlib Toolchain (Zero-Hardcoding Index)")
 	im.Separator()
 
-	info := engine.resolve_odin_toolchain(context.temp_allocator)
+	if !_tc_ui.cache_valid do _tc_refresh_cache()
+	info := _tc_ui.cached_info
 	ver_str, probing := _tc_get_cached_version(info.exe_path, context.temp_allocator)
 
 	// Live status pill
@@ -309,7 +292,7 @@ draw_odin_toolchain_settings_card :: proc() {
 	// Inline candidate validation preview when user typed a custom path
 	typed := _tc_buf_str(_tc_ui.custom_buf[:])
 	if typed != "" {
-		cand := engine.validate_odin_toolchain(typed, false, context.temp_allocator)
+		cand := _tc_get_cached_cand(typed)
 		if !cand.ok {
 			widgets.text_coloredf(p.status_error, "Custom path does not contain odin binary: %s", typed)
 		} else {
@@ -322,15 +305,15 @@ draw_odin_toolchain_settings_card :: proc() {
 	if im.SmallButton(fmt.ctprintf("%s Apply & Re-Index##odin_tc_apply", icons.ICON_MD_CHECK)) {
 		_tc_apply_and_refresh(_tc_ui.mode, _tc_buf_str(_tc_ui.custom_buf[:]))
 	}
-	if engine.resolve_odin_bundled_available() {
+	if _tc_ui.cached_bundled_avail {
 		im.SameLine(0, 6)
 		if im.SmallButton(fmt.ctprintf("%s Use Bundled##odin_tc_bundled", icons.ICON_MD_FOLDER)) {
 			_tc_apply_and_refresh(.Auto_Bundled_First, _tc_buf_str(_tc_ui.custom_buf[:]))
 		}
 	}
-	if sys_exe, has_sys := engine.resolve_odin_system_path(context.temp_allocator); has_sys {
+	if _tc_ui.cached_has_sys {
 		im.SameLine(0, 6)
-		if im.SmallButton(fmt.ctprintf("%s Use System (%s)##odin_tc_sys", icons.ICON_MD_TERMINAL, filepath.base(filepath.dir(sys_exe)))) {
+		if im.SmallButton(fmt.ctprintf("%s Use System (%s)##odin_tc_sys", icons.ICON_MD_TERMINAL, filepath.base(filepath.dir(_tc_ui.cached_sys_exe)))) {
 			_tc_apply_and_refresh(.System_PATH, _tc_buf_str(_tc_ui.custom_buf[:]))
 		}
 	}
@@ -350,8 +333,9 @@ draw_odin_toolchain_first_run_banner :: proc(is_in_hub: bool) {
 	_tc_poll_folder_picker()
 	if _tc_ui.banner_dismissed do return
 
-	_, _, setup_done := engine.odin_toolchain_get_config(context.temp_allocator)
-	info := engine.resolve_odin_toolchain(context.temp_allocator)
+	if !_tc_ui.cache_valid do _tc_refresh_cache()
+	setup_done := _tc_ui.cached_setup_done
+	info := _tc_ui.cached_info
 	if setup_done && info.ok do return
 
 	p := thm.palette()
@@ -363,7 +347,7 @@ draw_odin_toolchain_first_run_banner :: proc(is_in_hub: bool) {
 			if im.SmallButton(fmt.ctprintf("%s Locate Odin Folder...##fr_loc", icons.ICON_MD_FOLDER_OPEN)) {
 				_tc_open_folder_picker(_tc_buf_str(_tc_ui.custom_buf[:]), auto_save_on_pick = true)
 			}
-			if _, has_sys := engine.resolve_odin_system_path(context.temp_allocator); has_sys {
+			if _tc_ui.cached_has_sys {
 				im.SameLine(0, 6)
 				if im.SmallButton(fmt.ctprintf("%s Use System PATH Odin##fr_sys", icons.ICON_MD_TERMINAL)) {
 					_tc_apply_and_refresh(.System_PATH, _tc_buf_str(_tc_ui.custom_buf[:]))
@@ -381,6 +365,7 @@ draw_odin_toolchain_first_run_banner :: proc(is_in_hub: bool) {
 			if im.SmallButton(fmt.ctprintf("%s Keep Default##fr_keep", icons.ICON_MD_CHECK)) {
 				m, cp, _ := engine.odin_toolchain_get_config(context.temp_allocator)
 				_ = engine.odin_toolchain_save_to_launcher(m, cp, mark_setup_done = true)
+				_tc_ui.cached_setup_done = true
 				_tc_ui.banner_dismissed = true
 			}
 			im.SameLine(0, 6)
@@ -428,15 +413,11 @@ draw_odin_toolchain_first_run_banner :: proc(is_in_hub: bool) {
 }
 
 odin_toolchain_ui_shutdown :: proc() {
+	// Wait for any in-flight background probe job BEFORE destroying _tc_ui.probe_mu or zeroing _tc_ui!
+	engine.job_wait(&_tc_ui.probe_fence)
+
 	def_alloc := runtime.default_allocator()
-	sync.mutex_lock(&_tc_picker.mu)
-	if _tc_picker.path != "" {
-		delete(_tc_picker.path, def_alloc)
-		_tc_picker.path = ""
-	}
-	_tc_picker.open = false
-	_tc_picker.ready = false
-	sync.mutex_unlock(&_tc_picker.mu)
+	_async_folder_picker_clear(&_tc_picker)
 
 	sync.mutex_lock(&_tc_ui.probe_mu)
 	if _tc_ui.probed_exe != "" {
@@ -449,5 +430,10 @@ odin_toolchain_ui_shutdown :: proc() {
 	}
 	_tc_ui.probe_in_flight = false
 	sync.mutex_unlock(&_tc_ui.probe_mu)
+
+	_tc_free_info(&_tc_ui.cached_info, def_alloc)
+	if _tc_ui.cached_sys_exe != "" do delete(_tc_ui.cached_sys_exe, def_alloc)
+	if _tc_ui.cached_cand_key != "" do delete(_tc_ui.cached_cand_key, def_alloc)
+	_tc_free_info(&_tc_ui.cached_cand_info, def_alloc)
 	_tc_ui = {}
 }

@@ -44,10 +44,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant ProbeAccumUBO& _172 
     main0_out out = {};
     float inv_cap = 0.0078125;
     float2 sub_off = float2(0.5 * inv_cap);
-    float3 c0 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(-sub_off.x, -sub_off.y))).xyz, float3(0.0));
-    float3 c1 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(sub_off.x, -sub_off.y))).xyz, float3(0.0));
-    float3 c2 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(-sub_off.x, sub_off.y))).xyz, float3(0.0));
-    float3 c3 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(sub_off.x, sub_off.y))).xyz, float3(0.0));
+    float3 c0 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(-sub_off.x, -sub_off.y)), level(0.0)).xyz, float3(0.0));
+    float3 c1 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(sub_off.x, -sub_off.y)), level(0.0)).xyz, float3(0.0));
+    float3 c2 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(-sub_off.x, sub_off.y)), level(0.0)).xyz, float3(0.0));
+    float3 c3 = fast::max(u_new_face.sample(u_new_faceSmplr, (in.frag_uv + float2(sub_off.x, sub_off.y)), level(0.0)).xyz, float3(0.0));
     float3 curr = (((c0 + c1) + c2) + c3) * 0.25;
     float alpha = fast::clamp(_172.params.z, 0.0500000007450580596923828125, 1.0);
     if (alpha >= 0.999000012874603271484375)
@@ -63,7 +63,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant ProbeAccumUBO& _172 
         for (int dx = -1; dx <= 1; dx++)
         {
             float2 nuv = fast::clamp(in.frag_uv + (float2(float(dx), float(dy)) * mip0_step), float2(0.5 * inv_cap), float2(1.0 - (0.5 * inv_cap)));
-            float3 s = fast::max(u_new_face.sample(u_new_faceSmplr, nuv).xyz, float3(0.0));
+            float3 s = fast::max(u_new_face.sample(u_new_faceSmplr, nuv, level(0.0)).xyz, float3(0.0));
             float3 param = s;
             float3 ycc = rgb_to_ycocg(param);
             ycc_min = fast::min(ycc_min, ycc);
@@ -72,7 +72,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant ProbeAccumUBO& _172 
     }
     float2 prev_px = _172.params.xy + (in.frag_uv * 64.0);
     float2 prev_uv = prev_px * _172.params.w;
-    float3 prev = fast::max(u_probe_atlas.sample(u_probe_atlasSmplr, prev_uv).xyz, float3(0.0));
+    float3 prev = fast::max(u_probe_atlas.sample(u_probe_atlasSmplr, prev_uv, level(0.0)).xyz, float3(0.0));
     float3 param_1 = prev;
     float3 prev_ycc = fast::clamp(rgb_to_ycocg(param_1), ycc_min, ycc_max);
     float3 param_2 = prev_ycc;

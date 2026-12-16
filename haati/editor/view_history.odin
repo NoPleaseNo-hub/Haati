@@ -56,12 +56,11 @@ draw_history_view :: proc() {
 	im.Text("top=%d  entries=%d", i32(top), i32(len(items)))
 
 	avail := im.GetContentRegionAvail()
-	split_total := avail.y - widgets.SPLITTER_SIZE
+	split_total := max(avail.y - widgets.SPLITTER_SIZE, f32(2.0))
 	MIN_PANE :: f32(60)
-	list_h := split_total * _history_split_ratio
-	if list_h < MIN_PANE do list_h = MIN_PANE
-	if list_h > split_total - MIN_PANE do list_h = split_total - MIN_PANE
-	details_h := split_total - list_h
+	eff_min := min(MIN_PANE, split_total * 0.5)
+	list_h := clamp(split_total * _history_split_ratio, eff_min, split_total - eff_min)
+	details_h := max(split_total - list_h, eff_min)
 
 	im.BeginChild("HistoryList", im.Vec2{0, list_h}, {.Borders})
 	{
@@ -76,7 +75,7 @@ draw_history_view :: proc() {
 				if _history_selected < max_index do _history_selected += 1
 				im.SetScrollHereY(1)
 			}
-			if im.IsKeyPressed(.Enter) {
+			if im.IsKeyPressed(.Enter) && _history_selected >= 0 {
 				undo.jump_to(s, _history_selected)
 			}
 		}
@@ -103,7 +102,11 @@ draw_history_view :: proc() {
 			is_current := step_index == top
 			label := entry.label
 			if label == "" do label = "(unlabeled)"
-			row := fmt.tprintf("%s %2d. %s  [%s]", is_current ? ">" : " ", step_index, label, status)
+			safe_lbl := label
+			if strings.contains(safe_lbl, "##") {
+				safe_lbl, _ = strings.replace_all(safe_lbl, "##", "# #", context.temp_allocator)
+			}
+			row := fmt.tprintf("%s %2d. %s  [%s]##hist_%d", is_current ? ">" : " ", step_index, safe_lbl, status, step_index)
 			crow := strings.clone_to_cstring(row, context.temp_allocator)
 
 			text_col := im.GetStyleColorVec4(.Text)^
@@ -131,8 +134,8 @@ draw_history_view :: proc() {
 	}
 	im.EndChild()
 
-	if widgets.splitter("##hsplit", false, &list_h, &details_h, MIN_PANE, MIN_PANE) {
-		_history_split_ratio = list_h / split_total
+	if widgets.splitter("##hsplit", false, &list_h, &details_h, eff_min, eff_min) && split_total > 1.0 {
+		_history_split_ratio = clamp(list_h / split_total, 0.05, 0.95)
 	}
 
 	im.BeginChild("HistoryDetails", im.Vec2{0, 0}, {.Borders})
@@ -229,8 +232,8 @@ _append_value_details :: proc(b: ^strings.Builder, v: undo.Value_Command, depth:
 	indent := _indent(depth)
 	fmt.sbprintf(b, "%sValue edit\n", indent)
 	_append_target(b, v.target, depth + 1)
-	fmt.sbprintf(b, "%s  old: %s\n", indent, _truncate(string(v.old_json), 512))
-	fmt.sbprintf(b, "%s  new: %s\n", indent, _truncate(string(v.new_json), 512))
+	fmt.sbprintf(b, "%s  old: %s\n", indent, history_format_value_payload(v.old_json, 512, context.temp_allocator))
+	fmt.sbprintf(b, "%s  new: %s\n", indent, history_format_value_payload(v.new_json, 512, context.temp_allocator))
 }
 
 @(private="file")
@@ -242,6 +245,7 @@ _append_target :: proc(b: ^strings.Builder, t: undo.Property_Target, depth: int)
 	case .Pooled: kind_str = t.handle.type_key == .Transform ? "Transform" : "Component"
 	case .Raw:    kind_str = "Raw"
 	case .Asset:  kind_str = "Asset"
+	case .Scene:  kind_str = "Scene"
 	}
 	fmt.sbprintf(b, "%starget: kind=%s local_id=%d handle=%d:%d:%d offset=%d type=%v\n",
 		indent, kind_str, i64(t.local_id),
@@ -258,6 +262,10 @@ _append_target :: proc(b: ^strings.Builder, t: undo.Property_Target, depth: int)
 		case .Asset:
 			if path, ok := engine.asset_db_get_path(uuid.Identifier(t.asset_guid)); ok {
 				resolved = path
+			}
+		case .Scene:
+			if sc := undo.resolve_scene(t.scene); sc != nil {
+				resolved = sc.path != "" ? sc.path : "Scene"
 			}
 		case .Pooled:
 			// resolve_pooled_base falls back to a scene local_id scan, so
@@ -347,8 +355,22 @@ _indent :: proc(depth: int) -> string {
 	return strings.to_string(b)
 }
 
-@(private="file")
-_truncate :: proc(s: string, max: int) -> string {
-	if len(s) <= max do return s
-	return fmt.tprintf("%s ...(%d bytes)", s[:max], len(s))
+// Formats an undo value payload cleanly for human-readable History inspection:
+// binary `HTSNP001` snapshots (or payloads containing NUL bytes) render as a
+// compact byte-size summary instead of truncating ImGui text at `\x00`, and
+// text payloads truncate strictly on UTF-8 rune boundaries.
+history_format_value_payload :: proc(raw: []byte, max_chars := 512, allocator := context.temp_allocator) -> string {
+	if len(raw) == 0 do return strings.clone("<empty>", allocator)
+	if len(raw) >= 8 && string(raw[:8]) == "HTSNP001" {
+		return fmt.aprintf("<binary snapshot: %d bytes>", len(raw), allocator = allocator)
+	}
+	for b in raw {
+		if b == 0 {
+			return fmt.aprintf("<binary payload: %d bytes>", len(raw), allocator = allocator)
+		}
+	}
+	s := string(raw)
+	if len(s) <= max_chars do return strings.clone(s, allocator)
+	prefix := widgets.utf8_safe_prefix(s, max_chars)
+	return fmt.aprintf("%s ...(%d bytes)", prefix, len(s), allocator = allocator)
 }

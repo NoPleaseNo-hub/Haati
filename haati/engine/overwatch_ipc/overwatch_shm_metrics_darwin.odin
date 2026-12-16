@@ -63,11 +63,14 @@ is_process_being_debugged :: proc(pid: u32) -> bool {
 	// `kp_proc.p_flag` sits at byte offset 32 on 64-bit Darwin (`P_TRACED = 0x00000800`).
 	eff_pid := pid != 0 ? c.int(pid) : c.int(os.get_pid())
 	mib := [4]c.int{1, 14, 1, eff_pid}
-	buf: [648]u8
-	sz: c.size_t = size_of(buf)
-	if sysctl(&mib[0], 4, &buf[0], &sz, nil, 0) != 0 || sz < 40 {
+	_Aligned_KInfo :: struct #align(8) {
+		bytes: [648]u8,
+	}
+	buf: _Aligned_KInfo
+	sz: c.size_t = size_of(buf.bytes)
+	if sysctl(&mib[0], 4, &buf.bytes[0], &sz, nil, 0) != 0 || sz < 40 {
 		return false
 	}
-	p_flag := (cast(^i32)&buf[32])^
+	p_flag := (cast(^i32)&buf.bytes[32])^
 	return (p_flag & 0x00000800) != 0
 }

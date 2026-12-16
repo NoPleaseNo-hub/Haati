@@ -8,26 +8,28 @@ package gen_facts
 //   reports a missing plugin.
 // - Hard dependency: an import of another plugin from a plugin's root, its
 //   editor/, its tests/ or a subpackage those import (plugin_walk). Prebuild
-//   checks them, and the dependencies each mh_plugin.json declares, before
+//   checks them, and the dependencies each haati.plugin declares, before
 //   anything compiles, so a missing plugin is named instead of failing the
 //   Odin build on a path.
 
-import "core:encoding/json"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import catalog "haati:engine/catalog"
 
 PLUGINS_ROOT :: "haati/packages"
 
-// Every plugin's manifest, at its root: identity and the plugins it needs.
-// `mh deps` gathers the dependencies, a person may edit them.
-PLUGIN_MANIFEST :: "mh_plugin.json"
+// Every plugin/module manifest at its root: identity and dependencies.
+// `haati deps` gathers the dependencies; a developer may edit them.
+PLUGIN_MANIFEST :: "haati.plugin"
 
 Plugin_Manifest :: struct {
-	name:         string,
-	guid:         string, // the plugin's identity, minted when the manifest is made
-	description:  string,
-	dependencies: []string,
+	name:                string,
+	guid:                string, // the plugin's identity, minted when the manifest is made
+	description:         string,
+	dependencies:        []string,
+	editor_only:         bool,   // when true, linked into the editor/tests registration bundle, omitted from standalone shipping hosts (e.g. packages/app)
+	disabled_by_default: bool,   // when true, ensure_package_links leaves the plugin unlinked unless explicitly enabled
 }
 
 // One `import "haati:packages/..."` line.
@@ -77,28 +79,174 @@ plugin_dir_odin_files :: proc(dir: string) -> [dynamic]string {
 	return files
 }
 
+// Strips leading `@(...)` attributes (e.g. `@(require) import ...`) and returns
+// the remainder of the statement.
+@(private = "file")
+_strip_leading_attrs :: proc(s: string) -> string {
+	cur := strings.trim_left_space(s)
+	for strings.has_prefix(cur, "@") {
+		if len(cur) >= 2 && cur[1] == '(' {
+			depth := 0
+			in_str := false
+			esc := false
+			end := -1
+			for i := 1; i < len(cur); i += 1 {
+				c := cur[i]
+				if in_str {
+					if esc {
+						esc = false
+					} else if c == '\\' {
+						esc = true
+					} else if c == '"' {
+						in_str = false
+					}
+					continue
+				}
+				switch c {
+				case '"': in_str = true
+				case '(': depth += 1
+				case ')':
+					depth -= 1
+					if depth == 0 {
+						end = i + 1
+						break
+					}
+				}
+				if end >= 0 do break
+			}
+			if end < 0 do break
+			cur = strings.trim_left_space(cur[end:])
+		} else {
+			i := 1
+			for i < len(cur) && cur[i] != ' ' && cur[i] != '\t' do i += 1
+			cur = strings.trim_left_space(cur[i:])
+		}
+	}
+	return cur
+}
+
+// Scans Odin source text for `import` statements targeting `haati:packages/...` or
+// `moonhug:packages/...`, skipping nested `/* ... */` block comments, `//` line
+// comments, and raw multiline `` `...` `` strings, and supporting `@(require) import`.
+plugin_scan_imports_src :: proc(src, path: string, out: ^[dynamic]Plugin_Import) {
+	PREFIXES := [?]string{"\"haati:packages/", "\"moonhug:packages/", "`haati:packages/", "`moonhug:packages/"}
+	block_depth := 0
+	in_raw_str := false
+	raw_str_same_line := false
+	line_num := 1
+	line_buf := strings.builder_make(0, 128, context.temp_allocator)
+
+	flush_line :: proc(line_str, path: string, line_num: int, prefixes: []string, out: ^[dynamic]Plugin_Import) {
+		l := _strip_leading_attrs(line_str)
+		if !strings.has_prefix(l, "import") do return
+		if len(l) == len("import") do return
+		next_ch := l[len("import")]
+		if next_ch != ' ' && next_ch != '\t' do return
+		for prefix in prefixes {
+			at := strings.index(l, prefix)
+			if at < 0 do continue
+			quote := prefix[0]
+			rest := l[at + len(prefix):]
+			end := strings.index_byte(rest, quote)
+			if end <= 0 do continue
+			append(out, Plugin_Import{file = path, line = line_num, path = strings.clone(rest[:end], context.temp_allocator)})
+			break
+		}
+	}
+
+	i := 0
+	in_line_comment := false
+	in_dq_str := false
+	dq_esc := false
+	for i < len(src) {
+		c := src[i]
+		if c == '\n' {
+			flush_line(strings.to_string(line_buf), path, line_num, PREFIXES[:], out)
+			strings.builder_reset(&line_buf)
+			line_num += 1
+			in_line_comment = false
+			in_dq_str = false
+			dq_esc = false
+			raw_str_same_line = false
+			i += 1
+			continue
+		}
+		if in_line_comment {
+			i += 1
+			continue
+		}
+		if in_raw_str {
+			if raw_str_same_line && c != '\r' do strings.write_byte(&line_buf, c)
+			if c == '`' {
+				in_raw_str = false
+				raw_str_same_line = false
+			}
+			i += 1
+			continue
+		}
+		if block_depth > 0 {
+			if c == '/' && i + 1 < len(src) && src[i + 1] == '*' {
+				block_depth += 1
+				i += 2
+				continue
+			}
+			if c == '*' && i + 1 < len(src) && src[i + 1] == '/' {
+				block_depth -= 1
+				i += 2
+				continue
+			}
+			i += 1
+			continue
+		}
+		if in_dq_str {
+			strings.write_byte(&line_buf, c)
+			if dq_esc {
+				dq_esc = false
+			} else if c == '\\' {
+				dq_esc = true
+			} else if c == '"' {
+				in_dq_str = false
+			}
+			i += 1
+			continue
+		}
+		if c == '/' && i + 1 < len(src) && src[i + 1] == '/' {
+			in_line_comment = true
+			i += 2
+			continue
+		}
+		if c == '/' && i + 1 < len(src) && src[i + 1] == '*' {
+			block_depth += 1
+			i += 2
+			continue
+		}
+		if c == '`' {
+			in_raw_str = true
+			raw_str_same_line = true
+			strings.write_byte(&line_buf, c)
+			i += 1
+			continue
+		}
+		if c == '"' {
+			in_dq_str = true
+		}
+		if c != '\r' do strings.write_byte(&line_buf, c)
+		i += 1
+	}
+	if strings.builder_len(line_buf) > 0 {
+		flush_line(strings.to_string(line_buf), path, line_num, PREFIXES[:], out)
+	}
+}
+
 // Every plugin import in `dir`'s own .odin files, in file order (temp).
 // Accepts both `haati:packages/...` and legacy `moonhug:packages/...` (so
 // external plugins importing legacy paths resolve dependencies cleanly).
 plugin_dir_imports :: proc(dir: string) -> [dynamic]Plugin_Import {
 	out := make([dynamic]Plugin_Import, context.temp_allocator)
-	PREFIXES := [?]string{"\"haati:packages/", "\"moonhug:packages/"}
 	for path in plugin_dir_odin_files(dir) {
 		data, ferr := os.read_entire_file(path, context.temp_allocator)
 		if ferr != nil do continue
-		for line, i in strings.split_lines(string(data), context.temp_allocator) {
-			l := strings.trim_space(line)
-			if !strings.has_prefix(l, "import") do continue
-			for prefix in PREFIXES {
-				at := strings.index(l, prefix)
-				if at < 0 do continue
-				rest := l[at + len(prefix):]
-				end := strings.index_byte(rest, '"')
-				if end <= 0 do continue
-				append(&out, Plugin_Import{file = path, line = i + 1, path = rest[:end]})
-				break
-			}
-		}
+		plugin_scan_imports_src(string(data), path, &out)
 	}
 	return out
 }
@@ -152,12 +300,20 @@ plugin_walk :: proc(name: string, dirs: map[string]string) -> (uses: [dynamic]Pl
 	return
 }
 
-// The manifest in `dir` (strings on `allocator`). found=false when there is
-// none, ok=false when it does not parse.
+// The manifest in `dir` (strings on `allocator`). Reads `haati.plugin` (Zero-JSON Haati-KV).
 plugin_manifest_read :: proc(dir: string, allocator := context.temp_allocator) -> (m: Plugin_Manifest, found: bool, ok: bool) {
 	path := strings.join({dir, PLUGIN_MANIFEST}, "/", context.temp_allocator)
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil do return {}, false, false
-	if json.unmarshal(data, &m, allocator = allocator) != nil do return {}, true, false
+	kv, pok := catalog.kv_parse_flat(string(data), context.temp_allocator)
+	if !pok do return {}, true, false
+	m = Plugin_Manifest{
+		name                = strings.clone(kv["name"] or_else "", allocator),
+		guid                = strings.clone(kv["guid"] or_else "", allocator),
+		description         = strings.clone(kv["description"] or_else "", allocator),
+		dependencies        = catalog.kv_split_list(kv["dependencies"] or_else "", allocator),
+		editor_only         = catalog.kv_parse_bool(kv["editor_only"] or_else ""),
+		disabled_by_default = catalog.kv_parse_bool(kv["disabled_by_default"] or_else ""),
+	}
 	return m, true, true
 }

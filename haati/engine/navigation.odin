@@ -38,6 +38,7 @@ NavMesh_Dirty_Proc :: #type proc(bounds_min, bounds_max: [3]f32)
 
 @(private = "file")
 _nav_dirty: struct {
+	mu:         sync.Mutex,
 	callback:   NavMesh_Dirty_Proc,
 	pending:    bool,
 	bounds_min: [3]f32,
@@ -45,10 +46,14 @@ _nav_dirty: struct {
 }
 
 navmesh_set_dirty_callback :: proc(cb: NavMesh_Dirty_Proc) {
+	sync.mutex_lock(&_nav_dirty.mu)
 	_nav_dirty.callback = cb
+	sync.mutex_unlock(&_nav_dirty.mu)
 }
 
 navmesh_notify_geometry_changed :: proc(bounds_min, bounds_max: [3]f32) {
+	cb: NavMesh_Dirty_Proc
+	sync.mutex_lock(&_nav_dirty.mu)
 	if !_nav_dirty.pending {
 		_nav_dirty.bounds_min = bounds_min
 		_nav_dirty.bounds_max = bounds_max
@@ -61,14 +66,24 @@ navmesh_notify_geometry_changed :: proc(bounds_min, bounds_max: [3]f32) {
 		_nav_dirty.bounds_max.y = max(_nav_dirty.bounds_max.y, bounds_max.y)
 		_nav_dirty.bounds_max.z = max(_nav_dirty.bounds_max.z, bounds_max.z)
 	}
-	if _nav_dirty.callback != nil {
-		_nav_dirty.callback(bounds_min, bounds_max)
+	cb = _nav_dirty.callback
+	sync.mutex_unlock(&_nav_dirty.mu)
+	if cb != nil {
+		cb(bounds_min, bounds_max)
 	}
 	reflection_probes_notify_geometry_changed(bounds_min, bounds_max)
 	world_sdf_mark_dirty()
 }
 
+navmesh_has_pending_dirty :: proc() -> bool {
+	sync.mutex_lock(&_nav_dirty.mu)
+	defer sync.mutex_unlock(&_nav_dirty.mu)
+	return _nav_dirty.pending
+}
+
 navmesh_consume_dirty :: proc() -> (dirty: bool, min_b, max_b: [3]f32) {
+	sync.mutex_lock(&_nav_dirty.mu)
+	defer sync.mutex_unlock(&_nav_dirty.mu)
 	if !_nav_dirty.pending do return false, {}, {}
 	min_b = _nav_dirty.bounds_min
 	max_b = _nav_dirty.bounds_max
@@ -122,12 +137,12 @@ navmesh_set_active :: proc(nm: NavMesh) {
 	_active_navmesh.ready = true
 }
 
-// Main-thread convenience accessor. Worker threads must use `navmesh_read_lock` / `navmesh_read_unlock`.
-navmesh_get_active :: proc() -> ^NavMesh {
+// Thread-safe check for whether an active NavMesh is currently registered.
+// Callers reading NavMesh geometry/polys MUST use `navmesh_read_lock` / `navmesh_read_unlock`.
+navmesh_has_active :: proc() -> bool {
 	sync.rw_mutex_shared_lock(&_active_navmesh.mu)
 	defer sync.rw_mutex_shared_unlock(&_active_navmesh.mu)
-	if !_active_navmesh.ready do return nil
-	return &_active_navmesh.nm
+	return _active_navmesh.ready
 }
 
 // Acquires a shared reader lock on the active NavMesh. Callers MUST always `defer navmesh_read_unlock()` even if `nil` is returned.
@@ -715,7 +730,9 @@ navmesh_find_path :: proc(
 		left := portals[pi].left
 
 		if _nav_triarea2_xz(apex, portal_right, right) >= 0 {
-			if _nav_xz_equal(apex, portal_right) || _nav_xz_equal(apex, portal_left) || _nav_triarea2_xz(apex, portal_left, right) < 0 {
+			area_lr := _nav_triarea2_xz(apex, portal_left, right)
+			opp_180 := area_lr == 0 && ((portal_left.x - apex.x) * (right.x - apex.x) + (portal_left.z - apex.z) * (right.z - apex.z) < 0)
+			if _nav_xz_equal(apex, portal_left) || area_lr < 0 || opp_180 {
 				portal_right = right
 				right_idx = pi
 			} else {
@@ -734,7 +751,9 @@ navmesh_find_path :: proc(
 		}
 
 		if _nav_triarea2_xz(apex, portal_left, left) <= 0 {
-			if _nav_xz_equal(apex, portal_left) || _nav_xz_equal(apex, portal_right) || _nav_triarea2_xz(apex, portal_right, left) > 0 {
+			area_rl := _nav_triarea2_xz(apex, portal_right, left)
+			opp_180 := area_rl == 0 && ((portal_right.x - apex.x) * (left.x - apex.x) + (portal_right.z - apex.z) * (left.z - apex.z) < 0)
+			if _nav_xz_equal(apex, portal_right) || area_rl > 0 || opp_180 {
 				portal_left = left
 				left_idx = pi
 			} else {

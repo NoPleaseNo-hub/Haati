@@ -19,7 +19,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:net"
 
-HANDSHAKE :: "WELCOME MOONHUG-MCP 1\n"
+HANDSHAKE :: "WELCOME HAATI-MCP 1\n"
 MAX_FRAME :: 16 * 1024 * 1024
 
 // Written by the editor next to engine UserSettings AND local state cache so external

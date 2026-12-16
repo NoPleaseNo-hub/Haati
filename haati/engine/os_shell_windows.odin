@@ -6,14 +6,29 @@ package engine
 // Uses native Win32 Shell32 APIs (`SHFileOperationW` & `ShellExecuteW`) for <1ms
 // non-blocking execution without spawning PowerShell or cmd.exe subprocesses.
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import win32 "core:sys/windows"
+import core "core"
 
 foreign import shell32 "system:Shell32.lib"
+foreign import user32 "system:User32.lib"
+
+@(private = "file")
+_WNDENUMPROC :: #type proc "system" (hwnd: win32.HWND, lparam: win32.LPARAM) -> win32.BOOL
+
+@(default_calling_convention = "system")
+foreign user32 {
+	@(private = "file")
+	EnumThreadWindows :: proc(dwThreadId: win32.DWORD, lpfn: _WNDENUMPROC, lParam: win32.LPARAM) -> win32.BOOL ---
+	@(private = "file")
+	GetAsyncKeyState :: proc(vKey: i32) -> i16 ---
+}
 
 @(private = "file")
 FO_DELETE          :: u32(0x0003)
@@ -43,10 +58,50 @@ foreign shell32 {
 	SHFileOperationW :: proc(lpFileOp: ^SHFILEOPSTRUCTW) -> i32 ---
 }
 
+@(private = "file")
+_collect_nested_dir_links :: proc(dir: string, out: ^[dynamic]string) -> bool {
+	h, err := os.open(dir)
+	if err != nil do return false
+	defer os.close(h)
+	entries, rerr := os.read_dir(h, -1, context.temp_allocator)
+	if rerr != nil do return false
+	defer os.file_info_slice_delete(entries, context.temp_allocator)
+	for e in entries {
+		if e.name == "." || e.name == ".." do continue
+		child, jerr := filepath.join({dir, e.name}, context.temp_allocator)
+		if jerr != nil || child == "" do return false
+		if e.type == .Symlink || os_is_symlink_or_junction(child) {
+			append(out, child)
+			continue
+		}
+		if e.type == .Directory {
+			if !_collect_nested_dir_links(child, out) do return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+_unlink_nested_dir_links :: proc(dir: string) -> bool {
+	links := make([dynamic]string, 0, 8, context.temp_allocator)
+	if !_collect_nested_dir_links(dir, &links) do return false
+	for lnk in links {
+		if !os_remove_dir_link(lnk) do return false
+	}
+	return true
+}
+
 // Moves a file or directory into the OS Recycle Bin cleanly (no permanent delete).
 os_move_to_trash :: proc(path: string) -> bool {
 	abs, abs_err := filepath.abs(path, context.temp_allocator)
 	if abs_err != nil do abs = path
+	// Refuse direct symlinks/junctions (callers must unlink via os_remove_dir_link),
+	// and fail closed if any nested directory/symlink cannot be enumerated or unlinked
+	// BEFORE handing the tree to SHFileOperationW.
+	if os_is_symlink_or_junction(abs) do return false
+	if os.is_dir(abs) {
+		if !_unlink_nested_dir_links(abs) do return false
+	}
 	win_path, _ := strings.replace_all(abs, "/", "\\", context.temp_allocator)
 	// SHFileOperationW requires no trailing backslash on directories and double-NUL termination (\0\0)
 	for len(win_path) > 3 && strings.ends_with(win_path, "\\") {
@@ -55,7 +110,7 @@ os_move_to_trash :: proc(path: string) -> bool {
 
 	wstr := win32.utf8_to_utf16(win_path, context.temp_allocator)
 	if len(wstr) == 0 {
-		return os.remove(abs) == nil
+		return false
 	}
 	double_nul := make([]u16, len(wstr) + 2, context.temp_allocator)
 	copy(double_nul[:len(wstr)], wstr)
@@ -70,10 +125,8 @@ os_move_to_trash :: proc(path: string) -> bool {
 	wolf_guard_blocking_begin()
 	res := SHFileOperationW(&op)
 	wolf_guard_blocking_end()
-	if res == 0 && !bool(op.fAnyOperationsAborted) {
-		return true
-	}
-	return os.remove(abs) == nil
+	// NEVER fall back to permanent `os.remove`: user cancel or Recycle Bin error must preserve files.
+	return res == 0 && !bool(op.fAnyOperationsAborted)
 }
 
 // Opens a file or folder with its OS-associated application.
@@ -95,8 +148,6 @@ os_reveal_in_os :: proc(path: string) -> bool {
 	inst := win32.ShellExecuteW(nil, win32.L("open"), win32.L("explorer.exe"), wargs, nil, win32.SW_SHOWNORMAL)
 	return uintptr(inst) > 32
 }
-
-OS_Folder_Pick_Callback :: #type proc(userdata: rawptr, selected_dir: string)
 
 @(private = "file")
 _CLSCTX_INPROC_SERVER :: u32(0x1)
@@ -187,6 +238,28 @@ _Folder_Pick_Job :: struct {
 }
 
 @(private = "file")
+_Folder_Pick_Commit :: struct {
+	cb:       OS_Folder_Pick_Callback,
+	userdata: rawptr,
+	picked:   string,
+}
+
+@(private = "file")
+_folder_pick_commit_main :: proc(raw: rawptr) {
+	c := (^_Folder_Pick_Commit)(raw)
+	if c == nil do return
+	alloc := runtime.default_allocator()
+	defer {
+		if c.picked != "" do delete(c.picked, alloc)
+		free(c, alloc)
+	}
+	if intrinsics.atomic_load_explicit(&_os_folder_pick_shutting_down, .Acquire) != 0 do return
+	if c.cb != nil {
+		c.cb(c.userdata, c.picked)
+	}
+}
+
+@(private = "file")
 _folder_pick_thread_proc :: proc "system" (param: rawptr) -> win32.DWORD {
 	context = runtime.default_context()
 	j := (^_Folder_Pick_Job)(param)
@@ -248,16 +321,69 @@ _folder_pick_thread_proc :: proc "system" (param: rawptr) -> win32.DWORD {
 		}
 	}
 
-	if j.cb != nil {
-		j.cb(j.userdata, picked)
+	if j.cb != nil && intrinsics.atomic_load_explicit(&_os_folder_pick_shutting_down, .Acquire) == 0 && core.job_system_is_running() {
+		commit := new(_Folder_Pick_Commit, alloc)
+		commit.cb       = j.cb
+		commit.userdata = j.userdata
+		if picked != "" {
+			commit.picked = strings.clone(picked, alloc)
+		}
+		core.job_commit_main(_folder_pick_commit_main, rawptr(commit))
 	}
 	return 0
+}
+
+@(private = "file")
+_Folder_Pick_Thread_Entry :: struct {
+	handle: win32.HANDLE,
+	tid:    win32.DWORD,
+}
+@(private = "file")
+_fp_threads_mu: sync.Mutex
+@(private = "file")
+_fp_threads: [dynamic]_Folder_Pick_Thread_Entry
+
+@(private = "file")
+_fp_close_thread_window_cb :: proc "system" (hwnd: win32.HWND, lparam: win32.LPARAM) -> win32.BOOL {
+	_ = lparam
+	win32.PostMessageW(hwnd, win32.WM_CLOSE, 0, 0)
+	return win32.TRUE
+}
+
+@(private = "package")
+_os_folder_pick_windows_shutdown :: proc() {
+	entries := make([dynamic]_Folder_Pick_Thread_Entry, 0, 4, context.temp_allocator)
+	sync.mutex_lock(&_fp_threads_mu)
+	if _fp_threads != nil {
+		for e in _fp_threads do append(&entries, e)
+		delete(_fp_threads)
+		_fp_threads = nil
+	}
+	sync.mutex_unlock(&_fp_threads_mu)
+
+	for e in entries {
+		if e.handle == nil do continue
+		for attempt in 0 ..< 4 {
+			if e.tid != 0 {
+				EnumThreadWindows(e.tid, _fp_close_thread_window_cb, 0)
+			}
+			wait_ms := win32.DWORD(150 if attempt < 3 else 1000)
+			if win32.WaitForSingleObject(e.handle, wait_ms) == win32.WAIT_OBJECT_0 {
+				break
+			}
+		}
+		win32.CloseHandle(e.handle)
+	}
 }
 
 // Opens the modern Windows Explorer folder picker (IFileOpenDialog + FOS_PICKFOLDERS) on a
 // dedicated Single-Threaded Apartment OS thread so SDL3 GPU/WASAPI COM MTA never degrades
 // into the legacy Win95 SHBrowseForFolder tree dialog.
 os_pick_folder_async :: proc(owner_hwnd: rawptr, default_dir: string, title: string, cb: OS_Folder_Pick_Callback, userdata: rawptr = nil) {
+	if intrinsics.atomic_load_explicit(&_os_folder_pick_shutting_down, .Acquire) != 0 {
+		if cb != nil do cb(userdata, "")
+		return
+	}
 	alloc := runtime.default_allocator()
 	job := new(_Folder_Pick_Job, alloc)
 	job.owner_hwnd  = win32.HWND(owner_hwnd)
@@ -266,9 +392,29 @@ os_pick_folder_async :: proc(owner_hwnd: rawptr, default_dir: string, title: str
 	job.cb          = cb
 	job.userdata    = userdata
 
-	th := win32.CreateThread(nil, 0, _folder_pick_thread_proc, rawptr(job), 0, nil)
+	tid: win32.DWORD = 0
+	th := win32.CreateThread(nil, 0, _folder_pick_thread_proc, rawptr(job), 0, &tid)
 	if th != nil {
-		win32.CloseHandle(th)
+		sync.mutex_lock(&_fp_threads_mu)
+		if _fp_threads == nil {
+			_fp_threads = make([dynamic]_Folder_Pick_Thread_Entry, 0, 4, alloc)
+		}
+		// Reap any already-exited picker handles so OS handles never accumulate across sessions.
+		for i := len(_fp_threads) - 1; i >= 0; i -= 1 {
+			if win32.WaitForSingleObject(_fp_threads[i].handle, 0) == win32.WAIT_OBJECT_0 {
+				win32.CloseHandle(_fp_threads[i].handle)
+				unordered_remove(&_fp_threads, i)
+			}
+		}
+		if intrinsics.atomic_load_explicit(&_os_folder_pick_shutting_down, .Acquire) != 0 {
+			sync.mutex_unlock(&_fp_threads_mu)
+			if tid != 0 do EnumThreadWindows(tid, _fp_close_thread_window_cb, 0)
+			_ = win32.WaitForSingleObject(th, 1000)
+			win32.CloseHandle(th)
+			return
+		}
+		append(&_fp_threads, _Folder_Pick_Thread_Entry{handle = th, tid = tid})
+		sync.mutex_unlock(&_fp_threads_mu)
 		return
 	}
 	delete(job.default_dir, alloc)
@@ -277,4 +423,9 @@ os_pick_folder_async :: proc(owner_hwnd: rawptr, default_dir: string, title: str
 	if cb != nil {
 		cb(userdata, "")
 	}
+}
+
+// Queries whether Shift is currently held (safe to call before SDL/window init).
+os_shift_key_held :: proc() -> bool {
+	return (u16(GetAsyncKeyState(0x10)) & 0x8000) != 0
 }

@@ -57,6 +57,7 @@ draw_ref_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
 		mark_inspector_changed()
 	}
 
+	im.SetNextWindowSizeConstraints({520, 350}, {660, 490})
 	if im.BeginPopup(popup_id) {
 		if len(keys) == 0 {
 			im.TextDisabled("Add `ref:\"TypeName\"` or `ref:\"@Tag\"` field tag to enable picker")

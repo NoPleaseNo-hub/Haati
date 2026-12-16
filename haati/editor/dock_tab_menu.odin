@@ -23,7 +23,22 @@ import "core:strconv"
 import "core:strings"
 
 @(private = "file")
-_context_tab_title: cstring
+_context_tab_title_buf: [256]u8
+
+@(private = "file")
+_set_context_tab_title :: proc(title: cstring) {
+	if title == nil {
+		_context_tab_title_buf[0] = 0
+		return
+	}
+	widgets.buf_set(_context_tab_title_buf[:], string(title))
+}
+
+@(private = "file")
+_get_context_tab_title :: proc() -> cstring {
+	if _context_tab_title_buf[0] == 0 do return nil
+	return cstring(raw_data(_context_tab_title_buf[:]))
+}
 
 // Walk the dockspace tree and give every leaf node a menu button. Call from
 // the dockspace host window, after im.DockSpace.
@@ -145,7 +160,7 @@ _tab_menu_node :: proc(node: ^im.DockNode) {
 			if clicked {
 				im.StopMouseMovingWindow()
 				im.ClearActiveID()
-				_context_tab_title = active_title
+				_set_context_tab_title(active_title)
 				im.OpenPopup(popup)
 			}
 
@@ -201,7 +216,7 @@ _tab_menu_node :: proc(node: ^im.DockNode) {
 								if tab.ID_ != tab_bar.SelectedTabId {
 									im.TabBarQueueFocus(tab_bar, &tab)
 								}
-								_context_tab_title = tab_title
+								_set_context_tab_title(tab_title)
 								im.OpenPopup(popup)
 							}
 							break
@@ -238,6 +253,8 @@ _tab_menu_node :: proc(node: ^im.DockNode) {
 		if im.BeginPopup(popup, {}) {
 			_tab_menu_contents(node)
 			im.EndPopup()
+		} else if !im.IsPopupOpen("", im.PopupFlags_AnyPopupId) {
+			_context_tab_title_buf[0] = 0
 		}
 	}
 	im.End()
@@ -312,7 +329,7 @@ close_editor_view :: proc(title: cstring) {
 @(private = "file")
 _tab_menu_contents :: proc(node: ^im.DockNode) {
 	// Acts on the tab right-clicked (or the tab the node is currently showing).
-	active_title: cstring = _context_tab_title
+	active_title: cstring = _get_context_tab_title()
 	if active_title == nil && node.VisibleWindow != nil {
 		active_title = node.VisibleWindow.Name
 	}

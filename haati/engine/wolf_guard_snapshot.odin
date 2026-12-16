@@ -26,7 +26,7 @@ import "core:hash"
 import "core:math"
 import "core:mem"
 import "core:mem/virtual"
-import "core:reflect"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -65,11 +65,12 @@ _WG_Schema_Entry :: struct {
 
 @(private = "file")
 _WG_Staged_Comp :: struct {
-	key:      TypeKey,
-	local_id: Local_ID,
-	enabled:  bool,
-	is_pod:   bool,
-	payload:  []u8,
+	key:          TypeKey,
+	local_id:     Local_ID,
+	enabled:      bool,
+	nested_owned: bool,
+	is_pod:       bool,
+	payload:      []u8,
 }
 
 @(private = "file")
@@ -81,9 +82,16 @@ _WG_Staged_Entity :: struct {
 	scale:                   [3]f32,
 	render_layer:            u32,
 	custom_time_scale:       f32,
-	flags:                   u8, // bit0=is_active, bit1=nested_owned, bit2=has_custom_ts, bit3=ignore_global_ts
+	flags:                   u8, // bit0=is_active, bit1=nested_owned, bit2=has_custom_ts, bit3=ignore_global_ts, bit4=has_tags
 	name:                    string,
+	tags:                    []string,
 	comps:                   []_WG_Staged_Comp,
+}
+
+@(private = "file")
+_WG_Entity_Key :: struct {
+	lid:          Local_ID,
+	nested_owned: bool,
 }
 
 @(private = "file")
@@ -94,13 +102,34 @@ _WG_Stage_Slot :: struct {
 	scene_kind:       Scene_Kind,
 	root_lid:         Local_ID,
 	full_reset:       bool,
-	ordered_lids:     []Local_ID,
+	ordered_lids:     []_WG_Entity_Key,
 	dirty_entities:   []_WG_Staged_Entity,
 	used_schemas:     [TypeKey]bool,
 	target_vault:     Wolf_Guard_Vault_Handle,
-	out_bytes_ptr:    ^[]u8,
+	capture_bytes:    bool,
+	out_bytes:        []u8,
 	out_alloc:        runtime.Allocator,
+	meta_blob:        []u8,
 	stage_us:         f64,
+}
+
+@(private = "file")
+_WG_META_MAGIC :: "HTWGM001"
+
+@(private = "file")
+_WG_Nested_Runtime_Meta :: struct {
+	source_root_id:    Local_ID,
+	expand_parent_lid: Local_ID,
+	source_of_inst:    map[Local_ID]Local_ID,
+}
+
+@(private = "file")
+_WG_Scene_Meta :: struct {
+	nested_scenes:        [dynamic]NestedScene,
+	nested_rt:            [dynamic]_WG_Nested_Runtime_Meta,
+	breadcrumb_data:      map[Local_ID]Breadcrumb,
+	breadcrumb_synth_seq: u32,
+	unknown_components:   [dynamic]Unknown_Component,
 }
 
 @(private = "file")
@@ -147,7 +176,7 @@ _wg_snap: struct {
 	cache_arena_ready: [2]bool,
 	cache_cur:         int,
 	cache_scene_sid:   u32,
-	cache_by_lid:      map[Local_ID]_WG_Cache_Slice,
+	cache_by_lid:      map[_WG_Entity_Key]_WG_Cache_Slice,
 	cache_schemas:     [TypeKey]bool,
 
 	// Lock-free telemetry read by Shield HUD pill
@@ -231,11 +260,7 @@ _fnv1a64_u64 :: #force_inline proc "contextless" (h: u64, v: u64) -> u64 {
 @(private = "file")
 _field_has_json_skip :: proc(tag: string) -> bool {
 	if tag == "" do return false
-	s := reflect.Struct_Tag(tag)
-	if jv, ok := reflect.struct_tag_lookup(s, "json"); ok {
-		return jv == "-" || strings.has_prefix(jv, "-,")
-	}
-	return false
+	return struct_tag_is_transient(tag)
 }
 
 @(private = "file")
@@ -258,25 +283,29 @@ _wg_type_is_flat_pod :: proc(ti: ^runtime.Type_Info, is_top_comp := false, depth
 	if base == nil do return false
 
 	#partial switch info in base.variant {
-	case runtime.Type_Info_Boolean,
-	     runtime.Type_Info_Integer,
-	     runtime.Type_Info_Rune,
-	     runtime.Type_Info_Float,
-	     runtime.Type_Info_Complex,
-	     runtime.Type_Info_Quaternion,
-	     runtime.Type_Info_Enum,
-	     runtime.Type_Info_Bit_Set,
-	     runtime.Type_Info_Matrix,
-	     runtime.Type_Info_Simd_Vector:
+	case ^runtime.Type_Info_Boolean,
+	     ^runtime.Type_Info_Integer,
+	     ^runtime.Type_Info_Rune,
+	     ^runtime.Type_Info_Float,
+	     ^runtime.Type_Info_Complex,
+	     ^runtime.Type_Info_Quaternion,
+	     ^runtime.Type_Info_Enum,
+	     ^runtime.Type_Info_Bit_Set,
+	     ^runtime.Type_Info_Bit_Field,
+	     ^runtime.Type_Info_Matrix,
+	     ^runtime.Type_Info_Simd_Vector:
 		return true
 
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		return _wg_type_is_flat_pod(info.elem, false, depth + 1)
 
-	case runtime.Type_Info_Enumerated_Array:
+	case ^runtime.Type_Info_Enumerated_Array:
 		return _wg_type_is_flat_pod(info.elem, false, depth + 1)
 
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+		return _wg_type_is_flat_pod(info.elem, false, depth + 1)
+
+	case ^runtime.Type_Info_Struct:
 		if .raw_union in info.flags do return false
 		count := int(info.field_count)
 		for i in 0 ..< count {
@@ -301,61 +330,127 @@ _wg_type_is_flat_pod :: proc(ti: ^runtime.Type_Info, is_top_comp := false, depth
 	}
 }
 
+// Computes a cycle-safe, collision-free structural layout hash for `ti`.
+// Uses an active recursion stack to break cyclic unions/structs plus a subtree memo map
+// so repeated non-cyclic primitives/structs (e.g. `{f32, i32, f32, i32}` vs `{f32, i32, i32, f32}`)
+// keep their full distinct hashes without DAG blowup.
+wg_hash_type_layout :: proc(ti: ^runtime.Type_Info) -> u64 {
+	return _wg_hash_type_layout(14695981039346656037, ti, false, 0)
+}
+
+@(private = "file")
+_wg_type_hash_self :: proc(
+	ti:          ^runtime.Type_Info,
+	is_top_comp: bool,
+	depth:       int,
+	active:      ^map[typeid]u32,
+	memo:        ^map[typeid]u64,
+) -> (h: u64, hit_cycle: bool) {
+	SEED :: u64(14695981039346656037)
+	if ti == nil || depth > WG_SNAPSHOT_MAX_DEPTH do return SEED, false
+	if ord, in_cycle := active^[ti.id]; in_cycle {
+		// Deterministic depth/ordinal back-edge marker (prevents infinite recursion on cyclic unions/types)
+		return _fnv1a64_u64(0xCAFE_0001_0000_0000, u64(ord)), true
+	}
+	if !is_top_comp {
+		if cached, ok := memo^[ti.id]; ok {
+			return cached, false
+		}
+	}
+
+	active^[ti.id] = u32(depth + 1)
+	defer delete_key(active, ti.id)
+
+	out := _fnv1a64_u64(SEED, u64(ti.size))
+	out = _fnv1a64_u64(out, u64(ti.align))
+	cyc := false
+
+	base := runtime.type_info_base(ti)
+	if base != nil {
+		#partial switch info in base.variant {
+		case ^runtime.Type_Info_Boolean:    out = _fnv1a64_u64(out, 1)
+		case ^runtime.Type_Info_Integer:    out = _fnv1a64_u64(out, info.signed ? 2 : 3)
+		case ^runtime.Type_Info_Float:      out = _fnv1a64_u64(out, 4)
+		case ^runtime.Type_Info_Rune:       out = _fnv1a64_u64(out, 5)
+		case ^runtime.Type_Info_String:     out = _fnv1a64_u64(out, info.is_cstring ? 6 : 7)
+		case ^runtime.Type_Info_Enum:       out = _fnv1a64_u64(out, 8)
+		case ^runtime.Type_Info_Bit_Set:    out = _fnv1a64_u64(out, 9)
+		case ^runtime.Type_Info_Bit_Field:  out = _fnv1a64_u64(out, 18)
+		case ^runtime.Type_Info_Quaternion: out = _fnv1a64_u64(out, 10)
+		case ^runtime.Type_Info_Matrix:     out = _fnv1a64_u64(out, 11)
+		case ^runtime.Type_Info_Map:
+			out = _fnv1a64_u64(out, 19)
+			kh, kc := _wg_type_hash_self(info.key, false, depth + 1, active, memo)
+			vh, vc := _wg_type_hash_self(info.value, false, depth + 1, active, memo)
+			out = _fnv1a64_u64(_fnv1a64_u64(out, kh), vh)
+			cyc = kc || vc
+		case ^runtime.Type_Info_Array:
+			out = _fnv1a64_u64(out, 12)
+			out = _fnv1a64_u64(out, u64(info.count))
+			eh, ec := _wg_type_hash_self(info.elem, false, depth + 1, active, memo)
+			out = _fnv1a64_u64(out, eh)
+			cyc = ec
+		case ^runtime.Type_Info_Enumerated_Array:
+			out = _fnv1a64_u64(out, 13)
+			out = _fnv1a64_u64(out, u64(info.count))
+			eh, ec := _wg_type_hash_self(info.elem, false, depth + 1, active, memo)
+			out = _fnv1a64_u64(out, eh)
+			cyc = ec
+		case ^runtime.Type_Info_Slice:
+			out = _fnv1a64_u64(out, 14)
+			eh, ec := _wg_type_hash_self(info.elem, false, depth + 1, active, memo)
+			out = _fnv1a64_u64(out, eh)
+			cyc = ec
+		case ^runtime.Type_Info_Dynamic_Array:
+			out = _fnv1a64_u64(out, 15)
+			eh, ec := _wg_type_hash_self(info.elem, false, depth + 1, active, memo)
+			out = _fnv1a64_u64(out, eh)
+			cyc = ec
+		case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+			out = _fnv1a64_u64(out, 20)
+			out = _fnv1a64_u64(out, u64(info.capacity))
+			eh, ec := _wg_type_hash_self(info.elem, false, depth + 1, active, memo)
+			out = _fnv1a64_u64(out, eh)
+			cyc = ec
+		case ^runtime.Type_Info_Union:
+			out = _fnv1a64_u64(out, 16)
+			out = _fnv1a64_u64(out, u64(len(info.variants)))
+			for v in info.variants {
+				vh, vc := _wg_type_hash_self(v, false, depth + 1, active, memo)
+				out = _fnv1a64_u64(out, vh)
+				if vc do cyc = true
+			}
+		case ^runtime.Type_Info_Struct:
+			out = _fnv1a64_u64(out, 17)
+			count := int(info.field_count)
+			for i in 0 ..< count {
+				off := info.offsets[i]
+				if is_top_comp && off < size_of(CompData) do continue
+				if _field_has_json_skip(info.tags[i]) do continue
+				out = _fnv1a64_step(out, transmute([]u8)info.names[i])
+				out = _fnv1a64_u64(out, u64(off))
+				fh, fc := _wg_type_hash_self(info.types[i], false, depth + 1, active, memo)
+				out = _fnv1a64_u64(out, fh)
+				if fc do cyc = true
+			}
+		case:
+			out = _fnv1a64_u64(out, 99)
+		}
+	}
+
+	if !is_top_comp && !cyc {
+		memo^[ti.id] = out
+	}
+	return out, cyc
+}
+
 @(private = "file")
 _wg_hash_type_layout :: proc(h: u64, ti: ^runtime.Type_Info, is_top_comp := false, depth := 0) -> u64 {
 	if ti == nil || depth > WG_SNAPSHOT_MAX_DEPTH do return h
-	out := _fnv1a64_u64(h, u64(ti.size))
-	out = _fnv1a64_u64(out, u64(ti.align))
-
-	base := runtime.type_info_base(ti)
-	if base == nil do return out
-
-	#partial switch info in base.variant {
-	case runtime.Type_Info_Boolean:    return _fnv1a64_u64(out, 1)
-	case runtime.Type_Info_Integer:    return _fnv1a64_u64(out, info.signed ? 2 : 3)
-	case runtime.Type_Info_Float:      return _fnv1a64_u64(out, 4)
-	case runtime.Type_Info_Rune:       return _fnv1a64_u64(out, 5)
-	case runtime.Type_Info_String:     return _fnv1a64_u64(out, info.is_cstring ? 6 : 7)
-	case runtime.Type_Info_Enum:       return _fnv1a64_u64(out, 8)
-	case runtime.Type_Info_Bit_Set:    return _fnv1a64_u64(out, 9)
-	case runtime.Type_Info_Quaternion: return _fnv1a64_u64(out, 10)
-	case runtime.Type_Info_Matrix:     return _fnv1a64_u64(out, 11)
-	case runtime.Type_Info_Array:
-		out = _fnv1a64_u64(out, 12)
-		out = _fnv1a64_u64(out, u64(info.count))
-		return _wg_hash_type_layout(out, info.elem, false, depth + 1)
-	case runtime.Type_Info_Enumerated_Array:
-		out = _fnv1a64_u64(out, 13)
-		out = _fnv1a64_u64(out, u64(info.count))
-		return _wg_hash_type_layout(out, info.elem, false, depth + 1)
-	case runtime.Type_Info_Slice:
-		out = _fnv1a64_u64(out, 14)
-		return _wg_hash_type_layout(out, info.elem, false, depth + 1)
-	case runtime.Type_Info_Dynamic_Array:
-		out = _fnv1a64_u64(out, 15)
-		return _wg_hash_type_layout(out, info.elem, false, depth + 1)
-	case runtime.Type_Info_Union:
-		out = _fnv1a64_u64(out, 16)
-		out = _fnv1a64_u64(out, u64(len(info.variants)))
-		for v in info.variants {
-			out = _wg_hash_type_layout(out, v, false, depth + 1)
-		}
-		return out
-	case runtime.Type_Info_Struct:
-		out = _fnv1a64_u64(out, 17)
-		count := int(info.field_count)
-		for i in 0 ..< count {
-			off := info.offsets[i]
-			if is_top_comp && off < size_of(CompData) do continue
-			if _field_has_json_skip(info.tags[i]) do continue
-			out = _fnv1a64_step(out, transmute([]u8)info.names[i])
-			out = _fnv1a64_u64(out, u64(off))
-			out = _wg_hash_type_layout(out, info.types[i], false, depth + 1)
-		}
-		return out
-	case:
-		return _fnv1a64_u64(out, 99)
-	}
+	active := make(map[typeid]u32, 32, context.temp_allocator)
+	memo   := make(map[typeid]u64, 64, context.temp_allocator)
+	th, _ := _wg_type_hash_self(ti, is_top_comp, depth, &active, &memo)
+	return _fnv1a64_u64(h, th)
 }
 
 @(private = "file")
@@ -639,19 +734,20 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 	if base == nil do return
 
 	#partial switch info in base.variant {
-	case runtime.Type_Info_Boolean,
-	     runtime.Type_Info_Integer,
-	     runtime.Type_Info_Rune,
-	     runtime.Type_Info_Float,
-	     runtime.Type_Info_Complex,
-	     runtime.Type_Info_Quaternion,
-	     runtime.Type_Info_Enum,
-	     runtime.Type_Info_Bit_Set,
-	     runtime.Type_Info_Matrix,
-	     runtime.Type_Info_Simd_Vector:
+	case ^runtime.Type_Info_Boolean,
+	     ^runtime.Type_Info_Integer,
+	     ^runtime.Type_Info_Rune,
+	     ^runtime.Type_Info_Float,
+	     ^runtime.Type_Info_Complex,
+	     ^runtime.Type_Info_Quaternion,
+	     ^runtime.Type_Info_Enum,
+	     ^runtime.Type_Info_Bit_Set,
+	     ^runtime.Type_Info_Bit_Field,
+	     ^runtime.Type_Info_Matrix,
+	     ^runtime.Type_Info_Simd_Vector:
 		_wg_put_bytes(b, ([^]u8)(ptr)[:ti.size])
 
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		if info.is_cstring {
 			cs := (cast(^cstring)ptr)^
 			s := cs != nil ? string(cs) : ""
@@ -661,7 +757,7 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 			_wg_put_str(b, s)
 		}
 
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
 			_wg_put_bytes(b, ([^]u8)(ptr)[:ti.size])
 		} else {
@@ -671,7 +767,7 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 			}
 		}
 
-	case runtime.Type_Info_Enumerated_Array:
+	case ^runtime.Type_Info_Enumerated_Array:
 		if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
 			_wg_put_bytes(b, ([^]u8)(ptr)[:ti.size])
 		} else {
@@ -681,11 +777,11 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 			}
 		}
 
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		raw_s := cast(^runtime.Raw_Slice)ptr
-		n := raw_s.data != nil ? max(raw_s.len, 0) : 0
+		n := (raw_s.data != nil || info.elem_size == 0) ? max(raw_s.len, 0) : 0
 		_wg_put_u32(b, u32(n))
-		if n > 0 {
+		if n > 0 && info.elem_size > 0 {
 			if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
 				_wg_put_bytes(b, ([^]u8)(raw_s.data)[:n * info.elem_size])
 			} else {
@@ -696,11 +792,11 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 			}
 		}
 
-	case runtime.Type_Info_Dynamic_Array:
+	case ^runtime.Type_Info_Dynamic_Array:
 		raw_d := cast(^runtime.Raw_Dynamic_Array)ptr
-		n := raw_d.data != nil ? max(raw_d.len, 0) : 0
+		n := (raw_d.data != nil || info.elem_size == 0) ? max(raw_d.len, 0) : 0
 		_wg_put_u32(b, u32(n))
-		if n > 0 {
+		if n > 0 && info.elem_size > 0 {
 			if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
 				_wg_put_bytes(b, ([^]u8)(raw_d.data)[:n * info.elem_size])
 			} else {
@@ -711,24 +807,76 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 			}
 		}
 
-	case runtime.Type_Info_Union:
-		tag_ptr := rawptr(uintptr(ptr) + info.tag_offset)
-		tag: i64
-		switch info.tag_type.size {
-		case 1: tag = i64((cast(^u8)tag_ptr)^)
-		case 2: tag = i64((cast(^u16)tag_ptr)^)
-		case 4: tag = i64((cast(^u32)tag_ptr)^)
-		case 8: tag = i64((cast(^u64)tag_ptr)^)
+	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+		n := (cast(^int)(uintptr(ptr) + info.len_offset))^
+		if n < 0 || n > info.capacity do n = 0
+		_wg_put_u32(b, u32(n))
+		if n > 0 && info.elem_size > 0 {
+			if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
+				_wg_put_bytes(b, ([^]u8)(ptr)[:n * info.elem_size])
+			} else {
+				for i in 0 ..< n {
+					ep := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
+					_wg_write_value_binary(b, ep, info.elem, false, depth + 1)
+				}
+			}
 		}
-		idx := tag if info.no_nil else tag - 1
-		if idx < 0 || int(idx) >= len(info.variants) {
+
+	case ^runtime.Type_Info_Map:
+		rm := cast(^runtime.Raw_Map)ptr
+		if info.map_info == nil || rm.data == 0 || rm.len == 0 {
+			_wg_put_u32(b, 0)
+			return
+		}
+		_wg_put_u32(b, u32(rm.len))
+		ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(rm^, info.map_info)
+		cap_n := uintptr(runtime.map_cap(rm^))
+		if rm.len <= 1 {
+			for idx in uintptr(0) ..< cap_n {
+				if runtime.map_hash_is_valid(hs[idx]) {
+					kp := rawptr(runtime.map_cell_index_dynamic(ks, info.map_info.ks, idx))
+					vp := rawptr(runtime.map_cell_index_dynamic(vs, info.map_info.vs, idx))
+					_wg_write_value_binary(b, kp, info.key, false, depth + 1)
+					_wg_write_value_binary(b, vp, info.value, false, depth + 1)
+				}
+			}
+			return
+		}
+		// Canonical byte-lexicographic ordering so binary snapshot equality is deterministic across map rehashes.
+		entries := make([dynamic][]u8, 0, rm.len, context.temp_allocator)
+		for idx in uintptr(0) ..< cap_n {
+			if runtime.map_hash_is_valid(hs[idx]) {
+				kp := rawptr(runtime.map_cell_index_dynamic(ks, info.map_info.ks, idx))
+				vp := rawptr(runtime.map_cell_index_dynamic(vs, info.map_info.vs, idx))
+				eb := _WG_Buf{data = make([dynamic]u8, 0, max(info.key.size + info.value.size, 16), context.temp_allocator)}
+				_wg_write_value_binary(&eb, kp, info.key, false, depth + 1)
+				_wg_write_value_binary(&eb, vp, info.value, false, depth + 1)
+				append(&entries, eb.data[:])
+			}
+		}
+		slice.sort_by(entries[:], proc(a, b: []u8) -> bool {
+			return string(a) < string(b)
+		})
+		for eb in entries {
+			_wg_put_bytes(b, eb)
+		}
+
+	case ^runtime.Type_Info_Union:
+		vtid, is_nil := reflect_union_active_variant(ptr, info)
+		idx := i32(-1)
+		if !is_nil && vtid != nil {
+			for vt, vi in info.variants {
+				if vt != nil && vt.id == vtid { idx = i32(vi); break }
+			}
+		}
+		if idx < 0 {
 			_wg_put_i32(b, -1)
 		} else {
-			_wg_put_i32(b, i32(idx))
+			_wg_put_i32(b, idx)
 			_wg_write_value_binary(b, ptr, info.variants[idx], false, depth + 1)
 		}
 
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		if .raw_union in info.flags do return
 		count := int(info.field_count)
 		for i in 0 ..< count {
@@ -742,8 +890,205 @@ _wg_write_value_binary :: proc(b: ^_WG_Buf, ptr: rawptr, ti: ^runtime.Type_Info,
 }
 
 @(private = "file")
+_wg_type_min_wire_bytes :: proc(ti: ^runtime.Type_Info, is_top_comp := false, depth := 0) -> int {
+	if ti == nil || depth > WG_SNAPSHOT_MAX_DEPTH do return 0
+	tid := ti.id
+	if tid == typeid_of(Ref) || tid == typeid_of(PPtr) do return 24
+	if tid == typeid_of(Ref_Local) || tid == typeid_of(Owned) do return 8
+	if tid == typeid_of(Asset_GUID) || tid == typeid_of(uuid.Identifier) do return 16
+	if tid == typeid_of(Gameplay_Tag) do return 4
+	if tid == typeid_of(Handle) || tid == typeid_of(Transform_Handle) do return 0
+
+	base := runtime.type_info_base(ti)
+	if base == nil do return 0
+
+	#partial switch info in base.variant {
+	case ^runtime.Type_Info_Boolean,
+	     ^runtime.Type_Info_Integer,
+	     ^runtime.Type_Info_Rune,
+	     ^runtime.Type_Info_Float,
+	     ^runtime.Type_Info_Complex,
+	     ^runtime.Type_Info_Quaternion,
+	     ^runtime.Type_Info_Enum,
+	     ^runtime.Type_Info_Bit_Set,
+	     ^runtime.Type_Info_Bit_Field,
+	     ^runtime.Type_Info_Matrix,
+	     ^runtime.Type_Info_Simd_Vector:
+		return ti.size
+	case ^runtime.Type_Info_String,
+	     ^runtime.Type_Info_Slice,
+	     ^runtime.Type_Info_Dynamic_Array,
+	     ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array,
+	     ^runtime.Type_Info_Map,
+	     ^runtime.Type_Info_Union:
+		return 4
+	case ^runtime.Type_Info_Array:
+		return info.count * _wg_type_min_wire_bytes(info.elem, false, depth + 1)
+	case ^runtime.Type_Info_Enumerated_Array:
+		return info.count * _wg_type_min_wire_bytes(info.elem, false, depth + 1)
+	case ^runtime.Type_Info_Struct:
+		if .raw_union in info.flags do return 0
+		total := 0
+		for i in 0 ..< int(info.field_count) {
+			off := info.offsets[i]
+			if is_top_comp && off < size_of(CompData) do continue
+			if _field_has_json_skip(info.tags[i]) do continue
+			total += _wg_type_min_wire_bytes(info.types[i], false, depth + 1)
+		}
+		return total
+	}
+	return 0
+}
+
+// Recursively frees heap allocations owned by a reflected value decoded by `_wg_read_value_binary`.
+@(private = "file")
+_wg_cleanup_decoded_value :: proc(ptr: rawptr, ti: ^runtime.Type_Info, alloc: runtime.Allocator, is_top_comp := false, depth := 0) {
+	if ptr == nil || ti == nil || depth > WG_SNAPSHOT_MAX_DEPTH do return
+	tid := ti.id
+	if tid == typeid_of(Ref) ||
+	   tid == typeid_of(Ref_Local) ||
+	   tid == typeid_of(Owned) ||
+	   tid == typeid_of(PPtr) ||
+	   tid == typeid_of(Asset_GUID) ||
+	   tid == typeid_of(uuid.Identifier) ||
+	   tid == typeid_of(Gameplay_Tag) ||
+	   tid == typeid_of(Handle) ||
+	   tid == typeid_of(Transform_Handle) {
+		return
+	}
+
+	base := runtime.type_info_base(ti)
+	if base == nil do return
+
+	#partial switch info in base.variant {
+	case ^runtime.Type_Info_String:
+		if info.is_cstring {
+			cs := (cast(^cstring)ptr)^
+			if cs != nil {
+				delete(cs, alloc)
+				(cast(^cstring)ptr)^ = nil
+			}
+		} else {
+			s := (cast(^string)ptr)^
+			if len(s) > 0 {
+				delete(s, alloc)
+				(cast(^string)ptr)^ = ""
+			}
+		}
+
+	case ^runtime.Type_Info_Array:
+		if !_wg_type_is_flat_pod(info.elem, false, depth + 1) {
+			for i in 0 ..< info.count {
+				ep := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
+				_wg_cleanup_decoded_value(ep, info.elem, alloc, false, depth + 1)
+			}
+		}
+
+	case ^runtime.Type_Info_Enumerated_Array:
+		if !_wg_type_is_flat_pod(info.elem, false, depth + 1) {
+			for i in 0 ..< info.count {
+				ep := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
+				_wg_cleanup_decoded_value(ep, info.elem, alloc, false, depth + 1)
+			}
+		}
+
+	case ^runtime.Type_Info_Slice:
+		raw_s := cast(^runtime.Raw_Slice)ptr
+		if raw_s.data != nil {
+			if !_wg_type_is_flat_pod(info.elem, false, depth + 1) {
+				for i in 0 ..< raw_s.len {
+					ep := rawptr(uintptr(raw_s.data) + uintptr(i * info.elem_size))
+					_wg_cleanup_decoded_value(ep, info.elem, alloc, false, depth + 1)
+				}
+			}
+			mem.free(raw_s.data, alloc)
+			raw_s.data = nil
+			raw_s.len  = 0
+		}
+
+	case ^runtime.Type_Info_Dynamic_Array:
+		raw_d := cast(^runtime.Raw_Dynamic_Array)ptr
+		d_alloc := raw_d.allocator.procedure != nil ? raw_d.allocator : alloc
+		if raw_d.data != nil {
+			if !_wg_type_is_flat_pod(info.elem, false, depth + 1) {
+				for i in 0 ..< raw_d.len {
+					ep := rawptr(uintptr(raw_d.data) + uintptr(i * info.elem_size))
+					_wg_cleanup_decoded_value(ep, info.elem, d_alloc, false, depth + 1)
+				}
+			}
+			mem.free(raw_d.data, d_alloc)
+			raw_d.data = nil
+			raw_d.len  = 0
+			raw_d.cap  = 0
+		}
+
+	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+		len_ptr := cast(^int)(uintptr(ptr) + info.len_offset)
+		n := clamp(len_ptr^, 0, info.capacity)
+		if n > 0 && !_wg_type_is_flat_pod(info.elem, false, depth + 1) {
+			for i in 0 ..< n {
+				ep := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
+				_wg_cleanup_decoded_value(ep, info.elem, alloc, false, depth + 1)
+			}
+		}
+		len_ptr^ = 0
+
+	case ^runtime.Type_Info_Map:
+		rm := cast(^runtime.Raw_Map)ptr
+		if info.map_info != nil && rm.data != 0 {
+			m_alloc := rm.allocator.procedure != nil ? rm.allocator : alloc
+			if rm.len > 0 {
+				ks, vs, hs, _, _ := runtime.map_kvh_data_dynamic(rm^, info.map_info)
+				cap_n := uintptr(runtime.map_cap(rm^))
+				key_pod := _wg_type_is_flat_pod(info.key, false, depth + 1)
+				val_pod := _wg_type_is_flat_pod(info.value, false, depth + 1)
+				if !key_pod || !val_pod {
+					for idx in uintptr(0) ..< cap_n {
+						if runtime.map_hash_is_valid(hs[idx]) {
+							if !key_pod {
+								kp := rawptr(runtime.map_cell_index_dynamic(ks, info.map_info.ks, idx))
+								_wg_cleanup_decoded_value(kp, info.key, m_alloc, false, depth + 1)
+							}
+							if !val_pod {
+								vp := rawptr(runtime.map_cell_index_dynamic(vs, info.map_info.vs, idx))
+								_wg_cleanup_decoded_value(vp, info.value, m_alloc, false, depth + 1)
+							}
+						}
+					}
+				}
+			}
+			if rm.allocator.procedure == nil do rm.allocator = m_alloc
+			_ = runtime.map_free_dynamic(rm^, info.map_info)
+			rm.data = 0
+			rm.len  = 0
+		}
+
+	case ^runtime.Type_Info_Union:
+		vtid, is_nil := reflect_union_active_variant(ptr, info)
+		if !is_nil && vtid != nil {
+			_wg_cleanup_decoded_value(ptr, type_info_of(vtid), alloc, false, depth + 1)
+		}
+		mem.zero(ptr, ti.size)
+
+	case ^runtime.Type_Info_Struct:
+		if .raw_union in info.flags do return
+		for i in 0 ..< int(info.field_count) {
+			off := info.offsets[i]
+			if is_top_comp && off < size_of(CompData) do continue
+			if _field_has_json_skip(info.tags[i]) do continue
+			fp := rawptr(uintptr(ptr) + off)
+			_wg_cleanup_decoded_value(fp, info.types[i], alloc, false, depth + 1)
+		}
+	}
+}
+
+@(private = "file")
 _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Info, is_top_comp := false, depth := 0) {
-	if r.err || ptr == nil || ti == nil || depth > WG_SNAPSHOT_MAX_DEPTH do return
+	if r.err || ptr == nil || ti == nil do return
+	if depth > WG_SNAPSHOT_MAX_DEPTH {
+		r.err = true
+		return
+	}
 	tid := ti.id
 
 	if tid == typeid_of(Ref) {
@@ -794,21 +1139,22 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 	if base == nil do return
 
 	#partial switch info in base.variant {
-	case runtime.Type_Info_Boolean,
-	     runtime.Type_Info_Integer,
-	     runtime.Type_Info_Rune,
-	     runtime.Type_Info_Float,
-	     runtime.Type_Info_Complex,
-	     runtime.Type_Info_Quaternion,
-	     runtime.Type_Info_Enum,
-	     runtime.Type_Info_Bit_Set,
-	     runtime.Type_Info_Matrix,
-	     runtime.Type_Info_Simd_Vector:
+	case ^runtime.Type_Info_Boolean,
+	     ^runtime.Type_Info_Integer,
+	     ^runtime.Type_Info_Rune,
+	     ^runtime.Type_Info_Float,
+	     ^runtime.Type_Info_Complex,
+	     ^runtime.Type_Info_Quaternion,
+	     ^runtime.Type_Info_Enum,
+	     ^runtime.Type_Info_Bit_Set,
+	     ^runtime.Type_Info_Bit_Field,
+	     ^runtime.Type_Info_Matrix,
+	     ^runtime.Type_Info_Simd_Vector:
 		raw := _wg_get_slice(r, ti.size)
 		if r.err do return
 		mem.copy(ptr, raw_data(raw), ti.size)
 
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		s := _wg_get_str_view(r)
 		if r.err do return
 		if info.is_cstring {
@@ -817,7 +1163,7 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 			(cast(^string)ptr)^ = s != "" ? strings.clone(s) : ""
 		}
 
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
 			raw := _wg_get_slice(r, ti.size)
 			if r.err do return
@@ -830,7 +1176,7 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 			}
 		}
 
-	case runtime.Type_Info_Enumerated_Array:
+	case ^runtime.Type_Info_Enumerated_Array:
 		if _wg_type_is_flat_pod(info.elem, false, depth + 1) {
 			raw := _wg_get_slice(r, ti.size)
 			if r.err do return
@@ -843,25 +1189,26 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 			}
 		}
 
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		n := int(_wg_get_u32(r))
 		rem := len(r.data) - r.pos
-		if r.err || n < 0 || n > WG_SNAPSHOT_MAX_ITEMS || n > rem {
+		min_wire := _wg_type_min_wire_bytes(info.elem, false, depth + 1)
+		if r.err || n < 0 || n > WG_SNAPSHOT_MAX_ITEMS || (min_wire > 0 && n > rem / min_wire) {
 			r.err = true
 			return
 		}
 		raw_s := cast(^runtime.Raw_Slice)ptr
-		if n == 0 {
+		if n == 0 || info.elem_size == 0 {
 			raw_s.data = nil
-			raw_s.len  = 0
+			raw_s.len  = n
 			return
 		}
 		elem_pod := _wg_type_is_flat_pod(info.elem, false, depth + 1)
-		if info.elem_size <= 0 || (elem_pod && n > rem / info.elem_size) {
+		if info.elem_size > 0 && ((elem_pod && n > rem / info.elem_size) || u64(n) > u64(WOLF_GUARD_VAULT_SCENE_SLOT_CAP) / u64(info.elem_size)) {
 			r.err = true
 			return
 		}
-		total_sz := n * info.elem_size
+		total_sz := max(n * info.elem_size, 1)
 		buf, aerr := mem.alloc(total_sz, max(info.elem.align, 1))
 		if aerr != nil || buf == nil {
 			r.err = true
@@ -871,21 +1218,38 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 		raw_s.data = buf
 		raw_s.len  = n
 		if elem_pod {
-			src := _wg_get_slice(r, total_sz)
-			if r.err do return
-			mem.copy(buf, raw_data(src), total_sz)
+			if n * info.elem_size > 0 {
+				src := _wg_get_slice(r, n * info.elem_size)
+				if r.err {
+					mem.free(buf)
+					raw_s.data = nil
+					raw_s.len  = 0
+					return
+				}
+				mem.copy(buf, raw_data(src), n * info.elem_size)
+			}
 		} else {
 			for i in 0 ..< n {
 				ep := rawptr(uintptr(buf) + uintptr(i * info.elem_size))
 				_wg_read_value_binary(r, ep, info.elem, false, depth + 1)
-				if r.err do return
+				if r.err {
+					for j in 0 ..= i {
+						jp := rawptr(uintptr(buf) + uintptr(j * info.elem_size))
+						_wg_cleanup_decoded_value(jp, info.elem, context.allocator, false, depth + 1)
+					}
+					mem.free(buf)
+					raw_s.data = nil
+					raw_s.len  = 0
+					return
+				}
 			}
 		}
 
-	case runtime.Type_Info_Dynamic_Array:
+	case ^runtime.Type_Info_Dynamic_Array:
 		n := int(_wg_get_u32(r))
 		rem := len(r.data) - r.pos
-		if r.err || n < 0 || n > WG_SNAPSHOT_MAX_ITEMS || n > rem {
+		min_wire := _wg_type_min_wire_bytes(info.elem, false, depth + 1)
+		if r.err || n < 0 || n > WG_SNAPSHOT_MAX_ITEMS || (min_wire > 0 && n > rem / min_wire) {
 			r.err = true
 			return
 		}
@@ -893,22 +1257,31 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 		if raw_d.allocator.procedure == nil {
 			raw_d.allocator = context.allocator
 		}
-		if n == 0 {
-			raw_d.len = 0
+		elem_pod := _wg_type_is_flat_pod(info.elem, false, depth + 1)
+		if raw_d.data != nil && raw_d.len > 0 && !elem_pod {
+			for i in 0 ..< raw_d.len {
+				ep := rawptr(uintptr(raw_d.data) + uintptr(i * info.elem_size))
+				_wg_cleanup_decoded_value(ep, info.elem, raw_d.allocator, false, depth + 1)
+			}
+		}
+		if n == 0 || info.elem_size == 0 {
+			raw_d.len = n
 			return
 		}
-		elem_pod := _wg_type_is_flat_pod(info.elem, false, depth + 1)
-		if info.elem_size <= 0 || (elem_pod && n > rem / info.elem_size) {
+		if info.elem_size > 0 && ((elem_pod && n > rem / info.elem_size) || u64(n) > u64(WOLF_GUARD_VAULT_SCENE_SLOT_CAP) / u64(info.elem_size)) {
 			r.err = true
 			return
 		}
-		total_sz := n * info.elem_size
+		total_sz := max(n * info.elem_size, 1)
 		if raw_d.cap < n {
 			if raw_d.data != nil {
 				mem.free(raw_d.data, raw_d.allocator)
 			}
 			buf, aerr := mem.alloc(total_sz, max(info.elem.align, 1), raw_d.allocator)
 			if aerr != nil || buf == nil {
+				raw_d.data = nil
+				raw_d.len  = 0
+				raw_d.cap  = 0
 				r.err = true
 				return
 			}
@@ -918,35 +1291,183 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 		mem.zero(raw_d.data, total_sz)
 		raw_d.len = n
 		if elem_pod {
-			src := _wg_get_slice(r, total_sz)
-			if r.err do return
-			mem.copy(raw_d.data, raw_data(src), total_sz)
+			if n * info.elem_size > 0 {
+				src := _wg_get_slice(r, n * info.elem_size)
+				if r.err {
+					mem.free(raw_d.data, raw_d.allocator)
+					raw_d.data = nil
+					raw_d.len  = 0
+					raw_d.cap  = 0
+					return
+				}
+				mem.copy(raw_d.data, raw_data(src), n * info.elem_size)
+			}
 		} else {
+			prev_alloc := context.allocator
+			context.allocator = raw_d.allocator
+			defer context.allocator = prev_alloc
 			for i in 0 ..< n {
 				ep := rawptr(uintptr(raw_d.data) + uintptr(i * info.elem_size))
 				_wg_read_value_binary(r, ep, info.elem, false, depth + 1)
-				if r.err do return
+				if r.err {
+					for j in 0 ..= i {
+						jp := rawptr(uintptr(raw_d.data) + uintptr(j * info.elem_size))
+						_wg_cleanup_decoded_value(jp, info.elem, raw_d.allocator, false, depth + 1)
+					}
+					mem.free(raw_d.data, raw_d.allocator)
+					raw_d.data = nil
+					raw_d.len  = 0
+					raw_d.cap  = 0
+					return
+				}
 			}
 		}
 
-	case runtime.Type_Info_Union:
+	case ^runtime.Type_Info_Fixed_Capacity_Dynamic_Array:
+		n := int(_wg_get_u32(r))
+		if r.err || n < 0 || n > info.capacity {
+			r.err = true
+			return
+		}
+		len_ptr := cast(^int)(uintptr(ptr) + info.len_offset)
+		old_n := clamp(len_ptr^, 0, info.capacity)
+		elem_pod := _wg_type_is_flat_pod(info.elem, false, depth + 1)
+		if old_n > 0 && !elem_pod {
+			for i in 0 ..< old_n {
+				ep := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
+				_wg_cleanup_decoded_value(ep, info.elem, context.allocator, false, depth + 1)
+			}
+		}
+		if info.capacity * info.elem_size > 0 {
+			mem.zero(ptr, info.capacity * info.elem_size)
+		}
+		len_ptr^ = n
+		if n > 0 && info.elem_size > 0 {
+			if elem_pod {
+				src := _wg_get_slice(r, n * info.elem_size)
+				if r.err {
+					len_ptr^ = 0
+					return
+				}
+				mem.copy(ptr, raw_data(src), n * info.elem_size)
+			} else {
+				for i in 0 ..< n {
+					ep := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
+					_wg_read_value_binary(r, ep, info.elem, false, depth + 1)
+					if r.err {
+						for j in 0 ..= i {
+							_wg_cleanup_decoded_value(rawptr(uintptr(ptr) + uintptr(j * info.elem_size)), info.elem, context.allocator, false, depth + 1)
+						}
+						len_ptr^ = 0
+						return
+					}
+				}
+			}
+		}
+
+	case ^runtime.Type_Info_Map:
+		n := int(_wg_get_u32(r))
+		rem := len(r.data) - r.pos
+		min_k := _wg_type_min_wire_bytes(info.key, false, depth + 1)
+		min_v := _wg_type_min_wire_bytes(info.value, false, depth + 1)
+		min_entry := min_k + min_v
+		if r.err || n < 0 || n > WG_SNAPSHOT_MAX_ITEMS || (min_entry > 0 && n > rem / min_entry) {
+			r.err = true
+			return
+		}
+		rm := cast(^runtime.Raw_Map)ptr
+		if info.map_info == nil {
+			if n > 0 do r.err = true
+			return
+		}
+		if rm.allocator.procedure == nil {
+			rm.allocator = context.allocator
+		}
+		m_alloc := rm.allocator
+		if rm.data != 0 {
+			_wg_cleanup_decoded_value(ptr, ti, m_alloc, false, depth)
+			rm.allocator = m_alloc
+		}
+		if n == 0 {
+			return
+		}
+		prev_alloc := context.allocator
+		context.allocator = m_alloc
+		defer context.allocator = prev_alloc
+
+		k_sz := max(info.key.size, 1)
+		v_sz := max(info.value.size, 1)
+		key_buf, kerr := mem.alloc(k_sz, max(info.key.align, 1), context.temp_allocator)
+		val_buf, verr := mem.alloc(v_sz, max(info.value.align, 1), context.temp_allocator)
+		if kerr != nil || verr != nil || key_buf == nil || val_buf == nil {
+			r.err = true
+			return
+		}
+		for _ in 0 ..< n {
+			mem.zero(key_buf, k_sz)
+			mem.zero(val_buf, v_sz)
+			_wg_read_value_binary(r, key_buf, info.key, false, depth + 1)
+			if r.err {
+				_wg_cleanup_decoded_value(key_buf, info.key, m_alloc, false, depth + 1)
+				_wg_cleanup_decoded_value(ptr, ti, m_alloc, false, depth)
+				return
+			}
+			_wg_read_value_binary(r, val_buf, info.value, false, depth + 1)
+			if r.err {
+				_wg_cleanup_decoded_value(key_buf, info.key, m_alloc, false, depth + 1)
+				_wg_cleanup_decoded_value(val_buf, info.value, m_alloc, false, depth + 1)
+				_wg_cleanup_decoded_value(ptr, ti, m_alloc, false, depth)
+				return
+			}
+			if existing_idx, exists := runtime.map_lookup_dynamic(rm^, info.map_info, uintptr(key_buf)); exists {
+				_, vs, _, _, _ := runtime.map_kvh_data_dynamic(rm^, info.map_info)
+				old_vp := rawptr(runtime.map_cell_index_dynamic(vs, info.map_info.vs, existing_idx))
+				_wg_cleanup_decoded_value(old_vp, info.value, m_alloc, false, depth + 1)
+				if info.value.size > 0 {
+					mem.copy_non_overlapping(old_vp, val_buf, info.value.size)
+				}
+				_wg_cleanup_decoded_value(key_buf, info.key, m_alloc, false, depth + 1)
+			} else {
+				_, merr := runtime.__dynamic_map_set_without_hash(rm, info.map_info, key_buf, val_buf)
+				if merr != nil {
+					_wg_cleanup_decoded_value(key_buf, info.key, m_alloc, false, depth + 1)
+					_wg_cleanup_decoded_value(val_buf, info.value, m_alloc, false, depth + 1)
+					_wg_cleanup_decoded_value(ptr, ti, m_alloc, false, depth)
+					r.err = true
+					return
+				}
+			}
+		}
+
+	case ^runtime.Type_Info_Union:
 		idx := _wg_get_i32(r)
 		if r.err do return
-		tag_ptr := rawptr(uintptr(ptr) + info.tag_offset)
-		if idx < 0 || int(idx) >= len(info.variants) {
+		if idx == -1 {
+			if info.no_nil {
+				r.err = true
+				return
+			}
 			mem.zero(ptr, ti.size)
 			return
 		}
-		tag_val := i64(idx) if info.no_nil else i64(idx + 1)
-		switch info.tag_type.size {
-		case 1: (cast(^u8)tag_ptr)^  = u8(tag_val)
-		case 2: (cast(^u16)tag_ptr)^ = u16(tag_val)
-		case 4: (cast(^u32)tag_ptr)^ = u32(tag_val)
-		case 8: (cast(^u64)tag_ptr)^ = u64(tag_val)
+		if idx < 0 || int(idx) >= len(info.variants) {
+			r.err = true
+			return
+		}
+		mem.zero(ptr, ti.size)
+		if info.tag_type != nil {
+			tag_ptr := rawptr(uintptr(ptr) + info.tag_offset)
+			tag_val := i64(idx) if info.no_nil else i64(idx + 1)
+			switch info.tag_type.size {
+			case 1: (cast(^u8)tag_ptr)^  = u8(tag_val)
+			case 2: (cast(^u16)tag_ptr)^ = u16(tag_val)
+			case 4: (cast(^u32)tag_ptr)^ = u32(tag_val)
+			case 8: (cast(^u64)tag_ptr)^ = u64(tag_val)
+			}
 		}
 		_wg_read_value_binary(r, ptr, info.variants[idx], false, depth + 1)
 
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		if .raw_union in info.flags do return
 		count := int(info.field_count)
 		for i in 0 ..< count {
@@ -960,6 +1481,178 @@ _wg_read_value_binary :: proc(r: ^_WG_Reader, ptr: rawptr, ti: ^runtime.Type_Inf
 	}
 }
 
+// =============================================================================
+// Public Shared Zero-JSON Binary Reflection Snapshot Codec
+// =============================================================================
+// Single source of truth for in-RAM binary snapshotting (used by WolfGuard,
+// Editor Undo/Redo, Clipboard, Asset Docs, Import Settings, Material Studio).
+
+BINARY_SNAPSHOT_MAGIC :: "HTSNP001"
+
+binary_snapshot_is_tagged :: proc(bytes: []u8) -> bool {
+	return len(bytes) >= len(BINARY_SNAPSHOT_MAGIC) && string(bytes[:len(BINARY_SNAPSHOT_MAGIC)]) == BINARY_SNAPSHOT_MAGIC
+}
+
+// Encodes any reflected Odin value at `ptr` (`tid`) with an 8-byte `HTSNP001` header so callers
+// can unambiguously distinguish binary reflection snapshots from external JSON payloads.
+binary_snapshot_encode_tagged :: proc(
+	ptr:              rawptr,
+	tid:              typeid,
+	skip_comp_header: bool = false,
+	allocator         := context.allocator,
+) -> (bytes: []u8, ok: bool) {
+	if ptr == nil || tid == nil do return nil, false
+	ti := type_info_of(tid)
+	if ti == nil do return nil, false
+	b := _WG_Buf{data = make([dynamic]u8, 0, max(ti.size + 8, 64), allocator)}
+	_wg_put_bytes(&b, transmute([]u8)string(BINARY_SNAPSHOT_MAGIC))
+	_wg_write_value_binary(&b, ptr, ti, skip_comp_header, 0)
+	return b.data[:], true
+}
+
+// Decodes a tagged `HTSNP001` snapshot directly into a clean/zeroed `ptr` (`tid`).
+binary_snapshot_decode_tagged :: proc(
+	bytes:            []u8,
+	ptr:              rawptr,
+	tid:              typeid,
+	skip_comp_header: bool = false,
+	allocator         := context.allocator,
+) -> bool {
+	if !binary_snapshot_is_tagged(bytes) do return false
+	return binary_snapshot_decode_value(bytes[len(BINARY_SNAPSHOT_MAGIC):], ptr, tid, skip_comp_header, allocator)
+}
+
+// Atomically replaces a live reflected value at `ptr` (`tid`) from a tagged `HTSNP001` snapshot:
+//   1. Probes decode into a zeroed scratch buffer on `context.temp_allocator` first (leaves `ptr`
+//      untouched if bytes are malformed or mismatched).
+//   2. Releases existing heap fields of `ptr` (invoking registered `type_cleanup` if present, then
+//      recursive reflection cleanup for strings/slices/dynamic arrays/maps/unions/nested structs).
+//   3. Decodes fresh owned copies into `ptr` using `allocator`.
+binary_snapshot_replace_tagged :: proc(
+	bytes:            []u8,
+	ptr:              rawptr,
+	tid:              typeid,
+	skip_comp_header: bool = false,
+	allocator         := context.allocator,
+) -> bool {
+	if ptr == nil || tid == nil || !binary_snapshot_is_tagged(bytes) do return false
+	ti := type_info_of(tid)
+	if ti == nil do return false
+	payload := bytes[len(BINARY_SNAPSHOT_MAGIC):]
+
+	// Step 1: validate decode on temp scratch buffer before mutating live memory.
+	if ti.size > 0 {
+		probe_buf, perr := mem.alloc_bytes(ti.size, max(ti.align, 1), context.temp_allocator)
+		if perr != nil do return false
+		mem.zero(raw_data(probe_buf), ti.size)
+		if !binary_snapshot_decode_value(payload, raw_data(probe_buf), tid, skip_comp_header, context.temp_allocator) {
+			return false
+		}
+	}
+
+	// Step 2: preserve CompData runtime identity (`owner`, `local_id`, `nested_owned`) when replacing whole components
+	// whose `cleanup_T` might zero the struct, then clean all live heap fields.
+	is_comp := false
+	saved_owner: Transform_Handle
+	saved_local_id: Local_ID
+	saved_nested: bool
+	ran_custom_cleanup := false
+	if !skip_comp_header {
+		if key, ok_k := get_type_key_by_typeid(tid); ok_k && key != .Transform {
+			if ti.size >= size_of(CompData) {
+				// Check if first field is CompData (`using base: CompData`).
+				base_ti := runtime.type_info_base(ti)
+				if st, is_st := base_ti.variant.(^runtime.Type_Info_Struct); is_st && st.field_count > 0 && st.offsets[0] == 0 && st.types[0].id == typeid_of(CompData) {
+					is_comp = true
+					cd := cast(^CompData)ptr
+					saved_owner    = cd.owner
+					saved_local_id = cd.local_id
+					saved_nested   = cd.nested_owned
+				}
+			}
+			if type_has_cleanup(key) {
+				prev_a := context.allocator
+				context.allocator = allocator
+				type_cleanup(key, ptr)
+				context.allocator = prev_a
+				ran_custom_cleanup = true
+			}
+		}
+	}
+	if !ran_custom_cleanup {
+		binary_snapshot_cleanup_value(ptr, tid, skip_comp_header, allocator)
+	}
+
+	// Step 3: decode into live target.
+	ok := binary_snapshot_decode_value(payload, ptr, tid, skip_comp_header, allocator)
+	if is_comp {
+		cd := cast(^CompData)ptr
+		cd.owner        = saved_owner
+		cd.local_id     = saved_local_id
+		cd.nested_owned = saved_nested
+	}
+	return ok
+}
+
+// Encodes any reflected Odin value at `ptr` (`tid`) into a compact binary byte
+// slice on `allocator` (zero JSON text!). When `skip_comp_header` is true,
+// `CompData` header fields (`owner`, `local_id`, etc.) are skipped (matching
+// component-body snapshots). Always skips `json:"-"` transient fields.
+binary_snapshot_encode_value :: proc(
+	ptr:              rawptr,
+	tid:              typeid,
+	skip_comp_header: bool = false,
+	allocator         := context.allocator,
+) -> (bytes: []u8, ok: bool) {
+	if ptr == nil || tid == nil do return nil, false
+	ti := type_info_of(tid)
+	if ti == nil do return nil, false
+	b := _WG_Buf{data = make([dynamic]u8, 0, max(ti.size, 64), allocator)}
+	_wg_write_value_binary(&b, ptr, ti, skip_comp_header, 0)
+	return b.data[:], true
+}
+
+// Decodes a binary snapshot produced by `binary_snapshot_encode_value` directly
+// into `ptr` (`tid`), allocating strings/slices/dynamic arrays/maps on
+// `allocator`. On error, rolls back any partial allocations cleanly.
+binary_snapshot_decode_value :: proc(
+	bytes:            []u8,
+	ptr:              rawptr,
+	tid:              typeid,
+	skip_comp_header: bool = false,
+	allocator         := context.allocator,
+) -> bool {
+	if ptr == nil || tid == nil do return false
+	ti := type_info_of(tid)
+	if ti == nil do return false
+	prev_alloc := context.allocator
+	context.allocator = allocator
+	defer context.allocator = prev_alloc
+	r := _WG_Reader{data = bytes, pos = 0}
+	_wg_read_value_binary(&r, ptr, ti, skip_comp_header, 0)
+	if r.err || r.pos != len(bytes) {
+		_wg_cleanup_decoded_value(ptr, ti, allocator, skip_comp_header, 0)
+		return false
+	}
+	return true
+}
+
+// Recursively frees heap allocations owned by a reflected value (strings,
+// cstrings, slices, dynamic arrays, maps, nested structs/unions) skipping
+// `json:"-"` transient fields. Safe for values decoded by
+// `binary_snapshot_decode_value` or values whose fields are heap-owned.
+binary_snapshot_cleanup_value :: proc(
+	ptr:              rawptr,
+	tid:              typeid,
+	skip_comp_header: bool = false,
+	allocator         := context.allocator,
+) {
+	if ptr == nil || tid == nil do return
+	ti := type_info_of(tid)
+	if ti == nil do return
+	_wg_cleanup_decoded_value(ptr, ti, allocator, skip_comp_header, 0)
+}
+
 // -----------------------------------------------------------------------------
 // Main-Thread Dirty Staging (Virtual Arena, Microsecond-Scale, Zero JSON)
 // -----------------------------------------------------------------------------
@@ -969,14 +1662,14 @@ _wg_collect_tree_dfs :: proc(
 	w:           ^World,
 	h:           Handle,
 	out_handles: ^[dynamic]Handle,
-	out_lids:    ^[dynamic]Local_ID,
+	out_lids:    ^[dynamic]_WG_Entity_Key,
 	depth        := 0,
 ) {
 	if depth > 256 || !pool_valid(&w.transforms, h) do return
 	t := pool_get(&w.transforms, h)
 	if t == nil || t.destroy do return
 	append(out_handles, h)
-	append(out_lids, t.local_id)
+	append(out_lids, _WG_Entity_Key{lid = t.local_id, nested_owned = t.nested_owned})
 	for child in t.children {
 		_wg_collect_tree_dfs(w, child.handle, out_handles, out_lids, depth + 1)
 	}
@@ -987,9 +1680,9 @@ _wg_stage_scene_dirty :: proc(
 	s:            ^Scene,
 	stage:        ^_WG_Stage_Slot,
 	force_full:   bool,
-	target_vault: Wolf_Guard_Vault_Handle,
-	out_bytes:    ^[]u8 = nil,
-	out_alloc:    runtime.Allocator = {},
+	target_vault:  Wolf_Guard_Vault_Handle,
+	capture_bytes: bool = false,
+	out_alloc:     runtime.Allocator = {},
 ) -> bool {
 	if s == nil do return false
 	w := s.world != nil ? s.world : ctx_world()
@@ -1011,7 +1704,8 @@ _wg_stage_scene_dirty :: proc(
 	stage.scene_session_id = s.session_id
 	stage.scene_kind       = s.scene_kind
 	stage.target_vault     = target_vault
-	stage.out_bytes_ptr    = out_bytes
+	stage.capture_bytes    = capture_bytes
+	stage.out_bytes        = nil
 	stage.out_alloc        = out_alloc
 	stage.used_schemas     = {}
 
@@ -1034,7 +1728,7 @@ _wg_stage_scene_dirty :: proc(
 	}
 
 	handles := make([dynamic]Handle, 0, max(w.transforms.count, 32), a)
-	lids    := make([dynamic]Local_ID, 0, max(w.transforms.count, 32), a)
+	lids    := make([dynamic]_WG_Entity_Key, 0, max(w.transforms.count, 32), a)
 	_wg_collect_tree_dfs(w, s.root.handle, &handles, &lids)
 	if len(handles) == 0 do return false
 
@@ -1079,9 +1773,11 @@ _wg_stage_scene_dirty :: proc(
 		}
 
 		parent_lid: Local_ID = 0
+		parent_nested := false
 		if pool_valid(&w.transforms, t.parent.handle) {
 			if pt := pool_get(&w.transforms, t.parent.handle); pt != nil {
 				parent_lid = pt.local_id
+				parent_nested = pt.nested_owned
 			}
 		}
 
@@ -1090,6 +1786,7 @@ _wg_stage_scene_dirty :: proc(
 		if t.nested_owned              do tflags |= 1 << 1
 		if t._has_custom_time_scale    do tflags |= 1 << 2
 		if t._ignore_global_time_scale do tflags |= 1 << 3
+		if parent_nested               do tflags |= 1 << 5
 
 		name_copy := t.name != "" ? strings.clone(t.name, a) : ""
 
@@ -1123,12 +1820,28 @@ _wg_stage_scene_dirty :: proc(
 			}
 
 			append(&staged_comps, _WG_Staged_Comp{
-				key      = key,
-				local_id = comp_lid,
-				enabled  = base.enabled,
-				is_pod   = sch.is_pod,
-				payload  = payload,
+				key          = key,
+				local_id     = comp_lid,
+				enabled      = base.enabled,
+				nested_owned = base.nested_owned,
+				is_pod       = sch.is_pod,
+				payload      = payload,
 			})
+		}
+
+		staged_tags: []string
+		if t.tags.count > 0 {
+			tc := int(min(t.tags.count, TRANSFORM_MAX_TAGS))
+			tlist := make([dynamic]string, 0, tc, a)
+			for ti in 0 ..< tc {
+				if tn := gameplay_tag_name(t.tags.tags[ti]); tn != "" {
+					append(&tlist, strings.clone(tn, a))
+				}
+			}
+			if len(tlist) > 0 {
+				tflags |= (1 << 4)
+				staged_tags = tlist[:]
+			}
 		}
 
 		append(&dirty_list, _WG_Staged_Entity{
@@ -1141,11 +1854,40 @@ _wg_stage_scene_dirty :: proc(
 			custom_time_scale = t._custom_time_scale,
 			flags             = tflags,
 			name              = name_copy,
+			tags              = staged_tags,
 			comps             = staged_comps[:],
 		})
 	}
 
 	stage.dirty_entities = dirty_list[:]
+	stage.meta_blob = nil
+	if len(s.nested_scenes) > 0 || len(s.breadcrumb_data) > 0 || len(s.unknown_components) > 0 || s.breadcrumb_synth_seq != 0 {
+		rt_list := make([dynamic]_WG_Nested_Runtime_Meta, len(s.nested_scenes), a)
+		for &ns, ni in s.nested_scenes {
+			ep_lid: Local_ID = 0
+			if pool_valid(&w.transforms, Handle(ns.expand_parent)) {
+				if ept := pool_get(&w.transforms, Handle(ns.expand_parent)); ept != nil {
+					ep_lid = ept.local_id
+				}
+			}
+			rt_list[ni] = _WG_Nested_Runtime_Meta{
+				source_root_id    = ns.source_root_id,
+				expand_parent_lid = ep_lid,
+				source_of_inst    = ns.source_of_inst,
+			}
+		}
+		meta := _WG_Scene_Meta{
+			nested_scenes        = s.nested_scenes,
+			nested_rt            = rt_list,
+			breadcrumb_data      = s.breadcrumb_data,
+			breadcrumb_synth_seq = s.breadcrumb_synth_seq,
+			unknown_components   = s.unknown_components,
+		}
+		mb := _WG_Buf{data = make([dynamic]u8, 0, 512, a)}
+		append(&mb.data, ..transmute([]u8)string(_WG_META_MAGIC))
+		_wg_write_value_binary(&mb, &meta, type_info_of(_WG_Scene_Meta), false, 0)
+		stage.meta_blob = mb.data[:]
+	}
 	stage.stage_us = time.duration_microseconds(time.tick_since(t0))
 	return true
 }
@@ -1172,12 +1914,20 @@ _wg_encode_single_entity_record :: proc(e: ^_WG_Staged_Entity, buf: ^_WG_Buf) {
 	_wg_put_f32(buf, e.custom_time_scale)
 	_wg_put_u8(buf, e.flags)
 	_wg_put_str(buf, e.name)
+	if (e.flags & (1 << 4)) != 0 {
+		tc := min(len(e.tags), TRANSFORM_MAX_TAGS)
+		_wg_put_u8(buf, u8(tc))
+		for tn in e.tags[:tc] {
+			_wg_put_str(buf, tn)
+		}
+	}
 	_wg_put_u32(buf, u32(len(e.comps)))
 	for c in e.comps {
 		// Store stable TypeKey enum value inside cached entity record (remapped via Schema Table on read)
 		_wg_put_u16(buf, u16(c.key))
 		_wg_put_u8(buf, c.is_pod ? 0 : 1)
-		_wg_put_u8(buf, c.enabled ? 1 : 0)
+		cflags: u8 = (c.enabled ? u8(1) : u8(0)) | (c.nested_owned ? u8(2) : u8(0))
+		_wg_put_u8(buf, cflags)
 		_wg_put_i64(buf, i64(c.local_id))
 		_wg_put_u32(buf, u32(len(c.payload)))
 		_wg_put_bytes(buf, c.payload)
@@ -1242,7 +1992,7 @@ _wg_assemble_from_stage :: proc(stage: ^_WG_Stage_Slot) {
 
 	t0 := time.tick_now()
 	if _wg_snap.cache_by_lid == nil {
-		_wg_snap.cache_by_lid = make(map[Local_ID]_WG_Cache_Slice, 128, runtime.default_allocator())
+		_wg_snap.cache_by_lid = make(map[_WG_Entity_Key]_WG_Cache_Slice, 128, runtime.default_allocator())
 	}
 	cur := _wg_snap.cache_cur
 	if !_wg_ensure_cache_arena(cur) do return
@@ -1272,19 +2022,21 @@ _wg_assemble_from_stage :: proc(stage: ^_WG_Stage_Slot) {
 			alloc       = cache_alloc,
 		}
 		if n_dirty >= 32 {
-			core.job_parallel_for(n_dirty, 16, _wg_par_encode_worker, &pctx)
+			core.job_parallel_for(n_dirty, 16, _wg_par_encode_worker, &pctx, .Background)
 		} else {
 			_wg_par_encode_worker(0, n_dirty, &pctx)
 		}
 		for i in 0 ..< n_dirty {
-			_wg_snap.cache_by_lid[stage.dirty_entities[i].local_id] = _WG_Cache_Slice{data = encoded[i]}
+			de := stage.dirty_entities[i]
+			ek := _WG_Entity_Key{lid = de.local_id, nested_owned = (de.flags & (1 << 1)) != 0}
+			_wg_snap.cache_by_lid[ek] = _WG_Cache_Slice{data = encoded[i]}
 		}
 	}
 
 	// 2. Collect ordered live entity slices + prefix-sum byte offsets
 	n_ent := len(stage.ordered_lids)
 	srcs      := make([dynamic][]u8, 0, n_ent, context.temp_allocator)
-	live_lids := make([dynamic]Local_ID, 0, n_ent, context.temp_allocator)
+	live_lids := make([dynamic]_WG_Entity_Key, 0, n_ent, context.temp_allocator)
 	offsets   := make([dynamic]int, 0, n_ent, context.temp_allocator)
 
 	// Build compact schema table (only TypeKeys actually present in cached scene)
@@ -1307,11 +2059,11 @@ _wg_assemble_from_stage :: proc(stage: ^_WG_Stage_Slot) {
 	}
 	live_count := len(srcs)
 
-	payload_len := schema_table_bytes + entities_bytes
+	payload_len := schema_table_bytes + entities_bytes + len(stage.meta_blob)
 	total_len   := WG_SNAPSHOT_HEADER_SIZE + payload_len
 
 	// Compact cache arena automatically if historical edits grew > 16 MB
-	if _wg_snap.cache_arenas[cur].total_used > 16 * mem.Megabyte {
+	if virtual.arena_total_used(&_wg_snap.cache_arenas[cur]) > 16 * mem.Megabyte {
 		other := 1 - cur
 		if _wg_ensure_cache_arena(other) {
 			virtual.arena_free_all(&_wg_snap.cache_arenas[other])
@@ -1342,10 +2094,10 @@ _wg_assemble_from_stage :: proc(stage: ^_WG_Stage_Slot) {
 				using_vault = true
 			}
 		}
-	} else if stage.out_bytes_ptr != nil {
+	} else if stage.capture_bytes {
 		alloc := stage.out_alloc.procedure != nil ? stage.out_alloc : runtime.default_allocator()
 		dst_slice = make([]u8, total_len, alloc)
-		stage.out_bytes_ptr^ = dst_slice
+		stage.out_bytes = dst_slice
 	}
 
 	if dst_slice == nil || len(dst_slice) < total_len {
@@ -1377,10 +2129,15 @@ _wg_assemble_from_stage :: proc(stage: ^_WG_Stage_Slot) {
 			offsets  = offsets[:],
 		}
 		if live_count >= 128 {
-			core.job_parallel_for(live_count, 64, _wg_par_copy_worker, &cctx)
+			core.job_parallel_for(live_count, 64, _wg_par_copy_worker, &cctx, .Background)
 		} else {
 			_wg_par_copy_worker(0, live_count, &cctx)
 		}
+		pos += entities_bytes
+	}
+	if len(stage.meta_blob) > 0 {
+		copy(dst_slice[pos:pos + len(stage.meta_blob)], stage.meta_blob)
+		pos += len(stage.meta_blob)
 	}
 
 	// 6. Compute IEEE CRC32 over payload [48..total_len) and write fixed 48-byte header
@@ -1460,11 +2217,12 @@ wg_snapshot_encode_bytes :: proc(s: ^Scene, allocator := context.allocator, forc
 	_wg_snap.next_stage_idx = 1 - idx
 	stage := &_wg_snap.stages[idx]
 
-	out_bytes: []u8 = nil
-	if !_wg_stage_scene_dirty(s, stage, force_full, nil, &out_bytes, allocator) {
+	if !_wg_stage_scene_dirty(s, stage, force_full, nil, true, allocator) {
 		return nil, false
 	}
 	_wg_assemble_from_stage(stage)
+	out_bytes := stage.out_bytes
+	stage.out_bytes = nil
 	return out_bytes, len(out_bytes) >= WG_SNAPSHOT_HEADER_SIZE
 }
 
@@ -1521,11 +2279,12 @@ _WG_Schema_Map_Entry :: struct {
 
 @(private = "file")
 _WG_Parsed_Comp :: struct {
-	file_key: u16,
-	encoding: u8,
-	enabled:  bool,
-	local_id: Local_ID,
-	payload:  []u8,
+	file_key:     u16,
+	encoding:     u8,
+	enabled:      bool,
+	nested_owned: bool,
+	local_id:     Local_ID,
+	payload:      []u8,
 }
 
 @(private = "file")
@@ -1539,6 +2298,7 @@ _WG_Parsed_Entity :: struct {
 	custom_time_scale: f32,
 	flags:             u8,
 	name:              string,
+	tags:              []string,
 	comps:             []_WG_Parsed_Comp,
 }
 
@@ -1548,6 +2308,7 @@ _WG_Parsed_Doc :: struct {
 	root_lid:   Local_ID,
 	schemas:    map[u16]_WG_Schema_Map_Entry,
 	entities:   []_WG_Parsed_Entity,
+	meta_blob:  []u8,
 }
 
 @(private = "file")
@@ -1634,6 +2395,18 @@ _wg_parse_v4_doc :: proc(data: []byte, allocator := context.temp_allocator) -> (
 		e.custom_time_scale = _wg_get_f32(&r)
 		e.flags             = _wg_get_u8(&r)
 		e.name              = _wg_get_str_view(&r)
+		if (e.flags & (1 << 4)) != 0 {
+			tn := int(_wg_get_u8(&r))
+			if r.err || tn > TRANSFORM_MAX_TAGS do return {}, false
+			if tn > 0 {
+				tags := make([]string, tn, allocator)
+				for ti in 0 ..< tn {
+					tags[ti] = _wg_get_str_view(&r)
+					if r.err do return {}, false
+				}
+				e.tags = tags
+			}
+		}
 		comp_n := int(_wg_get_u32(&r))
 		if r.err || comp_n > 256 || comp_n > (len(data) - r.pos) / 16 do return {}, false
 
@@ -1641,16 +2414,25 @@ _wg_parse_v4_doc :: proc(data: []byte, allocator := context.temp_allocator) -> (
 			comps := make([]_WG_Parsed_Comp, comp_n, allocator)
 			for c_i in 0 ..< comp_n {
 				c := &comps[c_i]
-				c.file_key = _wg_get_u16(&r)
-				c.encoding = _wg_get_u8(&r)
-				c.enabled  = _wg_get_u8(&r) != 0
-				c.local_id = Local_ID(_wg_get_i64(&r))
+				c.file_key     = _wg_get_u16(&r)
+				c.encoding     = _wg_get_u8(&r)
+				cflags        := _wg_get_u8(&r)
+				c.enabled      = (cflags & 1) != 0
+				c.nested_owned = (cflags & 2) != 0
+				c.local_id     = Local_ID(_wg_get_i64(&r))
 				dlen := int(_wg_get_u32(&r))
 				if r.err || dlen > WOLF_GUARD_VAULT_SCENE_SLOT_CAP || dlen > len(data) - r.pos do return {}, false
 				c.payload = _wg_get_slice(&r, dlen)
 				if r.err do return {}, false
 			}
 			e.comps = comps
+		}
+	}
+	if !r.err && r.pos < len(data) {
+		rem := data[r.pos:]
+		if len(rem) >= len(_WG_META_MAGIC) && string(rem[:len(_WG_META_MAGIC)]) == _WG_META_MAGIC {
+			doc.meta_blob = rem[len(_WG_META_MAGIC):]
+			r.pos = len(data)
 		}
 	}
 	if r.err || r.pos != len(data) do return {}, false
@@ -1671,17 +2453,26 @@ _wg_instantiate_parsed_scene :: proc(doc: ^_WG_Parsed_Doc, guid: Asset_GUID, pat
 	}
 
 	file_local := make(map[Local_ID]Handle, max(len(doc.entities) * 2, 32), context.temp_allocator)
+	file_local_by_key := make(map[_WG_Entity_Key]Handle, max(len(doc.entities), 32), context.temp_allocator)
 	created_tH := make([]Transform_Handle, len(doc.entities), context.temp_allocator)
 
 	// Pass 1: Allocate all Transforms + register deduplicated Local_IDs
+	// Track outer (non-root-variant) lids separately so a root-variant `nested_owned` transform
+	// sharing a raw lid with an outer transform can never cause the outer transform's lid to remint!
+	outer_lids := make(map[Local_ID]bool, len(doc.entities) + 4, context.temp_allocator)
 	root_tH: Transform_Handle = {}
 	for &e, i in doc.entities {
 		th, t := pool_create(&w.transforms)
+		th.type_key = .Transform
 		tH := Transform_Handle(th)
 		created_tH[i] = tH
 
+		is_nested_t := (e.flags & (1 << 1)) != 0
+		is_inst_lid := (e.local_id & INSTANCE_LID_BIT) != 0
 		lid := e.local_id
-		if lid == 0 || (lid in file_local) {
+		if is_nested_t && !is_inst_lid {
+			if lid == 0 do lid = scene_new_lid(s)
+		} else if lid == 0 || (lid in outer_lids) {
 			lid = scene_new_lid(s)
 		}
 		t.local_id                  = lid
@@ -1689,7 +2480,7 @@ _wg_instantiate_parsed_scene :: proc(doc: ^_WG_Parsed_Doc, guid: Asset_GUID, pat
 		t.scene_asset_guid          = guid
 		t.name                      = e.name != "" ? strings.clone(e.name) : ""
 		t.is_active                 = (e.flags & (1 << 0)) != 0
-		t.nested_owned              = (e.flags & (1 << 1)) != 0
+		t.nested_owned              = is_nested_t
 		t._has_custom_time_scale    = (e.flags & (1 << 2)) != 0
 		t._ignore_global_time_scale = (e.flags & (1 << 3)) != 0
 		t._custom_time_scale        = e.custom_time_scale
@@ -1698,12 +2489,33 @@ _wg_instantiate_parsed_scene :: proc(doc: ^_WG_Parsed_Doc, guid: Asset_GUID, pat
 		if t.rotation == {0, 0, 0, 0} do t.rotation = QUAT_IDENTITY
 		t.scale                     = e.scale
 		t.render_layer              = e.render_layer
+		for tn in e.tags {
+			if tag := gameplay_tag_make(tn); tag != GAMEPLAY_TAG_NONE {
+				_ = tag_set_add(&t.tags, tag)
+			}
+		}
 		t._world_ver                = 1
 
-		file_local[t.local_id] = Handle(tH)
-		bimap_insert(&s.local_ids, t.local_id, Handle(tH))
-		if e.local_id == doc.root_lid || (root_tH == {} && e.parent_lid == 0) {
+		file_local_by_key[_WG_Entity_Key{lid = e.local_id, nested_owned = is_nested_t}] = Handle(tH)
+		// Register outer transforms AND composed nested-prefab instances (`INSTANCE_LID_BIT`) in `s.local_ids`;
+		// root-variant `nested_owned` base objects (`(lid & INSTANCE_LID_BIT) == 0`) stay out of `s.local_ids`.
+		if !is_nested_t || is_inst_lid {
+			outer_lids[t.local_id] = true
+			file_local[t.local_id] = Handle(tH)
+			bimap_insert(&s.local_ids, t.local_id, Handle(tH))
+		} else if !(t.local_id in file_local) {
+			file_local[t.local_id] = Handle(tH)
+		}
+		if !is_nested_t && (e.local_id == doc.root_lid || (root_tH == {} && e.parent_lid == 0)) {
 			root_tH = tH
+		}
+	}
+	if root_tH == {} {
+		for &e, i in doc.entities {
+			if e.local_id == doc.root_lid || e.parent_lid == 0 {
+				root_tH = created_tH[i]
+				break
+			}
 		}
 	}
 	if root_tH == {} && len(created_tH) > 0 {
@@ -1715,7 +2527,12 @@ _wg_instantiate_parsed_scene :: proc(doc: ^_WG_Parsed_Doc, guid: Asset_GUID, pat
 		tH := created_tH[i]
 		if tH == root_tH do continue
 		if e.parent_lid != 0 {
-			if ph, has_p := file_local[e.parent_lid]; has_p && pool_valid(&w.transforms, ph) {
+			parent_nested := (e.flags & (1 << 5)) != 0
+			ph, has_p := file_local_by_key[_WG_Entity_Key{lid = e.parent_lid, nested_owned = parent_nested}]
+			if !has_p {
+				ph, has_p = file_local[e.parent_lid]
+			}
+			if has_p && pool_valid(&w.transforms, ph) {
 				transform_set_parent(tH, Transform_Handle(ph))
 			}
 		}
@@ -1746,9 +2563,10 @@ _wg_instantiate_parsed_scene :: proc(doc: ^_WG_Parsed_Doc, guid: Asset_GUID, pat
 			comp_init_base(raw_ptr, tH)
 
 			base := cast(^CompData)raw_ptr
-			base.owner    = tH
-			base.enabled  = c.enabled
-			base.local_id = c.local_id != 0 ? c.local_id : scene_new_lid(s)
+			base.owner        = tH
+			base.enabled      = c.enabled
+			base.nested_owned = c.nested_owned
+			base.local_id     = c.local_id != 0 ? c.local_id : scene_new_lid(s)
 
 			if c.encoding == 0 && sch.is_pod {
 				pod_sz := int(sch.struct_size) - size_of(CompData)
@@ -1756,49 +2574,106 @@ _wg_instantiate_parsed_scene :: proc(doc: ^_WG_Parsed_Doc, guid: Asset_GUID, pat
 					mem.copy(rawptr(uintptr(raw_ptr) + size_of(CompData)), raw_data(c.payload), pod_sz)
 				} else {
 					type_reset(sch.live_key, raw_ptr)
-					base.owner    = tH
-					base.enabled  = c.enabled
-					base.local_id = c.local_id != 0 ? c.local_id : scene_new_lid(s)
+					base.owner        = tH
+					base.enabled      = c.enabled
+					base.nested_owned = c.nested_owned
+					base.local_id     = c.local_id != 0 ? c.local_id : scene_new_lid(s)
 				}
 			} else if len(c.payload) > 0 {
 				cr := _WG_Reader{data = c.payload}
 				_wg_read_value_binary(&cr, raw_ptr, type_info_of(sch.live_tid), true, 0)
-				if cr.err {
-					// Roll back partial decode so corrupt component payload never leaves half-allocated fields
-					type_cleanup(sch.live_key, raw_ptr)
+				if cr.err || cr.pos != len(c.payload) {
+					// Roll back partial decode using reflection cleanup (covers components without custom type_cleanup)
+					binary_snapshot_cleanup_value(raw_ptr, sch.live_tid, true, context.allocator)
 					comp_init_base(raw_ptr, tH)
 					type_reset(sch.live_key, raw_ptr)
-					base.owner    = tH
-					base.enabled  = c.enabled
-					base.local_id = c.local_id != 0 ? c.local_id : scene_new_lid(s)
+					base.owner        = tH
+					base.enabled      = c.enabled
+					base.nested_owned = c.nested_owned
+					base.local_id     = c.local_id != 0 ? c.local_id : scene_new_lid(s)
 				}
 			} else {
 				type_reset(sch.live_key, raw_ptr)
-				base.owner    = tH
-				base.enabled  = c.enabled
-				base.local_id = c.local_id != 0 ? c.local_id : scene_new_lid(s)
+				base.owner        = tH
+				base.enabled      = c.enabled
+				base.nested_owned = c.nested_owned
+				base.local_id     = c.local_id != 0 ? c.local_id : scene_new_lid(s)
 			}
 
 			owned := Owned{handle = ch, local_id = base.local_id}
 			append(&t.components, owned)
-			file_local[base.local_id] = ch
-			bimap_insert(&s.local_ids, base.local_id, ch)
+			if !base.nested_owned || (base.local_id & INSTANCE_LID_BIT) != 0 {
+				file_local[base.local_id] = ch
+				bimap_insert(&s.local_ids, base.local_id, ch)
+			} else if !(base.local_id in file_local) {
+				file_local[base.local_id] = ch
+			}
 			append(&restored_comps, type_comp_pair{key = sch.live_key, ptr = raw_ptr})
 		}
 	}
 
-	// Pass 4: Resolve internal Ref / Ref_Local / Owned handles & invoke on_validate
-	for rc in restored_comps {
-		if tid := get_typeid_by_type_key(rc.key); tid != nil {
-			_resolve_refs_in_value(rc.ptr, type_info_of(tid), s, &file_local, false, true)
-		}
-		type_on_validate(rc.key, rc.ptr)
-	}
-
+	// Pass 4: Set root and restore NestedScene links, Breadcrumbs, and Unknown_Components BEFORE
+	// resolving component Refs so breadcrumb-mediated prefab Refs bind to live handles (zero Ref loss!).
 	if root_tH != {} {
 		scene_set_root(s, root_tH)
 	} else {
 		scene_ensure_root(s)
+	}
+
+	if len(doc.meta_blob) > 0 {
+		meta: _WG_Scene_Meta
+		if binary_snapshot_decode_value(doc.meta_blob, &meta, typeid_of(_WG_Scene_Meta), false, context.allocator) {
+			s.nested_scenes        = meta.nested_scenes
+			s.breadcrumb_synth_seq = meta.breadcrumb_synth_seq
+			// Re-register every breadcrumb through `scene_breadcrumb_put` so synthetic handles exist in `s.local_ids`.
+			for _, bc in meta.breadcrumb_data {
+				_ = scene_breadcrumb_put(s, bc)
+			}
+			delete(meta.breadcrumb_data)
+			s.unknown_components   = meta.unknown_components
+			// Re-attach missing-component `INVALID_TYPE_KEY` placeholders on owning transforms so Inspector displays them.
+			for &uc in s.unknown_components {
+				if uc.owner_lid != 0 {
+					if oh, has_o := file_local[uc.owner_lid]; has_o && pool_valid(&w.transforms, oh) {
+						if ot := pool_get(&w.transforms, oh); ot != nil {
+							already := false
+							for c in ot.components {
+								if c.local_id == uc.local_id {
+									already = true
+									break
+								}
+							}
+							if !already {
+								append(&ot.components, Owned{handle = {type_key = INVALID_TYPE_KEY}, local_id = uc.local_id})
+							}
+						}
+					}
+				}
+			}
+			for &ns, ni in s.nested_scenes {
+				if ni < len(meta.nested_rt) {
+					ns.source_root_id = meta.nested_rt[ni].source_root_id
+					ns.source_of_inst = meta.nested_rt[ni].source_of_inst
+					if ep_lid := meta.nested_rt[ni].expand_parent_lid; ep_lid != 0 {
+						if eph, ok_ep := file_local[ep_lid]; ok_ep && pool_valid(&w.transforms, eph) {
+							ns.expand_parent = Transform_Handle(eph)
+						}
+					}
+				}
+			}
+			delete(meta.nested_rt)
+		}
+	}
+
+	// Pass 5: Resolve internal Ref / Ref_Local / Owned handles, migrate breadcrumbs to live targets, & invoke on_validate
+	for rc in restored_comps {
+		if tid := get_typeid_by_type_key(rc.key); tid != nil {
+			_resolve_refs_in_value(rc.ptr, type_info_of(tid), s, &file_local, false, true)
+		}
+	}
+	_scene_resolve_breadcrumb_targets(s)
+	for rc in restored_comps {
+		type_on_validate(rc.key, rc.ptr)
 	}
 
 	slot := sm_find_free_slot()
@@ -1824,6 +2699,7 @@ wg_snapshot_reload_in_place :: proc(target: ^Scene, data: []byte, guid: Asset_GU
 	if target == nil do return nil
 	sm := ctx_scene_manager()
 	if sm == nil do return nil
+	p := strings.clone(path, context.temp_allocator)
 
 	doc, ok := _wg_parse_v4_doc(data, context.temp_allocator)
 	if !ok do return nil
@@ -1840,11 +2716,13 @@ wg_snapshot_reload_in_place :: proc(target: ^Scene, data: []byte, guid: Asset_GU
 	was_active := sm.active_scene == Scene_ID(slot)
 	session_id := target.session_id
 
+	// Destroy `target` while still registered in `sm.loaded[slot]` so entity teardown
+	// hooks see live-scene membership before the slot is cleared.
+	scene_destroy(target)
 	sm.loaded[slot] = nil
 	if was_active do sm.active_scene = -1
-	scene_destroy(target)
 
-	s := _wg_instantiate_parsed_scene(&doc, guid, path)
+	s := _wg_instantiate_parsed_scene(&doc, guid, p)
 	if s == nil {
 		for sm.count > 0 && sm.loaded[sm.count - 1] == nil do sm.count -= 1
 		return nil
@@ -1871,6 +2749,7 @@ wg_snapshot_reload_in_place :: proc(target: ^Scene, data: []byte, guid: Asset_GU
 wg_snapshot_load_single :: proc(data: []byte, guid: Asset_GUID = {}, path := "") -> ^Scene {
 	sm := ctx_scene_manager()
 	if sm == nil do return nil
+	p := strings.clone(path, context.temp_allocator)
 
 	doc, ok := _wg_parse_v4_doc(data, context.temp_allocator)
 	if !ok do return nil
@@ -1882,5 +2761,10 @@ wg_snapshot_load_single :: proc(data: []byte, guid: Asset_GUID = {}, path := "")
 	}
 	sm.count = 0
 	sm.active_scene = -1
-	return _wg_instantiate_parsed_scene(&doc, guid, path)
+	return _wg_instantiate_parsed_scene(&doc, guid, p)
+}
+
+@(phase={key=SerializationInit, order=100})
+_wg_prewarm_schemas :: proc() {
+	_wg_ensure_schemas()
 }

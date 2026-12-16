@@ -23,7 +23,7 @@ import core "haati:engine/core"
 NAV_TILE_SIZE  :: f32(16.0)
 NAV_COARSE_RES :: i32(16)
 NAV_FINE_RES   :: i32(64)
-NAV_APRON      :: i32(2)
+NAV_APRON      :: i32(3)
 
 Nav_Geometry_Emit_Proc     :: #type proc(user_data: rawptr, v0, v1, v2: [3]f32)
 Nav_Geometry_Provider_Proc :: #type proc(w: ^World, aabb_min, aabb_max: [3]f32, emit: Nav_Geometry_Emit_Proc, emit_user: rawptr)
@@ -93,9 +93,26 @@ _Nav_Tile_Job :: struct {
 }
 
 @(private = "file")
+_Nav_Obstacle_Record :: struct {
+	aabb_min:   [3]f32,
+	aabb_max:   [3]f32,
+	xform_hash: u64,
+	seen_seq:   u64,
+}
+
+@(private = "file")
 _nav_tiled: struct {
 	tiles:            map[[2]i32]_Nav_Tile,
 	quarantine_until: map[[2]i32]f32,
+	obstacles:        map[Transform_Handle]_Nav_Obstacle_Record,
+	obs_world_ptr:    rawptr,
+	obs_last_gen:     u64,
+	obs_pending_gen:  u64,
+	obs_last_t_cnt:   int,
+	obs_last_mr_cnt:  int,
+	obs_poll_tick:    u32,
+	obs_debounce:     int,
+	obs_seq:          u64,
 	active_jobs:      [dynamic]^_Nav_Tile_Job,
 	elapsed:          f32,
 	need_rebuild:     bool,
@@ -157,6 +174,175 @@ nav_tiled_mark_bounds_dirty :: proc(bounds_min, bounds_max: [3]f32) {
 			}
 			tile.pending_fine = true
 		}
+	}
+}
+
+// Marks ONLY already-existing tiles overlapping `bounds_min..bounds_max` dirty (used by
+// dynamic obstacle tracking so moving a prop never spawns unmanaged tiles outside the baked region).
+@(private = "file")
+_nav_tiled_mark_existing_bounds_dirty :: proc(bounds_min, bounds_max: [3]f32) {
+	if _nav_tiled.tiles == nil || len(_nav_tiled.tiles) == 0 do return
+	_nav_tiled_ensure_defaults()
+	pad := _nav_tiled.agent_radius + 0.5
+	c0 := _world_to_tile_coord(bounds_min.x - pad, bounds_min.z - pad)
+	c1 := _world_to_tile_coord(bounds_max.x + pad, bounds_max.z + pad)
+	for tz in c0.y ..= c1.y {
+		for tx in c0.x ..= c1.x {
+			if tile, ok := &_nav_tiled.tiles[{tx, tz}]; ok {
+				tile.pending_fine = true
+			}
+		}
+	}
+}
+
+@(private = "file")
+_nav_mr_world_aabb :: proc(mr: ^MeshRenderer) -> (w_min, w_max: [3]f32, xhash: u64, ok: bool) {
+	tw := transform_world(mr.owner)
+	model := trs_matrix(tw.position, tw.rotation, tw.scale)
+	lo := [3]f32{-0.5, -0.5, -0.5}
+	hi := [3]f32{ 0.5,  0.5,  0.5}
+	_, mf := transform_get_comp(mr.owner, MeshFilter)
+	if mf != nil && !asset_guid_is_empty(mf.mesh.guid) {
+		if part, pok := mesh_filter_part(mf); pok {
+			if m, mok := &mesh_cache[Mesh_Key{mf.mesh.guid, part}]; mok && m.aabb_min != m.aabb_max {
+				lo = m.aabb_min
+				hi = m.aabb_max
+			}
+		}
+	}
+	w_min = { 1e30,  1e30,  1e30}
+	w_max = {-1e30, -1e30, -1e30}
+	for cz in 0 ..< 2 {
+		for cy in 0 ..< 2 {
+			for cx in 0 ..< 2 {
+				corner := [4]f32{cx == 0 ? lo.x : hi.x, cy == 0 ? lo.y : hi.y, cz == 0 ? lo.z : hi.z, 1.0}
+				wp := (model * corner).xyz
+				w_min.x = min(w_min.x, wp.x); w_min.y = min(w_min.y, wp.y); w_min.z = min(w_min.z, wp.z)
+				w_max.x = max(w_max.x, wp.x); w_max.y = max(w_max.y, wp.y); w_max.z = max(w_max.z, wp.z)
+			}
+		}
+	}
+	_qf :: #force_inline proc(v: f32) -> u64 { return u64(i64(math.round(v * 200.0))) }
+	h := u64(14695981039346656037)
+	h = (h ~ _qf(tw.position.x)) * 1099511628211
+	h = (h ~ _qf(tw.position.y)) * 1099511628211
+	h = (h ~ _qf(tw.position.z)) * 1099511628211
+	h = (h ~ _qf(tw.rotation.x)) * 1099511628211
+	h = (h ~ _qf(tw.rotation.y)) * 1099511628211
+	h = (h ~ _qf(tw.rotation.z)) * 1099511628211
+	h = (h ~ _qf(tw.rotation.w)) * 1099511628211
+	h = (h ~ _qf(tw.scale.x)) * 1099511628211
+	h = (h ~ _qf(tw.scale.y)) * 1099511628211
+	h = (h ~ _qf(tw.scale.z)) * 1099511628211
+	return w_min, w_max, h, true
+}
+
+// Watches static obstacle transforms (gated by O(1) `transform_mutation_generation()`) and dirties
+// BOTH old and new world AABBs on existing NavMesh tiles whenever an obstacle moves, scales, spawns, or hides.
+nav_tiled_sync_dynamic_obstacles :: proc(w: ^World, immediate: bool = false) {
+	if w == nil || _nav_tiled.tiles == nil || len(_nav_tiled.tiles) == 0 do return
+	cur_gen := transform_mutation_generation()
+	cur_t_cnt := w.transforms.count
+	mr_pool := mesh_renderers(w)
+	cur_mr_cnt := mr_pool != nil ? mr_pool.count : 0
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	if _nav_tiled.obs_world_ptr != rawptr(w) {
+		if _nav_tiled.obstacles != nil do clear(&_nav_tiled.obstacles)
+		_nav_tiled.obs_world_ptr   = rawptr(w)
+		_nav_tiled.obs_last_gen    = 0
+		_nav_tiled.obs_pending_gen = 0
+		_nav_tiled.obs_last_t_cnt  = -1
+		_nav_tiled.obs_last_mr_cnt = -1
+		_nav_tiled.obs_poll_tick   = 0
+		_nav_tiled.obs_debounce    = 0
+		_nav_tiled.obs_seq         = 0
+	}
+
+	struct_changed := cur_t_cnt != _nav_tiled.obs_last_t_cnt || cur_mr_cnt != _nav_tiled.obs_last_mr_cnt
+	_nav_tiled.obs_poll_tick += 1
+	periodic_sweep := (_nav_tiled.obs_poll_tick & 15) == 0 // ~4Hz catch for direct field toggles (`is_active`, `mr.enabled`, `mr.mobility`)
+
+	if !immediate && !struct_changed && !periodic_sweep && _nav_tiled.obs_seq > 0 && cur_gen == _nav_tiled.obs_last_gen && _nav_tiled.obs_debounce == 0 {
+		return
+	}
+	// Debounce rapid gizmo drags (~3 frames), flushing immediately on structural spawn/delete, periodic sweep, or `immediate = true`.
+	if !immediate && !struct_changed && _nav_tiled.obs_seq > 0 {
+		if cur_gen != _nav_tiled.obs_pending_gen {
+			_nav_tiled.obs_pending_gen = cur_gen
+			_nav_tiled.obs_debounce    = 3
+			return
+		}
+		if _nav_tiled.obs_debounce > 0 {
+			_nav_tiled.obs_debounce -= 1
+			if _nav_tiled.obs_debounce > 0 do return
+		}
+	} else {
+		_nav_tiled.obs_debounce = 0
+	}
+
+	if _nav_tiled.obstacles == nil {
+		_nav_tiled.obstacles = make(map[Transform_Handle]_Nav_Obstacle_Record, 64)
+	}
+	is_seed := _nav_tiled.obs_seq == 0
+	_nav_tiled.obs_seq += 1
+	seq := _nav_tiled.obs_seq
+	_nav_tiled.obs_last_gen    = cur_gen
+	_nav_tiled.obs_pending_gen = cur_gen
+	_nav_tiled.obs_last_t_cnt  = cur_t_cnt
+	_nav_tiled.obs_last_mr_cnt = cur_mr_cnt
+
+	if mr_pool != nil {
+		it := pool_iterator(mr_pool)
+		for mr, _ in pool_next(&it) {
+			if !mr.enabled || mr.mobility != .Static do continue
+			t := pool_get(&w.transforms, Handle(mr.owner))
+			if t == nil || !transform_active_in_hierarchy(mr.owner) do continue
+			if _, rb_idx := transform_find_comp(t, .Rigidbody); rb_idx >= 0 do continue
+			if _, nav_idx := transform_find_comp(t, .NavMeshAgent); nav_idx >= 0 do continue
+
+			wmin, wmax, xhash, ok := _nav_mr_world_aabb(mr)
+			if !ok do continue
+			if prev, existed := _nav_tiled.obstacles[mr.owner]; existed {
+				if !is_seed && prev.xform_hash != xhash {
+					_nav_tiled_mark_existing_bounds_dirty(prev.aabb_min, prev.aabb_max)
+					_nav_tiled_mark_existing_bounds_dirty(wmin, wmax)
+				}
+				_nav_tiled.obstacles[mr.owner] = _Nav_Obstacle_Record{
+					aabb_min   = wmin,
+					aabb_max   = wmax,
+					xform_hash = xhash,
+					seen_seq   = seq,
+				}
+			} else {
+				if !is_seed {
+					_nav_tiled_mark_existing_bounds_dirty(wmin, wmax)
+				}
+				_nav_tiled.obstacles[mr.owner] = _Nav_Obstacle_Record{
+					aabb_min   = wmin,
+					aabb_max   = wmax,
+					xform_hash = xhash,
+					seen_seq   = seq,
+				}
+			}
+		}
+	}
+
+	// Detect removed / hidden / deactivated static obstacles and heal their old NavMesh holes!
+	stale := make([dynamic]Transform_Handle, 0, 8, context.temp_allocator)
+	for h, rec in _nav_tiled.obstacles {
+		if rec.seen_seq != seq {
+			if !is_seed {
+				_nav_tiled_mark_existing_bounds_dirty(rec.aabb_min, rec.aabb_max)
+			}
+			append(&stale, h)
+		}
+	}
+	for h in stale {
+		delete_key(&_nav_tiled.obstacles, h)
 	}
 }
 
@@ -228,10 +414,11 @@ _gather_static_mesh_renderers :: proc(w: ^World, aabb_min, aabb_max: [3]f32, emi
 	if mr_pool == nil do return
 	it := pool_iterator(mr_pool)
 	for mr, _ in pool_next(&it) {
-		if !mr.enabled do continue
+		if !mr.enabled || mr.mobility != .Static do continue
 		t := pool_get(&w.transforms, Handle(mr.owner))
 		if t == nil || !transform_active_in_hierarchy(mr.owner) do continue
 		if _, rb_idx := transform_find_comp(t, .Rigidbody); rb_idx >= 0 do continue
+		if _, nav_idx := transform_find_comp(t, .NavMeshAgent); nav_idx >= 0 do continue
 
 		_, mf := transform_get_comp(mr.owner, MeshFilter)
 		if mf == nil || asset_guid_is_empty(mf.mesh.guid) do continue
@@ -309,14 +496,7 @@ _snapshot_tile_geometry :: proc(w: ^World, coord: [2]i32, res: i32) -> [][3][3]f
 	return ctx.tris[:]
 }
 
-@(private = "file")
-_HF_MAX_SPANS :: 4
-
-@(private = "file")
-_HF_Cell :: struct {
-	ys:    [_HF_MAX_SPANS]f32,
-	count: u8,
-}
+// `_HF_MAX_SPANS` and `_HF_Cell` are declared in `navigation_contour.odin`.
 
 @(private = "file")
 _hf_insert_floor :: proc(cell: ^_HF_Cell, y: f32) {
@@ -358,6 +538,77 @@ _tri_cell_bounds :: proc(a, b, c: [3]f32, orig_x, orig_z, inv_cs: f32, g: int) -
 	gz0 = clamp(gz0, 0, g - 1)
 	gz1 = clamp(gz1, 0, g - 1)
 	return gx0, gx1, gz0, gz1, true
+}
+
+@(private = "file")
+_clip_poly_axis :: proc(
+	src: [][3]f32,
+	dst: ^[8][3]f32,
+	axis: int,
+	bound: f32,
+	keep_ge: bool,
+) -> int {
+	n := len(src)
+	if n == 0 do return 0
+	out_n := 0
+	prev := src[n - 1]
+	d_prev := keep_ge ? (prev[axis] - bound) : (bound - prev[axis])
+	for i in 0 ..< n {
+		curr := src[i]
+		d_curr := keep_ge ? (curr[axis] - bound) : (bound - curr[axis])
+		if d_curr >= 0 {
+			if d_prev < 0 {
+				denom := d_prev - d_curr
+				t := abs(denom) > 1e-12 ? (d_prev / denom) : f32(0.0)
+				if out_n < len(dst^) {
+					dst[out_n] = prev + (curr - prev) * clamp(t, f32(0.0), f32(1.0))
+					out_n += 1
+				}
+			}
+			if out_n < len(dst^) {
+				dst[out_n] = curr
+				out_n += 1
+			}
+		} else if d_prev >= 0 {
+			denom := d_prev - d_curr
+			t := abs(denom) > 1e-12 ? (d_prev / denom) : f32(0.0)
+			if out_n < len(dst^) {
+				dst[out_n] = prev + (curr - prev) * clamp(t, f32(0.0), f32(1.0))
+				out_n += 1
+			}
+		}
+		prev = curr
+		d_prev = d_curr
+	}
+	return out_n
+}
+
+// Clips a 3D triangle against a vertical XZ cell column [x0, x1] x [z0, z1]
+// via Sutherland-Hodgman and returns the exact Y interval inside that column.
+@(private = "file")
+_tri_cell_y_interval :: proc(a, b, c: [3]f32, x0, x1, z0, z1: f32) -> (ymin, ymax: f32, ok: bool) {
+	buf_a: [8][3]f32
+	buf_b: [8][3]f32
+	buf_a[0] = a
+	buf_a[1] = b
+	buf_a[2] = c
+	n := 3
+	n = _clip_poly_axis(buf_a[:n], &buf_b, 0, x0, true)
+	if n == 0 do return 0, 0, false
+	n = _clip_poly_axis(buf_b[:n], &buf_a, 0, x1, false)
+	if n == 0 do return 0, 0, false
+	n = _clip_poly_axis(buf_a[:n], &buf_b, 2, z0, true)
+	if n == 0 do return 0, 0, false
+	n = _clip_poly_axis(buf_b[:n], &buf_a, 2, z1, false)
+	if n == 0 do return 0, 0, false
+
+	ymin = buf_a[0].y
+	ymax = buf_a[0].y
+	for i in 1 ..< n {
+		if buf_a[i].y < ymin do ymin = buf_a[i].y
+		if buf_a[i].y > ymax do ymax = buf_a[i].y
+	}
+	return ymin, ymax, true
 }
 
 @(private = "file")
@@ -431,18 +682,24 @@ _nav_tile_job_worker :: proc(user_data: rawptr) {
 		}
 	}
 
-	// Pass 2: check headroom/obstacles over every candidate floor span using AABB-expanded
-	// overlap so even thin walls/pillars never slip between cell centers.
+	// Pass 2: check headroom/obstacles over every candidate floor span using exact
+	// 3D triangle-vs-cell-column clipping so diagonal walls only block the cells
+	// they actually touch and walkable ramps do not self-erase.
 	blocked_mask := make([]u8, g * g, context.temp_allocator)
+	cell_pad := cs * 0.02
 	for tri in job.tris {
 		a, b, c := tri[0], tri[1], tri[2]
+		cross_n := linalg.cross(b - a, c - a)
+		area2 := linalg.length(cross_n)
+		if area2 <= 1e-6 do continue
+		tri_is_walkable := (cross_n.y / area2) >= job.min_dot_y
+
 		tri_ymin := min(a.y, min(b.y, c.y))
 		tri_ymax := max(a.y, max(b.y, c.y))
-		// Expand AABB by half a cell to catch narrow steep walls overlapping cell bounds.
-		tx0 := min(a.x, min(b.x, c.x)) - cs * 0.48
-		tx1 := max(a.x, max(b.x, c.x)) + cs * 0.48
-		tz0 := min(a.z, min(b.z, c.z)) - cs * 0.48
-		tz1 := max(a.z, max(b.z, c.z)) + cs * 0.48
+		tx0 := min(a.x, min(b.x, c.x)) - cell_pad
+		tx1 := max(a.x, max(b.x, c.x)) + cell_pad
+		tz0 := min(a.z, min(b.z, c.z)) - cell_pad
+		tz1 := max(a.z, max(b.z, c.z)) + cell_pad
 		gx0 := int(math.floor((tx0 - orig_x) * inv_cs))
 		gx1 := int(math.floor((tx1 - orig_x) * inv_cs))
 		gz0 := int(math.floor((tz0 - orig_z) * inv_cs))
@@ -455,38 +712,69 @@ _nav_tile_job_worker :: proc(user_data: rawptr) {
 
 		for gz in gz0 ..= gz1 {
 			row := gz * g
+			cz0 := orig_z + f32(gz) * cs - cell_pad
+			cz1 := orig_z + f32(gz + 1) * cs + cell_pad
 			for gx in gx0 ..= gx1 {
-				cell := &cells[row + gx]
+				cidx := row + gx
+				cell := &cells[cidx]
 				if cell.count == 0 do continue
+
+				// Fast coarse Y pre-reject before clipping against cell column.
+				any_candidate := false
+				bm := blocked_mask[cidx]
 				for si in 0 ..< int(cell.count) {
-					bit := u8(1) << u32(si)
-					if (blocked_mask[row + gx] & bit) != 0 do continue
+					if (bm & (u8(1) << u32(si))) != 0 do continue
 					fy := cell.ys[si]
 					if tri_ymax > fy + job.step_height && tri_ymin < fy + job.agent_height {
-						blocked_mask[row + gx] |= bit
+						any_candidate = true
+						break
 					}
 				}
+				if !any_candidate do continue
+
+				cx0 := orig_x + f32(gx) * cs - cell_pad
+				cx1 := orig_x + f32(gx + 1) * cs + cell_pad
+				ymin_c, ymax_c, hit := _tri_cell_y_interval(a, b, c, cx0, cx1, cz0, cz1)
+				if !hit do continue
+
+				for si in 0 ..< int(cell.count) {
+					bit := u8(1) << u32(si)
+					if (bm & bit) != 0 do continue
+					fy := cell.ys[si]
+					// A walkable ramp/floor triangle that forms or meets this floor span
+					// inside the cell column is the walkable surface itself, not headroom blockage.
+					if tri_is_walkable && ymin_c <= fy + 0.05 && ymax_c >= fy - 0.05 {
+						continue
+					}
+					if ymax_c > fy + job.step_height && ymin_c < fy + job.agent_height {
+						bm |= bit
+					}
+				}
+				blocked_mask[cidx] = bm
 			}
 		}
 	}
 
-	walk_init := make([]bool, g * g, context.temp_allocator)
-	floor_y := make([]f32, g * g, context.temp_allocator)
+	// Preserve ALL unblocked floor spans per cell (up to _HF_MAX_SPANS) so multi-story
+	// buildings, bridges, and balconies keep every walkable layer intact.
+	walk_init_mask := make([]u8, g * g, context.temp_allocator)
 	for idx in 0 ..< g * g {
 		c := cells[idx]
 		if c.count == 0 do continue
 		bm := blocked_mask[idx]
+		wm := u8(0)
 		for si in 0 ..< int(c.count) {
-			if (bm & (u8(1) << u32(si))) == 0 {
-				walk_init[idx] = true
-				floor_y[idx] = c.ys[si]
-				break
+			bit := u8(1) << u32(si)
+			if (bm & bit) == 0 {
+				wm |= bit
 			}
 		}
+		walk_init_mask[idx] = wm
 	}
 
-	// Pass 3: erode walkable cells by agent radius (clamped by apron), checking both
-	// obstacle neighbors and vertical drop cliffs (> step_height).
+	// Pass 3: iterative 1-cell agent-radius erosion checking true single-step height deltas
+	// per hop (so ledges > step_height like 0.5..0.95m pedestals erode crisply instead of
+	// being skipped by an inflated `step_height * erode_r` tolerance!).
 	erode_r := int(math.ceil(job.agent_radius / cs))
 	if job.stage == .Coarse {
 		erode_r = min(erode_r, 1)
@@ -494,113 +782,90 @@ _nav_tile_job_worker :: proc(user_data: rawptr) {
 		erode_r = clamp(erode_r, 0, apron)
 	}
 
-	walk_final := make([]bool, g * g, context.temp_allocator)
-	if erode_r <= 0 {
-		copy(walk_final, walk_init)
-	} else {
-		erode_max_step := job.step_height * f32(erode_r) + 0.05
-		for gz in 0 ..< g {
-			row := gz * g
-			for gx in 0 ..< g {
-				cidx := row + gx
-				if !walk_init[cidx] do continue
-				cy := floor_y[cidx]
-				ok := true
-				outer: for dz in -erode_r ..= erode_r {
-					nz := gz + dz
-					if nz < 0 || nz >= g {
-						ok = false
-						break outer
+	walk_final_mask := make([]u8, g * g, context.temp_allocator)
+	copy(walk_final_mask, walk_init_mask)
+	if erode_r > 0 {
+		step_card := job.step_height + 0.05
+		step_diag := job.step_height * 1.42 + 0.05
+		scratch_mask := make([]u8, g * g, context.temp_allocator)
+		for _ in 0 ..< erode_r {
+			for gz in 0 ..< g {
+				row := gz * g
+				for gx in 0 ..< g {
+					cidx := row + gx
+					cur_m := walk_final_mask[cidx]
+					if cur_m == 0 {
+						scratch_mask[cidx] = 0
+						continue
 					}
-					nrow := nz * g
-					for dx in -erode_r ..= erode_r {
-						if dx * dx + dz * dz > erode_r * erode_r + 1 do continue
-						nx := gx + dx
-						if nx < 0 || nx >= g || !walk_init[nrow + nx] || abs(floor_y[nrow + nx] - cy) > erode_max_step {
-							ok = false
-							break outer
+					if gx == 0 || gx == g - 1 || gz == 0 || gz == g - 1 {
+						scratch_mask[cidx] = 0
+						continue
+					}
+					cell := &cells[cidx]
+					next_m := u8(0)
+					for si in 0 ..< int(cell.count) {
+						sbit := u8(1) << u32(si)
+						if (cur_m & sbit) == 0 do continue
+						cy := cell.ys[si]
+						ok := true
+						erode_nb: for dz in -1 ..= 1 {
+							nrow := (gz + dz) * g
+							for dx in -1 ..= 1 {
+								if dx == 0 && dz == 0 do continue
+								nidx := nrow + (gx + dx)
+								nm := walk_final_mask[nidx]
+								if nm == 0 {
+									ok = false
+									break erode_nb
+								}
+								max_dy := (dx != 0 && dz != 0) ? step_diag : step_card
+								ncell := &cells[nidx]
+								has_step := false
+								for nsi in 0 ..< int(ncell.count) {
+									if (nm & (u8(1) << u32(nsi))) == 0 do continue
+									if abs(ncell.ys[nsi] - cy) <= max_dy {
+										has_step = true
+										break
+									}
+								}
+								if !has_step {
+									ok = false
+									break erode_nb
+								}
+							}
+						}
+						if ok {
+							next_m |= sbit
 						}
 					}
+					scratch_mask[cidx] = next_m
 				}
-				walk_final[cidx] = ok
 			}
+			copy(walk_final_mask, scratch_mask)
 		}
 	}
 
-	// Pass 4: greedy 2D rectangle merge over interior [0..<res, 0..<res] walkable cells.
-	used := make([]bool, res * res, context.temp_allocator)
+	// Pass 3b: prune tiny isolated walkable islands (box/crate/barricade/pillar caps)
+	// that do not touch the outer tile apron boundary.
+	min_island_cells := job.stage == .Coarse ? 3 : 20
+	min_island_span  := job.stage == .Coarse ? 2 : 3
+	_nav_prune_small_islands(cells, walk_final_mask, g, job.step_height, min_island_cells, min_island_span)
+
+	// Pass 4: Recast-style connected contour extraction + Douglas-Peucker simplification +
+	// hole bridging + ear-clipping triangulation (eliminates 0.25m rotated-box staircases!).
 	job.out_polys = make([dynamic]Nav_Poly, 0, res * 2, runtime.default_allocator())
-	COPLANAR_TOL :: f32(0.12)
-
-	for iz in 0 ..< res {
-		for ix in 0 ..< res {
-			uidx := iz * res + ix
-			if used[uidx] do continue
-			gidx0 := (iz + apron) * g + (ix + apron)
-			if !walk_final[gidx0] {
-				used[uidx] = true
-				continue
-			}
-
-			base_h := floor_y[gidx0]
-			w_cells := 1
-			for ix + w_cells < res {
-				nu := iz * res + (ix + w_cells)
-				ng := (iz + apron) * g + (ix + w_cells + apron)
-				if used[nu] || !walk_final[ng] || abs(floor_y[ng] - base_h) > COPLANAR_TOL {
-					break
-				}
-				w_cells += 1
-			}
-
-			h_cells := 1
-			row_loop: for iz + h_cells < res {
-				rz := iz + h_cells
-				for kx in 0 ..< w_cells {
-					nu := rz * res + (ix + kx)
-					ng := (rz + apron) * g + (ix + kx + apron)
-					if used[nu] || !walk_final[ng] || abs(floor_y[ng] - base_h) > COPLANAR_TOL {
-						break row_loop
-					}
-				}
-				h_cells += 1
-			}
-
-			y_sum := f32(0.0)
-			for kz in 0 ..< h_cells {
-				for kx in 0 ..< w_cells {
-					used[(iz + kz) * res + (ix + kx)] = true
-					y_sum += floor_y[(iz + kz + apron) * g + (ix + kx + apron)]
-				}
-			}
-			avg_y := y_sum / f32(w_cells * h_cells)
-
-			x0 := min_xz.x + f32(ix) * cs
-			x1 := min_xz.x + f32(ix + w_cells) * cs
-			z0 := min_xz.y + f32(iz) * cs
-			z1 := min_xz.y + f32(iz + h_cells) * cs
-			v00 := [3]f32{x0, avg_y, z0}
-			v01 := [3]f32{x0, avg_y, z1}
-			v11 := [3]f32{x1, avg_y, z1}
-			v10 := [3]f32{x1, avg_y, z0}
-
-			// CCW upward (+Y) triangles: cross(v01-v00, v11-v00) = (0, +dx*dz, 0).
-			append(&job.out_polys, Nav_Poly{
-				verts     = {v00, v01, v11},
-				center    = (v00 + v01 + v11) / 3.0,
-				normal    = {0, 1, 0},
-				neighbors = {-1, -1, -1},
-				walkable  = true,
-			})
-			append(&job.out_polys, Nav_Poly{
-				verts     = {v00, v11, v10},
-				center    = (v00 + v11 + v10) / 3.0,
-				normal    = {0, 1, 0},
-				neighbors = {-1, -1, -1},
-				walkable  = true,
-			})
-		}
-	}
+	_nav_build_contour_polys(
+		cells,
+		walk_final_mask,
+		res,
+		apron,
+		min_xz,
+		cs,
+		job.step_height,
+		job.stage == .Coarse,
+		&job.out_polys,
+	)
 
 	// Pre-stitch intra-tile shared edges on worker thread.
 	if len(job.out_polys) > 0 {
@@ -962,6 +1227,8 @@ nav_tiled_in_flight_count :: proc() -> int {
 
 nav_tiled_has_pending_work :: proc() -> bool {
 	if _nav_tiled.need_rebuild do return true
+	if _nav_tiled.obs_debounce > 0 do return true
+	if navmesh_has_pending_dirty() do return true
 	if _nav_tiled.active_jobs != nil && len(_nav_tiled.active_jobs) > 0 do return true
 	if _nav_tiled.tiles == nil do return false
 	for coord, &tile in _nav_tiled.tiles {
@@ -988,10 +1255,16 @@ nav_tiled_poll_preview :: proc(w: ^World) {
 			tile.pending_fine = true
 		}
 	}
+	// Consume dirty geometry events (CSG blasts, inspector edits) and track moved static props in Edit Mode too!
+	if dirty, bmin, bmax := navmesh_consume_dirty(); dirty {
+		nav_tiled_mark_bounds_dirty(bmin, bmax)
+	}
+	nav_tiled_sync_dynamic_obstacles(w)
+
 	_nav_tiled_harvest_finished()
 
 	if w != nil && _nav_tiled.tiles != nil {
-		MAX_DISPATCH_PER_FRAME :: 4
+		MAX_DISPATCH_PER_FRAME :: 8
 		dispatched := 0
 		for _, &tile in _nav_tiled.tiles {
 			if dispatched >= MAX_DISPATCH_PER_FRAME do break
@@ -1011,6 +1284,108 @@ nav_tiled_poll_preview :: proc(w: ^World) {
 	if _nav_tiled.need_rebuild {
 		_nav_tiled_assemble_navmesh()
 	}
+}
+
+// Queues non-blocking 2.5D preview baking across the ENTIRE playable scene's static geometry bounds
+// (clamped to a safe radius around the scene/camera so open-world slabs never explode memory),
+// while enabling 3D volumetric chunks near the camera/invokers.
+nav_tiled_preview_bake_scene_bounds :: proc(
+	w:               ^World,
+	fallback_center: [3]f32,
+	max_half_extent: f32 = 224.0,
+) -> int {
+	_nav_tiled_ensure_defaults()
+	if w == nil do return 0
+
+	if _nav_tiled.quarantine_until != nil && len(_nav_tiled.quarantine_until) > 0 {
+		clear(&_nav_tiled.quarantine_until)
+	}
+
+	bmin := [3]f32{ 1e30,  1e30,  1e30}
+	bmax := [3]f32{-1e30, -1e30, -1e30}
+	found := false
+
+	if mr_pool := mesh_renderers(w); mr_pool != nil {
+		it := pool_iterator(mr_pool)
+		for mr, _ in pool_next(&it) {
+			if !mr.enabled || mr.mobility != .Static do continue
+			t := pool_get(&w.transforms, Handle(mr.owner))
+			if t == nil || !transform_active_in_hierarchy(mr.owner) do continue
+			if _, rb_idx := transform_find_comp(t, .Rigidbody); rb_idx >= 0 do continue
+			if _, nav_idx := transform_find_comp(t, .NavMeshAgent); nav_idx >= 0 do continue
+			wmin, wmax, _, ok := _nav_mr_world_aabb(mr)
+			if !ok do continue
+			bmin.x = min(bmin.x, wmin.x); bmin.y = min(bmin.y, wmin.y); bmin.z = min(bmin.z, wmin.z)
+			bmax.x = max(bmax.x, wmax.x); bmax.y = max(bmax.y, wmax.y); bmax.z = max(bmax.z, wmax.z)
+			found = true
+		}
+	}
+	// Also include static geometry from registered providers (CSGVolume, Physics3D static colliders)
+	// so pure-CSG or collider-only scenes bake across their full playable bounds too.
+	{
+		_Bounds_Acc :: struct {
+			bmin, bmax: [3]f32,
+			found:      bool,
+		}
+		acc := _Bounds_Acc{bmin = bmin, bmax = bmax, found = found}
+		cap_probe := max(max_half_extent, NAV_TILE_SIZE)
+		qmin := [3]f32{fallback_center.x - cap_probe, -512.0, fallback_center.z - cap_probe}
+		qmax := [3]f32{fallback_center.x + cap_probe,  512.0, fallback_center.z + cap_probe}
+		emit_bounds :: proc(user: rawptr, v0, v1, v2: [3]f32) {
+			a := cast(^_Bounds_Acc)user
+			for p in ([3][3]f32{v0, v1, v2}) {
+				a.bmin.x = min(a.bmin.x, p.x); a.bmin.y = min(a.bmin.y, p.y); a.bmin.z = min(a.bmin.z, p.z)
+				a.bmax.x = max(a.bmax.x, p.x); a.bmax.y = max(a.bmax.y, p.y); a.bmax.z = max(a.bmax.z, p.z)
+			}
+			a.found = true
+		}
+		for i in 0 ..< _nav_providers.count {
+			if p := _nav_providers.procs[i]; p != nil {
+				p(w, qmin, qmax, emit_bounds, &acc)
+			}
+		}
+		bmin, bmax, found = acc.bmin, acc.bmax, acc.found
+	}
+	if !found {
+		return nav_tiled_preview_bake_invokers(w, fallback_center, 48.0, true)
+	}
+
+	// Clamp to `max_half_extent` centered around geometry midpoint so accidental sky-sized planes stay bounded
+	mid_x := (bmin.x + bmax.x) * 0.5
+	mid_z := (bmin.z + bmax.z) * 0.5
+	cap_r := max(max_half_extent, NAV_TILE_SIZE)
+	bmin.x = max(bmin.x, mid_x - cap_r)
+	bmax.x = min(bmax.x, mid_x + cap_r)
+	bmin.z = max(bmin.z, mid_z - cap_r)
+	bmax.z = min(bmax.z, mid_z + cap_r)
+
+	c0 := _world_to_tile_coord(bmin.x, bmin.z)
+	c1 := _world_to_tile_coord(bmax.x, bmax.z)
+	for tz in c0.y ..= c1.y {
+		for tx in c0.x ..= c1.x {
+			coord := [2]i32{tx, tz}
+			tile := _ensure_tile(coord)
+			tile.invoker_managed = false
+			if !tile.has_coarse && !tile.has_fine {
+				tile.pending_coarse = true
+			}
+			tile.pending_fine = true
+			// Enable 3D volumetric chunks within 48m of camera for fast Edit-Mode EQS preview
+			tcx := (f32(tx) + 0.5) * NAV_TILE_SIZE
+			tcz := (f32(tz) + 0.5) * NAV_TILE_SIZE
+			dx := tcx - fallback_center.x
+			dz := tcz - fallback_center.z
+			if dx * dx + dz * dz <= 48.0 * 48.0 {
+				tile.enable_3d = true
+				tile.vol_min_y = min(bmin.y - 2.0, fallback_center.y - 8.0)
+				tile.vol_max_y = max(bmax.y + 4.0, fallback_center.y + 16.0)
+			}
+		}
+	}
+	// Seed dynamic obstacle snapshot immediately so subsequent gizmo moves dirty old & new tiles!
+	nav_tiled_sync_dynamic_obstacles(w, immediate = true)
+	nav_tiled_poll_preview(w)
+	return nav_tiled_active_tile_count()
 }
 
 // Queues non-blocking 2.5D + 3D preview baking around active NavInvokers in Edit Mode,
@@ -1086,6 +1461,7 @@ nav_tiled_preview_bake_invokers :: proc(
 		}
 	}
 
+	nav_tiled_sync_dynamic_obstacles(w, immediate = true)
 	nav_tiled_poll_preview(w)
 	return nav_tiled_active_tile_count()
 }
@@ -1122,6 +1498,7 @@ nav_tiled_update :: proc(dt: f32) {
 
 	w := ctx_world()
 	_nav_tiled_sync_invokers(w)
+	nav_tiled_sync_dynamic_obstacles(w)
 
 	if w != nil && _nav_tiled.tiles != nil {
 		MAX_DISPATCH_PER_FRAME :: 4
@@ -1210,7 +1587,7 @@ nav_tiled_rebake_bounds_sync :: proc(
 	prev_w := _ctx_world_swap(w)
 	defer _ = _ctx_world_swap(prev_w)
 	nav_tiled_flush_all()
-	return navmesh_get_active() != nil
+	return navmesh_has_active()
 }
 
 @(private = "file")
@@ -1252,6 +1629,18 @@ nav_tiled_reset :: proc() {
 		delete(_nav_tiled.quarantine_until)
 		_nav_tiled.quarantine_until = nil
 	}
+	if _nav_tiled.obstacles != nil {
+		delete(_nav_tiled.obstacles)
+		_nav_tiled.obstacles = nil
+	}
+	_nav_tiled.obs_world_ptr   = nil
+	_nav_tiled.obs_last_gen    = 0
+	_nav_tiled.obs_pending_gen = 0
+	_nav_tiled.obs_last_t_cnt  = 0
+	_nav_tiled.obs_last_mr_cnt = 0
+	_nav_tiled.obs_poll_tick   = 0
+	_nav_tiled.obs_debounce    = 0
+	_nav_tiled.obs_seq         = 0
 	_nav_tiled.elapsed = 0
 	_nav_tiled.need_rebuild = false
 	_nav_tiled.next_version = 1

@@ -1,17 +1,18 @@
 // Shared lighting, attenuation, and 16-tile 4096x4096 shadow atlas sampling
 // for Haati's built-in "lit" shader and custom surface shaders (PBR, Specular,
-// Material Studio). Include after `#version 450` and set-2 texture bindings `0..6`.
+// Material Studio). Include after `#version 450` and set-2 user texture bindings `0..9`.
 //
 // SDL_GPU SPIR-V convention:
-//   - Fragment sampled textures: set = 2 (6=u_probe_atlas, 7=u_shadow_map, 8=u_ddgi_irradiance, 9=u_ddgi_depth, 10=u_world_sdf_near, 11=u_world_sdf_far)
+//   - Fragment sampled textures: set = 2 (0..9 user textures, 10=u_probe_atlas, 11=u_shadow_map, 12..13 reserved, 14=u_world_sdf_near, 15=u_world_sdf_far)
 //   - Fragment uniform buffers:  set = 3 (binding 0 = LightUBO, binding 1 = MaterialUBO)
 
-layout(set = 2, binding = 6) uniform sampler2D u_probe_atlas;
-layout(set = 2, binding = 7) uniform sampler2DShadow u_shadow_map;
-layout(set = 2, binding = 8) uniform sampler2D u_ddgi_irradiance;
-layout(set = 2, binding = 9) uniform sampler2D u_ddgi_depth;
-layout(set = 2, binding = 10) uniform sampler3D u_world_sdf_near;
-layout(set = 2, binding = 11) uniform sampler3D u_world_sdf_far;
+#ifndef HAATI_LIGHTING_COMMON_GLSL
+#define HAATI_LIGHTING_COMMON_GLSL
+
+layout(set = 2, binding = 10) uniform sampler2D u_probe_atlas;
+layout(set = 2, binding = 11) uniform sampler2DShadow u_shadow_map;
+layout(set = 2, binding = 14) uniform sampler3D u_world_sdf_near;
+layout(set = 2, binding = 15) uniform sampler3D u_world_sdf_far;
 
 #define MAX_LIGHTS 64
 #define MAX_PROBES 32
@@ -30,8 +31,8 @@ struct GpuProbe {
 };
 
 layout(set = 3, binding = 0) uniform LightUBO {
-    vec4 ambient_count;     // x = ambient floor, y = light count
-    vec4 cam_pos;           // xyz = camera world position
+    vec4 ambient_count;     // x = ambient floor, y = light count, z = delta_time (s), w = preview debug mode (0 = final)
+    vec4 cam_pos;           // xyz = camera world position, w = elapsed time (s)
     GpuLight lights[MAX_LIGHTS];
     mat4 shadow_mats[16];   // 0..2 dir CSM, 3 spot, 4..9 point0, 10..15 point1
     vec4 cascade_splits;    // xyz = cascade max dists from cam, w = spot caster light index (<0 if none)
@@ -39,15 +40,17 @@ layout(set = 3, binding = 0) uniform LightUBO {
     vec4 point_shadow_info; // x = point0 light idx (<0 none), y = point1 light idx (<0 none), z = p0_alpha (0..1), w = p1_alpha (0..1)
     vec4 probe_info;        // x = active count (0..32), y = spec_intensity, z = diffuse_gi_intensity, w = enabled (>0.5)
     vec4 probe_sky_top;       // rgb = linear sky top color, w = 1.0 / 2048.0
-    vec4 probe_sky_horizon;   // rgb = linear sky horizon color, w = unused
+    vec4 probe_sky_horizon;   // rgb = linear sky horizon color, w = gi_active (>0.5 when GI solver is active)
     GpuProbe probes[MAX_PROBES];
-    vec4 ddgi_info;            // x = enabled (>0.5), y = intensity, z = normal_bias, w = view_bias
-    vec4 ddgi_origin_step[3];  // xyz = cascade world origin, w = spacing
-    vec4 ddgi_scroll_count[3]; // xyz = integer toroidal scroll offset, w = capture active (>0.5)
     vec4 sdf_info;             // x = enabled (>0.5), y = dfao_intensity, z = near_inv_extent, w = far_inv_extent
     vec4 sdf_near_origin_step; // xyz = near min origin, w = near voxel size
     vec4 sdf_far_origin_step;  // xyz = far min origin,  w = far voxel size
 };
+
+// Engine frame timing & Material Studio preview debug mode (packed in LightUBO padding lanes).
+float haati_time()       { return cam_pos.w; }
+float haati_dt()         { return ambient_count.z; }
+int   haati_debug_mode() { return int(round(ambient_count.w)); }
 
 // Smooth falloff: 1 at the light, 0 at range.
 float light_attenuation(GpuLight l, vec3 to_frag, float dist) {
@@ -96,10 +99,13 @@ int select_point_shadow_face(vec3 offset) {
     return offset.z >= 0.0 ? 4 : 5;
 }
 
-bool project_shadow_tile(int tile, vec3 world_pos, vec3 n, vec3 L, float texel_world, float bias_mul, out vec2 tile_uv, out float proj_z) {
+// Projects world_pos into shadow tile `tile` and also returns `clip` + `proj` so receiver-plane
+// depth bias can be evaluated analytically from uniform screen-space world derivatives (zero helper-lane UB).
+bool project_shadow_tile_ex(int tile, vec3 world_pos, vec3 n, vec3 L, float texel_world, float bias_mul, out vec2 tile_uv, out float proj_z, out vec4 out_clip, out vec3 out_proj) {
     float ndotl = clamp(dot(n, -L), 0.0, 1.0);
     float slope = sqrt(max(1.0 - ndotl * ndotl, 0.0));
-    float normal_offset = min(texel_world * (0.42 + 0.85 * slope) * bias_mul, max(texel_world * 1.65, 0.028));
+    // Bounded normal-offset bias with quadratic grazing boost eliminates triangle-edge terminator acne on smooth spheres.
+    float normal_offset = min(texel_world * (0.40 + 1.35 * slope * slope) * bias_mul, min(texel_world * 2.2, 0.14));
     vec3 biased_pos = world_pos + n * normal_offset;
 
     vec4 clip = shadow_mats[tile] * vec4(biased_pos, 1.0);
@@ -110,18 +116,34 @@ bool project_shadow_tile(int tile, vec3 world_pos, vec3 n, vec3 L, float texel_w
     if (tile_uv.x <= 0.004 || tile_uv.x >= 0.996 || tile_uv.y <= 0.004 || tile_uv.y >= 0.996) return false;
     if (proj.z <= 0.0 || proj.z >= 1.0) return false;
     proj_z = proj.z;
+    out_clip = clip;
+    out_proj = proj;
     return true;
 }
 
-// Receiver-Plane Depth Bias via screen-space UV-depth Jacobian: computes exact depth gradient across filter taps
-// so angled surfaces don't acne across wide PCF kernels without increasing peter-panning normal offset.
-vec2 compute_receiver_plane_depth_bias(vec2 atlas_uv, float proj_z) {
-    vec3 uvz = vec3(atlas_uv, proj_z);
-    vec3 d_dx = dFdx(uvz);
-    vec3 d_dy = dFdy(uvz);
+bool project_shadow_tile(int tile, vec3 world_pos, vec3 n, vec3 L, float texel_world, float bias_mul, out vec2 tile_uv, out float proj_z) {
+    vec4 _c;
+    vec3 _p;
+    return project_shadow_tile_ex(tile, world_pos, n, L, texel_world, bias_mul, tile_uv, proj_z, _c, _p);
+}
+
+// Analytical Receiver-Plane Depth Bias via projective Jacobian of `shadow_mats[tile]` applied to
+// uniform-control-flow `dP_dx`/`dP_dy`: eliminates non-uniform `dFdx`/`dFdy` UB and cascade-seam quad contamination.
+vec2 compute_receiver_plane_depth_bias_analytic(int tile, vec4 clip, vec3 proj, float tile_scale, vec3 dP_dx, vec3 dP_dy) {
+    if (dot(dP_dx, dP_dx) <= 1e-16 && dot(dP_dy, dP_dy) <= 1e-16) {
+        return vec2(0.0);
+    }
+    mat4 M = shadow_mats[tile];
+    vec4 dc_dx = M * vec4(dP_dx, 0.0);
+    vec4 dc_dy = M * vec4(dP_dy, 0.0);
+    float inv_w = 1.0 / max(clip.w, 1e-6);
+    vec3 dp_dx = (dc_dx.xyz - proj * dc_dx.w) * inv_w;
+    vec3 dp_dy = (dc_dy.xyz - proj * dc_dy.w) * inv_w;
+    vec3 d_dx = vec3(dp_dx.x * 0.5 * tile_scale, -dp_dx.y * 0.5 * tile_scale, dp_dx.z);
+    vec3 d_dy = vec3(dp_dy.x * 0.5 * tile_scale, -dp_dy.y * 0.5 * tile_scale, dp_dy.z);
     float det = d_dx.x * d_dy.y - d_dx.y * d_dy.x;
-    // Guard against ill-conditioned fp32 2x2 quad UV deltas on wide shadow cascades so flat floors never Moire-band.
-    if (abs(det) <= 1e-7) {
+    // Guard against ill-conditioned fp32 2x2 quad UV deltas near grazing terminators / wide shadow cascades.
+    if (abs(det) <= 1e-5) {
         return vec2(0.0);
     }
     float inv_det = 1.0 / det;
@@ -136,15 +158,14 @@ vec2 compute_receiver_plane_depth_bias(vec2 atlas_uv, float proj_z) {
 //  1 = 4-tap 3x3 B-Spline Tent PCF (Cascade 2, far Spot & Point lights)
 //  2 = 1-tap 2x2 Hardware Bilinear PCF (Probe / low-detail fallback)
 //  3 = 1-tap IGN-Dithered 2x2 Bilinear PCF
-float sample_shadow_tile_projected_lod(int tile, vec2 tile_uv, float proj_z, float depth_eps, float strength, int filter_lod) {
-    bool single_probe_shadow = (shadow_atlas_info.x > 0.0003);
+float sample_shadow_tile_projected_lod_rpb(int tile, vec2 tile_uv, float proj_z, vec2 rpb, float depth_eps, float strength, int filter_lod) {
+    bool single_probe_shadow = (shadow_atlas_info.w > 1.5);
     vec3 tr = single_probe_shadow ? vec3(0.0, 0.0, 1.0) : shadow_tile_rect(tile);
     float texel = shadow_atlas_info.x;
     vec2 uv_min = tr.xy + vec2(1.5 * texel);
     vec2 uv_max = tr.xy + vec2(tr.z - 1.5 * texel);
     vec2 center_uv = tr.xy + tile_uv * tr.z;
     float base_cmp = clamp(proj_z - depth_eps, 0.0, 1.0);
-    vec2 rpb = compute_receiver_plane_depth_bias(center_uv, proj_z);
 
     if (filter_lod >= 2) {
         vec2 sample_uv = center_uv;
@@ -183,10 +204,10 @@ float sample_shadow_tile_projected_lod(int tile, vec2 tile_uv, float proj_z, flo
         vec2 p11 = clamp(base_uv + vec2(u1, v1), uv_min, uv_max);
 
         float sum3 = 0.0;
-        sum3 += uw0 * vw0 * texture(u_shadow_map, vec3(p00, clamp(base_cmp + clamp(dot(p00 - center_uv, rpb), -0.00025, 0.00025), 0.0, 1.0)));
-        sum3 += uw1 * vw0 * texture(u_shadow_map, vec3(p10, clamp(base_cmp + clamp(dot(p10 - center_uv, rpb), -0.00025, 0.00025), 0.0, 1.0)));
-        sum3 += uw0 * vw1 * texture(u_shadow_map, vec3(p01, clamp(base_cmp + clamp(dot(p01 - center_uv, rpb), -0.00025, 0.00025), 0.0, 1.0)));
-        sum3 += uw1 * vw1 * texture(u_shadow_map, vec3(p11, clamp(base_cmp + clamp(dot(p11 - center_uv, rpb), -0.00025, 0.00025), 0.0, 1.0)));
+        sum3 += uw0 * vw0 * texture(u_shadow_map, vec3(p00, clamp(base_cmp + clamp(dot(p00 - center_uv, rpb), -0.00065, 0.00065), 0.0, 1.0)));
+        sum3 += uw1 * vw0 * texture(u_shadow_map, vec3(p10, clamp(base_cmp + clamp(dot(p10 - center_uv, rpb), -0.00065, 0.00065), 0.0, 1.0)));
+        sum3 += uw0 * vw1 * texture(u_shadow_map, vec3(p01, clamp(base_cmp + clamp(dot(p01 - center_uv, rpb), -0.00065, 0.00065), 0.0, 1.0)));
+        sum3 += uw1 * vw1 * texture(u_shadow_map, vec3(p11, clamp(base_cmp + clamp(dot(p11 - center_uv, rpb), -0.00065, 0.00065), 0.0, 1.0)));
         return mix(1.0, sum3 * (1.0 / 16.0), clamp(strength, 0.0, 1.0));
     }
 
@@ -214,7 +235,7 @@ float sample_shadow_tile_projected_lod(int tile, vec2 tile_uv, float proj_z, flo
     for (int iy = 0; iy < 3; ++iy) {
         for (int ix = 0; ix < 3; ++ix) {
             vec2 pt = clamp(base_uv + vec2(us[ix], vs[iy]), uv_min, uv_max);
-            float tap_cmp = clamp(base_cmp + clamp(dot(pt - center_uv, rpb), -0.00025, 0.00025), 0.0, 1.0);
+            float tap_cmp = clamp(base_cmp + clamp(dot(pt - center_uv, rpb), -0.00065, 0.00065), 0.0, 1.0);
             sum += uws[ix] * vws[iy] * texture(u_shadow_map, vec3(pt, tap_cmp));
         }
     }
@@ -222,45 +243,61 @@ float sample_shadow_tile_projected_lod(int tile, vec2 tile_uv, float proj_z, flo
     return mix(1.0, sum * (1.0 / 144.0), clamp(strength, 0.0, 1.0));
 }
 
-float sample_shadow_tile_projected(int tile, vec2 tile_uv, float proj_z, float depth_eps, float strength) {
-    return sample_shadow_tile_projected_lod(tile, vec2(tile_uv), proj_z, depth_eps, strength, 1);
+float sample_shadow_tile_projected_lod(int tile, vec2 tile_uv, float proj_z, float depth_eps, float strength, int filter_lod) {
+    return sample_shadow_tile_projected_lod_rpb(tile, tile_uv, proj_z, vec2(0.0), depth_eps, strength, filter_lod);
 }
 
-float eval_directional_shadow(vec3 world_pos, vec3 n, vec3 L, float base_bias, float strength) {
+float sample_shadow_tile_projected(int tile, vec2 tile_uv, float proj_z, float depth_eps, float strength) {
+    return sample_shadow_tile_projected_lod_rpb(tile, vec2(tile_uv), proj_z, vec2(0.0), depth_eps, strength, 1);
+}
+
+float eval_directional_shadow_deriv(vec3 world_pos, vec3 n, vec3 L, float base_bias, float strength, vec3 dP_dx, vec3 dP_dy) {
     float bias_mul = clamp(base_bias / 0.0015, 0.15, 4.0);
     float radii[3] = float[3](cascade_splits.x, cascade_splits.y, cascade_splits.z);
-    bool single_probe_shadow = (shadow_atlas_info.x > 0.0003);
+    bool single_probe_shadow = (shadow_atlas_info.w > 1.5);
     int max_casc = single_probe_shadow ? 1 : 3;
 
     for (int c = 0; c < max_casc; ++c) {
         float tw = (2.0 * max(radii[c], 1.0)) / 2048.0;
         vec2 uv_c;
         float pz_c;
-        if (!project_shadow_tile(c, world_pos, n, L, tw, bias_mul, uv_c, pz_c)) continue;
+        vec4 clip_c;
+        vec3 proj_c;
+        if (!project_shadow_tile_ex(c, world_pos, n, L, tw, bias_mul, uv_c, pz_c, clip_c, proj_c)) continue;
 
-        float depth_eps = 0.00012 * bias_mul * (1.0 + float(c) * 0.55);
+        float depth_eps = 0.00010 * bias_mul * (1.0 + float(c) * 0.35);
         float edge_dist = max(abs(uv_c.x - 0.5), abs(uv_c.y - 0.5)) * 2.0;
-        // Crisp 4-tap 3x3 B-Spline Tent PCF across all directional cascades: 2x sharper contact edges,
-        // zero blur jump across cascade splits, and 2.25x fewer shadow-atlas fetches per fragment.
-        int lod_c = single_probe_shadow ? 2 : 1;
-        float sh_c = sample_shadow_tile_projected_lod(c, uv_c, pz_c, depth_eps, strength, lod_c);
+        int lod_c = single_probe_shadow ? 2 : (c >= 2 ? 1 : c);
+        float ts_c = single_probe_shadow ? 1.0 : shadow_tile_rect(c).z;
+        float rpb_fade = smoothstep(0.15, 0.42, clamp(dot(n, -L), 0.0, 1.0));
+        vec2 rpb_c = (lod_c < 2 && rpb_fade > 1e-3) ? compute_receiver_plane_depth_bias_analytic(c, clip_c, proj_c, ts_c, dP_dx, dP_dy) * rpb_fade : vec2(0.0);
+        float sh_c = sample_shadow_tile_projected_lod_rpb(c, uv_c, pz_c, rpb_c, depth_eps, strength, lod_c);
 
-        if (!single_probe_shadow && c < 2 && edge_dist > 0.55) {
+        // Tight 0.84..0.98 cascade blend keeps >70% of Cascade 0 pure sharp while hiding split seams.
+        if (!single_probe_shadow && c < 2 && edge_dist > 0.84) {
             float tw_next = (2.0 * max(radii[c + 1], 1.0)) / 2048.0;
             vec2 uv_n;
             float pz_n;
-            if (project_shadow_tile(c + 1, world_pos, n, L, tw_next, bias_mul, uv_n, pz_n)) {
-                float eps_n = 0.00012 * bias_mul * (1.0 + float(c + 1) * 0.55);
-                float sh_n = sample_shadow_tile_projected_lod(c + 1, uv_n, pz_n, eps_n, strength, 1);
-                float blend = smoothstep(0.55, 0.96, edge_dist);
+            vec4 clip_n;
+            vec3 proj_n;
+            if (project_shadow_tile_ex(c + 1, world_pos, n, L, tw_next, bias_mul, uv_n, pz_n, clip_n, proj_n)) {
+                float eps_n = 0.00010 * bias_mul * (1.0 + float(c + 1) * 0.35);
+                int lod_n = (c + 1 >= 2) ? 1 : (c + 1);
+                vec2 rpb_n = (lod_n < 2 && rpb_fade > 1e-3) ? compute_receiver_plane_depth_bias_analytic(c + 1, clip_n, proj_n, shadow_tile_rect(c + 1).z, dP_dx, dP_dy) * rpb_fade : vec2(0.0);
+                float sh_n = sample_shadow_tile_projected_lod_rpb(c + 1, uv_n, pz_n, rpb_n, eps_n, strength, lod_n);
+                float blend = smoothstep(0.84, 0.98, edge_dist);
                 return mix(sh_c, sh_n, blend);
             }
-        } else if ((single_probe_shadow || c == 2) && edge_dist > 0.68) {
-            return mix(sh_c, 1.0, smoothstep(0.68, 0.98, edge_dist));
+        } else if ((single_probe_shadow || c == 2) && edge_dist > 0.86) {
+            return mix(sh_c, 1.0, smoothstep(0.86, 0.99, edge_dist));
         }
         return sh_c;
     }
     return 1.0;
+}
+
+float eval_directional_shadow(vec3 world_pos, vec3 n, vec3 L, float base_bias, float strength) {
+    return eval_directional_shadow_deriv(world_pos, n, L, base_bias, strength, vec3(0.0), vec3(0.0));
 }
 
 float sample_world_sdf(vec3 world_pos);
@@ -291,31 +328,33 @@ float eval_world_sdf_light_shadow(vec3 world_pos, vec3 n, vec3 light_pos, float 
     return mix(1.0, vis, st_eff);
 }
 
-float sample_shadow_tile_lod_smooth(int tile, vec2 uv, float pz, float eps, float strength, float dist, float d0, float d1) {
+float sample_shadow_tile_lod_smooth_rpb(int tile, vec2 uv, float pz, vec2 rpb, float eps, float strength, float dist, float d0, float d1) {
     if (dist <= d0) {
-        return sample_shadow_tile_projected_lod(tile, uv, pz, eps, strength, 0);
+        return sample_shadow_tile_projected_lod_rpb(tile, uv, pz, rpb, eps, strength, 0);
     }
     if (dist >= d1) {
-        return sample_shadow_tile_projected_lod(tile, uv, pz, eps, strength, 1);
+        return sample_shadow_tile_projected_lod_rpb(tile, uv, pz, rpb, eps, strength, 1);
     }
-    float sh0 = sample_shadow_tile_projected_lod(tile, uv, pz, eps, strength, 0);
-    float sh1 = sample_shadow_tile_projected_lod(tile, uv, pz, eps, strength, 1);
+    float sh0 = sample_shadow_tile_projected_lod_rpb(tile, uv, pz, rpb, eps, strength, 0);
+    float sh1 = sample_shadow_tile_projected_lod_rpb(tile, uv, pz, rpb, eps, strength, 1);
     return mix(sh0, sh1, smoothstep(d0, d1, dist));
 }
 
-float eval_light_shadow(int light_idx, GpuLight l, vec3 world_pos, vec3 n, vec3 L, float diffuse) {
+float eval_light_shadow_deriv(int light_idx, GpuLight l, vec3 world_pos, vec3 n, vec3 L, float diffuse, vec3 dP_dx, vec3 dP_dy) {
     if (diffuse <= 0.0 || l.params.y >= -1.5) {
         return 1.0;
     }
     float bias = l.params.w > 0.0 ? l.params.w : 0.0015;
     if (l.pos_type.w < 0.5) {
         if (shadow_atlas_info.w > 0.5 && shadow_atlas_info.y > 0.5) {
-            return eval_directional_shadow(world_pos, n, L, bias, l.params.z);
+            return eval_directional_shadow_deriv(world_pos, n, L, bias, l.params.z, dP_dx, dP_dy);
         }
         return 1.0;
     }
     float bias_mul = clamp(bias / 0.0015, 0.15, 4.0);
     float dist = length(world_pos - l.pos_type.xyz);
+    bool single_probe_shadow = (shadow_atlas_info.w > 1.5);
+    float rpb_fade_l = smoothstep(0.15, 0.42, clamp(dot(n, -L), 0.0, 1.0));
     if (l.pos_type.w > 1.5) {
         int spot_caster = int(round(cascade_splits.w));
         float spot_alpha = clamp(shadow_atlas_info.z, 0.0, 1.0);
@@ -325,8 +364,12 @@ float eval_light_shadow(int light_idx, GpuLight l, vec3 world_pos, vec3 n, vec3 
             float tw = clamp((2.0 * dist * half_tan) / 1024.0, 0.002, 0.25);
             vec2 suv;
             float spz;
-            if (project_shadow_tile(3, world_pos, n, L, tw, bias_mul, suv, spz)) {
-                float sh_at = sample_shadow_tile_lod_smooth(3, suv, spz, 0.00006 * bias_mul, l.params.z, dist, 15.0, 23.0);
+            vec4 sclip;
+            vec3 sproj;
+            if (project_shadow_tile_ex(3, world_pos, n, L, tw, bias_mul, suv, spz, sclip, sproj)) {
+                float ts3 = single_probe_shadow ? 1.0 : shadow_tile_rect(3).z;
+                vec2 rpb3 = (rpb_fade_l > 1e-3) ? compute_receiver_plane_depth_bias_analytic(3, sclip, sproj, ts3, dP_dx, dP_dy) * rpb_fade_l : vec2(0.0);
+                float sh_at = sample_shadow_tile_lod_smooth_rpb(3, suv, spz, rpb3, 0.00006 * bias_mul, l.params.z, dist, 15.0, 23.0);
                 float edge_s = max(abs(suv.x - 0.5), abs(suv.y - 0.5)) * 2.0;
                 float w_at = spot_alpha * (1.0 - smoothstep(0.86, 0.985, edge_s));
                 if (w_at >= 0.999) return sh_at;
@@ -344,8 +387,12 @@ float eval_light_shadow(int light_idx, GpuLight l, vec3 world_pos, vec3 n, vec3 
     if (shadow_atlas_info.w > 0.5 && light_idx == p0 && w_p0 > 0.005) {
         vec2 puv;
         float ppz;
-        if (project_shadow_tile(4 + face, world_pos, n, L, tw, bias_mul, puv, ppz)) {
-            float sh_at = sample_shadow_tile_lod_smooth(4 + face, puv, ppz, 0.00008 * bias_mul, l.params.z, dist, 6.5, 10.5);
+        vec4 pclip;
+        vec3 pproj;
+        if (project_shadow_tile_ex(4 + face, world_pos, n, L, tw, bias_mul, puv, ppz, pclip, pproj)) {
+            float tsp = single_probe_shadow ? 1.0 : shadow_tile_rect(4 + face).z;
+            vec2 rpbp = (rpb_fade_l > 1e-3) ? compute_receiver_plane_depth_bias_analytic(4 + face, pclip, pproj, tsp, dP_dx, dP_dy) * rpb_fade_l : vec2(0.0);
+            float sh_at = sample_shadow_tile_lod_smooth_rpb(4 + face, puv, ppz, rpbp, 0.00008 * bias_mul, l.params.z, dist, 6.5, 10.5);
             if (w_p0 >= 0.999) return sh_at;
             float sh_sdf = eval_world_sdf_light_shadow(world_pos, n, l.pos_type.xyz, dist, l.params.z);
             return mix(sh_sdf, sh_at, w_p0);
@@ -355,14 +402,22 @@ float eval_light_shadow(int light_idx, GpuLight l, vec3 world_pos, vec3 n, vec3 
     if (shadow_atlas_info.w > 0.5 && light_idx == p1 && w_p1 > 0.005) {
         vec2 puv;
         float ppz;
-        if (project_shadow_tile(10 + face, world_pos, n, L, tw, bias_mul, puv, ppz)) {
-            float sh_at = sample_shadow_tile_lod_smooth(10 + face, puv, ppz, 0.00008 * bias_mul, l.params.z, dist, 6.5, 10.5);
+        vec4 pclip;
+        vec3 pproj;
+        if (project_shadow_tile_ex(10 + face, world_pos, n, L, tw, bias_mul, puv, ppz, pclip, pproj)) {
+            float tsp = single_probe_shadow ? 1.0 : shadow_tile_rect(10 + face).z;
+            vec2 rpbp = (rpb_fade_l > 1e-3) ? compute_receiver_plane_depth_bias_analytic(10 + face, pclip, pproj, tsp, dP_dx, dP_dy) * rpb_fade_l : vec2(0.0);
+            float sh_at = sample_shadow_tile_lod_smooth_rpb(10 + face, puv, ppz, rpbp, 0.00008 * bias_mul, l.params.z, dist, 6.5, 10.5);
             if (w_p1 >= 0.999) return sh_at;
             float sh_sdf = eval_world_sdf_light_shadow(world_pos, n, l.pos_type.xyz, dist, l.params.z);
             return mix(sh_sdf, sh_at, w_p1);
         }
     }
     return eval_world_sdf_light_shadow(world_pos, n, l.pos_type.xyz, dist, l.params.z);
+}
+
+float eval_light_shadow(int light_idx, GpuLight l, vec3 world_pos, vec3 n, vec3 L, float diffuse) {
+    return eval_light_shadow_deriv(light_idx, l, world_pos, n, L, diffuse, vec3(0.0), vec3(0.0));
 }
 
 // Per-pixel tangent frame from screen-space derivatives (no mesh tangents required).
@@ -455,7 +510,8 @@ vec2 probe_atlas_uv(int slot, int mip, vec3 dir) {
 }
 
 vec3 parallax_correct_dir(vec3 world_pos, vec3 r_dir, vec3 probe_pos, vec3 box_min, vec3 box_max) {
-    vec3 rd = normalize(r_dir);
+    float rd_l2 = dot(r_dir, r_dir);
+    vec3 rd = (rd_l2 > 1e-10) ? (r_dir * inversesqrt(rd_l2)) : vec3(0.0, 1.0, 0.0);
     vec3 inv_r = vec3(
         abs(rd.x) > 1e-5 ? 1.0 / rd.x : 1e5,
         abs(rd.y) > 1e-5 ? 1.0 / rd.y : 1e5,
@@ -467,187 +523,44 @@ vec3 parallax_correct_dir(vec3 world_pos, vec3 r_dir, vec3 probe_pos, vec3 box_m
     float dist = max(min(min(t_far.x, t_far.y), t_far.z), 0.0);
     if (dist <= 0.0) return rd;
     vec3 hit_pos = world_pos + rd * dist;
-    vec3 corr = normalize(hit_pos - probe_pos);
+    vec3 corr_v = hit_pos - probe_pos;
+    float corr_l2 = dot(corr_v, corr_v);
+    vec3 corr = corr_l2 > 1e-8 ? (corr_v * inversesqrt(corr_l2)) : rd;
     vec3 ctr = (box_min + box_max) * 0.5;
     vec3 ext = max((box_max - box_min) * 0.5, vec3(0.05));
     vec3 q = abs(world_pos - ctr) / ext;
     float q_max = max(q.x, max(q.y, q.z));
     float box_blend = 1.0 - smoothstep(0.70, 1.00, q_max);
-    return normalize(mix(rd, corr, box_blend));
+    vec3 blended = mix(rd, corr, box_blend);
+    float bl2 = dot(blended, blended);
+    return bl2 > 1e-8 ? (blended * inversesqrt(bl2)) : rd;
 }
 
 vec3 sample_probe_specular(int slot, vec3 dir, float rough) {
     float r = clamp(rough, 0.0, 1.0);
     float lod = pow(r, 0.65) * 2.0;
     if (lod <= 1.0) {
-        vec3 c0 = texture(u_probe_atlas, probe_atlas_uv(slot, 0, dir)).rgb;
-        vec3 c1 = texture(u_probe_atlas, probe_atlas_uv(slot, 1, dir)).rgb;
+        vec3 c0 = textureLod(u_probe_atlas, probe_atlas_uv(slot, 0, dir), 0.0).rgb;
+        vec3 c1 = textureLod(u_probe_atlas, probe_atlas_uv(slot, 1, dir), 0.0).rgb;
         return mix(c0, c1, lod);
     }
-    vec3 c1 = texture(u_probe_atlas, probe_atlas_uv(slot, 1, dir)).rgb;
-    vec3 c2 = texture(u_probe_atlas, probe_atlas_uv(slot, 2, dir)).rgb;
+    vec3 c1 = textureLod(u_probe_atlas, probe_atlas_uv(slot, 1, dir), 0.0).rgb;
+    vec3 c2 = textureLod(u_probe_atlas, probe_atlas_uv(slot, 2, dir), 0.0).rgb;
     return mix(c1, c2, clamp(lod - 1.0, 0.0, 1.0));
 }
 
 vec3 sample_probe_irradiance(int slot, vec3 n) {
-    return texture(u_probe_atlas, probe_atlas_uv(slot, 2, normalize(n))).rgb;
-}
-
-// =============================================================================
-// Cascaded Toroidal DDGI Diffuse GI + Chebyshev Visibility Sampling
-// =============================================================================
-
-vec2 ddgi_oct_encode(vec3 n) {
-    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
-    n /= max(l1, 1e-6);
-    if (n.y < 0.0) {
-        vec2 sgn = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0);
-        vec2 w = (1.0 - abs(n.zx)) * sgn;
-        n.x = w.x;
-        n.z = w.y;
-    }
-    return n.xz * 0.5 + 0.5;
-}
-
-int ddgi_probe_global_idx(int cascade, ivec3 cell) {
-    ivec3 dims = (cascade == 0) ? ivec3(12, 4, 12) : ivec3(8, 4, 8);
-    ivec3 wrapped = ((cell % dims) + dims) % dims;
-    int base_idx = (cascade == 0) ? 0 : ((cascade == 1) ? 576 : 832);
-    return base_idx + wrapped.y * (dims.x * dims.z) + wrapped.z * dims.x + wrapped.x;
-}
-
-vec3 ddgi_probe_offset(int cascade, ivec3 cell) {
-    int gidx = ddgi_probe_global_idx(cascade, cell);
-    vec4 m = texelFetch(u_ddgi_irradiance, ivec2(gidx % 32, 342 + gidx / 32), 0);
-    return clamp(m.xyz, vec3(-2.5), vec3(2.5));
-}
-
-vec2 ddgi_atlas_uv(int cascade, ivec3 cell, vec3 dir, float tile_px, float inner_px, float atlas_w, float atlas_h) {
-    int global_idx = ddgi_probe_global_idx(cascade, cell);
-    int col = global_idx % 32;
-    int row = global_idx / 32;
-    vec2 oct_uv = clamp(ddgi_oct_encode(normalize(dir)), vec2(0.0), vec2(1.0));
-    vec2 tile_px_pos = vec2(1.0) + oct_uv * inner_px;
-    return vec2((float(col) * tile_px + tile_px_pos.x) / atlas_w, (float(row) * tile_px + tile_px_pos.y) / atlas_h);
-}
-
-vec3 eval_ddgi_cascade(int c, vec3 world_pos, vec3 n, vec3 V, out float cascade_cov) {
-    cascade_cov = 0.0;
-    vec3 origin = ddgi_origin_step[c].xyz;
-    float spacing = ddgi_origin_step[c].w;
-    if (spacing <= 0.01) return vec3(0.0);
-
-    ivec3 dims = (c == 0) ? ivec3(12, 4, 12) : ivec3(8, 4, 8);
-    float bias_dist = min(spacing * 0.12, 0.40) * max(ddgi_info.z, 0.0);
-    vec3 bias_vec = (n * 0.72 + V * 0.28) * bias_dist;
-    vec3 biased_pos = world_pos + bias_vec;
-    vec3 grid_coord = (biased_pos - origin) / spacing;
-
-    vec3 grid_max = vec3(dims - ivec3(1));
-    if (any(lessThan(grid_coord, vec3(-0.95))) || any(greaterThan(grid_coord, grid_max + vec3(0.95)))) {
-        return vec3(0.0);
-    }
-
-    float margin_x = min(grid_coord.x, grid_max.x - grid_coord.x);
-    float margin_y = min(grid_coord.y + 0.35, grid_max.y - grid_coord.y);
-    float margin_z = min(grid_coord.z, grid_max.z - grid_coord.z);
-    float min_margin = min(min(margin_x, margin_y), margin_z);
-    float edge_w = (c == 2)
-        ? smoothstep(-0.85, 0.15, min_margin)
-        : smoothstep(-0.25, 0.45, min_margin);
-    if (edge_w <= 1e-4) return vec3(0.0);
-
-    ivec3 scroll = ivec3(round(ddgi_scroll_count[c].xyz));
-    ivec3 base_cell = ivec3(clamp(floor(grid_coord), vec3(0.0), vec3(dims - ivec3(2))));
-    vec3 alpha = clamp(grid_coord - vec3(base_cell), vec3(0.0), vec3(1.0));
-
-    vec3 irr_sum = vec3(0.0);
-    float w_sum = 0.0;
-    float vis_tri_sum = 0.0;
-    int valid_corners = 0;
-
-    for (int dz = 0; dz <= 1; ++dz) {
-        float wz = dz == 0 ? (1.0 - alpha.z) : alpha.z;
-        for (int dy = 0; dy <= 1; ++dy) {
-            float wy = dy == 0 ? (1.0 - alpha.y) : alpha.y;
-            for (int dx = 0; dx <= 1; ++dx) {
-                float wx = dx == 0 ? (1.0 - alpha.x) : alpha.x;
-                float tri_raw = wx * wy * wz;
-
-                ivec3 local_cell = base_cell + ivec3(dx, dy, dz);
-                ivec3 world_cell = scroll + local_cell;
-                vec3 probe_pos = origin + vec3(local_cell) * spacing + ddgi_probe_offset(c, world_cell);
-
-                vec3 bdelta = biased_pos - probe_pos;
-                float bdist = length(bdelta);
-                vec3 probe_to_pt = bdist > 1e-4 ? (bdelta / bdist) : vec3(0.0, 1.0, 0.0);
-
-                vec4 d_sample = texture(u_ddgi_depth, ddgi_atlas_uv(c, world_cell, probe_to_pt, 34.0, 32.0, 1088.0, 1156.0));
-                float w_valid = smoothstep(0.15, 0.85, d_sample.b);
-                if (w_valid <= 1e-4) continue;
-                valid_corners += 1;
-
-                vec3 raw_dir = normalize(probe_pos - world_pos);
-                float ndp = dot(raw_dir, n);
-                float wrap = 0.5 * (ndp + 1.0);
-                float w_back = max(0.04, wrap * wrap * 0.85 + smoothstep(-0.08, 0.25, ndp) * 0.15);
-
-                float w_cheb = 1.0;
-                float d_ref = d_sample.r;
-                if (bdist > d_ref) {
-                    float raw_var = abs(d_sample.g - d_sample.r * d_sample.r);
-                    float max_var = max(0.28 * d_ref * d_ref, 0.15 * spacing);
-                    float min_var = mix(0.045, 0.015, abs(dot(probe_to_pt, n))) * spacing;
-                    float variance = clamp(raw_var, min_var, max_var);
-                    float d_diff = bdist - d_ref;
-                    w_cheb = variance / (variance + d_diff * d_diff);
-                    w_cheb = pow(clamp(w_cheb, 0.0, 1.0), 1.5);
-                }
-
-                vis_tri_sum += tri_raw * w_valid * smoothstep(0.0, 0.18, w_cheb);
-
-                float w = tri_raw * w_valid * w_back * w_cheb;
-                if (w <= 1e-6) continue;
-
-                vec3 irr = max(texture(u_ddgi_irradiance, ddgi_atlas_uv(c, world_cell, n, 10.0, 8.0, 320.0, 376.0)).rgb, vec3(0.0));
-                irr_sum += irr * w;
-                w_sum += w;
-            }
-        }
-    }
-
-    if (valid_corners == 0 || w_sum <= 1e-6) return vec3(0.0);
-    cascade_cov = edge_w * smoothstep(0.005, 0.08, vis_tri_sum);
-    return max(irr_sum / w_sum, vec3(0.0));
-}
-
-vec3 eval_ddgi_irradiance(vec3 world_pos, vec3 n, vec3 V, out float out_cov) {
-    out_cov = 0.0;
-    if (ddgi_info.x <= 0.5) return vec3(0.0);
-
-    vec3 acc = vec3(0.0);
-    float rem = 1.0;
-    for (int c = 0; c < 3; ++c) {
-        float c_cov;
-        vec3 c_irr = eval_ddgi_cascade(c, world_pos, n, V, c_cov);
-        if (c_cov > 1e-4) {
-            float contrib = c_cov * rem;
-            acc += c_irr * contrib;
-            rem *= (1.0 - c_cov);
-            if (rem <= 1e-3) break;
-        }
-    }
-    out_cov = clamp(1.0 - rem, 0.0, 1.0);
-    if (out_cov <= 1e-4) return vec3(0.0);
-    return (acc / out_cov) * max(ddgi_info.y, 0.0);
+    float n_l2 = dot(n, n);
+    vec3 nn = (n_l2 > 1e-10) ? (n * inversesqrt(n_l2)) : vec3(0.0, 1.0, 0.0);
+    return textureLod(u_probe_atlas, probe_atlas_uv(slot, 2, nn), 0.0).rgb;
 }
 
 void decode_probe_slot_flags(float w_raw, out int slot, out bool box_proj, out float amb_mul) {
     int packed = max(int(round(w_raw)), 0);
     int lo = packed & 255;
     int hi = packed >> 8;
-    box_proj = (lo >= 100);
-    slot = clamp(lo - (box_proj ? 128 : 0), 0, 63);
+    box_proj = ((lo & 128) != 0);
+    slot = clamp(lo & 63, 0, 63);
     amb_mul = (hi > 0) ? (float(hi - 1) * (1.0 / 64.0)) : 1.0;
 }
 
@@ -661,51 +574,66 @@ float eval_sdf_segment_vis(vec3 p0, vec3 p1) {
     float t = max(near_step * 0.70, 0.14);
     float t_end = len - 0.18;
     float min_d = 100.0;
-    for (int s = 0; s < 10; ++s) {
+    for (int s = 0; s < 12; ++s) {
         if (t >= t_end) break;
         float d = sample_world_sdf(p0 + dir * t);
         min_d = min(min_d, d);
-        if (d <= 0.03) return 0.0;
+        if (d <= -0.05) return 0.0;
         t += clamp(d * 0.85, 0.14, 1.20);
     }
-    return smoothstep(0.03, 0.14, min_d);
+    return smoothstep(-0.04, 0.06, min_d);
 }
 
-// Probe visibility check that distinguishes self-occlusion on convex foreground props
-// (e.g. a camera-facing sphere in front of the room probe) from genuine wall dividers.
-float eval_probe_sdf_vis(vec3 world_pos, vec3 n, vec3 V_cam, vec3 probe_pos) {
-    vec3 vis_origin = world_pos + n * 0.08 + V_cam * 0.12;
-    float direct_vis = eval_sdf_segment_vis(vis_origin, probe_pos);
-    if (direct_vis >= 0.85) return direct_vis;
+// Probe visibility check that distinguishes self-occlusion on foreground props
+// (e.g. spheres, pedestals, pillars in the same room) from genuine room-divider walls.
+// Stepping toward the visible camera (`+V_cam`) stays strictly in open room air on the
+// fragment's side of any wall divider while avoiding pedestals/crevices beneath curved props.
+float eval_probe_sdf_vis(vec3 world_pos, vec3 n, vec3 V_cam, float cam_dist, vec3 probe_pos) {
+    float cam_step = min(cam_dist * 0.45, 0.35);
+    vec3 p_cam = world_pos + V_cam * cam_step;
+    vec3 p_air = p_cam + n * 0.06;
+    if (sample_world_sdf(p_air) < sample_world_sdf(p_cam)) {
+        p_air = p_cam;
+    }
 
-    vec3 to_p = probe_pos - world_pos;
+    float direct_vis = eval_sdf_segment_vis(p_air, probe_pos);
+    float bypass_blend = smoothstep(0.95, 0.45, direct_vis);
+    if (bypass_blend <= 0.001) return direct_vis;
+
+    vec3 to_p = probe_pos - p_air;
     float dist = length(to_p);
     if (dist <= 0.25) return 1.0;
     vec3 dir = to_p / dist;
 
-    // Only attempt local prop-skirt bypass when the probe sits behind/beside the surface normal;
-    // a divider wall keeps all 0.85m local waypoints on the same side of the wall so leg 2 still hits it.
-    if (dot(n, dir) < 0.35) {
-        vec3 p_start = world_pos + n * 0.20 + V_cam * 0.14;
-        vec3 up_ref = abs(dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        vec3 t_horiz = normalize(cross(dir, up_ref));
-        vec3 cand[3] = vec3[3](
-            p_start + vec3(0.0, 0.85, 0.0),
-            p_start + t_horiz * 0.85,
-            p_start - t_horiz * 0.85
-        );
-        for (int k = 0; k < 3; ++k) {
-            if (sample_world_sdf(cand[k]) > 0.12) {
-                float v_leg1 = eval_sdf_segment_vis(p_start, cand[k]);
-                if (v_leg1 > 0.5) {
-                    float v_leg2 = eval_sdf_segment_vis(cand[k], probe_pos);
-                    direct_vis = max(direct_vis, min(v_leg1, v_leg2));
-                    if (direct_vis >= 0.9) break;
-                }
+    // Local prop-skirt bypass from camera-side open air `p_air`: 5 offsets skirt foreground
+    // curved props/pedestals (0.5m hero spheres, pillars) without jumping over room-divider walls.
+    // Smoothly ramped by `bypass_blend` so grazing recesses never snap/pop between legs.
+    vec3 up_ref = abs(dir.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t_horiz = normalize(cross(dir, up_ref));
+    vec3 t_vert = normalize(cross(t_horiz, dir));
+    if (t_vert.y < 0.0) t_vert = -t_vert;
+
+    float extra_cam = min(cam_dist * 0.45, 0.60);
+    vec3 cand[5] = vec3[5](
+        p_air + vec3(0.0, 0.95, 0.0),
+        p_air + t_horiz * 0.95,
+        p_air - t_horiz * 0.95,
+        p_air + t_vert * 1.35,
+        p_air + V_cam * extra_cam + vec3(0.0, 0.85, 0.0)
+    );
+    float bypass_vis = direct_vis;
+    for (int k = 0; k < 5; ++k) {
+        float cand_air = smoothstep(-0.02, 0.14, sample_world_sdf(cand[k]));
+        if (cand_air > 0.05) {
+            float v_leg1 = eval_sdf_segment_vis(p_air, cand[k]);
+            if (v_leg1 > 0.05) {
+                float v_leg2 = eval_sdf_segment_vis(cand[k], probe_pos);
+                bypass_vis = max(bypass_vis, min(cand_air, min(v_leg1, v_leg2)));
+                if (bypass_vis >= 0.95) break;
             }
         }
     }
-    return direct_vis;
+    return mix(direct_vis, bypass_vis, bypass_blend);
 }
 
 float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out vec3 out_spec, out vec3 out_diff, out float out_spec_cov) {
@@ -713,14 +641,13 @@ float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out
     out_diff = vec3(0.0);
     out_spec_cov = 0.0;
 
-    vec3 V_cam = normalize(cam_pos.xyz - world_pos);
-    float ddgi_cov = 0.0;
-    vec3 ddgi_diff = eval_ddgi_irradiance(world_pos, n, V_cam, ddgi_cov);
+    vec3 to_cam_p = cam_pos.xyz - world_pos;
+    float cam_dist_p = length(to_cam_p);
+    vec3 V_cam = to_cam_p / max(cam_dist_p, 1e-6);
 
     float spec_cov = 0.0;
     vec3 fallback_diff = vec3(0.0);
-    bool use_ddgi = ddgi_info.x > 0.5;
-    if (probe_info.w > 0.5 && !(use_ddgi && probe_info.y <= 1e-4)) {
+    if (probe_info.w > 0.5) {
         int n_probes = clamp(int(round(probe_info.x)), 0, MAX_PROBES);
         if (n_probes > 0) {
             int idx[4] = int[4](-1, -1, -1, -1);
@@ -750,7 +677,7 @@ float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out
                 }
                 if (w <= 1e-4) continue;
                 // Block probes located across solid wall dividers without self-occluding curved foreground props.
-                float wall_vis = eval_probe_sdf_vis(world_pos, n, V_cam, pr.pos_radius.xyz);
+                float wall_vis = eval_probe_sdf_vis(world_pos, n, V_cam, cam_dist_p, pr.pos_radius.xyz);
                 w *= wall_vis;
                 if (w <= 1e-4) continue;
 
@@ -785,10 +712,12 @@ float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out
                     bool bp;
                     float amb_mk;
                     decode_probe_slot_flags(pk.box_max_slot.w, slot, bp, amb_mk);
-                    vec3 rk = bp ? parallax_correct_dir(world_pos, r, pk.pos_radius.xyz, pk.box_min_int.xyz, pk.box_max_slot.xyz) : normalize(r);
+                    float r_l2 = dot(r, r);
+                    vec3 r_unit = (r_l2 > 1e-10) ? (r * inversesqrt(r_l2)) : vec3(0.0, 1.0, 0.0);
+                    vec3 rk = bp ? parallax_correct_dir(world_pos, r_unit, pk.pos_radius.xyz, pk.box_min_int.xyz, pk.box_max_slot.xyz) : r_unit;
                     float intk = pk.box_min_int.w;
                     spec_acc += sample_probe_specular(slot, rk, rough) * intk * bk;
-                    if (!use_ddgi && probe_info.z > 1e-4) {
+                    if (probe_info.z > 1e-4) {
                         diff_acc += sample_probe_irradiance(slot, n) * (intk * amb_mk * bk);
                     }
                 }
@@ -798,13 +727,9 @@ float eval_reflection_probes_ex(vec3 world_pos, vec3 n, vec3 r, float rough, out
         }
     }
 
-    if (use_ddgi) {
-        out_diff = ddgi_diff * ddgi_cov;
-    } else {
-        out_diff = fallback_diff * max(probe_info.z, 0.0);
-    }
+    out_diff = fallback_diff * max(probe_info.z, 0.0);
     out_spec_cov = spec_cov;
-    return max(spec_cov, ddgi_cov);
+    return spec_cov;
 }
 
 float eval_reflection_probes(vec3 world_pos, vec3 n, vec3 r, float rough, out vec3 out_spec, out vec3 out_diff) {
@@ -816,46 +741,64 @@ float sample_world_sdf(vec3 world_pos) {
     if (sdf_info.x <= 0.5) return 100.0;
     vec3 n_uvw = (world_pos - sdf_near_origin_step.xyz) * sdf_info.z;
     if (all(greaterThan(n_uvw, vec3(0.02))) && all(lessThan(n_uvw, vec3(0.98)))) {
-        float dn = texture(u_world_sdf_near, n_uvw).r;
+        float dn = textureLod(u_world_sdf_near, n_uvw, 0.0).r;
         float margin = min(min(n_uvw.x, 1.0 - n_uvw.x), min(min(n_uvw.y, 1.0 - n_uvw.y), min(n_uvw.z, 1.0 - n_uvw.z)));
         if (margin >= 0.08) return dn;
         vec3 f_uvw = (world_pos - sdf_far_origin_step.xyz) * sdf_info.w;
         if (all(greaterThan(f_uvw, vec3(0.01))) && all(lessThan(f_uvw, vec3(0.99)))) {
-            float df = texture(u_world_sdf_far, f_uvw).r;
+            float df = textureLod(u_world_sdf_far, f_uvw, 0.0).r;
             return mix(df, dn, smoothstep(0.02, 0.08, margin));
         }
         return dn;
     }
     vec3 f_uvw = (world_pos - sdf_far_origin_step.xyz) * sdf_info.w;
     if (all(greaterThan(f_uvw, vec3(0.01))) && all(lessThan(f_uvw, vec3(0.99)))) {
-        return texture(u_world_sdf_far, f_uvw).r;
+        return textureLod(u_world_sdf_far, f_uvw, 0.0).r;
     }
     return 100.0;
 }
 
-// 4-tap Distance Field Ambient Occlusion (DFAO) along surface normal tuned for 0.18m near SDF.
+// 5-tap hemispherical Distance Field Ambient Occlusion (DFAO) tuned for 0.18m near SDF.
+// Spreading outer taps into a symmetric cone around `n` keeps wall/floor crevices grounded
+// without stamping a duplicate straight-down square shadow underneath floating objects.
 float eval_world_dfao(vec3 world_pos, vec3 n) {
     if (sdf_info.x <= 0.5 || sdf_info.y <= 1e-4) return 1.0;
-    vec3 base_p = world_pos + n * 0.14;
+    // Start strictly > 1.3 near voxels (0.24m > 0.18m) off flat surfaces so voxel-grid
+    // trilinear quantization never produces wavy dark blotches on flat walls.
+    float near_step = max(sdf_near_origin_step.w, 0.18);
+    vec3 base_p = world_pos + n * (near_step * 1.35);
     float d0 = sample_world_sdf(base_p);
     // Only soften extreme deep-solid burial; never invert concave 90-degree corners/lips upward to 1.0!
-    float buried = 1.0 - smoothstep(-0.45, -0.18, sample_world_sdf(world_pos + n * 0.06));
+    float buried = 1.0 - smoothstep(-0.45, -0.18, sample_world_sdf(world_pos + n * 0.08));
 
-    const float taps[4] = float[4](0.32, 0.72, 1.30, 2.05);
-    const float wts[4]  = float[4](0.40, 0.28, 0.20, 0.12);
-    float occ = 0.0;
-    float w_tot = 0.0;
+    vec3 up_ref = abs(n.y) < 0.90 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t_ax = normalize(cross(up_ref, n));
+    vec3 b_ax = cross(n, t_ax);
+
+    const float t_center = 0.30;
+    float d_c = sample_world_sdf(base_p + n * t_center);
+    float occ = (1.0 - clamp((d_c + 0.08) / (t_center + 0.24), 0.0, 1.0)) * 0.24;
+    float w_tot = 0.24;
+
+    vec3 cone_dirs[4] = vec3[4](
+        normalize(n * 0.70 + t_ax * 0.714),
+        normalize(n * 0.70 - t_ax * 0.714),
+        normalize(n * 0.70 + b_ax * 0.714),
+        normalize(n * 0.70 - b_ax * 0.714)
+    );
+    const float cone_dists[4] = float[4](0.64, 0.64, 1.18, 1.18);
+    const float cone_wts[4]   = float[4](0.21, 0.21, 0.17, 0.17);
     for (int i = 0; i < 4; ++i) {
-        float t = taps[i];
-        float d = sample_world_sdf(base_p + n * t);
-        float ratio = clamp((d + 0.06) / max(t + 0.20, 0.20), 0.0, 1.0);
-        occ += (1.0 - ratio) * wts[i];
-        w_tot += wts[i];
+        float t = cone_dists[i];
+        float d = sample_world_sdf(base_p + cone_dirs[i] * t);
+        float ratio = clamp((d + 0.08) / max(t + 0.24, 0.24), 0.0, 1.0);
+        occ += (1.0 - ratio) * cone_wts[i];
+        w_tot += cone_wts[i];
     }
-    float crease_occ = 1.0 - smoothstep(-0.10, 0.14, d0);
-    float occ_norm = clamp(smoothstep(0.18, 0.82, occ / max(w_tot, 1e-4)) + crease_occ * 0.28, 0.0, 1.0);
-    float ao_raw = clamp(1.0 - occ_norm * clamp(sdf_info.y, 0.0, 1.25) * 0.55, 0.62, 1.0);
-    return mix(ao_raw, max(ao_raw, 0.86), buried * 0.5);
+    float crease_occ = 1.0 - smoothstep(-0.08, 0.26, d0);
+    float occ_norm = clamp(smoothstep(0.24, 0.86, occ / max(w_tot, 1e-4)) + crease_occ * 0.16, 0.0, 1.0);
+    float ao_raw = clamp(1.0 - occ_norm * clamp(sdf_info.y, 0.0, 1.25) * 0.42, 0.72, 1.0);
+    return mix(ao_raw, max(ao_raw, 0.88), buried * 0.5);
 }
 
 // SDF-occluded outdoor analytic sky reflection for metallic surfaces outside local ReflectionProbes.
@@ -908,36 +851,92 @@ vec3 eval_analytic_sky_spec(vec3 world_pos, vec3 n, vec3 r, float rough, vec3 su
 // roof/hemisphere openness — zero stochastic noise!) and honors manual ReflectionProbe `diffuse_gi_boost`
 // darkening/boost volumes, while leaving Unlit mode (`ambient_count.y <= 0.5`) and open exteriors at 1.0.
 float eval_ambient_enclosure(vec3 world_pos, vec3 n) {
-    if (ambient_count.y <= 0.5 || ddgi_scroll_count[0].w > 0.5) return 1.0;
+    if (ambient_count.y <= 0.5) return 1.0;
 
     float sky_scale = 1.0;
-    if (sdf_info.x > 0.5) {
-        vec3 ro = world_pos + n * 0.24;
-        vec3 dir_zenith = normalize(vec3(0.0, 0.88, 0.0) + n * 0.28);
-        vec3 dir_hemi   = normalize(n * 0.78 + vec3(0.0, 0.42, 0.0));
-        // Adaptive SDF sphere-tracing prevents fixed steps from jumping over thin roofs.
-        float open_z = 1.0;
-        float tz = 0.25;
-        for (int i = 0; i < 8; ++i) {
-            float dz = sample_world_sdf(ro + dir_zenith * tz);
-            open_z = min(open_z, clamp((dz + 0.12) / (tz * 0.55), 0.0, 1.0));
-            if (open_z <= 0.02 || tz > 8.5) break;
-            tz += clamp(dz * 0.85, 0.18, 1.15);
+    // Only evaluate World-SDF ambient enclosure when a GI solver is active; when GI is Off,
+    // keep ambient clean and uniform without coarse voxel-grid mottling on flat walls.
+    if (sdf_info.x > 0.5 && probe_sky_horizon.w > 0.5) {
+        float near_step = max(sdf_near_origin_step.w, 0.18);
+        vec3 ro = world_pos + n * (near_step * 1.45);
+
+        // 1. Tight overhead roof shaft (`0.15 * t + 0.05` cone): detects actual ceilings directly
+        //    above without mistaking lateral walls 1-4m away for a roof over an open sunlit floor!
+        vec3 dir_up = normalize(vec3(0.0, 1.0, 0.0) + n * 0.10);
+        float open_up = 1.0;
+        float tu = 0.18;
+        for (int i = 0; i < 12; ++i) {
+            float du = sample_world_sdf(ro + dir_up * tu);
+            if (du <= -0.02) { open_up = 0.0; break; }
+            open_up = min(open_up, smoothstep(-0.02, tu * 0.15 + 0.05, du));
+            if (open_up <= 0.01 || tu > 6.5) break;
+            tu += clamp(du * 0.85, 0.14, 0.85);
         }
-        float open_h = 1.0;
-        float th = 0.25;
-        for (int i = 0; i < 8; ++i) {
-            float dh = sample_world_sdf(ro + dir_hemi * th);
-            open_h = min(open_h, clamp((dh + 0.12) / (th * 0.55), 0.0, 1.0));
-            if (open_h <= 0.02 || th > 8.5) break;
-            th += clamp(dh * 0.85, 0.18, 1.15);
+
+        float sky_vis = open_up;
+        if (n.y > 0.55) {
+            // On upward-facing floors/ramps, `dir_n` and `dir_sky` would otherwise collapse onto
+            // `(0, 1, 0)`, turning any small floating prop overhead into a pitch-black enclosed room
+            // (a fake second vertical shadow!). Sample 4 diagonal 44°-elevation sky-escape rays:
+            // open-air ground under a floating cube sees open sky (1.0), while a sealed dark room
+            // blocks both overhead and all 4 diagonal rays (0.0).
+            const vec3 diag_dirs[4] = vec3[4](
+                vec3( 0.719, 0.695,  0.000),
+                vec3(-0.719, 0.695,  0.000),
+                vec3( 0.000, 0.695,  0.719),
+                vec3( 0.000, 0.695, -0.719)
+            );
+            float open_diag = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                float od = 1.0;
+                float td = 0.20;
+                for (int i = 0; i < 10; ++i) {
+                    float dd = sample_world_sdf(ro + diag_dirs[k] * td);
+                    if (dd <= -0.02) { od = 0.0; break; }
+                    od = min(od, smoothstep(-0.02, td * 0.18 + 0.06, dd));
+                    if (od <= 0.01 || td > 5.5) break;
+                    td += clamp(dd * 0.85, 0.16, 0.85);
+                }
+                open_diag += od;
+            }
+            open_diag *= 0.25;
+            sky_vis = clamp(open_up * 0.16 + open_diag * 0.84, 0.0, 1.0);
+        } else {
+            // 2. Outward surface-normal ray: distinguishes open-front alcoves/windows (where the
+            //    interior faces open sky/air) from truly sealed 6-wall dark rooms.
+            vec3 dir_n = (n.y < -0.55) ? normalize(vec3(n.x, 0.15, n.z) + vec3(0.0, 0.05, 0.0)) : normalize(n);
+            float open_n = 1.0;
+            float tn = 0.18;
+            for (int i = 0; i < 10; ++i) {
+                float dn = sample_world_sdf(ro + dir_n * tn);
+                if (dn <= -0.02) { open_n = 0.0; break; }
+                open_n = min(open_n, smoothstep(-0.02, tn * 0.22 + 0.07, dn));
+                if (open_n <= 0.01 || tn > 5.5) break;
+                tn += clamp(dn * 0.85, 0.16, 0.85);
+            }
+
+            // 3. Tilted sky-hemisphere ray (distinct from `dir_up` on vertical walls and overhangs).
+            vec3 dir_sky = normalize(n * 0.65 + vec3(0.0, 0.76, 0.0));
+            float open_sky = 1.0;
+            float ts = 0.18;
+            for (int i = 0; i < 10; ++i) {
+                float ds = sample_world_sdf(ro + dir_sky * ts);
+                if (ds <= -0.02) { open_sky = 0.0; break; }
+                open_sky = min(open_sky, smoothstep(-0.02, ts * 0.22 + 0.07, ds));
+                if (open_sky <= 0.01 || ts > 5.5) break;
+                ts += clamp(ds * 0.85, 0.16, 0.85);
+            }
+
+            sky_vis = clamp(max(open_up, max(open_n * 0.72, open_sky * 0.82)), 0.0, 1.0);
         }
-        float sky_vis = clamp(max(open_z * 0.85, open_h * 0.65) + 0.25 * open_z * open_h, 0.0, 1.0);
-        sky_scale = mix(0.22, 1.0, smoothstep(0.05, 0.75, sky_vis));
+        sky_scale = mix(0.0, 1.0, smoothstep(0.04, 0.68, sky_vis));
     }
 
     float probe_scale = 1.0;
     if (probe_info.w > 0.5) {
+        vec3 to_cam_e = cam_pos.xyz - world_pos;
+        float cam_dist_e = length(to_cam_e);
+        vec3 V_cam_e = to_cam_e / max(cam_dist_e, 1e-6);
         int n_probes = clamp(int(round(probe_info.x)), 0, MAX_PROBES);
         float w_sum = 0.0;
         float mul_acc = 0.0;
@@ -965,6 +964,9 @@ float eval_ambient_enclosure(vec3 world_pos, vec3 n) {
                 w = w_box * clamp(w * 2.0, 0.0, 1.0);
             }
             if (w <= 1e-4) continue;
+            // Prevent dark interior room probes from bleeding through thin walls onto exterior surfaces.
+            w *= eval_probe_sdf_vis(world_pos, n, V_cam_e, cam_dist_e, pr.pos_radius.xyz);
+            if (w <= 1e-4) continue;
             w_sum += w;
             mul_acc += clamp(amb_m, 0.0, 2.0) * w;
         }
@@ -975,3 +977,5 @@ float eval_ambient_enclosure(vec3 world_pos, vec3 n) {
     }
     return sky_scale * probe_scale;
 }
+
+#endif

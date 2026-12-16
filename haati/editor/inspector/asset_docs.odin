@@ -17,7 +17,6 @@ package inspector
 // Documents outlive frames, so every proc here pins the default allocator.
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:os"
@@ -47,6 +46,31 @@ Doc_Key :: struct {
 
 @(private)
 _docs: map[Doc_Key]^Asset_Doc
+
+// Deferred old `doc.data` instances kept alive until end-of-frame so outer
+// inspector drawers / asset funnels never dangle after revert/reimport/undo.
+@(private)
+_deferred_doc_releases: [dynamic]any
+
+@(private)
+_doc_data_defer_release :: proc(data: any) {
+    if data.data == nil do return
+    prev := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev
+    append(&_deferred_doc_releases, data)
+}
+
+asset_docs_flush_deferred_releases :: proc() {
+    if len(_deferred_doc_releases) == 0 do return
+    prev := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev
+    for d in _deferred_doc_releases {
+        doc_data_release(d)
+    }
+    clear(&_deferred_doc_releases)
+}
 
 // Pushes an asset document's values into the runtime cache its asset is
 // sampled from (engine.material_preview for materials), so an undone or redone
@@ -111,6 +135,10 @@ asset_doc_save :: proc(doc: ^Asset_Doc) -> bool {
         log.error(fmt.tprintf("asset_docs: %s is no longer in the project, not saved", doc.path))
         return false
     }
+    if engine.path_is_readonly_engine_asset(path) {
+        log.warning(fmt.tprintf("asset_docs: refusing to overwrite read-only engine asset '%s' (clone into project assets/ first)", path))
+        return false
+    }
     if path != doc.path {
         delete(doc.path)
         doc.path = strings.clone(path)
@@ -124,6 +152,13 @@ asset_doc_save :: proc(doc: ^Asset_Doc) -> bool {
 // the Project Inspector or an `expand` foldout under a component. This is
 // what File/Save does, so one shortcut saves all pending asset edits. Import
 // settings are not among them: those commit through Apply.
+asset_docs_has_dirty :: proc() -> bool {
+    for _, doc in _docs {
+        if doc != nil && doc.dirty && doc.kind == .File do return true
+    }
+    return false
+}
+
 asset_docs_save_dirty :: proc() -> (saved, failed: int) {
     for _, doc in _docs {
         if !doc.dirty || doc.kind != .File do continue
@@ -154,20 +189,23 @@ asset_doc_apply_json :: proc(guid: engine.Asset_GUID, kind: undo.Doc_Kind, json_
     tid := doc.data.id
     type_guid := engine.get_guid_by_typeid(tid)
     fresh := engine.create_zero_instance_by_guid(type_guid)
-    _, ptr_ok := engine.get_pointer_typeid_by_typeid(tid)
-    if !ptr_ok {
-        log.error(fmt.tprintf("asset_docs: no pointer typeid for %v", tid))
+    if fresh.data == nil {
+        log.error(fmt.tprintf("asset_docs: cannot instantiate %v", tid))
         return false
     }
-    if err := engine.unmarshal_over_reset(json_bytes, fresh.data, tid, json.DEFAULT_SPECIFICATION, context.allocator); err != nil {
-        log.error(fmt.tprintf("asset_docs: unmarshal failed for %s: %v", doc.path, err))
+    applied := false
+    defer if !applied do doc_data_release(fresh)
+
+    if !engine.binary_snapshot_is_tagged(json_bytes) ||
+       !engine.binary_snapshot_decode_tagged(json_bytes, fresh.data, tid, false, context.allocator) {
+        log.error(fmt.tprintf("asset_docs: binary snapshot decode failed for %s", doc.path))
         return false
     }
-    ser.Run_After_Deserialize(fresh.data, tid)
     engine.type_on_validate_by_typeid(tid, fresh.data)
 
-    doc_data_release(doc.data)
+    _doc_data_defer_release(doc.data)
     doc.data = fresh
+    applied = true
     doc.dirty = true
     // The inspector may be showing this doc — repoint its view.
     if inspectorData.doc == doc {
@@ -236,7 +274,7 @@ _asset_doc_path_changed :: proc(path: string) {
     defer context.allocator = prev_alloc
     fresh, load_ok := ser.load_from_file(path)
     if !load_ok do return
-    doc_data_release(doc.data)
+    _doc_data_defer_release(doc.data)
     doc.data = fresh
     if inspectorData.doc == doc {
         inspectorData.fileData = doc.data
@@ -254,8 +292,9 @@ asset_doc_sync_material :: proc(guid: engine.Asset_GUID, mat: engine.Material, c
     context.allocator = runtime.default_allocator()
     defer context.allocator = prev_alloc
     dst := cast(^engine.Material)doc.data.data
+    cloned := engine.material_clone(mat, runtime.default_allocator())
     engine.cleanup_Material(dst)
-    dst^ = engine.material_clone(mat, runtime.default_allocator())
+    dst^ = cloned
     if clear_dirty do doc.dirty = false
     if inspectorData.doc == doc {
         inspectorData.fileData = doc.data
@@ -271,9 +310,14 @@ _asset_docs_register :: proc "contextless" () {
 
 asset_docs_shutdown :: proc() {
     context.allocator = runtime.default_allocator()
+    asset_docs_flush_deferred_releases()
+    delete(_deferred_doc_releases)
+    _deferred_doc_releases = nil
     for _, doc in _docs do _asset_doc_free(doc)
     delete(_docs)
     _docs = nil
+    delete(_doc_previews)
+    _doc_previews = nil
 }
 
 // The live document payload for a guid, for undo's asset targets. The undo

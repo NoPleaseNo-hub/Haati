@@ -14,32 +14,36 @@ import "haati:editor/icons"
 import thm "haati:editor/theme"
 import widgets "haati:editor/widgets"
 
-NODE_HEADER_H    :: f32(28.0)
+NODE_HEADER_H    :: f32(30.0)
 NODE_PIN_STRIP_H :: f32(22.0)
-NODE_PAD_X       :: f32(10.0)
-NODE_PAD_BOTTOM  :: f32(9.0)
+NODE_PAD_X       :: f32(14.0)
+NODE_PAD_BOTTOM  :: f32(10.0)
 NODE_PIN_Y       :: NODE_HEADER_H + NODE_PIN_STRIP_H * 0.5
 
 Node_Block_Spec :: struct {
-	id:                 int,
-	title:              cstring,
-	header_icon:        cstring, // optional category/kind glyph drawn before `title`
-	category:           cstring, // optional short module tag (e.g. "DUAL BASE", "FAKER GAS")
-	step_badge:         cstring, // optional topological badge (e.g. "#1", "OFF", "ACTIVE")
-	color:              im.Vec4, // category accent hue
-	min_width:          f32,     // minimum canvas-unit width (defaults to 256 if <= 0)
-	label_col_width:    f32,     // canvas-unit parameter label column width (defaults to 102 if <= 0)
-	ctrl_col_width:     f32,     // canvas-unit parameter widget column width (defaults to 146 if <= 0)
-	enabled_ptr:        ^bool,   // optional header `[check]` module enable/bypass toggle
-	has_code_btn:       bool,    // optional `</>` quick Odin code inspector button in header
-	in_label:           cstring, // left pin strip label (e.g. "Exec In")
-	out_label:          cstring, // right pin strip status/label (e.g. "LINKED -> Out")
-	has_in_port:        bool,
-	has_out_port:       bool,
-	in_connected:       bool,
-	port_col:           im.Vec4,
-	all_node_positions: []im.Vec2,
-	base_node_id:       int,
+	id:                  int,
+	title:               cstring,
+	header_icon:         cstring, // optional category/kind glyph drawn before `title`
+	category:            cstring, // optional short module tag (e.g. "DUAL BASE", "FAKER GAS")
+	step_badge:          cstring, // optional topological badge (e.g. "#1", "OFF", "ACTIVE")
+	color:               im.Vec4, // category accent hue
+	min_width:           f32,     // minimum canvas-unit width (defaults to 256 if <= 0)
+	label_col_width:     f32,     // canvas-unit parameter label column width (defaults to 102 if <= 0)
+	ctrl_col_width:      f32,     // canvas-unit parameter widget column width (defaults to 146 if <= 0)
+	enabled_ptr:         ^bool,   // optional header `[check]` module enable/bypass toggle
+	is_muted:            bool,    // clean mute/bypass visual state when `enabled_ptr == nil`
+	suppress_title_text: bool,    // hides drawn title text while an inline rename box is active over the header
+	has_code_btn:        bool,    // optional `</>` quick source code inspector button in header
+	enable_tooltip:      cstring, // optional custom tooltip for header enable/bypass checkbox
+	code_btn_tooltip:    cstring, // optional custom tooltip for header `</>` code button
+	in_label:            cstring, // left pin strip label (e.g. "Exec In")
+	out_label:           cstring, // right pin strip status/label (e.g. "LINKED -> Out")
+	has_in_port:         bool,
+	has_out_port:        bool,
+	in_connected:        bool,
+	port_col:            im.Vec4,
+	all_node_positions:  []im.Vec2,
+	base_node_id:        int,
 }
 
 Node_Block_Ctx :: struct {
@@ -66,18 +70,47 @@ Node_Block_Ctx :: struct {
 	toggled_enable:        bool,
 	clicked_code:          bool,
 	double_clicked_header: bool,
+	double_clicked_title:  bool,
 	header_drag_hovered:   bool,
 }
 
-// Screen-space input port position on a Haati Node Block's pin strip (invariant when collapsed).
-canvas_node_port_in :: proc(cv: ^Node_Canvas, pos: im.Vec2, row: int = 0) -> im.Vec2 {
-	return canvas_to_screen(cv, im.Vec2{pos.x, pos.y + NODE_PIN_Y + f32(row) * 20.0})
-}
-
-// Screen-space output port position on the right edge of a Haati Node Block's dynamically measured width.
-canvas_node_port_out :: proc(cv: ^Node_Canvas, pos: im.Vec2, id: int, fallback_w: f32 = 276.0, row: int = 0) -> im.Vec2 {
-	w := canvas_get_node_size(cv, id, {fallback_w, 64.0}).x
-	return canvas_to_screen(cv, im.Vec2{pos.x + w, pos.y + NODE_PIN_Y + f32(row) * 20.0})
+// Pure multi-select drag delta helper shared by `Node_Block` and unit tests:
+// moves ALL selected nodes in `all_node_positions` AND keeps `dragged_pos^` in lockstep
+// so the caller's per-node writeback never clobbers the dragged node back to its old position!
+canvas_apply_node_drag_delta :: proc(
+	cv:                 ^Node_Canvas,
+	dragged_id:         int,
+	base_node_id:       int,
+	dragged_pos:        ^im.Vec2,
+	all_node_positions: []im.Vec2,
+	delta:              im.Vec2,
+) -> (moved_count: int) {
+	if cv == nil || dragged_pos == nil do return 0
+	if all_node_positions != nil && canvas_is_selected(cv, dragged_id) && canvas_selected_count(cv) > 1 {
+		dragged_aliased := false
+		for &np, idx in all_node_positions {
+			if np.x <= -1e5 || np.y <= -1e5 do continue
+			if canvas_is_selected(cv, base_node_id + idx) {
+				np += delta
+				moved_count += 1
+				if rawptr(&np) == rawptr(dragged_pos) {
+					dragged_aliased = true
+				}
+			}
+		}
+		if !dragged_aliased {
+			dragged_pos^ += delta
+		}
+		return moved_count
+	}
+	dragged_pos^ += delta
+	if all_node_positions != nil {
+		local_idx := dragged_id - base_node_id
+		if local_idx >= 0 && local_idx < len(all_node_positions) && rawptr(&all_node_positions[local_idx]) != rawptr(dragged_pos) {
+			all_node_positions[local_idx] = dragged_pos^
+		}
+	}
+	return 1
 }
 
 // Opens an auto-sizing Haati Node-style module block. Always pair with `canvas_node_block_end(&b)`!
@@ -94,7 +127,7 @@ canvas_node_block_begin :: proc(
 	st := im.GetStyle()
 
 	im.PushIDInt(i32(spec.id))
-	im.PushFontFloat(nil, clamp(st.FontSizeBase * zm, 8.0, 38.0))
+	im.PushFontFloat(nil, clamp(st.FontSizeBase * zm, 6.0, 52.0))
 	im.PushStyleVarImVec2(.FramePadding,     {6.0 * zm, 3.0 * zm})
 	im.PushStyleVarImVec2(.ItemSpacing,      {6.0 * zm, 4.0 * zm})
 	im.PushStyleVarImVec2(.ItemInnerSpacing, {5.0 * zm, 3.0 * zm})
@@ -117,7 +150,7 @@ canvas_node_block_begin :: proc(
 	pin_h := (spec.in_label != nil || spec.out_label != nil || spec.has_in_port || spec.has_out_port) ? (NODE_PIN_STRIP_H * zm) : 0.0
 	pad_x := NODE_PAD_X * zm
 
-	enabled_val := spec.enabled_ptr != nil ? spec.enabled_ptr^ : true
+	enabled_val := spec.enabled_ptr != nil ? spec.enabled_ptr^ : !spec.is_muted
 	collapsed   := canvas_is_collapsed(cv, spec.id)
 	selected    := canvas_is_selected(cv, spec.id)
 
@@ -161,20 +194,16 @@ canvas_node_block_begin :: proc(
 		selected = canvas_is_selected(cv, spec.id)
 	}
 	double_clicked := im.IsItemHovered() && im.IsMouseDoubleClicked(.Left) && !cv.suppress_node_drag
+	title_hit_x0 := rmin.x + pad_x + left_chk_w + badge_w + hdr_ic_w
+	title_hit_x1 := max(title_hit_x0 + title_w + 14.0 * zm, title_hit_x0 + 48.0 * zm)
+	double_clicked_title := double_clicked && io.MousePos.x >= title_hit_x0 - 6.0 * zm && io.MousePos.x <= min(title_hit_x1, drag_x1)
 
 	if !cv.suppress_node_drag && im.IsItemActive() && im.IsMouseDragging(.Left, 0) {
 		delta := io.MouseDelta / zm
-		if spec.all_node_positions != nil && canvas_is_selected(cv, spec.id) && canvas_selected_count(cv) > 1 {
-			for &np, idx in spec.all_node_positions {
-				if canvas_is_selected(cv, spec.base_node_id + idx) {
-					np += delta
-				}
-			}
-		} else {
-			pos^ += delta
-		}
+		_ = canvas_apply_node_drag_delta(cv, spec.id, spec.base_node_id, pos, spec.all_node_positions, delta)
 		// Zero-lag same-frame screen anchor update!
 		rmin = canvas_to_screen(cv, pos^)
+		drag_x1 = rmin.x + est_w_screen - pad_x - right_btns_w
 	}
 
 	// 2. Split DrawList into Background Chrome (Channel 0) & Foreground Content/Widgets (Channel 1)
@@ -198,7 +227,7 @@ canvas_node_block_begin :: proc(
 			toggled           = true
 		}
 		chk_hov := im.IsItemHovered()
-		widgets.tooltip("Enable or Bypass this solver module")
+		widgets.tooltip(spec.enable_tooltip != nil ? spec.enable_tooltip : "Enable or Bypass this node")
 		chk_bg  := enabled_val ? thm.with_alpha(spec.color, 0.88) : thm.with_alpha(p.bg_canvas, 0.75)
 		chk_brd := chk_hov ? im.Vec4{1, 1, 1, 0.95} : thm.with_alpha(p.text_primary, 0.55)
 		im.DrawList_AddRectFilled(dl, chk_p0, chk_p0 + {chk_sz, chk_sz}, im.GetColorU32ImVec4(chk_bg), 3.5 * zm)
@@ -228,10 +257,20 @@ canvas_node_block_begin :: proc(
 		cur_hx += hdr_ic_w
 	}
 
-	// Unclipped Module Title
-	if spec.title != nil {
+	// Unclipped Module Title (hidden while inline rename pill owns the header)
+	if spec.title != nil && !spec.suppress_title_text {
 		t_col := enabled_val ? p.text_primary : p.text_muted
 		im.DrawList_AddText(dl, {cur_hx, text_y}, im.GetColorU32ImVec4(t_col), spec.title)
+		if !enabled_val && spec.enabled_ptr == nil {
+			mute_x := cur_hx + title_w + 8.0 * zm
+			msz := im.CalcTextSize("MUTED")
+			if mute_x + msz.x + 8.0 * zm < drag_x1 {
+				mp0 := im.Vec2{mute_x, rmin.y + (hdr_h - (msz.y + 3.0 * zm)) * 0.5}
+				mp1 := im.Vec2{mute_x + msz.x + 8.0 * zm, mp0.y + msz.y + 3.0 * zm}
+				im.DrawList_AddRectFilled(dl, mp0, mp1, im.GetColorU32ImVec4(thm.with_alpha(p.status_warning, 0.24)), 3.5 * zm)
+				im.DrawList_AddText(dl, {mp0.x + 4.0 * zm, text_y}, im.GetColorU32ImVec4(p.status_warning), "MUTED")
+			}
+		}
 	}
 
 	// Right-Aligned Header Cluster: Category Tag + `</>` Code Button + `v`/`>` Collapse Button
@@ -265,7 +304,7 @@ canvas_node_block_begin :: proc(
 			clk_code = true
 		}
 		code_hov := im.IsItemHovered()
-		widgets.tooltip("Inspect / Edit Odin Solver Code")
+		widgets.tooltip(spec.code_btn_tooltip != nil ? spec.code_btn_tooltip : "Inspect / Edit Source Code")
 		bg_c := code_hov ? thm.with_alpha(spec.color, 0.42) : thm.with_alpha(p.bg_canvas, 0.45)
 		im.DrawList_AddRectFilled(dl, {code_x, btn_y}, {code_x + code_w, btn_y + btn_h}, im.GetColorU32ImVec4(bg_c), 3.5 * zm)
 		cd_ic := cstring(icons.ICON_MD_CODE)
@@ -281,8 +320,10 @@ canvas_node_block_begin :: proc(
 		if cx > cur_hx + title_w + 8.0 * zm {
 			cp_min := im.Vec2{cx, rmin.y + (hdr_h - (csz.y + 3.0 * zm)) * 0.5}
 			cp_max := im.Vec2{rx, cp_min.y + csz.y + 3.0 * zm}
-			im.DrawList_AddRectFilled(dl, cp_min, cp_max, im.GetColorU32ImVec4(thm.with_alpha(spec.color, p.is_light ? 0.18 : 0.24)), 3.5 * zm)
-			im.DrawList_AddText(dl, {cp_min.x + 4.0 * zm, text_y}, im.GetColorU32ImVec4(p.text_secondary), spec.category)
+			cp_bg  := p.is_light ? thm.with_alpha(spec.color, 0.14) : im.Vec4{0.0, 0.0, 0.0, 0.30}
+			cp_txt := p.is_light ? thm.lerp_col(p.text_primary, spec.color, 0.25) : thm.lerp_col(p.text_primary, spec.color, 0.35)
+			im.DrawList_AddRectFilled(dl, cp_min, cp_max, im.GetColorU32ImVec4(cp_bg), 3.5 * zm)
+			im.DrawList_AddText(dl, {cp_min.x + 4.0 * zm, text_y}, im.GetColorU32ImVec4(cp_txt), spec.category)
 		}
 	}
 
@@ -325,6 +366,7 @@ canvas_node_block_begin :: proc(
 		toggled_enable        = toggled,
 		clicked_code          = clk_code,
 		double_clicked_header = double_clicked,
+		double_clicked_title  = double_clicked_title,
 		header_drag_hovered   = hdr_drag_hov,
 	}
 
@@ -455,42 +497,70 @@ canvas_draw_node_chrome :: proc(
 	zoom: f32,
 ) {
 	p        := thm.palette()
-	rounding := 6.0 * zoom
+	rounding := 8.0 * zoom
 	accent_c := enabled ? color : im.Vec4{0.42, 0.45, 0.50, 1.0}
 
-	// 1. Soft elevated drop shadow
+	// 1. Soft 2-layer ambient + contact drop shadow so cards float cleanly over the grid
 	im.DrawList_AddRectFilled(
 		dl,
-		rmin + im.Vec2{2.0, 4.0} * zoom,
+		rmin + im.Vec2{0.0, 6.0} * zoom,
+		rmax + im.Vec2{4.0, 10.0} * zoom,
+		im.GetColorU32ImVec4({0.0, 0.0, 0.0, p.is_light ? 0.08 : 0.24}),
+		rounding + 4.0 * zoom,
+	)
+	im.DrawList_AddRectFilled(
+		dl,
+		rmin + im.Vec2{1.0, 3.0} * zoom,
 		rmax + im.Vec2{2.0, 4.0} * zoom,
-		im.GetColorU32ImVec4({0.0, 0.0, 0.0, p.is_light ? 0.12 : 0.38}),
-		rounding,
+		im.GetColorU32ImVec4({0.0, 0.0, 0.0, p.is_light ? 0.14 : 0.44}),
+		rounding + 1.0 * zoom,
 	)
 
-	// 2. Module card body surface
-	body_base := p.is_light ? p.bg_recessed : p.bg_elevated
+	// 2. Deep dark-glass card body surface + subtle muted wash when bypassed
+	body_base := p.is_light ? p.bg_recessed : thm.lerp_col(p.bg_elevated, p.bg_canvas, 0.22)
 	if !enabled {
-		body_base = thm.lerp_col(body_base, p.bg_canvas, 0.45)
+		body_base = thm.lerp_col(body_base, p.bg_canvas, 0.55)
 	}
 	im.DrawList_AddRectFilled(dl, rmin, rmax, im.GetColorU32ImVec4(body_base), rounding)
 
-	// 3. Tonal Node header banner + top 2.5px category stripe
-	hdr_fill := thm.lerp_col(body_base, accent_c, p.is_light ? 0.24 : 0.34)
+	// 3. Calm tonal Node header gradient + crisp 2.5px saturated top-edge accent bar
+	hdr_top := thm.lerp_col(body_base, accent_c, p.is_light ? 0.24 : 0.24)
+	hdr_bot := thm.lerp_col(body_base, accent_c, p.is_light ? 0.09 : 0.08)
 	im.DrawList_AddRectFilled(
 		dl,
 		rmin,
 		{rmax.x, rmin.y + hdr_h},
-		im.GetColorU32ImVec4(hdr_fill),
+		im.GetColorU32ImVec4(hdr_top),
 		rounding,
 		im.DrawFlags_RoundCornersTop,
 	)
+	grad_y0 := min(rmin.y + rounding * 0.65, rmin.y + hdr_h)
+	if grad_y0 < rmin.y + hdr_h {
+		im.DrawList_AddRectFilledMultiColor(
+			dl,
+			{rmin.x + 1.0, grad_y0},
+			{rmax.x - 1.0, rmin.y + hdr_h},
+			im.GetColorU32ImVec4(hdr_top),
+			im.GetColorU32ImVec4(hdr_top),
+			im.GetColorU32ImVec4(hdr_bot),
+			im.GetColorU32ImVec4(hdr_bot),
+		)
+	}
 	im.DrawList_AddRectFilled(
 		dl,
 		rmin,
 		{rmax.x, rmin.y + max(2.5 * zoom, 1.5)},
-		im.GetColorU32ImVec4(thm.with_alpha(accent_c, 0.92)),
+		im.GetColorU32ImVec4(thm.with_alpha(accent_c, 0.96)),
 		rounding,
 		im.DrawFlags_RoundCornersTop,
+	)
+	// Crisp 1px top inner specular sheen
+	im.DrawList_AddLine(
+		dl,
+		{rmin.x + rounding, rmin.y + max(2.5 * zoom, 1.5) + 0.5},
+		{rmax.x - rounding, rmin.y + max(2.5 * zoom, 1.5) + 0.5},
+		im.GetColorU32ImVec4({1.0, 1.0, 1.0, p.is_light ? 0.22 : 0.11}),
+		1.0,
 	)
 
 	// 4. Dedicated Pin / Execution Flow Sub-Header Strip
@@ -516,23 +586,32 @@ canvas_draw_node_chrome :: proc(
 		dl,
 		{rmin.x + 1.0, rmin.y + hdr_h},
 		{rmax.x - 1.0, rmin.y + hdr_h},
-		im.GetColorU32ImVec4(thm.lerp_col(p.border_subtle, accent_c, 0.42)),
+		im.GetColorU32ImVec4(thm.lerp_col(p.border_subtle, accent_c, 0.55)),
 		1.0 * zoom,
 	)
 
-	// 5. Outer selection halo & border
-	border_c := selected ? p.accent : thm.lerp_col(p.border_subtle, accent_c, hovered ? 0.52 : 0.24)
+	// 5. Outer selection / hover halo & crisp beveled border
+	border_c := selected ? p.accent : thm.lerp_col(p.border_subtle, accent_c, hovered ? 0.65 : 0.30)
 	if selected {
 		im.DrawList_AddRect(
 			dl,
-			rmin - im.Vec2{2.2, 2.2} * zoom,
-			rmax + im.Vec2{2.2, 2.2} * zoom,
-			im.GetColorU32ImVec4(thm.with_alpha(p.accent, p.is_light ? 0.24 : 0.34)),
-			rounding + 2.0 * zoom,
-			2.6 * zoom,
+			rmin - im.Vec2{2.5, 2.5} * zoom,
+			rmax + im.Vec2{2.5, 2.5} * zoom,
+			im.GetColorU32ImVec4(thm.with_alpha(p.accent, p.is_light ? 0.28 : 0.40)),
+			rounding + 2.5 * zoom,
+			2.8 * zoom,
+		)
+	} else if hovered {
+		im.DrawList_AddRect(
+			dl,
+			rmin - im.Vec2{1.5, 1.5} * zoom,
+			rmax + im.Vec2{1.5, 1.5} * zoom,
+			im.GetColorU32ImVec4(thm.with_alpha(accent_c, 0.24)),
+			rounding + 1.5 * zoom,
+			1.8 * zoom,
 		)
 	}
-	im.DrawList_AddRect(dl, rmin, rmax, im.GetColorU32ImVec4(border_c), rounding, (selected ? 1.8 : 1.0) * zoom)
+	im.DrawList_AddRect(dl, rmin, rmax, im.GetColorU32ImVec4(border_c), rounding, (selected ? 1.9 : 1.1) * zoom)
 }
 
 // =============================================================================
@@ -568,40 +647,18 @@ canvas_node_section :: proc(b: ^Node_Block_Ctx, label: cstring) {
 	b.intrinsic_body_w = max(b.intrinsic_body_w, ts.x + 28.0 * b.zm)
 }
 
-// Guaranteed zero-overlap 2-column Key / Value readout row.
-// Reserves `lw + 20px + vw` via `im.Dummy` so the Node block widens automatically whenever needed!
-canvas_node_kv :: proc(b: ^Node_Block_Ctx, label: cstring, value: cstring, custom_val_col: im.Vec4 = {}) {
-	p      := thm.palette()
-	cur    := im.GetCursorScreenPos()
-	lw     := label != nil ? im.CalcTextSize(label).x : 0.0
-	vw     := value != nil ? im.CalcTextSize(value).x : 0.0
-	font_h := im.GetFontSize()
-	row_h  := font_h + 3.0 * b.zm
-	gutter := (label != nil && value != nil) ? (20.0 * b.zm) : 0.0
-	req_w  := lw + gutter + vw
-	span_w := max(b.visual_inner_w, req_w)
-
-	if label != nil {
-		im.DrawList_AddText(b.dl, {cur.x, cur.y + 1.0 * b.zm}, im.GetColorU32ImVec4(p.text_secondary), label)
-	}
-	if value != nil {
-		vc := custom_val_col.w > 0.0 ? custom_val_col : p.text_primary
-		im.DrawList_AddText(b.dl, {cur.x + span_w - vw, cur.y + 1.0 * b.zm}, im.GetColorU32ImVec4(vc), value)
-	}
-	im.Dummy({req_w, row_h})
-	b.intrinsic_body_w = max(b.intrinsic_body_w, req_w)
-}
-
 // 2-column pin row with an inline clickable toggle-switch pill right beside the left label
 // (e.g. Copy Value `T` vs Mutable Reference `^T` switch on `Odin_Function_Node` pins).
 canvas_node_kv_with_switch :: proc(
-	b:              ^Node_Block_Ctx,
-	label:          cstring,
-	switch_id:      cstring,
-	switch_on:      bool,
-	switch_col:     im.Vec4,
-	value:          cstring,
-	custom_val_col: im.Vec4 = {},
+	b:                ^Node_Block_Ctx,
+	label:            cstring,
+	switch_id:        cstring,
+	switch_on:        bool,
+	switch_col:       im.Vec4,
+	value:            cstring,
+	custom_val_col:   im.Vec4 = {},
+	switch_on_label:  cstring = "^T",
+	switch_off_label: cstring = "T",
 ) -> (toggled: bool, switch_hovered: bool) {
 	p      := thm.palette()
 	cur    := im.GetCursorScreenPos()
@@ -609,8 +666,10 @@ canvas_node_kv_with_switch :: proc(
 	vw     := value != nil ? im.CalcTextSize(value).x : 0.0
 	font_h := im.GetFontSize()
 	row_h  := font_h + 3.0 * b.zm
-	sw_w   := max(24.0 * b.zm, 18.0)
-	sw_h   := clamp(font_h * 0.78, 10.0, row_h - 3.0 * b.zm)
+	pill_txt: cstring = switch_on ? switch_on_label : switch_off_label
+	pt_sz := im.CalcTextSize(pill_txt)
+	sw_w := max(pt_sz.x + 10.0 * b.zm, 24.0 * b.zm)
+	sw_h := clamp(font_h + 2.0 * b.zm, 14.0, row_h)
 	sw_gap := 6.0 * b.zm
 	sw_tot := sw_gap + sw_w
 	gutter := value != nil ? (16.0 * b.zm) : 0.0
@@ -618,10 +677,9 @@ canvas_node_kv_with_switch :: proc(
 	span_w := max(b.visual_inner_w, req_w)
 
 	if label != nil {
-		im.DrawList_AddText(b.dl, {cur.x, cur.y + 1.0 * b.zm}, im.GetColorU32ImVec4(p.text_secondary), label)
+		im.DrawList_AddText(b.dl, {cur.x, cur.y + 1.0 * b.zm}, im.GetColorU32ImVec4(p.text_primary), label)
 	}
 
-	// Compact inline switch pill (`○ Copy` <-> `◆ ^Ref`)
 	sx0 := cur.x + lw + sw_gap
 	sy0 := cur.y + (row_h - sw_h) * 0.5
 	sx1 := sx0 + sw_w
@@ -636,17 +694,13 @@ canvas_node_kv_with_switch :: proc(
 	}
 
 	track_c := switch_on \
-		? thm.with_alpha(switch_col, switch_hovered ? 0.92 : 0.76) \
-		: thm.lerp_col(p.bg_canvas, p.border_subtle, switch_hovered ? 0.65 : 0.42)
+		? thm.with_alpha(switch_col, switch_hovered ? 0.44 : 0.28) \
+		: thm.with_alpha(p.bg_canvas, switch_hovered ? 0.85 : 0.58)
 	border_c := switch_on ? switch_col : (switch_hovered ? p.accent : p.border_subtle)
-	im.DrawList_AddRectFilled(b.dl, {sx0, sy0}, {sx1, sy1}, im.GetColorU32ImVec4(track_c), sw_h * 0.5)
-	im.DrawList_AddRect(b.dl, {sx0, sy0}, {sx1, sy1}, im.GetColorU32ImVec4(border_c), sw_h * 0.5, max(1.0 * b.zm, 1.0))
-
-	knob_r := max(sw_h * 0.36, 3.0)
-	knob_x := switch_on ? (sx1 - sw_h * 0.5) : (sx0 + sw_h * 0.5)
-	knob_y := (sy0 + sy1) * 0.5
-	knob_c := switch_on ? im.Vec4{1.0, 1.0, 1.0, 0.96} : p.text_secondary
-	im.DrawList_AddCircleFilled(b.dl, {knob_x, knob_y}, knob_r, im.GetColorU32ImVec4(knob_c), 12)
+	im.DrawList_AddRectFilled(b.dl, {sx0, sy0}, {sx1, sy1}, im.GetColorU32ImVec4(track_c), 4.0 * b.zm)
+	im.DrawList_AddRect(b.dl, {sx0, sy0}, {sx1, sy1}, im.GetColorU32ImVec4(border_c), 4.0 * b.zm, max(1.0 * b.zm, 1.0))
+	txt_c := switch_on ? switch_col : p.text_muted
+	im.DrawList_AddText(b.dl, {sx0 + (sw_w - pt_sz.x) * 0.5, sy0 + (sw_h - pt_sz.y) * 0.5}, im.GetColorU32ImVec4(txt_c), pill_txt)
 
 	if value != nil {
 		vc := custom_val_col.w > 0.0 ? custom_val_col : p.text_primary
@@ -656,48 +710,6 @@ canvas_node_kv_with_switch :: proc(
 	im.Dummy({req_w, row_h})
 	b.intrinsic_body_w = max(b.intrinsic_body_w, req_w)
 	return toggled, switch_hovered
-}
-
-// Haati Node inline telemetry bar (label on left, recessed progress meter with value text on right).
-canvas_node_meter :: proc(b: ^Node_Block_Ctx, label: cstring, fraction_01: f32, overlay: cstring, fill_col: im.Vec4) {
-	p      := thm.palette()
-	cur    := im.GetCursorScreenPos()
-	lw     := im.CalcTextSize(label).x
-	font_h := im.GetFontSize()
-	row_h  := font_h + 5.0 * b.zm
-	lbl_w  := max(b.label_col_w_screen, lw + 10.0 * b.zm)
-	bar_w  := max(b.visual_inner_w - lbl_w, b.ctrl_col_w_screen)
-
-	im.DrawList_AddText(b.dl, {cur.x, cur.y + 2.0 * b.zm}, im.GetColorU32ImVec4(p.text_secondary), label)
-
-	bx0  := cur.x + lbl_w
-	by0  := cur.y + 2.0 * b.zm
-	bx1  := bx0 + bar_w
-	by1  := cur.y + row_h - 1.0 * b.zm
-	rnd  := 3.5 * b.zm
-	frac := clamp(fraction_01, 0.0, 1.0)
-
-	well_c := p.is_light ? thm.lerp_col(p.bg_canvas, {0, 0, 0, 1}, 0.06) : thm.lerp_col(p.bg_canvas, {0, 0, 0, 1}, 0.30)
-	im.DrawList_AddRectFilled(b.dl, {bx0, by0}, {bx1, by1}, im.GetColorU32ImVec4(well_c), rnd)
-	if frac > 0.005 {
-		fw := max((bx1 - bx0) * frac, 4.0 * b.zm)
-		im.DrawList_AddRectFilled(b.dl, {bx0, by0}, {bx0 + fw, by1}, im.GetColorU32ImVec4(thm.with_alpha(fill_col, 0.72)), rnd)
-	}
-	im.DrawList_AddRect(b.dl, {bx0, by0}, {bx1, by1}, im.GetColorU32ImVec4(p.border_subtle), rnd, 1.0 * b.zm)
-
-	if overlay != nil {
-		ow := im.CalcTextSize(overlay).x
-		im.DrawList_AddText(
-			b.dl,
-			{bx0 + (bar_w - ow) * 0.5, cur.y + (row_h - font_h) * 0.5},
-			im.GetColorU32ImVec4(p.text_primary),
-			overlay,
-		)
-	}
-	ow_req := overlay != nil ? (im.CalcTextSize(overlay).x + 14.0 * b.zm) : 0.0
-	req_w  := lbl_w + max(b.ctrl_col_w_screen, ow_req)
-	im.Dummy({req_w, row_h})
-	b.intrinsic_body_w = max(b.intrinsic_body_w, req_w)
 }
 
 // Left-column label + Right-column widget cursor setup for inline Node parameters (`Combo`, `DragFloat`, `SliderFloat`).
@@ -719,6 +731,117 @@ canvas_node_param :: proc(b: ^Node_Block_Ctx, label: cstring) -> f32 {
 	return ctl_w
 }
 
+// Unified single-row Blueprint pin band context (Unreal / Blender style):
+// places left input label + optional compact inline value widget/bind pill + right output label
+// on ONE row and reports its exact sub-pixel vertical center Y so pin sockets & wires align 1:1!
+Node_Pin_Row_Ctx :: struct {
+	row_origin:      im.Vec2,
+	font_h:          f32,
+	min_row_h:       f32,
+	left_lbl_w:      f32,
+	widget_start_x:  f32,
+	widget_est_w:    f32,
+	has_widget:      bool,
+	out_label:       cstring,
+	out_col:         im.Vec4,
+	out_w:           f32,
+}
+
+canvas_node_pin_row_begin :: proc(
+	b:                ^Node_Block_Ctx,
+	in_label:         cstring,
+	in_col:           im.Vec4,
+	has_inline_ctrl:  bool,
+	inline_w_screen:  f32,
+	out_label:        cstring,
+	out_col:          im.Vec4,
+	row_idx:          int = 0,
+) -> Node_Pin_Row_Ctx {
+	p      := thm.palette()
+	cur    := im.GetCursorScreenPos()
+	font_h := im.GetFontSize()
+	frm_h  := im.GetFrameHeight()
+	min_h  := has_inline_ctrl ? max(frm_h + 2.0 * b.zm, font_h + 5.0 * b.zm) : (font_h + 5.0 * b.zm)
+	lw     := in_label  != nil ? im.CalcTextSize(in_label).x  : 0.0
+	ow     := out_label != nil ? im.CalcTextSize(out_label).x : 0.0
+
+	// Subtle alternating row band for rapid visual scanning on multi-pin nodes
+	if (row_idx & 1) == 1 {
+		band_c := p.is_light ? im.Vec4{0, 0, 0, 0.025} : im.Vec4{1, 1, 1, 0.024}
+		im.DrawList_AddRectFilled(
+			b.dl,
+			{b.rmin.x + 2.0 * b.zm, cur.y - 1.0 * b.zm},
+			{b.rmin.x + b.est_w_screen - 2.0 * b.zm, cur.y + min_h + 1.0 * b.zm},
+			im.GetColorU32ImVec4(band_c),
+			2.5 * b.zm,
+		)
+	}
+
+	if in_label != nil {
+		lc := in_col.w > 0.0 ? in_col : p.text_secondary
+		im.DrawList_AddText(b.dl, {cur.x, cur.y + (min_h - font_h) * 0.5}, im.GetColorU32ImVec4(lc), in_label)
+	}
+
+	w_start_x := cur.x + lw + (in_label != nil ? 8.0 * b.zm : 0.0)
+	if has_inline_ctrl {
+		// Align compact inline widgets to a consistent left column for labeled input pins;
+		// for output-only rows (`in_label == nil`, e.g. Custom Event param edit buttons), flush cleanly to left edge!
+		if in_label != nil {
+			w_start_x = cur.x + max(lw + 8.0 * b.zm, min(b.label_col_w_screen, 108.0 * b.zm))
+		} else {
+			w_start_x = cur.x
+		}
+		im.SetCursorScreenPos({w_start_x, cur.y + max((min_h - frm_h) * 0.5, 0.0)})
+		im.BeginGroup()
+	}
+
+	return Node_Pin_Row_Ctx{
+		row_origin     = cur,
+		font_h         = font_h,
+		min_row_h      = min_h,
+		left_lbl_w     = lw,
+		widget_start_x = w_start_x,
+		widget_est_w   = has_inline_ctrl ? inline_w_screen : 0.0,
+		has_widget     = has_inline_ctrl,
+		out_label      = out_label,
+		out_col        = out_col,
+		out_w          = ow,
+	}
+}
+
+canvas_node_pin_row_end :: proc(b: ^Node_Block_Ctx, r: ^Node_Pin_Row_Ctx) -> (center_y_screen: f32) {
+	p     := thm.palette()
+	row_h := r.min_row_h
+	left_span := r.left_lbl_w
+	if r.has_widget {
+		im.EndGroup()
+		gmax := im.GetItemRectMax()
+		gmin := im.GetItemRectMin()
+		actual_w := max(gmax.x - gmin.x, r.widget_est_w)
+		actual_h := gmax.y - r.row_origin.y
+		row_h = max(row_h, actual_h + 2.0 * b.zm)
+		left_span = max(left_span, (r.widget_start_x - r.row_origin.x) + actual_w)
+	}
+
+	gutter := (left_span > 0.0 && r.out_label != nil) ? (18.0 * b.zm) : 0.0
+	req_w  := left_span + gutter + r.out_w
+	span_w := max(b.visual_inner_w, req_w)
+	if r.out_label != nil {
+		vc := r.out_col.w > 0.0 ? r.out_col : p.text_primary
+		im.DrawList_AddText(
+			b.dl,
+			{r.row_origin.x + span_w - r.out_w, r.row_origin.y + (row_h - r.font_h) * 0.5},
+			im.GetColorU32ImVec4(vc),
+			r.out_label,
+		)
+	}
+
+	im.SetCursorScreenPos(r.row_origin)
+	im.Dummy({req_w, row_h})
+	b.intrinsic_body_w = max(b.intrinsic_body_w, req_w)
+	return r.row_origin.y + row_h * 0.5
+}
+
 // Canonical Haati Blueprint Node (`BP_Node`) aliases for visual-scripting / node-canvas graphs.
 BP_NODE_HEADER_H               :: NODE_HEADER_H
 BP_NODE_PIN_STRIP_H            :: NODE_PIN_STRIP_H
@@ -727,33 +850,13 @@ BP_NODE_PAD_BOTTOM             :: NODE_PAD_BOTTOM
 BP_NODE_PIN_Y                  :: NODE_PIN_Y
 BP_Node_Spec                   :: Node_Block_Spec
 BP_Node_Ctx                    :: Node_Block_Ctx
-canvas_bp_node_port_in         :: canvas_node_port_in
-canvas_bp_node_port_out        :: canvas_node_port_out
+BP_Node_Pin_Row_Ctx            :: Node_Pin_Row_Ctx
 canvas_bp_node_begin           :: canvas_node_block_begin
 canvas_bp_node_note_body_width :: canvas_node_note_body_width
 canvas_bp_node_text            :: canvas_node_text
 canvas_bp_node_end             :: canvas_node_block_end
 canvas_bp_node_section         :: canvas_node_section
-canvas_bp_node_kv              :: canvas_node_kv
 canvas_bp_node_kv_with_switch  :: canvas_node_kv_with_switch
-canvas_bp_node_meter           :: canvas_node_meter
+canvas_bp_node_pin_row_begin   :: canvas_node_pin_row_begin
+canvas_bp_node_pin_row_end     :: canvas_node_pin_row_end
 canvas_bp_node_param           :: canvas_node_param
-
-// Legacy symbol aliases preserved so external/game plugins remain source-compatible.
-NIAGARA_HEADER_H              :: NODE_HEADER_H
-NIAGARA_PIN_STRIP_H           :: NODE_PIN_STRIP_H
-NIAGARA_PAD_X                 :: NODE_PAD_X
-NIAGARA_PAD_BOTTOM            :: NODE_PAD_BOTTOM
-NIAGARA_PIN_Y                 :: NODE_PIN_Y
-Niagara_Block_Spec            :: Node_Block_Spec
-Niagara_Block_Ctx             :: Node_Block_Ctx
-canvas_niagara_port_in        :: canvas_node_port_in
-canvas_niagara_port_out       :: canvas_node_port_out
-canvas_niagara_block_begin    :: canvas_node_block_begin
-canvas_niagara_note_body_width :: canvas_node_note_body_width
-canvas_niagara_text           :: canvas_node_text
-canvas_niagara_block_end      :: canvas_node_block_end
-canvas_niagara_section        :: canvas_node_section
-canvas_niagara_kv             :: canvas_node_kv
-canvas_niagara_meter          :: canvas_node_meter
-canvas_niagara_param          :: canvas_node_param

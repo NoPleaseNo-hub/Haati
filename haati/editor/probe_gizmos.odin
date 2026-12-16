@@ -14,7 +14,6 @@ package editor
 //   `GameObject/Light/Reflection Probe` creator menu item.
 
 import "core:fmt"
-import "core:math"
 import "core:math/linalg"
 import "../engine"
 import "haati:engine/gizmos"
@@ -218,9 +217,9 @@ probe_debug_draw_overlay :: proc(view: engine.Render_View, is_scene_view: bool) 
 @(private = "file")
 _gi_preset_label :: proc(p: engine.GI_Probe_Quality_Preset) -> cstring {
 	switch p {
-	case .Low:    return "Low (2 faces/f, 14 probes, 24m)"
-	case .Medium: return "Medium (3 faces/f, 24 probes, 20m)"
-	case .High:   return "High (6 faces/f, 32 probes, 16m)"
+	case .Low:    return "Low (1 face/f, 14 probes, 24m)"
+	case .Medium: return "Medium (2 faces/f, 24 probes, 20m)"
+	case .High:   return "High (4 faces/f, 32 probes, 16m)"
 	case .Custom: return "Custom"
 	}
 	return "Medium"
@@ -244,7 +243,6 @@ _gi_solver_label :: proc(m: engine.GI_Solver_Mode) -> cstring {
 	case .Off:                return "Off"
 	case .Screen_Probe_Lumen: return "Screen-Probe Lumen (UE5 Hybrid)"
 	case .Cascaded_SDFGI:     return "Cascaded SDFGI (Godot 3D Clipmap)"
-	case .Radiance_Cascades:  return "Radiance Cascades (Zero-Smear)"
 	}
 	return "Screen-Probe Lumen (UE5 Hybrid)"
 }
@@ -412,7 +410,7 @@ draw_probe_debug_overlay_button :: proc(vertical: bool) {
 		}
 	}
 	if arrow do im.OpenPopup("##probe_debug_settings")
-	im.SetNextWindowPos({im.GetItemRectMin().x - OVERLAY_BUTTON_SIZE - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
+	im.SetNextWindowPos({im.GetItemRectMin().x - overlay_button_size() - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
 	if im.BeginPopup("##probe_debug_settings") {
 		_draw_probe_debug_controls()
 		im.EndPopup()
@@ -446,133 +444,7 @@ create_reflection_probe_menu :: proc() {
 	engine.reflection_probes_mark_all_dirty()
 }
 
-@(menu_item={path="GameObject/3D Object/SDF Testing Ball (Slime Lens)", order=45})
-create_sdf_test_ball_menu :: proc() {
-	scene := engine.sm_scene_get_active()
-	if scene == nil do return
-	parent := _hierarchy_active_or_root()
-	if parent == {} do parent = engine.Transform_Handle(scene.root.handle)
-
-	g := undo.group_begin("Create SDF Testing Ball")
-	defer undo.group_end(&g)
-
-	tH := undo.record_create_child("SDF Testing Ball", parent)
-	if tH == {} do return
-
-	engine.transform_set_world_position(tH, {0, 2.0, 0})
-	owned, ptr := engine.transform_add_comp(tH, .SDFTestBall)
-	if ptr != nil {
-		w := engine.ctx_world()
-		if t := engine.pool_get(&w.transforms, engine.Handle(tH)); t != nil && len(t.components) > 0 {
-			undo.record_add_component(tH, owned.handle, len(t.components) - 1)
-		}
-	}
-	undo.group_commit(&g)
-	sel_scene_only(tH)
-	engine.inspector_request_select(tH)
-}
-
 @(phase={key=engine.Phase.EditorInit, order=3, mode=Editor})
 probe_debug_menu_install :: proc() {
 	view_menu_add_dynamic("Scene", "Reflection Probes & GI", _draw_probe_debug_controls, order = 3)
-	@(static) sdf_ball_pick_registered := false
-	if !sdf_ball_pick_registered {
-		sdf_ball_pick_registered = true
-		handles.pick_register(handles.Pick_Provider{
-			click  = _sdf_test_ball_pick_click,
-			band   = _sdf_test_ball_pick_band,
-			bounds = _sdf_test_ball_selection_bounds,
-		})
-	}
-}
-
-@(private = "file")
-_sdf_test_ball_world_sphere :: proc(comp: ^engine.SDFTestBall) -> (center: [3]f32, radius: f32) {
-	tw := engine.transform_world(engine.Transform_Handle(comp.owner))
-	s := max(abs(tw.scale.x), max(abs(tw.scale.y), abs(tw.scale.z)))
-	if s < 1e-4 do s = 1.0
-	return tw.position, clamp(comp.radius, f32(0.15), f32(5.0)) * s
-}
-
-@(private = "file")
-_sdf_test_ball_pick_click :: proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engine.Transform_Handle, t: f32, ok: bool) {
-	_ = view
-	w := engine.ctx_world()
-	if w == nil do return {}, 0, false
-	sb_pool := engine.s_d_f_test_balls(w)
-	if sb_pool == nil do return {}, 0, false
-
-	dir_len := linalg.length(ray.direction)
-	if dir_len < 1e-6 do return {}, 0, false
-	inv_len := 1.0 / dir_len
-	dir := ray.direction * inv_len
-
-	best_t := max(f32)
-	best_owner: engine.Transform_Handle
-	found := false
-
-	it := engine.pool_iterator(sb_pool)
-	for comp, _ in engine.pool_next(&it) {
-		if !comp.enabled do continue
-		owner_h := engine.Transform_Handle(comp.owner)
-		if owner_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(owner_h)) do continue
-		if !engine.transform_active_in_hierarchy(owner_h) do continue
-		if engine.node_is_locked_in_hierarchy(owner_h) do continue
-
-		center, radius := _sdf_test_ball_world_sphere(comp)
-		v := center - ray.origin
-		proj := linalg.dot(v, dir)
-		d2 := linalg.length2(v) - proj * proj
-		r2 := radius * radius
-		if d2 > r2 do continue
-
-		th := math.sqrt(max(f32(0), r2 - d2))
-		hit_dist := proj - th
-		if hit_dist <= 0.001 do hit_dist = proj + th
-		if hit_dist <= 0.001 do continue
-
-		cand_t := hit_dist * inv_len
-		if cand_t < best_t {
-			best_t = cand_t
-			best_owner = owner_h
-			found = true
-		}
-	}
-
-	if !found do return {}, 0, false
-	return best_owner, best_t, true
-}
-
-@(private = "file")
-_sdf_test_ball_pick_band :: proc(view: engine.Render_View, rmin, rmax: [2]f32, out: ^[dynamic]engine.Transform_Handle) {
-	w := engine.ctx_world()
-	if w == nil do return
-	sb_pool := engine.s_d_f_test_balls(w)
-	if sb_pool == nil do return
-
-	it := engine.pool_iterator(sb_pool)
-	for comp, _ in engine.pool_next(&it) {
-		if !comp.enabled do continue
-		owner_h := engine.Transform_Handle(comp.owner)
-		if owner_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(owner_h)) do continue
-		if !engine.transform_active_in_hierarchy(owner_h) do continue
-		if engine.node_is_locked_in_hierarchy(owner_h) do continue
-
-		center, radius := _sdf_test_ball_world_sphere(comp)
-		rvec := [3]f32{radius, radius, radius}
-		corners := _aabb_corners(center - rvec, center + rvec)
-		if _rect_hits_points(view, rmin, rmax, corners[:]) {
-			append(out, owner_h)
-		}
-	}
-}
-
-@(private = "file")
-_sdf_test_ball_selection_bounds :: proc(tH: engine.Transform_Handle) -> (center: [3]f32, radius: f32, ok: bool) {
-	w := engine.ctx_world()
-	if w == nil || tH == {} do return {}, 0, false
-	_, comp := engine.transform_get_comp(tH, engine.SDFTestBall)
-	if comp == nil || !comp.enabled do return {}, 0, false
-	c, r := _sdf_test_ball_world_sphere(comp)
-	return c, max(r, f32(0.25)), true
 }

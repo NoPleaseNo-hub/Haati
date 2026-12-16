@@ -2,7 +2,7 @@ package editor
 
 // Project-view file operations. The Assets/... menu (appearing in BOTH the
 // top Assets menu and the project view's right-click menu) carries Unity's
-// top section: Create | Reveal in Finder, Open, Delete, Rename, Copy Path |
+// top section: Create | Reveal in File Manager, Open, Delete, Rename, Copy Path |
 // Open Scene Additive. Cut/Copy/Paste/Duplicate are shortcut-only, like
 // Finder: cmd+C/X/V/D and cmd+Backspace in _project_handle_list_keys.
 //
@@ -29,6 +29,7 @@ import engine "../engine"
 import "haati:engine_editor/asset_pipeline"
 import "haati:editor/icons"
 import "haati:editor/widgets"
+import file_exp "haati:editor/file_explorer"
 import clip "clipboard"
 
 // --- File clipboard -----------------------------------------------------------
@@ -36,15 +37,6 @@ import clip "clipboard"
 project_file_ops_shutdown :: proc() {
 	clip.shutdown()
 	_project_delete_pending_clear()
-}
-
-// Cut files draw dimmed in the list (Finder/Explorer convention).
-project_file_is_cut :: proc(path: string) -> bool {
-	if !clip.files_cut() do return false
-	for p in clip.files() {
-		if p == path do return true
-	}
-	return false
 }
 
 @(private = "file")
@@ -60,38 +52,48 @@ _file_clip_set :: proc(cut: bool) {
 
 // --- Op helpers ---------------------------------------------------------------
 
-// dir/name, or dir/"name N" when taken (extension preserved for files).
-@(private = "file")
-_project_unique_dest :: proc(dir, name: string) -> string {
+// dir/name, or dir/"name N" when taken (extension preserved for files only; dotted folders keep their name intact).
+// Returns ("", false) instead of silently overwriting `dst` if all 999 slots are occupied.
+@(private = "package")
+_project_unique_dest :: proc(dir, name: string, is_dir := false) -> (string, bool) {
+	_pair_free :: proc(cand: string, is_folder: bool) -> bool {
+		if os.exists(cand) do return false
+		if is_folder do return true
+		low := strings.to_lower(cand, context.temp_allocator)
+		if strings.has_suffix(low, ".bodin") {
+			sib := engine.vg_bodin_sibling_odin_path(cand, context.temp_allocator)
+			if sib != "" && os.exists(sib) do return false
+		} else if strings.has_suffix(low, ".odin") {
+			sib := engine.vg_odin_sibling_bodin_path(cand, context.temp_allocator)
+			if sib != "" && os.exists(sib) do return false
+		}
+		return true
+	}
 	dst, _ := filepath.join({dir, name}, context.temp_allocator)
-	if !os.exists(dst) do return dst
-	stem := filepath.stem(name)
-	ext := filepath.ext(name) // "" for folders, ".mat" style for files
+	folder := is_dir || os.is_dir(dst)
+	if _pair_free(dst, folder) do return dst, true
+	stem := folder ? name : filepath.stem(name)
+	ext  := folder ? ""   : filepath.ext(name)
 	for i in 1 ..< 1000 {
 		cand, _ := filepath.join({dir, fmt.tprintf("%s %d%s", stem, i, ext)}, context.temp_allocator)
-		if !os.exists(cand) do return cand
+		if _pair_free(cand, folder) do return cand, true
 	}
-	return dst
+	return "", false
 }
 
-// Recursive copy lives in engine (asset_fs_copy_recursive) so plugins and editor share it.
-// OS shell integration lives in engine (os_move_to_trash, os_open_in_os, os_reveal_in_os).
-file_move_to_trash :: proc(path: string) -> bool { return engine.os_move_to_trash(path) }
-file_open_in_os    :: proc(path: string) -> bool { return engine.os_open_in_os(path) }
-file_reveal_in_os  :: proc(path: string) -> bool { return engine.os_reveal_in_os(path) }
-
-// Move with the .meta (guid preserved — mirrors _project_apply_rename).
+// Move with `.meta`, Chimera `.bodin`/`.odin` pairing, scene path remap, and rollback on failure.
 @(private = "file")
 _project_move :: proc(src, dst: string) -> bool {
-	if err := os.rename(src, dst); err != nil {
-		fmt.printf("[Editor] Move %s -> %s failed: %v\n", src, dst, err)
+	if project_path_is_protected(src) {
+		fmt.printf("[Editor] Move blocked on protected path: %s -> %s\n", src, dst)
 		return false
 	}
-	old_meta := strings.concatenate({src, ".meta"}, context.temp_allocator)
-	if os.exists(old_meta) {
-		new_meta := strings.concatenate({dst, ".meta"}, context.temp_allocator)
-		os.rename(old_meta, new_meta)
+	moved, ok := file_exp.move_entry_to_path(src, dst)
+	if !ok {
+		fmt.printf("[Editor] Move %s -> %s failed\n", src, dst)
+		return false
 	}
+	delete(moved)
 	return true
 }
 
@@ -103,7 +105,6 @@ _project_select_paths :: proc(paths: []string) {
 		sel_proj_add(p)
 	}
 	_project_set_active(paths[len(paths) - 1])
-	_project_scroll_to_list_sel = true
 }
 
 // --- Operations (menu items + shortcuts call these) ----------------------------
@@ -111,13 +112,13 @@ _project_select_paths :: proc(paths: []string) {
 project_ops_new_folder :: proc() {
 	dir := projectViewData.currentPath
 	if dir == "" do return
-	if dir == project_packages_path() {
-		fmt.println("[Editor] New Folder: packages are managed on disk (haati/packages), not here")
+	if file_exp.fe_canonical_path(dir) == file_exp.fe_canonical_path(project_packages_path()) || !engine.path_is_writable_in_active_project(dir) {
+		fmt.println("[Editor] New Folder: read-only, symlink, out-of-project, or packages directory")
 		return
 	}
-	dst := _project_unique_dest(dir, "New Folder")
-	if os.make_directory(dst) != nil {
-		fmt.printf("[Editor] New Folder: failed to create %s\n", dst)
+	dst, dst_ok := _project_unique_dest(dir, "New Folder", is_dir = true)
+	if !dst_ok || !engine.path_is_writable_in_active_project(dst) || os.make_directory(dst) != nil {
+		fmt.printf("[Editor] New Folder: failed to create in %s\n", dir)
 		return
 	}
 	asset_pipeline.asset_db_refresh_async()
@@ -130,7 +131,7 @@ project_ops_show_in_finder :: proc() {
 	target := projectViewData.selectedFile
 	if target == "" do target = projectViewData.currentPath
 	if target == "" do return
-	file_reveal_in_os(target)
+	engine.os_reveal_in_os(target)
 }
 
 project_ops_cut :: proc() {
@@ -161,28 +162,43 @@ project_ops_paste :: proc() {
 	}
 	dst_dir := projectViewData.currentPath
 	if dst_dir == "" do return
-	if dst_dir == project_packages_path() {
-		fmt.println("[Editor] Paste: the Packages node lists packages, not files — paste inside a package's content instead")
+	if file_exp.fe_canonical_path(dst_dir) == file_exp.fe_canonical_path(project_packages_path()) || !engine.path_is_writable_in_active_project(dst_dir) {
+		fmt.println("[Editor] Paste: cannot paste into read-only engine, symlink, out-of-project, or Packages root")
 		return
 	}
 
 	pasted := make([dynamic]string, context.temp_allocator)
 	cut := clip.files_cut()
+	canon_dst := file_exp.fe_canonical_path(dst_dir, context.temp_allocator)
 	for src in clip.files() {
 		if !os.exists(src) do continue
 		if cut {
-			// Moving a folder into itself/its subtree would orphan it.
-			prefix := strings.concatenate({src, "/"}, context.temp_allocator)
-			if dst_dir == src || strings.has_prefix(dst_dir, prefix) {
+			// Moving a folder into itself/its subtree would orphan it (canonical abs + case-folded on Windows).
+			canon_src := file_exp.fe_canonical_path(src, context.temp_allocator)
+			same_or_inside := canon_dst == canon_src || (len(canon_dst) > len(canon_src) && canon_dst[len(canon_src)] == '/' && strings.has_prefix(canon_dst, canon_src))
+			if same_or_inside {
 				fmt.printf("[Editor] Paste: can't move %s into itself\n", src)
 				continue
 			}
-			if filepath.dir(src) == dst_dir do continue // no-op move
-			dst := _project_unique_dest(dst_dir, filepath.base(src))
+			canon_parent := file_exp.fe_canonical_path(filepath.dir(src), context.temp_allocator)
+			if canon_parent == canon_dst do continue // no-op move
+			dst, dst_ok := _project_unique_dest(dst_dir, filepath.base(src), is_dir = os.is_dir(src))
+			if !dst_ok {
+				fmt.printf("[Editor] Paste: could not find unique destination for %s\n", src)
+				continue
+			}
 			if _project_move(src, dst) do append(&pasted, dst)
 		} else {
-			dst := _project_unique_dest(dst_dir, filepath.base(src))
-			if engine.asset_fs_copy_recursive(src, dst) do append(&pasted, dst)
+			if engine.os_is_symlink_or_junction(src) do continue
+			dst, dst_ok := _project_unique_dest(dst_dir, filepath.base(src), is_dir = os.is_dir(src))
+			if !dst_ok {
+				fmt.printf("[Editor] Paste: could not find unique writable destination for %s\n", src)
+				continue
+			}
+			if copied, cok := file_exp.copy_entry_to_path(src, dst); cok {
+				delete(copied)
+				append(&pasted, dst)
+			}
 		}
 	}
 	// A cut clipboard is one-shot (Finder/Explorer semantics).
@@ -201,11 +217,18 @@ project_ops_duplicate :: proc() {
 	dups := make([dynamic]string, context.temp_allocator)
 	for src in srcs {
 		if !os.exists(src) do continue
-		dst := _project_unique_dest(filepath.dir(src), filepath.base(src))
-		if engine.asset_fs_copy_recursive(src, dst) do append(&dups, dst)
+		if project_path_is_protected(src) || engine.os_is_symlink_or_junction(src) do continue
+		parent_dir := filepath.dir(src)
+		dst, dst_ok := _project_unique_dest(parent_dir, filepath.base(src), is_dir = os.is_dir(src))
+		if !dst_ok do continue
+		if copied, cok := file_exp.copy_entry_to_path(src, dst); cok {
+			delete(copied)
+			append(&dups, dst)
+		}
 	}
 	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
+	file_exp.fe_mark_dirty()
 	_project_select_paths(dups[:])
 }
 
@@ -219,6 +242,9 @@ project_ops_delete :: proc() {
 		return
 	}
 	_project_delete_pending_clear()
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
 	for src in srcs {
 		if project_path_is_protected(src) {
 			fmt.printf("[Editor] Delete: %s is a package root — remove the package folder on disk to uninstall\n", src)
@@ -257,8 +283,7 @@ _delete_pending: [dynamic]string
 
 @(private = "file")
 _project_delete_pending_clear :: proc() {
-	context.allocator = runtime.default_allocator()
-	for p in _delete_pending do delete(p)
+	for p in _delete_pending do delete(p, runtime.default_allocator())
 	delete(_delete_pending)
 	_delete_pending = nil
 }
@@ -272,18 +297,20 @@ project_ops_delete_pending :: proc() -> []string {
 _project_delete_confirmed :: proc() {
 	defer _project_delete_pending_clear()
 	for src in _delete_pending {
-		if !os.exists(src) do continue // a trashed parent folder took it along
-		if !file_move_to_trash(src) {
-			fmt.printf("[Editor] Delete: failed to trash %s\n", src)
+		if !os.exists(src) && !engine.os_is_symlink_or_junction(src) do continue // a trashed parent folder took it along
+		if project_path_is_protected(src) {
+			fmt.printf("[Editor] Delete blocked on protected/out-of-project path: %s\n", src)
 			continue
 		}
-		meta := strings.concatenate({src, ".meta"}, context.temp_allocator)
-		if os.exists(meta) do file_move_to_trash(meta)
+		if !file_exp.delete_entry(src) {
+			fmt.printf("[Editor] Delete: failed to trash %s\n", src)
+		}
 	}
 	sel_proj_clear()
 	_project_set_active("")
 	asset_pipeline.asset_db_refresh_async()
 	project_dir_cache_invalidate()
+	file_exp.fe_mark_dirty()
 }
 
 // --- Menu registration ----------------------------------------------------------
@@ -313,10 +340,10 @@ _project_selection_renameable :: proc() -> bool {
 
 @(private)
 _project_selection_is_scene :: proc() -> bool {
-	return strings.has_suffix(projectViewData.selectedFile, ".scene")
+	return strings.has_suffix(strings.to_lower(projectViewData.selectedFile, context.temp_allocator), ".scene")
 }
 
-@(menu_item = {path = "Assets/Reveal in Finder", order = -69, shortcut = ""})
+@(menu_item = {path = "Assets/Reveal in File Manager", order = -69, shortcut = ""})
 project_menu_show_in_finder :: proc() {
 	project_ops_show_in_finder()
 }
@@ -325,7 +352,7 @@ project_menu_show_in_finder :: proc() {
 project_menu_open :: proc() {
 	sel := projectViewData.selectedFile
 	if sel == "" do return
-	file_open_in_os(sel)
+	engine.os_open_in_os(sel)
 }
 
 @(menu_item = {path = "Assets/Delete", order = -67, enabled = _project_has_selection})

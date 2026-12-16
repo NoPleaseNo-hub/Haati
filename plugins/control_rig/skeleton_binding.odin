@@ -63,6 +63,7 @@ Humanoid_Bones :: struct {
 	right_arm_rest: Limb_Rest_Pose,
 
 	bound:          bool,
+	rest_captured:  bool,
 	search_root:    engine.Transform_Handle,
 }
 
@@ -104,60 +105,49 @@ skeleton_find_bone_by_name :: proc(root: engine.Transform_Handle, name: string) 
 }
 
 @(private = "file")
-_normalize_bone_name :: proc(name: string, allocator := context.temp_allocator) -> string {
-	s := strings.to_lower(name, allocator)
-	prefixes := []string{
-		"mixamorig:", "mixamorig1:", "mixamorig2:", "mixamorig3:", "mixamorig4:", "mixamorig5:", "mixamorig6:", "mixamorig7:", "mixamorig8:", "mixamorig9:",
-		"mixamorig_", "mixamorig1_", "mixamorig2_",
-		"def-", "def_", "org-", "org_", "mch-", "mch_",
-		"bip01_", "bip01 ", "bip02_", "bip001_", "bip01-",
-		"cc_base_", "cc_base-",
-		"j_bip_c_", "j_bip_l_", "j_bip_r_", "j_bip_",
-		"character1_", "character_", "char_",
-		"root_", "bone_",
-	}
-	for p in prefixes {
-		if strings.has_prefix(s, p) {
-			s = s[len(p):]
-			break
-		}
-	}
-	b := strings.builder_make(allocator)
-	for r in s {
-		if r != '.' && r != '_' && r != '-' && r != ' ' && r != ':' {
-			strings.write_rune(&b, r)
-		}
-	}
-	return strings.to_string(b)
+_normalize_bone_name :: #force_inline proc(name: string, allocator := context.temp_allocator) -> string {
+	return engine.mesh_normalize_bone_name(name, allocator)
 }
 
-skeleton_find_bone_by_aliases :: proc(root: engine.Transform_Handle, aliases: []string) -> engine.Transform_Handle {
+skeleton_find_bone_by_aliases :: proc(root: engine.Transform_Handle, aliases: []string, excluded: []engine.Transform_Handle = nil) -> engine.Transform_Handle {
 	w := engine.ctx_world()
 	if w == nil || root == {} do return {}
+
+	is_excluded :: proc(h: engine.Transform_Handle, ex: []engine.Transform_Handle) -> bool {
+		for e in ex {
+			if e == h do return true
+		}
+		return false
+	}
 
 	queue := make([dynamic]engine.Transform_Handle, context.temp_allocator)
 	append(&queue, root)
 
 	all_nodes := make([dynamic]engine.Transform_Handle, context.temp_allocator)
 
-	// Pass 1: Exact case-insensitive matching
+	// Pass 1: Collect hierarchy BFS order, then match by alias priority so e.g. "head" beats "neck".
 	for len(queue) > 0 {
 		curr := pop_front(&queue)
 		t := engine.pool_get(&w.transforms, engine.Handle(curr))
 		if t == nil do continue
 
 		// Scene root can never be a bone
-		if t.parent.handle != {} {
+		if t.parent.handle != {} && !is_excluded(curr, excluded) {
 			append(&all_nodes, curr)
-			for alias in aliases {
-				if strings.equal_fold(t.name, alias) {
-					return curr
-				}
-			}
 		}
 
 		for child in t.children {
 			append(&queue, engine.Transform_Handle(child.handle))
+		}
+	}
+
+	for alias in aliases {
+		for curr in all_nodes {
+			t := engine.pool_get(&w.transforms, engine.Handle(curr))
+			if t == nil do continue
+			if strings.equal_fold(t.name, alias) {
+				return curr
+			}
 		}
 	}
 
@@ -167,11 +157,11 @@ skeleton_find_bone_by_aliases :: proc(root: engine.Transform_Handle, aliases: []
 		append(&norm_aliases, _normalize_bone_name(alias, context.temp_allocator))
 	}
 
-	for curr in all_nodes {
-		t := engine.pool_get(&w.transforms, engine.Handle(curr))
-		if t == nil do continue
-		norm_name := _normalize_bone_name(t.name, context.temp_allocator)
-		for na in norm_aliases {
+	for na in norm_aliases {
+		for curr in all_nodes {
+			t := engine.pool_get(&w.transforms, engine.Handle(curr))
+			if t == nil do continue
+			norm_name := _normalize_bone_name(t.name, context.temp_allocator)
 			if norm_name == na {
 				return curr
 			}
@@ -182,8 +172,8 @@ skeleton_find_bone_by_aliases :: proc(root: engine.Transform_Handle, aliases: []
 }
 
 @(private = "file")
-_find_bone_in_tree :: proc(root: engine.Transform_Handle, aliases: []string) -> engine.Transform_Handle {
-	return skeleton_find_bone_by_aliases(root, aliases)
+_find_bone_in_tree :: proc(root: engine.Transform_Handle, aliases: []string, excluded: []engine.Transform_Handle = nil) -> engine.Transform_Handle {
+	return skeleton_find_bone_by_aliases(root, aliases, excluded)
 }
 
 skeleton_bind_humanoid :: proc(bones: ^Humanoid_Bones, char_h: engine.Transform_Handle) -> bool {
@@ -217,28 +207,28 @@ skeleton_bind_humanoid :: proc(bones: ^Humanoid_Bones, char_h: engine.Transform_
 	}
 
 	_do_bind :: proc(bones: ^Humanoid_Bones, root: engine.Transform_Handle) {
-		bones.pelvis = _find_bone_in_tree(root, {"pelvis", "hips", "hip", "root_bone", "bip01_pelvis", "bip01_hips", "def-pelvis", "def-hips", "mixamorig:hips", "barriga", "piv_hips", "bones_pelvis", "j_bip_c_hips", "cc_base_pelvis", "cc_base_hip", "cog"})
-		bones.spine  = _find_bone_in_tree(root, {"spine_01", "spine", "spine1", "spine_02", "mixamorig:spine", "def-spine", "bip01_spine", "bip01_spine1", "barriga.001", "vertebrae", "bones_spine", "j_bip_c_spine", "cc_base_spine01", "abdomen"})
-		bones.chest  = _find_bone_in_tree(root, {"spine_02", "spine_03", "chest", "upper_chest", "mixamorig:spine1", "mixamorig:spine2", "def-spine.001", "def-spine.002", "def-chest", "bip01_spine2", "peito", "peito.001", "piv_chest", "sternum", "j_bip_c_chest", "cc_base_spine02"})
-		bones.head   = _find_bone_in_tree(root, {"head", "neck_01", "neck", "mixamorig:head", "def-head", "bip01_head", "cabeca", "bones_head", "j_bip_c_head", "cc_base_head"})
+		bones.pelvis = _find_bone_in_tree(root, HUMANOID_ALIASES_PELVIS[:])
+		bones.spine  = _find_bone_in_tree(root, HUMANOID_ALIASES_SPINE[:], {bones.pelvis})
+		bones.chest  = _find_bone_in_tree(root, HUMANOID_ALIASES_CHEST[:], {bones.pelvis, bones.spine})
+		bones.head   = _find_bone_in_tree(root, HUMANOID_ALIASES_HEAD[:], {bones.pelvis, bones.spine, bones.chest})
 
-		bones.left_thigh = _find_bone_in_tree(root, {"thigh_l", "leftupleg", "upper_leg.l", "thigh.l", "leg_l", "upperleg_l", "femur.l", "perna_l", "mixamorig:leftupleg", "def-thigh.l", "def-upper_leg.l", "bip01_l_thigh", "j_bip_l_upperleg", "cc_base_l_thigh", "l_thigh", "l_upleg"})
-		bones.left_calf  = _find_bone_in_tree(root, {"calf_l", "leftleg", "shin.l", "calf.l", "knee_l", "lowerleg_l", "tibia.l", "antperna_l", "mixamorig:leftleg", "def-shin.l", "def-calf.l", "bip01_l_calf", "j_bip_l_lowerleg", "cc_base_l_calf", "l_calf", "l_shin"})
-		bones.left_foot  = _find_bone_in_tree(root, {"foot_l", "leftfoot", "foot.l", "ankle_l", "pe_l", "mixamorig:leftfoot", "def-foot.l", "def-ankle.l", "bip01_l_foot", "j_bip_l_foot", "cc_base_l_foot", "l_foot"})
-		bones.left_toe   = _find_bone_in_tree(root, {"toe_l", "ball_l", "lefttoebase", "toe.l", "ball.l", "left_toe", "lefttoe", "ped_l", "mixamorig:lefttoebase", "def-toe.l", "bip01_l_toe0", "j_bip_l_toebase", "cc_base_l_toe", "l_toe"})
+		bones.left_thigh = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_THIGH[:])
+		bones.left_calf  = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_CALF[:], {bones.left_thigh})
+		bones.left_foot  = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_FOOT[:], {bones.left_thigh, bones.left_calf})
+		bones.left_toe   = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_TOE[:], {bones.left_thigh, bones.left_calf, bones.left_foot})
 
-		bones.right_thigh = _find_bone_in_tree(root, {"thigh_r", "rightupleg", "upper_leg.r", "thigh.r", "leg_r", "upperleg_r", "femur.r", "perna_r", "mixamorig:rightupleg", "def-thigh.r", "def-upper_leg.r", "bip01_r_thigh", "j_bip_r_upperleg", "cc_base_r_thigh", "r_thigh", "r_upleg"})
-		bones.right_calf  = _find_bone_in_tree(root, {"calf_r", "rightleg", "shin.r", "calf.r", "knee_r", "lowerleg_r", "tibia.r", "antperna_r", "mixamorig:rightleg", "def-shin.r", "def-calf.r", "bip01_r_calf", "j_bip_r_lowerleg", "cc_base_r_calf", "r_calf", "r_shin"})
-		bones.right_foot  = _find_bone_in_tree(root, {"foot_r", "rightfoot", "foot.r", "ankle_r", "pe_r", "mixamorig:rightfoot", "def-foot.r", "def-ankle.r", "bip01_r_foot", "j_bip_r_foot", "cc_base_r_foot", "r_foot"})
-		bones.right_toe   = _find_bone_in_tree(root, {"toe_r", "ball_r", "righttoebase", "toe.r", "ball.r", "right_toe", "righttoe", "ped_r", "mixamorig:righttoebase", "def-toe.r", "bip01_r_toe0", "j_bip_r_toebase", "cc_base_r_toe", "r_toe"})
+		bones.right_thigh = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_THIGH[:])
+		bones.right_calf  = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_CALF[:], {bones.right_thigh})
+		bones.right_foot  = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_FOOT[:], {bones.right_thigh, bones.right_calf})
+		bones.right_toe   = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_TOE[:], {bones.right_thigh, bones.right_calf, bones.right_foot})
 
-		bones.left_upperarm = _find_bone_in_tree(root, {"upperarm_l", "leftarm", "upper_arm.l", "arm.l", "shoulder_l", "braco_l", "humerus.l", "mixamorig:leftarm", "def-upper_arm.l", "def-arm.l", "bip01_l_upperarm", "j_bip_l_upperarm", "cc_base_l_upperarm", "l_upperarm", "l_arm"})
-		bones.left_lowerarm = _find_bone_in_tree(root, {"lowerarm_l", "forearm_l", "leftforearm", "forearm.l", "elbow_l", "antbraco_l", "radius.l", "ulna.l", "mixamorig:leftforearm", "def-forearm.l", "bip01_l_forearm", "j_bip_l_lowerarm", "cc_base_l_forearm", "l_lowerarm", "l_forearm"})
-		bones.left_hand     = _find_bone_in_tree(root, {"hand_l", "lefthand", "hand.l", "wrist_l", "mao_l", "mixamorig:lefthand", "def-hand.l", "bip01_l_hand", "j_bip_l_hand", "cc_base_l_hand", "l_hand", "l_wrist"})
+		bones.left_upperarm = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_UPPERARM[:])
+		bones.left_lowerarm = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_LOWERARM[:], {bones.left_upperarm})
+		bones.left_hand     = _find_bone_in_tree(root, HUMANOID_ALIASES_LEFT_HAND[:], {bones.left_upperarm, bones.left_lowerarm})
 
-		bones.right_upperarm = _find_bone_in_tree(root, {"upperarm_r", "rightarm", "upper_arm.r", "arm.r", "shoulder_r", "braco_r", "humerus.r", "mixamorig:rightarm", "def-upper_arm.r", "def-arm.r", "bip01_r_upperarm", "j_bip_r_upperarm", "cc_base_r_upperarm", "r_upperarm", "r_arm"})
-		bones.right_lowerarm = _find_bone_in_tree(root, {"lowerarm_r", "forearm_r", "rightforearm", "forearm.r", "elbow_r", "antbraco_r", "radius.r", "ulna.r", "mixamorig:rightforearm", "def-forearm.r", "bip01_r_forearm", "j_bip_r_lowerarm", "cc_base_r_forearm", "r_lowerarm", "r_forearm"})
-		bones.right_hand     = _find_bone_in_tree(root, {"hand_r", "righthand", "hand.r", "wrist_r", "mao_r", "mixamorig:righthand", "def-hand.r", "bip01_r_hand", "j_bip_r_hand", "cc_base_r_hand", "r_hand", "r_wrist"})
+		bones.right_upperarm = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_UPPERARM[:])
+		bones.right_lowerarm = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_LOWERARM[:], {bones.right_upperarm})
+		bones.right_hand     = _find_bone_in_tree(root, HUMANOID_ALIASES_RIGHT_HAND[:], {bones.right_upperarm, bones.right_lowerarm})
 	}
 
 	bones.search_root = search_root
@@ -340,26 +330,113 @@ skeleton_capture_bone_rest :: proc(bone_h: engine.Transform_Handle, char_h: engi
 }
 
 skeleton_capture_rest_pose :: proc(bones: ^Humanoid_Bones, char_h: engine.Transform_Handle) {
-	if bones.pelvis != {} do bones.pelvis_rest = skeleton_capture_bone_rest(bones.pelvis, char_h)
-	if bones.spine  != {} do bones.spine_rest  = skeleton_capture_bone_rest(bones.spine, char_h)
-	if bones.chest  != {} do bones.chest_rest  = skeleton_capture_bone_rest(bones.chest, char_h)
-	if bones.head   != {} do bones.head_rest   = skeleton_capture_bone_rest(bones.head, char_h)
+	w := engine.ctx_world()
+	// Derive actor-local rest transforms from the authoritative bind skeleton (`mesh.skeleton`)
+	// whenever available so Ctrl+Z, Play-Mode entry, or Scene reload never re-captures a live posed
+	// character as its rest pose! Falls back to live scene bone transforms when no mesh skeleton exists.
+	bind_names: []string
+	bind_pos:   [][3]f32
+	bind_rot:   [][4]f32
+	has_bind := false
+	if w != nil && char_h != {} {
+		if mesh_guid, bound_part, found := _find_character_mesh_source(w, char_h, char_h); found && !engine.asset_guid_is_empty(mesh_guid) {
+			jn: []string
+			skel: engine.Skeleton_Data
+			loaded := false
+			if mesh, mok := engine.mesh_load(mesh_guid, bound_part); mok && mesh != nil && len(mesh.joint_names) > 0 && len(mesh.skeleton.parent_indices) > 0 {
+				jn = mesh.joint_names
+				skel = mesh.skeleton
+				loaded = true
+			} else if jn_cpu, _, sk_cpu, sk_ok := engine.mesh_load_skeleton(mesh_guid, bound_part, context.temp_allocator); sk_ok && len(jn_cpu) > 0 && len(sk_cpu.parent_indices) > 0 {
+				jn = jn_cpu
+				skel = sk_cpu
+				loaded = true
+			}
+			if loaded {
+				n := min(len(jn), min(len(skel.parent_indices), len(skel.topo_order)))
+				if n > 0 {
+					if len(skel.rest_actor_pos) >= n && len(skel.rest_actor_rot) >= n {
+						bind_names = jn[:n]
+						bind_pos   = skel.rest_actor_pos[:n]
+						bind_rot   = skel.rest_actor_rot[:n]
+						has_bind   = true
+					} else if len(skel.rest_local_pos) >= n && len(skel.rest_local_rot) >= n && len(skel.rest_local_scale) >= n {
+						rp := make([][3]f32, n, context.temp_allocator)
+						rr := make([][4]f32, n, context.temp_allocator)
+						rs := make([][3]f32, n, context.temp_allocator)
+						fk_compute_actor_space(n, skel, skel.rest_local_pos, skel.rest_local_rot, skel.rest_local_scale, rp, rr, rs)
+						bind_names = jn[:n]
+						bind_pos   = rp
+						bind_rot   = rr
+						has_bind   = true
+					}
+				}
+			}
+		}
+	}
+
+	_capture_bone :: proc(
+		w: ^engine.World, bone_h, char_h: engine.Transform_Handle,
+		has_bind: bool, bind_names: []string, bind_pos: [][3]f32, bind_rot: [][4]f32,
+	) -> Bone_Rest_Transform {
+		if has_bind && w != nil && bone_h != {} {
+			if bt := engine.pool_get(&w.transforms, engine.Handle(bone_h)); bt != nil && len(bt.name) > 0 {
+				for nm, ji in bind_names {
+					if strings.equal_fold(nm, bt.name) {
+						return Bone_Rest_Transform{pos = bind_pos[ji], rot = safe_quat(bind_rot[ji]), valid = true}
+					}
+				}
+				bt_norm := engine.mesh_normalize_bone_name(bt.name, context.temp_allocator)
+				for nm, ji in bind_names {
+					if engine.mesh_normalize_bone_name(nm, context.temp_allocator) == bt_norm {
+						return Bone_Rest_Transform{pos = bind_pos[ji], rot = safe_quat(bind_rot[ji]), valid = true}
+					}
+				}
+			}
+		}
+		return skeleton_capture_bone_rest(bone_h, char_h)
+	}
+	_capture_limb :: proc(
+		w: ^engine.World, root_h, mid_h, tip_h, char_h: engine.Transform_Handle,
+		has_bind: bool, bind_names: []string, bind_pos: [][3]f32, bind_rot: [][4]f32,
+	) -> Limb_Rest_Pose {
+		if has_bind {
+			r := _capture_bone(w, root_h, char_h, true, bind_names, bind_pos, bind_rot)
+			m := _capture_bone(w, mid_h, char_h, true, bind_names, bind_pos, bind_rot)
+			t := _capture_bone(w, tip_h, char_h, true, bind_names, bind_pos, bind_rot)
+			if r.valid && m.valid && t.valid {
+				return Limb_Rest_Pose{
+					root_pos = r.pos, root_rot = r.rot,
+					mid_pos  = m.pos, mid_rot  = m.rot,
+					tip_pos  = t.pos, tip_rot  = t.rot,
+					valid    = true,
+				}
+			}
+		}
+		return skeleton_capture_limb_rest(root_h, mid_h, tip_h, char_h)
+	}
+
+	if bones.pelvis != {} do bones.pelvis_rest = _capture_bone(w, bones.pelvis, char_h, has_bind, bind_names, bind_pos, bind_rot)
+	if bones.spine  != {} do bones.spine_rest  = _capture_bone(w, bones.spine,  char_h, has_bind, bind_names, bind_pos, bind_rot)
+	if bones.chest  != {} do bones.chest_rest  = _capture_bone(w, bones.chest,  char_h, has_bind, bind_names, bind_pos, bind_rot)
+	if bones.head   != {} do bones.head_rest   = _capture_bone(w, bones.head,   char_h, has_bind, bind_names, bind_pos, bind_rot)
 
 	if bones.left_thigh != {} && bones.left_calf != {} && bones.left_foot != {} {
-		bones.left_leg_rest = skeleton_capture_limb_rest(bones.left_thigh, bones.left_calf, bones.left_foot, char_h)
+		bones.left_leg_rest = _capture_limb(w, bones.left_thigh, bones.left_calf, bones.left_foot, char_h, has_bind, bind_names, bind_pos, bind_rot)
 	}
 	if bones.right_thigh != {} && bones.right_calf != {} && bones.right_foot != {} {
-		bones.right_leg_rest = skeleton_capture_limb_rest(bones.right_thigh, bones.right_calf, bones.right_foot, char_h)
+		bones.right_leg_rest = _capture_limb(w, bones.right_thigh, bones.right_calf, bones.right_foot, char_h, has_bind, bind_names, bind_pos, bind_rot)
 	}
 	if bones.left_upperarm != {} && bones.left_lowerarm != {} && bones.left_hand != {} {
-		bones.left_arm_rest = skeleton_capture_limb_rest(bones.left_upperarm, bones.left_lowerarm, bones.left_hand, char_h)
+		bones.left_arm_rest = _capture_limb(w, bones.left_upperarm, bones.left_lowerarm, bones.left_hand, char_h, has_bind, bind_names, bind_pos, bind_rot)
 	}
 	if bones.right_upperarm != {} && bones.right_lowerarm != {} && bones.right_hand != {} {
-		bones.right_arm_rest = skeleton_capture_limb_rest(bones.right_upperarm, bones.right_lowerarm, bones.right_hand, char_h)
+		bones.right_arm_rest = _capture_limb(w, bones.right_upperarm, bones.right_lowerarm, bones.right_hand, char_h, has_bind, bind_names, bind_pos, bind_rot)
 	}
 
-	if bones.left_toe  != {} do bones.left_toe_rest  = skeleton_capture_bone_rest(bones.left_toe, char_h)
-	if bones.right_toe != {} do bones.right_toe_rest = skeleton_capture_bone_rest(bones.right_toe, char_h)
+	if bones.left_toe  != {} do bones.left_toe_rest  = _capture_bone(w, bones.left_toe,  char_h, has_bind, bind_names, bind_pos, bind_rot)
+	if bones.right_toe != {} do bones.right_toe_rest = _capture_bone(w, bones.right_toe, char_h, has_bind, bind_names, bind_pos, bind_rot)
+	bones.rest_captured = true
 }
 
 // Backward-compatibility wrapper for ControlRig when HumanoidIkSolver is not attached

@@ -103,10 +103,10 @@ group_abort :: proc(g: ^Group_Scope) {
 record_delete :: proc(tH: engine.Transform_Handle) {
 	pre, ok := record_delete_pre(tH)
 	if !ok {
-		engine.transform_destroy(tH)
+		engine.transform_destroy_with_records(tH)
 		return
 	}
-	engine.transform_destroy(tH)
+	engine.transform_destroy_with_records(tH)
 	record_commit(&pre)
 }
 

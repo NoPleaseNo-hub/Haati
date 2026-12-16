@@ -12,6 +12,7 @@ package engine
 //   - Zone 2 `[2 MB .. 16 MB)`:  Serialized Unsaved Scene Bytes (`scene_seq`)
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:fmt"
 import "core:hash"
 import "core:mem"
@@ -19,6 +20,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 @(require) import crash_journal "crash_journal"
 import ow "overwatch_ipc"
@@ -44,6 +46,8 @@ _WD_Vault_Box :: struct {
 
 @(private = "file")
 _active_vault_box: ^_WD_Vault_Box = nil
+@(private = "file")
+_active_vault_mu: sync.RW_Mutex
 
 @(private = "file")
 _wolf_guard_posix_term_clean :: proc "contextless" () {
@@ -54,7 +58,9 @@ _wolf_guard_posix_term_clean :: proc "contextless" () {
 
 wolf_guard_vault_set_active :: proc(h: Wolf_Guard_Vault_Handle) {
 	box := cast(^_WD_Vault_Box)h
+	sync.rw_mutex_lock(&_active_vault_mu)
 	intrinsics.atomic_store_explicit(&_active_vault_box, box, .Release)
+	sync.rw_mutex_unlock(&_active_vault_mu)
 	when ODIN_OS != .Windows {
 		if box != nil {
 			crash_journal.install_graceful_term_handler(_wolf_guard_posix_term_clean)
@@ -75,15 +81,19 @@ wolf_guard_vault_raw_header :: proc "contextless" (h: Wolf_Guard_Vault_Handle) -
 }
 
 wolf_guard_blocking_begin :: proc() {
+	sync.rw_mutex_shared_lock(&_active_vault_mu)
+	defer sync.rw_mutex_shared_unlock(&_active_vault_mu)
 	if vh := wolf_guard_active_vault_header(); vh != nil {
 		intrinsics.atomic_add_explicit(&vh.legit_blocking_depth, 1, .Acq_Rel)
-		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.now()._nsec, .Release)
+		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.tick_now()._nsec, .Release)
 	}
 }
 
 wolf_guard_blocking_end :: proc() {
+	sync.rw_mutex_shared_lock(&_active_vault_mu)
+	defer sync.rw_mutex_shared_unlock(&_active_vault_mu)
 	if vh := wolf_guard_active_vault_header(); vh != nil {
-		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.now()._nsec, .Release)
+		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.tick_now()._nsec, .Release)
 		prev := intrinsics.atomic_sub_explicit(&vh.legit_blocking_depth, 1, .Acq_Rel)
 		if prev <= 0 {
 			intrinsics.atomic_store_explicit(&vh.legit_blocking_depth, 0, .Release)
@@ -94,6 +104,8 @@ wolf_guard_blocking_end :: proc() {
 // Signals an already-running Unified Overwatch+Guardian daemon to attach or detach SHM recording.
 // Returns true iff the unified daemon is attached and alive; returns false if Wolf Guard is disarmed.
 wolf_guard_notify_unified_overwatch :: proc(active: bool, show_gui: bool, shm_name: string) -> bool {
+	sync.rw_mutex_shared_lock(&_active_vault_mu)
+	defer sync.rw_mutex_shared_unlock(&_active_vault_mu)
 	box := intrinsics.atomic_load_explicit(&_active_vault_box, .Acquire)
 	if box == nil || box.mapping.header == nil do return false
 	vh := box.mapping.header
@@ -117,10 +129,10 @@ wolf_guard_vault_create :: proc(vault_name: string) -> (Wolf_Guard_Vault_Handle,
 	}
 	now_ns := time.now()._nsec
 	m.header.main_thread_id      = ow.current_thread_id()
-	m.header.heartbeat_ns        = now_ns
+	m.header.heartbeat_ns        = time.tick_now()._nsec
 	m.header.bb_session_start_ns = now_ns
 
-	box := new(_WD_Vault_Box)
+	box := new(_WD_Vault_Box, runtime.default_allocator())
 	box.mapping = m
 	return Wolf_Guard_Vault_Handle(box), true
 }
@@ -290,12 +302,17 @@ wolf_guard_vault_mark_clean_exit :: proc(h: Wolf_Guard_Vault_Handle) {
 
 wolf_guard_vault_close :: proc(h: Wolf_Guard_Vault_Handle) {
 	if h == nil do return
+	// C3: Drain any in-flight `.Background` snapshot job copying into this
+	// vault's SHM mapping BEFORE unmapping and freeing `box`.
+	wg_snapshot_wait_idle()
 	box := cast(^_WD_Vault_Box)h
+	sync.rw_mutex_lock(&_active_vault_mu)
 	if intrinsics.atomic_load_explicit(&_active_vault_box, .Acquire) == box {
 		intrinsics.atomic_store_explicit(&_active_vault_box, nil, .Release)
 	}
 	ow.vault_shm_close(&box.mapping)
-	free(box)
+	sync.rw_mutex_unlock(&_active_vault_mu)
+	free(box, runtime.default_allocator())
 }
 
 wolf_guard_vault_spill_recovery :: proc(
@@ -419,6 +436,7 @@ wolf_guard_vault_read_and_consume :: proc(
 	if c_bytes, c_has, z_ok := ow.wd_vault_read_scene_zone(view, allocator); z_ok {
 		any_valid            = true
 		snap.has_scene_bytes = c_has
+		snap.scene_dirty     = c_has
 		snap.scene_bytes     = c_bytes
 	}
 
@@ -441,8 +459,24 @@ wolf_guard_run_guardian_blocking :: proc(editor_pid: int, vault_name: string, re
 	intrinsics.atomic_store(&hdr.guardian_attached, 1)
 	intrinsics.atomic_store(&hdr.guardian_pid, u32(os.get_pid()))
 
-	exit_code, waited := ow.wait_pid_exit(u32(editor_pid), -1)
-	if !waited || exit_code == 0 || intrinsics.atomic_load(&hdr.clean_exit) != 0 {
+	exit_code: u32 = 0
+	waited := false
+	for {
+		if intrinsics.atomic_load_explicit(&hdr.clean_exit, .Acquire) != 0 {
+			ow.raw_shm_unlink(vault_name)
+			return 0
+		}
+		ec, ok_w := ow.wait_pid_exit(u32(editor_pid), 100)
+		if ok_w {
+			exit_code = ec
+			waited = true
+			break
+		}
+		if ec != 259 {
+			break
+		}
+	}
+	if !waited || exit_code == 0 || intrinsics.atomic_load_explicit(&hdr.clean_exit, .Acquire) != 0 {
 		ow.raw_shm_unlink(vault_name)
 		return 0
 	}
@@ -454,7 +488,20 @@ wolf_guard_run_guardian_blocking :: proc(editor_pid: int, vault_name: string, re
 	if !os.exists(filepath.dir(rec_dir)) {
 		rec_dir, _ = filepath.join({repo_root, "logs", "recovery"}, context.temp_allocator)
 	}
-	_ = ow.spill_vault_recovery_to_disk(m.view, rec_dir, fmt.tprintf("crash_0x%08X", exit_code))
+	// Extract `--project=<dir>` or `--project <dir>` from restart_args so Safe Hub recovery
+	// matches the originating external project accurately even in the fallback guardian.
+	proj_root := ""
+	for ai := 0; ai < len(restart_args); ai += 1 {
+		a := restart_args[ai]
+		if strings.has_prefix(a, "--project=") {
+			proj_root = strings.trim_space(a[len("--project="):])
+			break
+		} else if a == "--project" && ai + 1 < len(restart_args) {
+			proj_root = strings.trim_space(restart_args[ai + 1])
+			break
+		}
+	}
+	_ = ow.spill_vault_recovery_to_disk(m.view, rec_dir, fmt.tprintf("crash_0x%08X", exit_code), project_root = proj_root)
 
 	now_sec := i64(time.to_unix_nanoseconds(time.now()) / 1_000_000_000)
 	prev_sec := i64(0)
@@ -472,6 +519,7 @@ wolf_guard_run_guardian_blocking :: proc(editor_pid: int, vault_name: string, re
 
 	in_window := prev_sec > 0 && (now_sec - prev_sec) >= 0 && (now_sec - prev_sec) < 90
 	if in_window && prev_streak >= 2 {
+		ow.raw_shm_unlink(vault_name)
 		return 0
 	}
 	use_safe_hub := in_window && prev_streak == 1
@@ -480,16 +528,20 @@ wolf_guard_run_guardian_blocking :: proc(editor_pid: int, vault_name: string, re
 	env := make([dynamic]string, context.temp_allocator)
 	if cur, err := os.environ(context.temp_allocator); err == nil {
 		for kv in cur {
-			if strings.has_prefix(kv, "MH_RELAUNCH_PID=") ||
-			   strings.has_prefix(kv, "MH_RELAUNCH_SEQ=") ||
-			   strings.has_prefix(kv, "MH_SHM_NAME=") ||
-			   strings.has_prefix(kv, "MH_SHM_HANDOFF=") ||
-			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_VAULT=") ||
-			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") ||
-			   strings.has_prefix(kv, "HAATI_WD_COOLDOWN_EPOCH=") ||
-			   strings.has_prefix(kv, "HAATI_WD_CRASH_STREAK=") ||
-			   strings.has_prefix(kv, "HAATI_WD_SAFE_HUB=") {
-				continue
+			if eq := strings.index_byte(kv, '='); eq > 0 {
+				k := kv[:eq]
+				if strings.equal_fold(k, "MH_RELAUNCH_PID") ||
+				   strings.equal_fold(k, "MH_RELAUNCH_SEQ") ||
+				   strings.equal_fold(k, "MH_SHM_NAME") ||
+				   strings.equal_fold(k, "MH_SHM_HANDOFF") ||
+				   strings.equal_fold(k, "MH_PROJECT_REBUILT") ||
+				   strings.equal_fold(k, "HAATI_WOLF_GUARD_VAULT") ||
+				   strings.equal_fold(k, "HAATI_WOLF_GUARD_EXIT_CODE") ||
+				   strings.equal_fold(k, "HAATI_WD_COOLDOWN_EPOCH") ||
+				   strings.equal_fold(k, "HAATI_WD_CRASH_STREAK") ||
+				   strings.equal_fold(k, "HAATI_WD_SAFE_HUB") {
+					continue
+				}
 			}
 			append(&env, kv)
 		}
@@ -523,7 +575,10 @@ wolf_guard_run_guardian_blocking :: proc(editor_pid: int, vault_name: string, re
 		env         = env[:],
 		working_dir = filepath.dir(restart_exe),
 	})
-	if serr != nil do return 0
+	if serr != nil {
+		ow.raw_shm_unlink(vault_name)
+		return 0
+	}
 
 	t0 := time.tick_now()
 	for time.duration_milliseconds(time.tick_since(t0)) < 6000.0 {
@@ -532,5 +587,6 @@ wolf_guard_run_guardian_blocking :: proc(editor_pid: int, vault_name: string, re
 		}
 		time.sleep(25 * time.Millisecond)
 	}
+	ow.raw_shm_unlink(vault_name)
 	return 0
 }

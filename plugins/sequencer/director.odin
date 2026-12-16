@@ -23,6 +23,7 @@ import "haati:engine"
 @(update={order=2})
 directors_tick :: proc(dt: f32) {
 	w := engine.ctx_world()
+	if w == nil do return
 	it := engine.pool_iterator(playable_directors(w))
 	for d, _ in engine.pool_next(&it) {
 		if !d.enabled do continue
@@ -46,9 +47,17 @@ _drive_checks: [dynamic]proc(d: ^PlayableDirector) -> bool
 
 // Process-global, so never the caller's allocator.
 director_register_drive_check :: proc(fn: proc(d: ^PlayableDirector) -> bool) {
+	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
 	if _drive_checks == nil do _drive_checks = make([dynamic]proc(d: ^PlayableDirector) -> bool)
 	append(&_drive_checks, fn)
+}
+
+@(private = "package")
+_director_drive_checks_shutdown :: proc() {
+	delete(_drive_checks)
+	_drive_checks = nil
 }
 
 @(private = "file")
@@ -63,6 +72,7 @@ _director_is_claimed :: proc(d: ^PlayableDirector) -> bool {
 @(private = "file")
 _director_is_control_driven :: proc(d: ^PlayableDirector) -> bool {
 	w := engine.ctx_world()
+	if w == nil do return false
 	cur := engine.Handle(d.owner)
 	for {
 		t := engine.pool_get(&w.transforms, cur)
@@ -80,6 +90,7 @@ _director_is_control_driven :: proc(d: ^PlayableDirector) -> bool {
 director_tracks :: proc(d: ^PlayableDirector, allocator := context.temp_allocator) -> []Track_View {
 	w := engine.ctx_world()
 	out := make([dynamic]Track_View, allocator)
+	if w == nil do return out[:]
 	owner := engine.pool_get(&w.transforms, engine.Handle(d.owner))
 	if owner == nil do return out[:]
 	for child in owner.children {
@@ -174,6 +185,31 @@ director_stop :: proc(d: ^PlayableDirector) {
 	d.playing = false
 	d.time = 0
 	d.prev_time = 0
+	if d.built do director_teardown(d)
+}
+
+@(init)
+_install_sequencer_vs_bridge :: proc "contextless" () {
+	context = runtime.default_context()
+	engine.visual_script_install_anim_bridge(engine.Visual_Script_Anim_Bridge{
+		play_sequence = _vs_play_sequence,
+		stop_sequence = _vs_stop_sequence,
+	})
+}
+
+@(private = "file")
+_vs_play_sequence :: proc(target: engine.Transform_Handle) -> bool {
+	_, d, ok := engine.vs_resolve_entity_comp(engine.Handle(target), PlayableDirector)
+	if !ok do return false
+	director_play(d)
+	return true
+}
+
+@(private = "file")
+_vs_stop_sequence :: proc(target: engine.Transform_Handle) {
+	_, d, ok := engine.vs_resolve_entity_comp(engine.Handle(target), PlayableDirector)
+	if !ok do return
+	director_stop(d)
 }
 
 // One director's advance — public so tests drive it without a frame loop.
@@ -282,8 +318,9 @@ _director_ensure_built :: proc(d: ^PlayableDirector, tracks: []Track_View) {
 	if d.built do director_teardown(d)
 	d.built = true
 	d.tree_sig = sig
-	d.track_states = make([dynamic]rawptr, len(tracks))
-	d.track_state_kinds = make([dynamic]engine.TypeKey, 0, len(tracks))
+	alloc := runtime.default_allocator()
+	d.track_states = make([dynamic]rawptr, len(tracks), alloc)
+	d.track_state_kinds = make([dynamic]engine.TypeKey, 0, len(tracks), alloc)
 	for &tv, ti in tracks {
 		append(&d.track_state_kinds, tv.kind)
 		desc, has := track_desc(tv.kind)

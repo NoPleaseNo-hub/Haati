@@ -20,6 +20,7 @@ obligations; **editor** means it is only in the editor binary and never reaches 
 | Material Symbols Outlined (icon font) | Apache-2.0, Google | editor | `haati/external/fonts/material/LICENSE-Material.txt` | https://github.com/google/material-design-icons |
 | Phosphor Icons (icon font) | MIT | editor | `haati/external/fonts/phosphor/LICENSE-Phosphor.txt` | https://github.com/phosphor-icons/core |
 | Watch-Wolf emblem (`wolf-head` by Lorc, game-icons.net) | CC-BY 3.0 | editor | `haati/external/icons/LICENSE-GameIcons.txt` | https://game-icons.net |
+| OLS (`builtin.odin`, `intrinsics.odin`, `odinfmt` AST formatter adapted) | MIT, Daniel Gavin | editor (`odin_intel`) | `haati/engine/odin_intel/builtins_data/LICENSE-OLS.txt` | https://github.com/DanielGavin/ols |
 
 > `tools/odin/...` paths belong to the bundled Odin toolchain, which is **not** committed to
 > this repository; those license files appear once the toolchain is installed (they ship

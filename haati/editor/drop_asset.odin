@@ -1,51 +1,20 @@
 package editor
 
 import "base:runtime"
+import "core:encoding/uuid"
 import "core:fmt"
-import "core:math/linalg"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import im "haati:external/odin-imgui"
 import engine "../engine"
+import "inspector"
 import "menu"
 import "undo"
-import cad_csg "haati:packages/cad_csg"
-import cad_csg_editor "haati:packages/cad_csg/editor"
-import control_rig "haati:packages/control_rig"
-import physics3d "haati:packages/physics3d"
-import file_explorer_editor "haati:editor/file_explorer/editor"
+import hooks "haati:editor/plugin_hooks"
+import hierarchy "haati:editor/hierarchy"
 
-// Extracts component struct names from an .odin source file if present:
-// Looks for '@(component' followed by '<Ident> :: struct'
-extract_all_component_struct_names :: proc(content: string, allocator := context.temp_allocator) -> [dynamic]string {
-	names := make([dynamic]string, allocator)
-	search_start := 0
-	for {
-		rel_idx := strings.index(content[search_start:], "@(component")
-		if rel_idx < 0 do break
-		comp_idx := search_start + rel_idx
-
-		remaining := content[comp_idx:]
-		struct_idx := strings.index(remaining, "::")
-		if struct_idx < 0 {
-			search_start = comp_idx + len("@(component")
-			continue
-		}
-
-		prefix := strings.trim_space(remaining[:struct_idx])
-		tokens := strings.fields(prefix, allocator)
-		if len(tokens) > 0 {
-			last_token := tokens[len(tokens) - 1]
-			clean_id := strings.trim(last_token, " \t\r\n():;,")
-			if len(clean_id) > 0 {
-				append(&names, clean_id)
-			}
-		}
-		search_start = comp_idx + struct_idx + 2
-	}
-	return names
-}
+extract_all_component_struct_names :: engine.extract_all_component_struct_names
 
 // Finds the corresponding MenuNode in "Component" menu for any asset file path
 find_component_node_for_asset :: proc(path: string) -> ^menu.MenuNode {
@@ -105,9 +74,25 @@ _search_component_tree :: proc(node: ^menu.MenuNode, base_name, stem_name, targe
 
 _get_transform_name :: proc(tH: engine.Transform_Handle) -> string {
 	w := engine.ctx_world()
+	if w == nil do return ""
 	t := engine.pool_get(&w.transforms, engine.Handle(tH))
 	if t != nil do return t.name
 	return ""
+}
+
+@(private = "file")
+_drop_lookup_asset_guid :: proc(norm_path: string) -> (engine.Asset_GUID, bool) {
+	if guid, ok := engine.asset_db_get_guid(norm_path); ok do return engine.Asset_GUID(guid), true
+	trimmed := strings.trim_prefix(strings.trim_prefix(norm_path, "../"), "./")
+	if strings.has_prefix(trimmed, "plugins/") {
+		trimmed = fmt.tprintf("packages/%s", strings.trim_prefix(trimmed, "plugins/"))
+	} else if strings.has_prefix(trimmed, "haati/") {
+		trimmed = strings.trim_prefix(trimmed, "haati/")
+	} else if strings.has_prefix(trimmed, "moonhug/") {
+		trimmed = strings.trim_prefix(trimmed, "moonhug/")
+	}
+	guid, ok := engine.asset_db_get_guid(trimmed)
+	return engine.Asset_GUID(guid), ok
 }
 
 @(private = "file")
@@ -117,97 +102,141 @@ _apply_dropped_material_to_control_rig_or_rope :: proc(
 	drop_ray:  engine.Ray,
 	has_ray:   bool,
 ) -> bool {
+	if target_tH == {} || hooks.cad.resolve_dropped_material_guid == nil do return false
+	mat_guid, _, m_ok := hooks.cad.resolve_dropped_material_guid(raw_path)
+	if !m_ok do return false
+
+	applied := false
+	if hooks.rig.apply_dropped_material_to_rig != nil && hooks.rig.apply_dropped_material_to_rig(mat_guid, target_tH, drop_ray, has_ray) {
+		applied = true
+	} else if hooks.phys.apply_dropped_material_to_rope != nil && hooks.phys.apply_dropped_material_to_rope(mat_guid, target_tH) {
+		applied = true
+	}
+	if applied {
+		sel_scene_only(target_tH)
+		engine.inspector_request_select(target_tH)
+		if sc := engine.sm_scene_get_active(); sc != nil {
+			sc.dirty = true
+		}
+	}
+	return applied
+}
+
+@(private = "file")
+_is_material_or_image_ext :: proc(ext: string) -> bool {
+	switch ext {
+	case ".mat", ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".dds", ".webp":
+		return true
+	}
+	return false
+}
+
+// Core fallback for dropping a `.mat` or image texture onto any `MeshRenderer` or
+// `SkinnedMeshRenderer` even when `cad_csg` isn't loaded or for `.dds`/`.webp`.
+@(private = "file")
+_apply_dropped_material_core_fallback :: proc(
+	norm_path: string,
+	target_tH: engine.Transform_Handle,
+) -> bool {
 	if target_tH == {} do return false
 	w := engine.ctx_world()
 	if w == nil || !engine.pool_valid(&w.transforms, engine.Handle(target_tH)) do return false
 
-	_, adm := engine.transform_get_comp(target_tH, control_rig.ArmatureDeformedMesh)
-	has_adm := adm != nil && adm.enabled
-	_, rope := engine.transform_get_comp(target_tH, physics3d.PhysicsRope3D)
-	has_rope := rope != nil && rope.enabled
-	if !has_adm && !has_rope do return false
+	ext := strings.to_lower(filepath.ext(norm_path), context.temp_allocator)
+	mat_guid: engine.Asset_GUID
 
-	mat_guid, _, m_ok := cad_csg_editor.resolve_dropped_material_guid(raw_path)
-	if !m_ok do return false
-
-	applied := false
-	if has_adm {
-		mesh_guid := adm.mesh
-		part: i32 = 0
-		_, sib_mf := engine.transform_get_comp(target_tH, engine.MeshFilter)
-		if engine.asset_guid_is_empty(mesh_guid) && sib_mf != nil && !engine.asset_guid_is_empty(sib_mf.mesh.guid) {
-			mesh_guid = sib_mf.mesh.guid
-			if p, ok := engine.mesh_filter_part(sib_mf); ok do part = p
+	if ext == ".mat" {
+		g, ok := _drop_lookup_asset_guid(norm_path)
+		if !ok do return false
+		mat_guid = g
+	} else if _is_material_or_image_ext(ext) {
+		tex_guid, tok := _drop_lookup_asset_guid(norm_path)
+		if !tok do return false
+		// If the entity already has a project material, update its albedo live;
+		// otherwise create a clean `.mat` under `assets/materials/` referencing this texture.
+		existing_guid: engine.Asset_GUID
+		if _, mr := engine.transform_get_comp(target_tH, engine.MeshRenderer); mr != nil && len(mr.materials) > 0 {
+			existing_guid = mr.materials[0]
+		} else if _, smr := engine.transform_get_comp(target_tH, engine.SkinnedMeshRenderer); smr != nil && len(smr.materials) > 0 {
+			existing_guid = smr.materials[0]
 		}
-
-		slot_idx := 0
-		if has_ray && !engine.asset_guid_is_empty(mesh_guid) && linalg.length2(drop_ray.direction) > 1e-6 {
-			if mesh, mok := engine.mesh_load(mesh_guid, part); mok && mesh != nil && len(mesh.submeshes) > 1 {
-				if adm.is_skinned && len(adm.posed) > 0 && len(mesh.bind_indices) >= 3 {
-					if s, _, hit := engine.ray_hit_mesh_submesh(drop_ray, adm.posed[:], mesh.bind_indices, mesh.submeshes); hit {
-						slot_idx = s
-					}
-				} else {
-					verts := mesh.bind_vertices
-					inds := mesh.bind_indices
-					if len(verts) == 0 || len(inds) < 3 {
-						tmp_mf := sib_mf^ if (engine.asset_guid_is_empty(adm.mesh) && sib_mf != nil) else engine.MeshFilter{mesh = engine.PPtr{guid = mesh_guid}}
-						if v_cpu, i_cpu, cpu_ok := engine.mesh_read_cpu_geometry(&tmp_mf, context.temp_allocator); cpu_ok {
-							verts = v_cpu
-							inds = i_cpu
-						}
-					}
-					if len(verts) > 0 && len(inds) >= 3 {
-						tw := engine.transform_world(target_tH)
-						model_mat := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
-						if adm.root_bone.handle != {} && engine.pool_valid(&w.transforms, adm.root_bone.handle) {
-							btw := engine.transform_world(engine.Transform_Handle(adm.root_bone.handle))
-							model_mat = engine.trs_matrix(btw.position, btw.rotation, btw.scale)
-						}
-						if abs(linalg.determinant(model_mat)) > 1e-8 {
-							inv := linalg.inverse(model_mat)
-							local_o := (inv * [4]f32{drop_ray.origin.x, drop_ray.origin.y, drop_ray.origin.z, 1}).xyz
-							local_d := (inv * [4]f32{drop_ray.direction.x, drop_ray.direction.y, drop_ray.direction.z, 0}).xyz
-							if s, _, hit := engine.ray_hit_mesh_submesh(engine.Ray{origin = local_o, direction = local_d}, verts, inds, mesh.submeshes); hit {
-								slot_idx = s
-							}
-						}
-					}
+		if !engine.asset_guid_is_empty(existing_guid) {
+			if mp, pok := engine.asset_db_get_path(uuid.Identifier(existing_guid)); pok && strings.has_prefix(mp, "assets/") {
+				if doc := inspector.asset_doc_get(mp); doc != nil && doc.data.id == typeid_of(engine.Material) && doc.data.data != nil {
+					m := cast(^engine.Material)doc.data.data
+					es := undo.edit_session_begin({undo.edit_target_asset(doc.guid, typeid_of(engine.Material))}, "Assign Albedo Texture")
+					m.texture = tex_guid
+					doc.dirty = true
+					engine.material_preview(doc.guid, m^)
+					_ = inspector.asset_doc_save(doc)
+					undo.edit_session_end(&es)
+					sel_scene_only(target_tH)
+					engine.inspector_request_select(target_tH)
+					return true
 				}
 			}
 		}
+		stem := strings.trim_suffix(filepath.base(norm_path), filepath.ext(norm_path))
+		ng, _, cok := inspector.create_material_asset_on_disk({}, stem, tex_guid)
+		if !cok do return false
+		mat_guid = ng
+	} else {
+		return false
+	}
 
-		comp_h, hok := engine.comp_handle_of(&adm.base)
+	g := undo.group_begin("Apply Material")
+	defer undo.group_end(&g)
+	applied := false
+
+	_, mr := engine.transform_get_comp(target_tH, engine.MeshRenderer)
+	_, mf := engine.transform_get_comp(target_tH, engine.MeshFilter)
+	if mr == nil && mf != nil {
+		added, ptr := engine.transform_add_comp(target_tH, .MeshRenderer)
+		mr = cast(^engine.MeshRenderer)ptr
+		if t := engine.pool_get(&w.transforms, engine.Handle(target_tH)); t != nil && len(t.components) > 0 {
+			undo.record_add_component(target_tH, added.handle, len(t.components) - 1)
+		}
+	}
+	if mr != nil {
+		mr_h, has_h := engine.comp_handle_of(&mr.base)
 		sess: undo.Edit_Session
-		if hok {
-			sess = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Apply Material")
+		if has_h {
+			sess = undo.edit_session_begin({undo.edit_target_whole(mr_h)}, "Apply Material")
 		}
 		prev_a := context.allocator
 		context.allocator = runtime.default_allocator()
-		for len(adm.materials) <= slot_idx {
-			append(&adm.materials, engine.Asset_GUID{})
+		if len(mr.materials) == 0 {
+			append(&mr.materials, mat_guid)
+		} else {
+			mr.materials[0] = mat_guid
 		}
-		adm.materials[slot_idx] = mat_guid
 		context.allocator = prev_a
-		if hok {
+		if has_h {
 			undo.edit_session_end(&sess)
 		}
 		applied = true
-	} else if has_rope {
-		comp_h, hok := engine.comp_handle_of(&rope.base)
+	} else if _, smr := engine.transform_get_comp(target_tH, engine.SkinnedMeshRenderer); smr != nil {
+		smr_h, has_h := engine.comp_handle_of(&smr.base)
 		sess: undo.Edit_Session
-		if hok {
-			sess = undo.edit_session_begin({undo.edit_target_pooled(comp_h, &rope.material, typeid_of(engine.Asset_GUID))}, "Apply Material")
+		if has_h {
+			sess = undo.edit_session_begin({undo.edit_target_whole(smr_h)}, "Apply Material")
 		}
-		rope.material = mat_guid
-		rope.last_visual_hash = 0
-		if hok {
+		prev_a := context.allocator
+		context.allocator = runtime.default_allocator()
+		if len(smr.materials) == 0 {
+			append(&smr.materials, mat_guid)
+		} else {
+			smr.materials[0] = mat_guid
+		}
+		context.allocator = prev_a
+		if has_h {
 			undo.edit_session_end(&sess)
 		}
 		applied = true
 	}
 
 	if applied {
+		undo.group_commit(&g)
 		sel_scene_only(target_tH)
 		engine.inspector_request_select(target_tH)
 		if sc := engine.sm_scene_get_active(); sc != nil {
@@ -230,19 +259,7 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 	// 1. Scene files (.scene) -> Instantiate as child or in root
 	if ext == ".scene" {
 		parent_tH := target_tH if target_tH != {} else root_tH
-		guid, ok := engine.asset_db_get_guid(norm_path)
-		if !ok {
-			trimmed := strings.trim_prefix(norm_path, "../")
-			trimmed = strings.trim_prefix(trimmed, "./")
-			if strings.has_prefix(trimmed, "plugins/") {
-				trimmed = fmt.tprintf("packages/%s", strings.trim_prefix(trimmed, "plugins/"))
-			} else if strings.has_prefix(trimmed, "haati/") {
-				trimmed = strings.trim_prefix(trimmed, "haati/")
-			} else if strings.has_prefix(trimmed, "moonhug/") {
-				trimmed = strings.trim_prefix(trimmed, "moonhug/")
-			}
-			guid, ok = engine.asset_db_get_guid(trimmed)
-		}
+		guid, ok := _drop_lookup_asset_guid(norm_path)
 
 		if ok {
 			new_tH := engine.scene_instantiate_guid_nested(engine.Asset_GUID(guid), parent_tH)
@@ -252,13 +269,13 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 				}
 				undo.record_create(new_tH, parent_tH)
 				sel_scene_only(new_tH)
-				fmt.printfln("[Void] Instantiated scene '%s' under '%s'", filepath.base(norm_path), _get_transform_name(parent_tH))
+				fmt.printfln("[Haati] Instantiated scene '%s' under '%s'", filepath.base(norm_path), _get_transform_name(parent_tH))
 				return true
 			}
 		} else {
 			// Additive load by path
 			if loaded := engine.scene_load_additive_path(norm_path); loaded != nil {
-				fmt.printfln("[Void] Loaded scene '%s' additively", filepath.base(norm_path))
+				fmt.printfln("[Haati] Loaded scene '%s' additively", filepath.base(norm_path))
 				return true
 			}
 		}
@@ -268,22 +285,10 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 	// 2. 3D Model files (.glb, .gltf) -> Auto-detect Skeletal Mesh (Control Rig) vs. Static Mesh!
 	if ext == ".glb" || ext == ".gltf" {
 		parent_tH := target_tH if target_tH != {} else root_tH
-		guid, ok := engine.asset_db_get_guid(norm_path)
-		if !ok {
-			trimmed := strings.trim_prefix(norm_path, "../")
-			trimmed = strings.trim_prefix(trimmed, "./")
-			if strings.has_prefix(trimmed, "plugins/") {
-				trimmed = fmt.tprintf("packages/%s", strings.trim_prefix(trimmed, "plugins/"))
-			} else if strings.has_prefix(trimmed, "haati/") {
-				trimmed = strings.trim_prefix(trimmed, "haati/")
-			} else if strings.has_prefix(trimmed, "moonhug/") {
-				trimmed = strings.trim_prefix(trimmed, "moonhug/")
-			}
-			guid, ok = engine.asset_db_get_guid(trimmed)
-		}
-		if ok {
+		guid, ok := _drop_lookup_asset_guid(norm_path)
+		if ok && hooks.rig.instantiate_gltf_model_auto != nil {
 			stem := filepath.stem(filepath.base(norm_path))
-			new_tH, is_skel := control_rig.instantiate_gltf_model_auto(
+			new_tH, is_skel := hooks.rig.instantiate_gltf_model_auto(
 				engine.Asset_GUID(guid),
 				stem,
 				parent_tH,
@@ -294,7 +299,7 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 				undo.record_create(new_tH, parent_tH)
 				sel_scene_only(new_tH)
 				kind_str := "Control Rig Skeletal Mesh" if is_skel else "Static 3D Mesh"
-				fmt.printfln("[Void] Spawned %s '%s' under '%s'", kind_str, filepath.base(norm_path), _get_transform_name(parent_tH))
+				fmt.printfln("[Haati] Spawned %s '%s' under '%s'", kind_str, filepath.base(norm_path), _get_transform_name(parent_tH))
 				return true
 			}
 		}
@@ -302,10 +307,10 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 	}
 
 	// 2b. Binary Faker CSG (.fmesh)
-	if ext == ".fmesh" {
+	if ext == ".fmesh" && hooks.cad.spawn_faker_mesh_from_binary != nil {
 		parent_tH := target_tH if target_tH != {} else root_tH
 		pos := spawn_pos if spawn_pos != {} else scene_cam_target
-		new_tH := cad_csg.csg_spawn_faker_mesh_from_binary(pos, norm_path)
+		new_tH := hooks.cad.spawn_faker_mesh_from_binary(pos, norm_path)
 		if new_tH != {} {
 			if target_tH != {} {
 				engine.transform_set_parent(new_tH, target_tH, -1, keep_world = spawn_pos != {})
@@ -313,29 +318,33 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 			undo.record_create(new_tH, parent_tH)
 			scene.dirty = true
 			sel_scene_only(new_tH)
-			fmt.printfln("[Void] Spawned Faker CSG '%s'", filepath.base(norm_path))
+			fmt.printfln("[Haati] Spawned Faker CSG '%s'", filepath.base(norm_path))
 			return true
 		}
 		return false
 	}
 
-	// 2c. Material (.mat) & Texture (.png, .jpg, .jpeg, .bmp, .tga) -> Apply to object & under-cursor UV face!
-	if ext == ".mat" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga" {
+	// 2c. Material (.mat) & Texture (.png, .jpg, .jpeg, .bmp, .tga, .dds, .webp) -> Apply to object & under-cursor UV face!
+	if _is_material_or_image_ext(ext) {
 		dest_tH := target_tH if target_tH != {} else hierarchy_get_selected()
 		if _apply_dropped_material_to_control_rig_or_rope(norm_path, dest_tH, {}, false) {
-			fmt.printfln("[Void] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
+			fmt.printfln("[Haati] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
 			return true
 		}
-		if cad_csg_editor.apply_dropped_material_or_texture(norm_path, dest_tH, {}, false) {
-			fmt.printfln("[Void] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
+		if hooks.cad.apply_dropped_material_or_texture != nil && hooks.cad.apply_dropped_material_or_texture(norm_path, dest_tH, {}, false) {
+			fmt.printfln("[Haati] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
+			return true
+		}
+		if _apply_dropped_material_core_fallback(norm_path, dest_tH) {
+			fmt.printfln("[Haati] Applied material/texture '%s' to '%s'", filepath.base(norm_path), _get_transform_name(dest_tH))
 			return true
 		}
 		return false
 	}
 
-	// 3. Script / Blueprint files (.bodin, .mhgraph, .odin)
-	if ext == ".bodin" || ext == ".mhgraph" {
-		if dest_tH, attached := file_explorer_editor.vh_attach_script_asset(target_tH, norm_path, true, spawn_pos); attached {
+	// 3. Script / Blueprint files (.bodin, .odin)
+	if ext == ".bodin" {
+		if dest_tH, attached := hierarchy.vh_attach_script_asset(target_tH, norm_path, true, spawn_pos); attached {
 			sel_scene_only(dest_tH)
 			return true
 		}
@@ -343,21 +352,35 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 	}
 	node := find_component_node_for_asset(norm_path)
 	if node != nil {
+		g := undo.group_begin(fmt.tprintf("Add %s", node.name))
+		defer undo.group_end(&g)
 		dest_tH := target_tH
+		created_new := false
 		if dest_tH == {} {
 			// Godot-style: if dropped in empty space, create a new GameObject named after the component!
-			dest_tH = undo.record_create_child(node.name, root_tH)
-			if spawn_pos != {} {
-				engine.transform_set_world_position(dest_tH, spawn_pos)
+			dest_tH = engine.transform_new(node.name, root_tH)
+			if dest_tH != {} {
+				engine.transform_ensure_unique_name(dest_tH)
+				if spawn_pos != {} {
+					engine.transform_set_world_position(dest_tH, spawn_pos)
+				}
+				undo.record_create(dest_tH, root_tH)
+				created_new = true
+				fmt.printfln("[Haati] Created new entity '%s' for component '%s'", node.name, node.name)
 			}
-			fmt.printfln("[Void] Created new entity '%s' for component '%s'", node.name, node.name)
 		}
 
 		sel_scene_only(dest_tH)
 		if node.action != nil {
 			node.action()
-			fmt.printfln("[Void] Added component '%s' to '%s'", node.name, _get_transform_name(dest_tH))
+			undo.group_commit(&g)
+			fmt.printfln("[Haati] Added component '%s' to '%s'", node.name, _get_transform_name(dest_tH))
 			return true
+		}
+		if created_new {
+			undo.group_commit(&g)
+		} else {
+			undo.group_abort(&g)
 		}
 	} else if ext == ".odin" {
 		// Detect if it declared a component that hasn't been built yet
@@ -365,11 +388,11 @@ editor_drop_asset_on_transform :: proc(path: string, target_tH: engine.Transform
 		if content_bytes, err := os.read_entire_file(norm_path, context.temp_allocator); err == nil {
 			names := extract_all_component_struct_names(string(content_bytes))
 			if len(names) > 0 {
-				fmt.printfln("[Void] Script '%s' declares component '%s'. Run 'mh build' to compile it into the binary first.", base_name, names[0])
+				fmt.printfln("[Haati] Script '%s' declares component '%s'. Run 'haati build' to compile it into the binary first.", base_name, names[0])
 				return false
 			}
 		}
-		fmt.printfln("[Void] Script '%s' does not appear to contain a registered @(component).", base_name)
+		fmt.printfln("[Haati] Script '%s' does not appear to contain a registered @(component).", base_name)
 	}
 
 	return false
@@ -383,15 +406,22 @@ editor_drop_asset_in_scene :: proc(path: string, mouse_screen_pos: im.Vec2) -> b
 	tH, hit := scene_view_pick(_scene_view_last, px, py)
 
 	ext := strings.to_lower(filepath.ext(path), context.temp_allocator)
-	if ext == ".mat" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga" {
+	if _is_material_or_image_ext(ext) {
 		ray := engine.render_view_screen_ray(_scene_view_last, px, py)
 		picked_tH := tH if hit else {}
 		if _apply_dropped_material_to_control_rig_or_rope(path, picked_tH, ray, true) {
-			fmt.printfln("[Void] Applied material/texture '%s' to Control Rig / Rope object", filepath.base(path))
+			fmt.printfln("[Haati] Applied material/texture '%s' to Control Rig / Rope object", filepath.base(path))
 			return true
 		}
-		if cad_csg_editor.apply_dropped_material_or_texture(path, picked_tH, ray, true) {
-			fmt.printfln("[Void] Applied material/texture '%s' to object & under-cursor UV face", filepath.base(path))
+		if hooks.cad.apply_dropped_material_or_texture != nil && hooks.cad.apply_dropped_material_or_texture(path, picked_tH, ray, true) {
+			fmt.printfln("[Haati] Applied material/texture '%s' to object & under-cursor UV face", filepath.base(path))
+			return true
+		}
+		clean_p, _ := filepath.clean(path, context.temp_allocator)
+		norm_p, _ := strings.replace_all(clean_p, "\\", "/", context.temp_allocator)
+		dest_tH := picked_tH if picked_tH != {} else hierarchy_get_selected()
+		if _apply_dropped_material_core_fallback(norm_p, dest_tH) {
+			fmt.printfln("[Haati] Applied material/texture '%s' to '%s'", filepath.base(norm_p), _get_transform_name(dest_tH))
 			return true
 		}
 	}
@@ -399,8 +429,15 @@ editor_drop_asset_in_scene :: proc(path: string, mouse_screen_pos: im.Vec2) -> b
 	if ext == ".glb" || ext == ".gltf" || ext == ".fmesh" || ext == ".scene" {
 		ray := engine.render_view_screen_ray(_scene_view_last, px, py)
 		drop_pos := scene_cam_target
-		if hp, _, _, _, _, c_ok := cad_csg.csg_raycast_world(ray); c_ok {
-			drop_pos = hp
+		if hooks.cad.raycast_csg_world != nil {
+			if hp, c_ok := hooks.cad.raycast_csg_world(ray); c_ok {
+				drop_pos = hp
+			} else if abs(ray.direction.y) > 1e-4 {
+				t_ground := -ray.origin.y / ray.direction.y
+				if t_ground > 0.1 && t_ground < 200.0 {
+					drop_pos = ray.origin + ray.direction * t_ground
+				}
+			}
 		} else if abs(ray.direction.y) > 1e-4 {
 			t_ground := -ray.origin.y / ray.direction.y
 			if t_ground > 0.1 && t_ground < 200.0 {

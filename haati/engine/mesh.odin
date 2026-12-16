@@ -11,15 +11,20 @@ import gfx "gfx"
 import "log"
 import "base:runtime"
 import "core:encoding/uuid"
+import "core:fmt"
+import "core:math/linalg"
+import "core:os"
+import "core:slice"
 import "core:strings"
 
 Mesh :: struct {
-    guid:         Asset_GUID,
-    aabb_min:     [3]f32, // local-space bounds, for picking and selection outline
-    aabb_max:     [3]f32,
-    submeshes:    []Mesh_Submesh, // per-material index ranges (owned, ≥1)
-    gpu:          gfx.Mesh,
-    external_gpu: bool, // when true, caller (e.g. GPU compute deformer) owns `gpu` buffer lifetime
+    guid:             Asset_GUID,
+    aabb_min:         [3]f32, // local-space bounds, for picking and selection outline
+    aabb_max:         [3]f32,
+    sdf_is_ellipsoid: bool,   // true when vertices form a sphere/ellipsoid shell inside the AABB (avoids cube-OBB SDF artifacts)
+    submeshes:        []Mesh_Submesh, // per-material index ranges (owned, ≥1)
+    gpu:              gfx.Mesh,
+    external_gpu:     bool, // when true, caller (e.g. GPU compute deformer) owns `gpu` buffer lifetime
 
     // Skin, empty when the mesh is not skinned. All owned by the cache entry.
     //
@@ -33,10 +38,35 @@ Mesh :: struct {
     bind_indices:  []u32,                    // the skinned buffer draws these
     inverse_binds: []matrix[4, 4]f32,        // one per joint
     joint_names:   []string,                 // one per joint, for binding
+    skeleton:      Skeleton_Data,            // embedded RIGMESH3 parent/topo/rest/hash tables
 }
 
 mesh_is_skinned :: proc(m: ^Mesh) -> bool {
     return m != nil && len(m.joint_names) > 0
+}
+
+// O(1)-sampled classifier: returns true when a mesh's vertices lie on the inscribed
+// sphere/ellipsoid surface of `[aabb_min, aabb_max]` with zero protruding box/cylinder corners.
+mesh_detect_ellipsoid_shape :: proc(vertices: []gfx.Vertex, aabb_min, aabb_max: [3]f32) -> bool {
+    if len(vertices) < 24 do return false
+    he := (aabb_max - aabb_min) * 0.5
+    if he.x < 1e-4 || he.y < 1e-4 || he.z < 1e-4 do return false
+    c := (aabb_min + aabb_max) * 0.5
+    inv_he := [3]f32{1.0 / he.x, 1.0 / he.y, 1.0 / he.z}
+    step := max(len(vertices) / 128, 1)
+    sampled := 0
+    on_shell := 0
+    for i := 0; i < len(vertices); i += step {
+        p := vertices[i].position
+        ux := (p.x - c.x) * inv_he.x
+        uy := (p.y - c.y) * inv_he.y
+        uz := (p.z - c.z) * inv_he.z
+        r2 := ux * ux + uy * uy + uz * uz
+        if r2 > 1.15 do return false
+        sampled += 1
+        if r2 >= 0.80 do on_shell += 1
+    }
+    return sampled > 0 && on_shell * 100 >= sampled * 92
 }
 
 Mesh_Key :: struct {
@@ -57,6 +87,15 @@ mesh_cache: map[Mesh_Key]Mesh
 // changed file retries.
 @(private = "file") _mesh_failed: map[Mesh_Key]bool
 
+@(private = "file")
+_Cached_Skeleton :: struct {
+    joint_names:   []string,
+    inverse_binds: []matrix[4, 4]f32,
+    skeleton:      Skeleton_Data,
+}
+@(private = "file") _skeleton_cache:  map[Mesh_Key]_Cached_Skeleton
+@(private = "file") _skeleton_failed: map[Mesh_Key]bool
+
 // Whether the parts and clips caches are live. A flag, not a nil check on the
 // maps: an empty `make(map)` allocates nothing and compares equal to nil until
 // its first insert, so a nil check reads "not initialised" forever and nothing
@@ -69,6 +108,8 @@ mesh_cache_init :: proc() {
     // map pointing at freed memory for the next test.
     mesh_cache = make(map[Mesh_Key]Mesh, runtime.default_allocator())
     _mesh_failed = make(map[Mesh_Key]bool, runtime.default_allocator())
+    _skeleton_cache = make(map[Mesh_Key]_Cached_Skeleton, runtime.default_allocator())
+    _skeleton_failed = make(map[Mesh_Key]bool, runtime.default_allocator())
     _mesh_parts = make(map[Asset_GUID][]Mesh_Part, runtime.default_allocator())
     _mesh_clips = make(map[Asset_GUID][]Mesh_Clip, runtime.default_allocator())
     _mesh_cache_ready = true
@@ -83,8 +124,9 @@ mesh_cache_init :: proc() {
 
 @(private = "file")
 _mesh_destroy :: proc(mesh: ^Mesh) {
+    cache_alloc := mesh_cache.allocator if mesh_cache.allocator.procedure != nil else runtime.default_allocator()
     prev_alloc := context.allocator
-    context.allocator = mesh_cache.allocator if mesh_cache.allocator.procedure != nil else runtime.default_allocator()
+    context.allocator = cache_alloc
     defer context.allocator = prev_alloc
     if !mesh.external_gpu {
         gfx.mesh_destroy(&mesh.gpu)
@@ -97,6 +139,7 @@ _mesh_destroy :: proc(mesh: ^Mesh) {
     delete(mesh.inverse_binds)
     for n in mesh.joint_names do delete(n)
     delete(mesh.joint_names)
+    skeleton_data_destroy(&mesh.skeleton, cache_alloc)
 }
 
 mesh_cache_shutdown :: proc() {
@@ -110,6 +153,16 @@ mesh_cache_shutdown :: proc() {
     mesh_cache = nil
     delete(_mesh_failed)
     _mesh_failed = nil
+    for _, &cs in _skeleton_cache {
+        for n in cs.joint_names do delete(n)
+        delete(cs.joint_names)
+        delete(cs.inverse_binds)
+        skeleton_data_destroy(&cs.skeleton, runtime.default_allocator())
+    }
+    delete(_skeleton_cache)
+    _skeleton_cache = nil
+    delete(_skeleton_failed)
+    _skeleton_failed = nil
     for guid in _mesh_parts do _mesh_parts_free(guid)
     delete(_mesh_parts)
     _mesh_parts = nil
@@ -143,7 +196,7 @@ mesh_parts :: proc(guid: Asset_GUID) -> []Mesh_Part {
     cached := _mesh_cache_ready
     alloc := cached ? runtime.default_allocator() : context.temp_allocator
     prev_alloc := context.allocator
-    if cached do context.allocator = runtime.default_allocator()
+    context.allocator = alloc
     defer context.allocator = prev_alloc
 
     out: []Mesh_Part
@@ -188,7 +241,7 @@ mesh_clips :: proc(guid: Asset_GUID) -> []Mesh_Clip {
     cached := _mesh_cache_ready
     alloc := cached ? runtime.default_allocator() : context.temp_allocator
     prev_alloc := context.allocator
-    if cached do context.allocator = runtime.default_allocator()
+    context.allocator = alloc
     defer context.allocator = prev_alloc
 
     out: []Mesh_Clip
@@ -331,27 +384,25 @@ mesh_load :: proc(guid: Asset_GUID, part: i32 = 0) -> (^Mesh, bool) {
     owned_submeshes := make([]Mesh_Submesh, len(submeshes))
     copy(owned_submeshes, submeshes)
     m := Mesh{
-        guid      = guid,
-        aabb_min  = header.aabb_min,
-        aabb_max  = header.aabb_max,
-        submeshes = owned_submeshes,
-        gpu       = gpu,
+        guid             = guid,
+        aabb_min         = header.aabb_min,
+        aabb_max         = header.aabb_max,
+        sdf_is_ellipsoid = mesh_detect_ellipsoid_shape(vertices, header.aabb_min, header.aabb_max),
+        submeshes        = owned_submeshes,
+        gpu              = gpu,
     }
     // A skinned mesh uploads its bind pose and skin data for the GPU compute
-    // skinning pass, and keeps CPU slices for ArmatureDeformedMesh tools.
-    if skin, inv, names, sok := _mesh_artifact_parse_skin(blob, header); sok {
-        m.skin_gpu = gfx.skin_source_create(vertices, skin)
-        m.skin = make([]Mesh_Skin_Vertex, len(skin))
-        copy(m.skin, skin)
+    // skinning pass, and keeps CPU slices + embedded Skeleton_Data.
+    if sv, sok := _mesh_artifact_parse_skin(blob, header); sok {
+        m.skin_gpu = gfx.skin_source_create(vertices, sv.skin)
+        m.skin = make([]Mesh_Skin_Vertex, len(sv.skin))
+        copy(m.skin, sv.skin)
         m.bind_vertices = make([]gfx.Vertex, len(vertices))
         copy(m.bind_vertices, vertices)
         m.bind_indices = make([]u32, len(indices))
         copy(m.bind_indices, indices)
-        m.inverse_binds = make([]matrix[4, 4]f32, len(inv))
-        copy(m.inverse_binds, inv)
-        split := mesh_joint_names(names, len(inv), context.temp_allocator)
-        m.joint_names = make([]string, len(split))
-        for n, i in split do m.joint_names[i] = strings.clone(n)
+        m.joint_names, m.inverse_binds, m.skeleton = _mesh_clone_skeleton_from_view(sv, int(header.joint_count), runtime.default_allocator())
+        skeleton_populate_joint_aabbs(&m.skeleton, vertices, sv.skin, runtime.default_allocator())
     }
     mesh_cache[key] = m
     _mark_sdf_dirty_runtime()
@@ -371,6 +422,23 @@ _mark_sdf_dirty_runtime :: #force_inline proc() {
 // is the call a re-import makes, and the new artifact deserves a fresh attempt.
 mesh_unload :: proc(guid: Asset_GUID) {
     _mesh_unload_impl(guid, true)
+}
+
+// Evicts cached disk-backed / non-external-GPU meshes whose GUID is not in `keep`,
+// reclaiming GPU vertex/index buffers safely via gfx's deferred release queue.
+mesh_cache_evict_unused :: proc(keep: map[Asset_GUID]bool) -> int {
+    if len(mesh_cache) == 0 do return 0
+    evict_set := make(map[Asset_GUID]bool, 16, context.temp_allocator)
+    for key, &m in mesh_cache {
+        if m.external_gpu do continue
+        if !(key.guid in keep) {
+            evict_set[key.guid] = true
+        }
+    }
+    for guid in evict_set {
+        _mesh_unload_impl(guid, mark_sdf_dirty = false)
+    }
+    return len(evict_set)
 }
 
 @(private = "file")
@@ -401,6 +469,25 @@ _mesh_unload_impl :: proc(guid: Asset_GUID, mark_sdf_dirty: bool) {
     }
     for key in failed {
         delete_key(&_mesh_failed, key)
+    }
+    skel_keys := make([dynamic]Mesh_Key, context.temp_allocator)
+    for key in _skeleton_cache {
+        if key.guid == guid do append(&skel_keys, key)
+    }
+    for key in skel_keys {
+        cs := &_skeleton_cache[key]
+        for n in cs.joint_names do delete(n)
+        delete(cs.joint_names)
+        delete(cs.inverse_binds)
+        skeleton_data_destroy(&cs.skeleton, runtime.default_allocator())
+        delete_key(&_skeleton_cache, key)
+    }
+    skel_failed := make([dynamic]Mesh_Key, context.temp_allocator)
+    for key in _skeleton_failed {
+        if key.guid == guid do append(&skel_failed, key)
+    }
+    for key in skel_failed {
+        delete_key(&_skeleton_failed, key)
     }
 }
 
@@ -462,11 +549,12 @@ mesh_upsert_procedural :: proc(
     }
 
     m := Mesh{
-        guid      = guid,
-        aabb_min  = aabb_min,
-        aabb_max  = aabb_max,
-        submeshes = owned_submeshes,
-        gpu       = gpu,
+        guid             = guid,
+        aabb_min         = aabb_min,
+        aabb_max         = aabb_max,
+        sdf_is_ellipsoid = mesh_detect_ellipsoid_shape(vertices, aabb_min, aabb_max),
+        submeshes        = owned_submeshes,
+        gpu              = gpu,
     }
     if keep_cpu_buffers {
         m.bind_vertices = make([]gfx.Vertex, len(vertices), alloc)
@@ -575,11 +663,8 @@ mesh_read_cpu_geometry :: proc(mf: ^MeshFilter, alloc := context.temp_allocator)
     inds: []u32
     parse_ok := false
     if artifact != "" {
-        if blob, read_err := vfs_read_entire_file(artifact, alloc); read_err == nil {
+        if blob, read_err := vfs_read_entire_file(artifact, context.temp_allocator); read_err == nil {
             _, verts, inds, _, parse_ok = _mesh_artifact_parse(blob)
-            if !parse_ok || len(verts) == 0 || len(inds) == 0 {
-                delete(blob, alloc)
-            }
         }
     }
     if !parse_ok || len(verts) == 0 || len(inds) == 0 {
@@ -589,11 +674,8 @@ mesh_read_cpu_geometry :: proc(mf: ^MeshFilter, alloc := context.temp_allocator)
             whole = _artifact_path(uuid.Identifier(mf.mesh.guid))
             if whole != "" {
                 artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
-                if blob2, err2 := vfs_read_entire_file(artifact, alloc); err2 == nil {
+                if blob2, err2 := vfs_read_entire_file(artifact, context.temp_allocator); err2 == nil {
                     _, verts, inds, _, parse_ok = _mesh_artifact_parse(blob2)
-                    if !parse_ok || len(verts) == 0 || len(inds) == 0 {
-                        delete(blob2, alloc)
-                    }
                 }
             }
         }
@@ -610,6 +692,293 @@ mesh_read_cpu_geometry :: proc(mf: ^MeshFilter, alloc := context.temp_allocator)
             copy(m.bind_indices, inds)
         }
     }
-    return verts, inds, true
+    // Always return caller-owned cloned slices on `alloc` (never interior pointers into the artifact blob!)
+    v_out := make([]gfx.Vertex, len(verts), alloc)
+    copy(v_out, verts)
+    i_out := make([]u32, len(inds), alloc)
+    copy(i_out, inds)
+    return v_out, i_out, true
+}
+
+@(private = "file")
+_mesh_clone_skeleton_from_view :: proc(
+    sv: Mesh_Skin_View,
+    joint_count: int,
+    alloc: runtime.Allocator,
+) -> (joint_names: []string, inverse_binds: []matrix[4, 4]f32, skel: Skeleton_Data) {
+    if joint_count <= 0 do return nil, nil, {}
+    split := mesh_joint_names(sv.names, joint_count, context.temp_allocator)
+    joint_names = make([]string, joint_count, alloc)
+    for i in 0 ..< joint_count {
+        joint_names[i] = strings.clone(split[i], alloc)
+    }
+    inverse_binds = make([]matrix[4, 4]f32, joint_count, alloc)
+    copy(inverse_binds, sv.inverse_binds)
+
+    skel.parent_indices = make([]i16, joint_count, alloc)
+    copy(skel.parent_indices, sv.parent_indices)
+    skel.topo_order = make([]u16, joint_count, alloc)
+    copy(skel.topo_order, sv.topo_order)
+    skel.rest_local_pos = make([][3]f32, joint_count, alloc)
+    copy(skel.rest_local_pos, sv.rest_local_pos)
+    skel.rest_local_rot = make([][4]f32, joint_count, alloc)
+    copy(skel.rest_local_rot, sv.rest_local_rot)
+    skel.rest_local_scale = make([][3]f32, joint_count, alloc)
+    copy(skel.rest_local_scale, sv.rest_local_scale)
+    skel.joint_name_hashes, skel.joint_norm_hashes = skeleton_build_hashes(joint_names, alloc)
+    skeleton_populate_derived(&skel, alloc)
+    return joint_names, inverse_binds, skel
+}
+
+@(private = "file")
+_skeleton_clone_out :: proc(
+    src_names: []string,
+    src_ib:    []matrix[4, 4]f32,
+    src_skel:  ^Skeleton_Data,
+    alloc:     runtime.Allocator,
+) -> (joint_names: []string, inverse_binds: []matrix[4, 4]f32, skel: Skeleton_Data) {
+    j := len(src_names)
+    if j == 0 do return nil, nil, {}
+    joint_names = make([]string, j, alloc)
+    for n, i in src_names do joint_names[i] = strings.clone(n, alloc)
+    inverse_binds = make([]matrix[4, 4]f32, j, alloc)
+    copy(inverse_binds, src_ib)
+    skel.parent_indices = make([]i16, j, alloc)
+    copy(skel.parent_indices, src_skel.parent_indices)
+    skel.topo_order = make([]u16, j, alloc)
+    copy(skel.topo_order, src_skel.topo_order)
+    skel.rest_local_pos = make([][3]f32, j, alloc)
+    copy(skel.rest_local_pos, src_skel.rest_local_pos)
+    skel.rest_local_rot = make([][4]f32, j, alloc)
+    copy(skel.rest_local_rot, src_skel.rest_local_rot)
+    skel.rest_local_scale = make([][3]f32, j, alloc)
+    copy(skel.rest_local_scale, src_skel.rest_local_scale)
+    skel.joint_name_hashes = make([]u64, j, alloc)
+    copy(skel.joint_name_hashes, src_skel.joint_name_hashes)
+    skel.joint_norm_hashes = make([]u64, j, alloc)
+    copy(skel.joint_norm_hashes, src_skel.joint_norm_hashes)
+    skel.skeleton_hash = src_skel.skeleton_hash
+    if len(src_skel.rest_actor_pos) == j {
+        skel.rest_actor_pos   = make([][3]f32, j, alloc)
+        skel.rest_actor_rot   = make([][4]f32, j, alloc)
+        skel.rest_actor_scale = make([][3]f32, j, alloc)
+        copy(skel.rest_actor_pos, src_skel.rest_actor_pos)
+        copy(skel.rest_actor_rot, src_skel.rest_actor_rot)
+        copy(skel.rest_actor_scale, src_skel.rest_actor_scale)
+    }
+    if len(src_skel.joint_aabb_valid) == j {
+        skel.joint_aabb_min   = make([][3]f32, j, alloc)
+        skel.joint_aabb_max   = make([][3]f32, j, alloc)
+        skel.joint_aabb_valid = make([]bool, j, alloc)
+        copy(skel.joint_aabb_min, src_skel.joint_aabb_min)
+        copy(skel.joint_aabb_max, src_skel.joint_aabb_max)
+        copy(skel.joint_aabb_valid, src_skel.joint_aabb_valid)
+    }
+    return joint_names, inverse_binds, skel
+}
+
+// Loads a RIGMESH3 asset's embedded skeleton & inverse-bind tables without requiring a GPU device.
+// Safe in headless tests, importers, bone spawners, and animation inverters.
+mesh_load_skeleton :: proc(
+    guid: Asset_GUID,
+    part: i32 = 0,
+    alloc := context.temp_allocator,
+) -> (joint_names: []string, inverse_binds: []matrix[4, 4]f32, skel: Skeleton_Data, ok: bool) {
+    if asset_guid_is_empty(guid) do return nil, nil, {}, false
+    key := Mesh_Key{guid, part}
+    if _mesh_cache_ready || len(mesh_cache) > 0 {
+        if m, mok := &mesh_cache[key]; mok && len(m.joint_names) > 0 && len(m.skeleton.topo_order) == len(m.joint_names) {
+            joint_names, inverse_binds, skel = _skeleton_clone_out(m.joint_names, m.inverse_binds, &m.skeleton, alloc)
+            return joint_names, inverse_binds, skel, true
+        }
+    }
+    if _mesh_cache_ready {
+        if cs, cok := &_skeleton_cache[key]; cok {
+            if len(cs.joint_names) == 0 do return nil, nil, {}, false
+            joint_names, inverse_binds, skel = _skeleton_clone_out(cs.joint_names, cs.inverse_binds, &cs.skeleton, alloc)
+            return joint_names, inverse_binds, skel, true
+        }
+        if key in _skeleton_failed do return nil, nil, {}, false
+    }
+
+    whole := _artifact_path(uuid.Identifier(guid))
+    defer delete(whole)
+    artifact := ""
+    if whole != "" {
+        artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
+    }
+
+    header: Mesh_Artifact_Header
+    sv: Mesh_Skin_View
+    artifact_valid := false
+    has_skin := false
+    if artifact != "" {
+        if blob, read_err := vfs_read_entire_file(artifact, context.temp_allocator); read_err == nil {
+            if h, _, _, _, h_ok := _mesh_artifact_parse(blob); h_ok {
+                artifact_valid = true
+                header = h
+                if h.joint_count > 0 {
+                    if skin_v, s_ok := _mesh_artifact_parse_skin(blob, h); s_ok {
+                        sv = skin_v
+                        has_skin = true
+                    }
+                }
+            }
+        }
+    }
+    if !artifact_valid {
+        if source_path, path_ok := asset_db_get_path(uuid.Identifier(guid)); path_ok &&
+           asset_pipeline_request_import(source_path, force = whole != "") {
+            delete(whole)
+            whole = _artifact_path(uuid.Identifier(guid))
+            if whole != "" {
+                artifact = part > 0 ? mesh_part_artifact_path(whole, int(part - 1), context.temp_allocator) : whole
+                if blob2, err2 := vfs_read_entire_file(artifact, context.temp_allocator); err2 == nil {
+                    if h2, _, _, _, h2_ok := _mesh_artifact_parse(blob2); h2_ok {
+                        artifact_valid = true
+                        header = h2
+                        if h2.joint_count > 0 {
+                            if skin_v2, s2_ok := _mesh_artifact_parse_skin(blob2, h2); s2_ok {
+                                sv = skin_v2
+                                has_skin = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !has_skin || header.joint_count == 0 {
+        if _mesh_cache_ready {
+            if artifact_valid {
+                // Valid unskinned mesh: negative-cache so headless ticks never hit disk again.
+                _skeleton_cache[key] = {}
+            } else {
+                _skeleton_failed[key] = true
+            }
+        }
+        return nil, nil, {}, false
+    }
+
+    if _mesh_cache_ready {
+        c_alloc := runtime.default_allocator()
+        c_jn, c_ib, c_sk := _mesh_clone_skeleton_from_view(sv, int(header.joint_count), c_alloc)
+        _skeleton_cache[key] = _Cached_Skeleton{
+            joint_names   = c_jn,
+            inverse_binds = c_ib,
+            skeleton      = c_sk,
+        }
+        joint_names, inverse_binds, skel = _skeleton_clone_out(c_jn, c_ib, &c_sk, alloc)
+        return joint_names, inverse_binds, skel, true
+    }
+
+    joint_names, inverse_binds, skel = _mesh_clone_skeleton_from_view(sv, int(header.joint_count), alloc)
+    return joint_names, inverse_binds, skel, true
+}
+
+// Writes a binary glTF 2.0 `.glb` asset under `assets/meshes/<sanitized>.glb` using the active-project
+// write jail + atomic replace, refreshes `AssetDB`, and returns the persisted disk `Asset_GUID`.
+mesh_save_glb_to_project :: proc(
+    raw_name: string,
+    verts:    []gfx.Vertex,
+    inds:     []u32,
+    alloc     := context.temp_allocator,
+) -> (glb_path: string, guid: Asset_GUID, ok: bool) {
+    if len(verts) < 3 || len(inds) < 3 do return "", {}, false
+    safe_name := sanitize_filename_segment(raw_name, "Haati_Mesh", context.temp_allocator)
+    base_dir := asset_db.root_path
+    if len(base_dir) == 0 {
+        if !has_active_project() do return "", {}, false
+        base_dir = fmt.tprintf("%s/assets", strings.trim_right(active_project_root(), "/\\"))
+    }
+    meshes_dir := fmt.tprintf("%s/meshes", strings.trim_right(base_dir, "/\\"))
+    if !path_is_writable_in_active_project(meshes_dir) do return "", {}, false
+    out_path := fmt.tprintf("%s/%s.glb", meshes_dir, safe_name)
+    if !path_is_writable_in_active_project(out_path) do return "", {}, false
+    _ = os.make_directory_all(meshes_dir)
+
+    v_cnt := len(verts)
+    i_cnt := len(inds)
+    pos_arr  := make([][3]f32, v_cnt, context.temp_allocator)
+    norm_arr := make([][3]f32, v_cnt, context.temp_allocator)
+    uv_arr   := make([][2]f32, v_cnt, context.temp_allocator)
+    min_p := [3]f32{ max(f32),  max(f32),  max(f32)}
+    max_p := [3]f32{-max(f32), -max(f32), -max(f32)}
+    for v, vi in verts {
+        pos_arr[vi]  = v.position
+        norm_arr[vi] = v.normal
+        uv_arr[vi]   = v.uv
+        min_p = linalg.min(min_p, v.position)
+        max_p = linalg.max(max_p, v.position)
+    }
+
+    pos_bytes  := v_cnt * size_of([3]f32)
+    norm_bytes := v_cnt * size_of([3]f32)
+    uv_bytes   := v_cnt * size_of([2]f32)
+    ind_bytes  := i_cnt * size_of(u32)
+
+    off_pos  := 0
+    off_norm := off_pos + pos_bytes
+    off_uv   := off_norm + norm_bytes
+    off_ind  := off_uv + uv_bytes
+    bin_raw_len := off_ind + ind_bytes
+    bin_pad_len := (bin_raw_len + 3) & ~int(3)
+
+    json_str := fmt.tprintf(
+        `{{"asset":{{"version":"2.0","generator":"Haati Engine"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"%s"}}],"meshes":[{{"name":"%s","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3,"mode":4}}]}}],"buffers":[{{"byteLength":%d}}],"bufferViews":[{{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":34962}},{{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":34962}},{{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":34962}},{{"buffer":0,"byteOffset":%d,"byteLength":%d,"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":%d,"type":"VEC3","min":[%.6f,%.6f,%.6f],"max":[%.6f,%.6f,%.6f]}},{{"bufferView":1,"componentType":5126,"count":%d,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":%d,"type":"VEC2"}},{{"bufferView":3,"componentType":5125,"count":%d,"type":"SCALAR"}}]}}`,
+        safe_name, safe_name,
+        bin_pad_len,
+        off_pos, pos_bytes,
+        off_norm, norm_bytes,
+        off_uv, uv_bytes,
+        off_ind, ind_bytes,
+        v_cnt, min_p.x, min_p.y, min_p.z, max_p.x, max_p.y, max_p.z,
+        v_cnt,
+        v_cnt,
+        i_cnt,
+    )
+    json_raw_len := len(json_str)
+    json_pad_len := (json_raw_len + 3) & ~int(3)
+    total_glb_len := 12 + 8 + json_pad_len + 8 + bin_pad_len
+
+    glb_buf := make([]u8, total_glb_len, context.temp_allocator)
+    write_u32_le :: #force_inline proc(dst: []u8, offset: int, val: u32) {
+        dst[offset + 0] = u8(val & 0xFF)
+        dst[offset + 1] = u8((val >> 8) & 0xFF)
+        dst[offset + 2] = u8((val >> 16) & 0xFF)
+        dst[offset + 3] = u8((val >> 24) & 0xFF)
+    }
+    write_u32_le(glb_buf, 0, 0x46546C67)
+    write_u32_le(glb_buf, 4, 2)
+    write_u32_le(glb_buf, 8, u32(total_glb_len))
+    write_u32_le(glb_buf, 12, u32(json_pad_len))
+    write_u32_le(glb_buf, 16, 0x4E4F534A)
+    copy(glb_buf[20 : 20 + json_raw_len], transmute([]u8)json_str)
+    for i in json_raw_len ..< json_pad_len {
+        glb_buf[20 + i] = 0x20
+    }
+    bin_chunk_off := 20 + json_pad_len
+    write_u32_le(glb_buf, bin_chunk_off + 0, u32(bin_pad_len))
+    write_u32_le(glb_buf, bin_chunk_off + 4, 0x004E4942)
+    bin_data := glb_buf[bin_chunk_off + 8 : bin_chunk_off + 8 + bin_pad_len]
+    copy(bin_data[off_pos  : off_pos  + pos_bytes],  slice.to_bytes(pos_arr))
+    copy(bin_data[off_norm : off_norm + norm_bytes], slice.to_bytes(norm_arr))
+    copy(bin_data[off_uv   : off_uv   + uv_bytes],   slice.to_bytes(uv_arr))
+    copy(bin_data[off_ind  : off_ind  + ind_bytes],  slice.to_bytes(inds))
+
+    if !os_write_file_atomic(out_path, glb_buf) {
+        return "", {}, false
+    }
+
+    disk_guid: Asset_GUID
+    if len(asset_db.root_path) > 0 {
+        asset_db_request_refresh()
+        if disk_id, g_ok := asset_db_get_guid(out_path); g_ok {
+            disk_guid = Asset_GUID(disk_id)
+        } else {
+            return "", {}, false
+        }
+    }
+    return strings.clone(out_path, alloc), disk_guid, true
 }
 

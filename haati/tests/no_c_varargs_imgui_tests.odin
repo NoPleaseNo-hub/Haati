@@ -177,10 +177,12 @@ _for_each_imgui_ast_file :: proc(
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
 	haati_dir, _ := filepath.join({repo_root, "haati"}, context.temp_allocator)
 	plugins_dir, _ := filepath.join({repo_root, "plugins"}, context.temp_allocator)
+	tools_dir, _ := filepath.join({repo_root, "tools"}, context.temp_allocator)
 
 	files := make([dynamic]string, context.temp_allocator)
 	_collect_repo_odin_files(haati_dir, &files, context.temp_allocator)
 	_collect_repo_odin_files(plugins_dir, &files, context.temp_allocator)
+	_collect_repo_odin_files(tools_dir, &files, context.temp_allocator)
 	testing.expect(t, len(files) > 50, "expected AST scanner to discover repo .odin files")
 
 	arena: mem.Dynamic_Arena
@@ -206,16 +208,16 @@ _for_each_imgui_ast_file :: proc(
 		}
 
 		ast_file: ^ast.File
-		{
-			context.allocator = arena_alloc
-			ast_file = ast.new(ast.File, tokenizer.Pos{}, tokenizer.Pos{})
-			ast_file.src = src
-			ast_file.fullpath = rel
-			p := parser.default_parser()
-			p.err = nil
-			p.warn = nil
-			_ = parser.parse_file(&p, ast_file)
-		}
+		prev_alloc := context.allocator
+		context.allocator = arena_alloc
+		ast_file = ast.new(ast.File, tokenizer.Pos{}, tokenizer.Pos{})
+		ast_file.src = src
+		ast_file.fullpath = rel
+		p := parser.default_parser()
+		p.err = nil
+		p.warn = nil
+		_ = parser.parse_file(&p, ast_file)
+		context.allocator = prev_alloc
 
 		aliases := make([dynamic]string, arena_alloc)
 		for imp in ast_file.imports {

@@ -31,10 +31,6 @@ toolbar_height :: proc() -> f32 {
 	return im.GetFrameHeight() + TOOLBAR_PAD_Y * 2
 }
 
-// Live-state play snapshot lives in library/ (never assets/): the AssetDB
-// walk must not see it, or refresh would mint a guid for a transient file.
-_PLAY_SCENE_SNAPSHOT_PATH :: "library/state_cache/play_scene_snapshot.scene"
-
 _play_thread: ^thread.Thread
 _play_proc_mu: sync.Mutex
 _play_active_proc: os.Process
@@ -60,9 +56,15 @@ _pkg_initialized: bool
 _pkg_save_scene_before_build: bool = true
 _pkg_launch_after_build: bool = true
 _pkg_include_console: bool = false
-_pkg_name_buf:  [128]u8
-_pkg_scene_buf: [260]u8
-_pkg_out_buf:   [260]u8
+_pkg_name_buf:    [128]u8
+_pkg_scene_buf:   [260]u8
+_pkg_out_buf:     [260]u8
+_pkg_title_buf:   [128]u8
+_pkg_ver_buf:     [64]u8
+_pkg_company_buf: [128]u8
+_pkg_bundle_buf:  [160]u8
+_pkg_icon_buf:    [260]u8
+_pkg_summary_mu:       sync.Mutex
 _pkg_last_summary_buf: [320]u8
 
 @(private = "file")
@@ -99,8 +101,26 @@ _sync_packager_defaults :: proc(force_scene := false) {
             out_default, _ := filepath.join({proj, "builds", "dist"}, context.temp_allocator)
             out_norm, _ := strings.replace_all(out_default, "\\", "/", context.temp_allocator)
             widgets.buf_set(_pkg_out_buf[:], out_norm)
+            if m, mok := engine.project_read_manifest(proj, context.temp_allocator); mok {
+                widgets.buf_set(_pkg_title_buf[:],   m.window_title != "" ? m.window_title : m.name)
+                widgets.buf_set(_pkg_ver_buf[:],     m.version != "" ? m.version : "0.1.0")
+                widgets.buf_set(_pkg_company_buf[:], m.company)
+                widgets.buf_set(_pkg_bundle_buf[:],  m.bundle_id)
+                widgets.buf_set(_pkg_icon_buf[:],    m.icon)
+            } else {
+                widgets.buf_set(_pkg_title_buf[:],   def_name)
+                widgets.buf_set(_pkg_ver_buf[:],     "0.1.0")
+                widgets.buf_set(_pkg_company_buf[:], "")
+                widgets.buf_set(_pkg_bundle_buf[:],  "")
+                widgets.buf_set(_pkg_icon_buf[:],    "")
+            }
         } else {
-            widgets.buf_set(_pkg_out_buf[:], "builds/dist")
+            widgets.buf_set(_pkg_out_buf[:],     "builds/dist")
+            widgets.buf_set(_pkg_title_buf[:],   def_name)
+            widgets.buf_set(_pkg_ver_buf[:],     "0.1.0")
+            widgets.buf_set(_pkg_company_buf[:], "")
+            widgets.buf_set(_pkg_bundle_buf[:],  "")
+            widgets.buf_set(_pkg_icon_buf[:],    "")
         }
         need_scene = true
     }
@@ -115,86 +135,26 @@ _sync_packager_defaults :: proc(force_scene := false) {
     }
 }
 
+@(private = "file")
+_save_packager_manifest_meta :: proc() {
+    if !engine.has_active_project() do return
+    proj := engine.active_project_root(context.temp_allocator)
+    m, ok := engine.project_read_manifest(proj, context.temp_allocator)
+    if !ok {
+        m.name = engine.active_project_name(context.temp_allocator)
+    }
+    m.window_title = strings.trim_space(widgets.buf_str(_pkg_title_buf[:]))
+    m.version      = strings.trim_space(widgets.buf_str(_pkg_ver_buf[:]))
+    m.company      = strings.trim_space(widgets.buf_str(_pkg_company_buf[:]))
+    m.bundle_id    = strings.trim_space(widgets.buf_str(_pkg_bundle_buf[:]))
+    m.icon         = strings.trim_space(widgets.buf_str(_pkg_icon_buf[:]))
+    _ = engine.project_write_manifest(proj, m)
+}
+
 @(menu_item={path="File/Package Standalone Game...", order=50, shortcut=""})
 package_standalone_game_menu :: proc() {
     _sync_packager_defaults()
     _pkg_open_requested = true
-}
-
-// A run configuration = one Odin PROGRAM in a package's run_configs/ folder
-// (docs/Plugins.md). The Play button compiles the selected one and runs it from
-// the REPO ROOT with the scene snapshot path as its argument; the config builds
-// and runs the game, forwarding that argument. Odin rather than sh because Odin
-// is already a hard dependency, so configs work on every OS the editor does.
-Run_Config :: struct {
-    id:     string,  // "pkg/name" — persisted in editor_settings.run_config
-    label:  cstring, // "pkg: name" — dropdown row
-    source: string,  // repo-root-relative path to the config's .odin file
-}
-
-_run_configs: [dynamic]Run_Config
-
-// Editor cwd is normalized to moonhug/, so packages sit at "packages" and
-// config source paths get the "haati/" prefix back for the repo-root spawn.
-_scan_run_configs :: proc() {
-    for &rc in _run_configs {
-        delete(rc.id)
-        delete(rc.label)
-        delete(rc.source)
-    }
-    clear(&_run_configs)
-
-    pkgs_root := engine.engine_packages_dir(context.temp_allocator)
-    if pkgs_root == "" do pkgs_root = "packages"
-    pkgs_dir, err := os.open(pkgs_root)
-    if err != nil do return
-    defer os.close(pkgs_dir)
-    pkgs, rerr := os.read_dir(pkgs_dir, -1, context.temp_allocator)
-    if rerr != nil do return
-    defer os.file_info_slice_delete(pkgs, context.temp_allocator)
-
-    for pkg in pkgs {
-        // Symlinked packages (samples installed via symlink) read as
-        // .Symlink — follow them like every other package scan.
-        if pkg.type != .Directory {
-            full, _ := filepath.join({pkgs_root, pkg.name}, context.temp_allocator)
-            if pkg.type != .Symlink || !os.is_dir(full) do continue
-        }
-        rc_path, _ := filepath.join({pkgs_root, pkg.name, "run_configs"}, context.temp_allocator)
-        rc_dir, rc_err := os.open(rc_path)
-        if rc_err != nil do continue
-        defer os.close(rc_dir)
-        files, f_err := os.read_dir(rc_dir, -1, context.temp_allocator)
-        if f_err != nil do continue
-        defer os.file_info_slice_delete(files, context.temp_allocator)
-        for file in files {
-            if file.type == .Directory || !strings.has_suffix(file.name, ".odin") do continue
-            name := strings.trim_suffix(file.name, ".odin")
-            append(&_run_configs, Run_Config{
-                id     = fmt.aprintf("%s/%s", pkg.name, name),
-                label  = fmt.caprintf("%s: %s", pkg.name, name),
-                source = fmt.aprintf("haati/packages/%s/run_configs/%s", pkg.name, file.name),
-            })
-        }
-    }
-}
-
-// Selected config, resolving the persisted id; empty selection prefers the
-// debug config (call-stack capture for console logs), then the first.
-_selected_run_config :: proc() -> ^Run_Config {
-    for &rc in _run_configs {
-        if rc.id == editor_settings.run_config do return &rc
-    }
-    for &rc in _run_configs {
-        if strings.has_suffix(rc.id, "run_debug") do return &rc
-    }
-    if len(_run_configs) > 0 do return &_run_configs[0]
-    return nil
-}
-
-_select_run_config :: proc(id: string) {
-    if editor_settings.run_config != "" do delete(editor_settings.run_config, runtime.default_allocator())
-    editor_settings.run_config = strings.clone(id, runtime.default_allocator())
 }
 
 // --- Composition -------------------------------------------------------------
@@ -230,12 +190,13 @@ Toolbar_Item :: struct {
 // Registered once at startup from view_chrome_generated.odin. Process-global,
 // so never borrows the caller's allocator.
 toolbar_add_item :: proc(zone: Toolbar_Zone, draw: proc(), order := 0, origin := "") {
-    context.allocator = runtime.default_allocator()
+    if _toolbar_items.allocator.procedure == nil {
+        _toolbar_items = make([dynamic]Toolbar_Item, 0, 16, runtime.default_allocator())
+    }
     append(&_toolbar_items, Toolbar_Item{zone = zone, draw = draw, order = order, origin = origin})
 }
 
 toolbar_shutdown :: proc() {
-    context.allocator = runtime.default_allocator()
     delete(_toolbar_items)
     _toolbar_items = nil
 }
@@ -350,13 +311,8 @@ draw_tool_bar :: proc() {
 // and the combo to its widest label, so the bar never shifts when a run starts
 // or a config is picked.
 
-MOD_HINT :: "\nAlt: dev run (no export), Shift: run last build, Alt+Shift: build only"
-NO_CONFIGS :: cstring("No run configs")
-
-// Explicit ### ids: the labels are icon-only, and imgui derives ids from
-// labels, so a Simulate button showing the same glyph would share the id.
+// Reference icon button size shared by icon-only toolbar buttons.
 BUTTON_PLAY_TEXT :: cstring(icons.ICON_MD_RUN_CONFIG + "###RunConfigPlay")
-BUTTON_SCENE_TEXT :: cstring(icons.ICON_MD_CONSTRUCTION + "###BuildRunCurrentScene")
 
 _toolbar_button_size :: proc(label: cstring) -> im.Vec2 {
     style := im.GetStyle()
@@ -413,24 +369,33 @@ _toolbar_package_game :: proc() {
 
     is_busy := phase != .Idle
     popup_open := !_toolbar_measuring && im.IsPopupOpen("##toolbar_package_popup", {})
-    if widgets.toggle_button(
+    clicked_pkg := widgets.toggle_button(
         icons.ICON_MD_DEPLOYED_CODE + " Package###ToolbarPackageBtn",
         is_busy || popup_open,
         {0, 0},
         p.accent_soft,
-    ) {
+    )
+    if _toolbar_measuring do return
+    pkg_btn_max := im.GetItemRectMax()
+    if clicked_pkg && !popup_open {
         _sync_packager_defaults()
         im.OpenPopup("##toolbar_package_popup")
     }
-    widgets.tooltip("Package Standalone Game (.exe + .pak + runtime DLLs)\nAlso available in File -> Package Standalone Game...")
+    if !popup_open && !im.IsPopupOpen("##toolbar_package_popup") {
+        widgets.tooltip("Package Standalone Game (.exe + .pak + runtime DLLs)\nAlso available in File -> Package Standalone Game...")
+    }
 
+    if vp := im.GetMainViewport(); vp != nil {
+        im.SetNextWindowViewport(vp.ID_)
+    }
+    im.SetNextWindowPos({pkg_btn_max.x, pkg_btn_max.y + 4.0}, .Always, {1.0, 0.0})
     im.SetNextWindowSizeConstraints({420, 0}, {560, 640}, nil, nil)
     if im.BeginPopup("##toolbar_package_popup") {
         if im.IsWindowAppearing() {
             _sync_packager_defaults()
         }
         widgets.popup_header(icons.ICON_MD_DEPLOYED_CODE, "Package Standalone Game")
-        im.TextDisabled("Builds an optimized standalone executable + packed .pak archive via mh package.")
+        im.TextDisabled("Builds an optimized standalone executable + packed .pak archive via haati package.")
         im.Spacing()
 
         im.AlignTextToFramePadding()
@@ -455,14 +420,57 @@ _toolbar_package_game :: proc() {
         widgets.input_text_buf("##pkg_out", _pkg_out_buf[:])
 
         im.Spacing()
+        if im.CollapsingHeader("App Identity, Version & Icon") {
+            meta_commit := false
+            im.AlignTextToFramePadding()
+            im.TextUnformatted("Window Title")
+            im.SetNextItemWidth(-1)
+            widgets.input_text_buf("##pkg_title", _pkg_title_buf[:])
+            if im.IsItemDeactivatedAfterEdit() do meta_commit = true
+
+            im.AlignTextToFramePadding()
+            im.TextUnformatted("Version (e.g. 0.1.0)")
+            im.SetNextItemWidth(-1)
+            widgets.input_text_buf("##pkg_ver", _pkg_ver_buf[:])
+            if im.IsItemDeactivatedAfterEdit() do meta_commit = true
+
+            im.AlignTextToFramePadding()
+            im.TextUnformatted("Company / Publisher")
+            im.SetNextItemWidth(-1)
+            widgets.input_text_buf("##pkg_company", _pkg_company_buf[:])
+            if im.IsItemDeactivatedAfterEdit() do meta_commit = true
+
+            im.AlignTextToFramePadding()
+            im.TextUnformatted("Bundle / App ID (e.g. com.studio.game)")
+            im.SetNextItemWidth(-1)
+            widgets.input_text_buf("##pkg_bundle", _pkg_bundle_buf[:])
+            if im.IsItemDeactivatedAfterEdit() do meta_commit = true
+
+            im.AlignTextToFramePadding()
+            im.TextUnformatted("App Icon (.png or .ico, project-relative)")
+            im.SetNextItemWidth(-1)
+            widgets.input_text_buf("##pkg_icon", _pkg_icon_buf[:])
+            if im.IsItemDeactivatedAfterEdit() do meta_commit = true
+            widgets.tooltip("Embedded into the Windows .exe resource, runtime window/taskbar icon, macOS bundle, and Linux .desktop launcher.")
+
+            if meta_commit && engine.has_active_project() {
+                _save_packager_manifest_meta()
+            }
+        }
+
+        im.Spacing()
         im.Separator()
         im.Checkbox("Save Active Scene Before Packaging", &_pkg_save_scene_before_build)
-        widgets.tooltip("Saves your current live scene edits and refreshes library/catalog.json before packing the .pak archive.")
+        widgets.tooltip("Saves your current live scene edits and refreshes library/catalog.bin before packing the .pak archive.")
         im.Checkbox("Launch Standalone Game After Build", &_pkg_launch_after_build)
         im.Checkbox("Include Debug Console Window", &_pkg_include_console)
         widgets.tooltip("Keep standard stdout/stderr console attached on Windows instead of -subsystem:windows.")
 
-        summary := widgets.buf_str(_pkg_last_summary_buf[:])
+        summary_local: [320]u8
+        sync.mutex_lock(&_pkg_summary_mu)
+        summary_local = _pkg_last_summary_buf
+        sync.mutex_unlock(&_pkg_summary_mu)
+        summary := widgets.buf_str(summary_local[:])
         if summary != "" || is_busy {
             im.Spacing()
             im.Separator()
@@ -477,7 +485,11 @@ _toolbar_package_game :: proc() {
 
         im.Spacing()
         im.Separator()
-        im.BeginDisabled(is_busy)
+        sim_blocking := sim_is_active()
+        if sim_blocking {
+            widgets.text_coloredf({0.95, 0.72, 0.22, 1.0}, "%s  Stop Play Mode before packaging.", icons.ICON_MD_WARNING)
+        }
+        im.BeginDisabled(is_busy || sim_blocking)
         btn_lbl: cstring = _pkg_launch_after_build \
             ? icons.ICON_MD_ROCKET_LAUNCH + "  Build & Launch Standalone" \
             : icons.ICON_MD_DEPLOYED_CODE + "  Build Standalone (.exe + .pak)"
@@ -488,7 +500,7 @@ _toolbar_package_game :: proc() {
         im.SameLine()
         if im.Button("Output Log", {-1, 0}) {
             menu.show_output = true
-            wnd.open(icons.TITLE_OUTPUT)
+            wnd.request_focus_by_title(icons.TITLE_OUTPUT)
         }
         im.EndPopup()
     }
@@ -497,11 +509,27 @@ _toolbar_package_game :: proc() {
 // Quick Antigravity Theme & Density Switcher in the main toolbar.
 @(toolbar={zone="right", order=15})
 _toolbar_theme_quick_picker :: proc() {
-    if im.Button(icons.ICON_MD_PALETTE + "###ToolbarThemeBtn", _toolbar_button_size(BUTTON_PLAY_TEXT)) {
+    slot := _toolbar_button_size(BUTTON_PLAY_TEXT)
+    if _toolbar_measuring {
+        im.Dummy(slot)
+        return
+    }
+    was_open := im.IsPopupOpen("##toolbar_theme_popup")
+    clicked  := widgets.icon_button_centered(icons.ICON_MD_PALETTE, "###ToolbarThemeBtn", slot)
+    btn_max  := im.GetItemRectMax()
+    if clicked && !was_open {
         im.OpenPopup("##toolbar_theme_popup")
     }
-    widgets.tooltip(fmt.ctprintf("Editor Theme: %s\nClick to switch theme or open Visuals Studio", thm.display_name(thm.active())))
+    if !was_open && !im.IsPopupOpen("##toolbar_theme_popup") {
+        widgets.tooltip(fmt.ctprintf("Editor Theme: %s\nClick to switch theme or open Visuals Studio", thm.display_name(thm.active())))
+    }
 
+    // Pin inside the main viewport and right-align cleanly below the toolbar button so
+    // ImGui never creates/destroys a transient secondary OS viewport or jumps on Frame 2.
+    if vp := im.GetMainViewport(); vp != nil {
+        im.SetNextWindowViewport(vp.ID_)
+    }
+    im.SetNextWindowPos({btn_max.x, btn_max.y + 4.0}, .Always, {1.0, 0.0})
     if im.BeginPopup("##toolbar_theme_popup") {
         p := thm.palette()
         im.TextColored(p.accent, icons.ICON_MD_PALETTE + "  Theme")
@@ -517,7 +545,7 @@ _toolbar_theme_quick_picker :: proc() {
         im.Separator()
         im.TextDisabled("Density")
         if im.MenuItem("Compact", nil, thm.density() == .Compact) do thm.set_density(.Compact)
-        if im.MenuItem("Clean (Antigravity)", nil, thm.density() == .Clean) do thm.set_density(.Clean)
+        if im.MenuItem("Clean (Default)", nil, thm.density() == .Clean) do thm.set_density(.Clean)
         if im.MenuItem("Spacious", nil, thm.density() == .Spacious) do thm.set_density(.Spacious)
         im.Separator()
         if im.MenuItem(icons.ICON_MD_TUNE + "  Themes & Visuals Studio...") {
@@ -536,7 +564,7 @@ _toolbar_relaunch :: proc() {
     im.SameLine(0, im.GetStyle().ItemSpacing.x)
     pending := relaunch_pending()
     im.BeginDisabled(pending)
-    if im.Button(icons.ICON_MD_REFRESH, _toolbar_button_size(BUTTON_PLAY_TEXT)) do relaunch_request()
+    if widgets.icon_button_centered(icons.ICON_MD_REFRESH, "###ToolbarRelaunchBtn", _toolbar_button_size(BUTTON_PLAY_TEXT)) do relaunch_request()
     im.EndDisabled()
     widgets.tooltip(
         pending \
@@ -593,6 +621,7 @@ _run_child :: proc(run_dir: string, command: []string, out_w, err_w: ^os.File) -
     process, err := os.process_start({
         working_dir = run_dir,
         command     = command,
+        env         = engine.env_with_bundled_odin_root(),
         stdout      = out_w,
         stderr      = err_w,
     })
@@ -743,7 +772,10 @@ _run_play_thread_proc :: proc(user_data: rawptr) {
     if is_package_job {
         sync.atomic_store(&_pkg_last_result, build_ok ? 1 : -1)
         if !build_ok {
-            widgets.buf_set(_pkg_last_summary_buf[:], fmt.tprintf("Packaging failed (exit code %d) — check Output Log", code))
+            msg := fmt.tprintf("Packaging failed (exit code %d) — check Output Log", code)
+            sync.mutex_lock(&_pkg_summary_mu)
+            widgets.buf_set(_pkg_last_summary_buf[:], msg)
+            sync.mutex_unlock(&_pkg_summary_mu)
         }
     }
     if build_ok && len(run_command) > 0 {
@@ -820,120 +852,12 @@ _play_dispatch_line :: proc(line: string) {
     output_view_append_line(l)
 }
 
-// Compiles the given run config (an Odin program, see Run_Config) and runs it —
-// bare for Play (the config's own scene), with the live-scene snapshot path for
-// the Build button. `id` only names the config binary, so two packages can each
-// ship a run.odin without colliding.
-// Toolbar modifier state at click time, forwarded to the config as flags the
-// rc procs honor (runconfig.FLAGS): plain = build, export, run the export.
-Run_Mode :: enum {
-	Build_And_Run,
-	Dev,        // Alt: build, run against the live library catalog, no export
-	Run_Only,   // Shift: run the last build, no compile, no staging
-	Build_Only, // Alt+Shift: build and stage, no run
-}
-
-_run_mode_from_modifiers :: proc() -> Run_Mode {
-	io := im.GetIO()
-	if io.KeyAlt && io.KeyShift do return .Build_Only
-	if io.KeyAlt do return .Dev
-	if io.KeyShift do return .Run_Only
-	return .Build_And_Run
-}
-
-run_app_play :: proc(id: string, source: string, with_current_scene := false, mode := Run_Mode.Build_And_Run) {
-    if _play_thread != nil && !thread.is_done(_play_thread) {
-        return
-    }
-    if _play_thread != nil {
-        thread.join(_play_thread)
-        thread.destroy(_play_thread)
-        _play_thread = nil
-    }
-    console_clear_on_play()
-    // Configs run from the REPO ROOT — the one canonical build cwd.
-    // The app normalizes its own runtime cwd back to haati/.
-    repo_root := engine.resolve_repo_root(context.temp_allocator)
-
-    // Config binaries sit in builds/ beside the game binaries they produce.
-    // Always rebuilt, so there is no staleness to invalidate and nothing to
-    // clean up. -file compiles the single config source, -ignore-unknown-
-    // attributes lets a config import engine or editor packages.
-    safe_id, _ := strings.replace_all(id, "/", "_", context.temp_allocator)
-    config_exe := fmt.tprintf("builds/run_config_%s%s", safe_id, runconfig.EXE_SUFFIX)
-    odin_exe := engine.resolve_odin_binary(context.temp_allocator)
-    build_parts := []string{
-        odin_exe, "build", source, "-file",
-        "-ignore-unknown-attributes", "-collection:haati=haati", "-collection:moonhug=haati",
-        fmt.tprintf("-out:%s", config_exe),
-    }
-
-    // The binary to RUN must be an absolute path. os.process_start resolves
-    // command[0] in the PARENT, before the child chdir's to working_dir: a bare
-    // name goes through PATH, but anything containing a '/' is opened relative to
-    // the EDITOR's cwd (moonhug/), not the repo root. Only `odin` and `sh` got
-    // away with being relative, because PATH resolved them.
-    config_exe_abs, _ := filepath.join({repo_root, config_exe}, context.temp_allocator)
-
-    // The Play button passes NOTHING: a run config works with its own pinned
-    // scene, so its build reproduces bare launches exactly. The Build button
-    // passes the LIVE scene state (a snapshot of the in-memory scene written
-    // outside assets/, so refresh never mints a guid for it) — unsaved edits
-    // run as-is, like Unity entering play mode with a dirty scene. The rc run
-    // procs forward it to the game; nested prefabs still resolve by guid.
-    run_parts := make([dynamic]string, context.temp_allocator)
-    append(&run_parts, config_exe_abs)
-    if with_current_scene {
-        if scene := engine.sm_scene_get_active(); scene != nil {
-            play_path := scene.path
-            if snapshot, sok := engine.scene_serialize(scene); sok {
-                defer delete(snapshot)
-                os.make_directory("library") // library/ is gitignored; fresh clones lack it
-                os.make_directory("library/state_cache")
-                if os.write_entire_file(_PLAY_SCENE_SNAPSHOT_PATH, snapshot) == nil {
-                    play_path = _PLAY_SCENE_SNAPSHOT_PATH
-                }
-            }
-            if len(play_path) > 0 do append(&run_parts, play_path)
-        }
-    }
-    switch mode {
-    case .Dev:        append(&run_parts, "--dev")
-    case .Build_Only: append(&run_parts, "--build-only")
-    case .Run_Only:   append(&run_parts, "--run-only")
-    case .Build_And_Run:
-    }
-
-    pa := runtime.default_allocator()
-    data, derr := new(RunPlayData, pa)
-    if derr != nil {
-        return
-    }
-    data.alloc = pa
-    rd, cerr := strings.clone(repo_root, pa)
-    if cerr != nil {
-        free(data, pa)
-        return
-    }
-    data.run_dir = rd
-    data.build_command = _clone_command(build_parts, pa)
-    data.run_command = _clone_command(run_parts[:], pa)
-    if data.build_command == nil || data.run_command == nil {
-        _destroy_run_play_data(data)
-        return
-    }
-
-    // Set before the spawn, not inside the thread, so there is no frame where the
-    // thread is alive but the toolbar still reads Idle.
-    sync.atomic_store(&_play_phase, Play_Phase.Compiling)
-    _play_thread = thread.create_and_start_with_data(data, _run_play_thread_proc)
-    if _play_thread == nil {
-        sync.atomic_store(&_play_phase, Play_Phase.Idle)
-        _destroy_run_play_data(data)
-    }
-}
-
 start_standalone_package_build :: proc(launch_after := true) {
+    if sim_is_active() {
+        log.warning("[Packager] Cannot package standalone game while Play Mode is active — stop simulation first.")
+        output_view_append_line("[Packager] Blocked: stop Play Mode before packaging so runtime simulation state is never saved over your scene.")
+        return
+    }
     if _play_thread != nil && !thread.is_done(_play_thread) {
         return
     }
@@ -943,6 +867,9 @@ start_standalone_package_build :: proc(launch_after := true) {
         _play_thread = nil
     }
     _sync_packager_defaults()
+    if engine.has_active_project() {
+        _save_packager_manifest_meta()
+    }
     console_clear_on_play()
     output_view_clear()
 
@@ -958,13 +885,13 @@ start_standalone_package_build :: proc(launch_after := true) {
         widgets.buf_set(_pkg_scene_buf[:], scene_rel)
     }
 
-    if _pkg_save_scene_before_build {
+    if _pkg_save_scene_before_build && !sim_is_active() {
         if scene := engine.sm_scene_get_active(); scene != nil {
             save_target := scene.path
             if len(save_target) == 0 {
                 save_target = scene_rel
             }
-            if len(save_target) > 0 {
+            if len(save_target) > 0 && engine.path_is_writable_in_active_project(save_target) {
                 {
                     prev_a := context.allocator
                     context.allocator = context.temp_allocator
@@ -974,12 +901,13 @@ start_standalone_package_build :: proc(launch_after := true) {
                         os.make_directory_all(dir)
                     }
                 }
-                engine.scene_save(scene, save_target)
-                asset_pipeline.asset_db_refresh_async()
-                if widgets.buf_str(_pkg_scene_buf[:]) == "" || scene.path == save_target {
-                    norm_s, _ := strings.replace_all(save_target, "\\", "/", context.temp_allocator)
-                    scene_rel = norm_s
-                    widgets.buf_set(_pkg_scene_buf[:], norm_s)
+                if engine.scene_save(scene, save_target) {
+                    asset_pipeline.asset_db_refresh_async()
+                    if widgets.buf_str(_pkg_scene_buf[:]) == "" || scene.path == save_target {
+                        norm_s, _ := strings.replace_all(save_target, "\\", "/", context.temp_allocator)
+                        scene_rel = norm_s
+                        widgets.buf_set(_pkg_scene_buf[:], norm_s)
+                    }
                 }
             }
         }
@@ -998,8 +926,12 @@ start_standalone_package_build :: proc(launch_after := true) {
     out_abs_norm, _ := strings.replace_all(out_abs, "\\", "/", context.temp_allocator)
 
     pkg_cmd := make([dynamic]string, context.temp_allocator)
+    if cli_bin, cli_ok := _cached_haati_cli(repo_root, context.temp_allocator); cli_ok {
+        append(&pkg_cmd, cli_bin, "package")
+    } else {
+        append(&pkg_cmd, odin_exe, "run", "tools/haati", "--", "package")
+    }
     append(&pkg_cmd,
-        odin_exe, "run", "tools/mh", "--", "package",
         fmt.tprintf("--out=%s", out_abs_norm),
         fmt.tprintf("--name=%s", app_name),
         fmt.tprintf("--scene=%s", scene_rel),
@@ -1007,6 +939,8 @@ start_standalone_package_build :: proc(launch_after := true) {
     if engine.has_active_project() {
         proj_norm, _ := strings.replace_all(engine.active_project_root(), "\\", "/", context.temp_allocator)
         append(&pkg_cmd, fmt.tprintf("--project=%s", proj_norm))
+    } else {
+        append(&pkg_cmd, "--no-project")
     }
     if _pkg_include_console {
         append(&pkg_cmd, "--console")
@@ -1014,7 +948,10 @@ start_standalone_package_build :: proc(launch_after := true) {
 
     exe_abs, _ := filepath.join({out_abs, fmt.tprintf("%s%s", app_name, runconfig.EXE_SUFFIX)}, context.temp_allocator)
     exe_disp, _ := strings.replace_all(exe_abs, "\\", "/", context.temp_allocator)
-    widgets.buf_set(_pkg_last_summary_buf[:], fmt.tprintf("%s + %s.pak", exe_disp, app_name))
+    pkg_msg := fmt.tprintf("%s + %s.pak", exe_disp, app_name)
+    sync.mutex_lock(&_pkg_summary_mu)
+    widgets.buf_set(_pkg_last_summary_buf[:], pkg_msg)
+    sync.mutex_unlock(&_pkg_summary_mu)
     output_view_append_line(fmt.tprintf("[Packager] Building standalone game -> %s", exe_disp))
 
     run_parts := make([dynamic]string, context.temp_allocator)
@@ -1041,8 +978,8 @@ start_standalone_package_build :: proc(launch_after := true) {
     data.run_dir = rd
     data.launch_dir = ld
     data.build_command = _clone_command(pkg_cmd[:], pa)
-    data.run_command = _clone_command(run_parts[:], pa)
-    if data.build_command == nil || data.run_command == nil {
+    data.run_command = _clone_command(run_parts[:], pa) if len(run_parts) > 0 else nil
+    if data.build_command == nil || (len(run_parts) > 0 && data.run_command == nil) {
         _destroy_run_play_data(data)
         return
     }
@@ -1059,10 +996,23 @@ start_standalone_package_build :: proc(launch_after := true) {
 join_play_thread :: proc() {
     sync.mutex_lock(&_play_proc_mu)
     _play_shutting_down = true
+    kill_pid := 0
     if _play_has_proc {
+        kill_pid = _play_active_proc.pid
         _ = os.process_kill(_play_active_proc)
     }
     sync.mutex_unlock(&_play_proc_mu)
+    when ODIN_OS == .Windows {
+        // Terminate any grandchild process (e.g. `odin build` or launched game) still holding
+        // inherited stdout/stderr pipe handles so stdout/stderr reader threads receive EOF.
+        if kill_pid > 0 {
+            if tp, tok := engine.bg_process_start_to_file("", {"taskkill.exe", "/F", "/T", "/PID", fmt.tprintf("%d", kill_pid)}); tok {
+                _, _ = engine.bg_process_wait(&tp, 2000)
+            }
+        }
+    } else {
+        _ = kill_pid
+    }
     if _play_thread != nil {
         thread.join(_play_thread)
         thread.destroy(_play_thread)

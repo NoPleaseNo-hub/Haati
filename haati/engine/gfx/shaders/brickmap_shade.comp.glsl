@@ -9,20 +9,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-struct BrickGeom {
-    uvec4 occ_coord;    // x = occ_lo, y = occ_hi, z = (bx & 0xFFFF) | ((by & 0xFFFF) << 16), w = bz
-    vec4  albedo_rough; // rgb = linear surface albedo, w = roughness
-    vec4  emissive_pad; // rgb = linear HDR emission, w = emissive flag
-};
-
-struct BrickRad {
-    vec4 face_rad[6];   // +X, -X, +Y, -Y, +Z, -Z (.a = exposed flag)
-};
-
-struct LumenEmitter {
-    vec4 pos_radius; // xyz = world pos, w = influence range (m)
-    vec4 rad_kind;   // rgb = linear HDR emission, w = physical source radius (m)
-};
+#include "brickmap_common.glsl"
 
 layout(std430, set = 0, binding = 0) readonly buffer SuperGrid    { uvec2     super_grid[]; };
 layout(std430, set = 0, binding = 1) readonly buffer BrickGrid    { uint      brick_grid[]; };
@@ -38,14 +25,6 @@ layout(set = 2, binding = 0) uniform BrickmapShadeUBO {
     vec4         sky_col_pad;     // rgb = linear sky tint, w = unused
     LumenEmitter emitters[32];
 };
-
-const ivec3 BM_VOX_DIM  = ivec3(512, 256, 512);
-const ivec3 BM_BRICK_DIM = ivec3(128, 64, 128);
-const ivec3 BM_SUPER_DIM = ivec3(32, 16, 32);
-
-bool brick_bit_is_set(uvec2 occ, int bit) {
-    return (bit < 32) ? (((occ.x >> uint(bit)) & 1u) != 0u) : (((occ.y >> uint(bit - 32)) & 1u) != 0u);
-}
 
 bool super_has_brick(ivec3 bc) {
     ivec3 sc = bc >> 2;
@@ -66,28 +45,8 @@ uvec2 load_neighbor_occ(ivec3 nbc) {
     }
     if (!super_has_brick(nbc)) return uvec2(0u);
     uint bi1 = load_brick_idx(nbc);
-    if (bi1 == 0u) return uvec2(0u);
+    if (bi1 == 0u || bi1 > counts.x) return uvec2(0u);
     return brick_geom[bi1 - 1u].occ_coord.xy;
-}
-
-uvec2 compute_exposed_mask(uvec2 occ, uvec2 nb, int f) {
-    uvec2 nb_solid;
-    if (f == 0) { // +X
-        nb_solid = ((occ >> 1u) & uvec2(0x77777777u)) | ((nb & uvec2(0x11111111u)) << 3u);
-    } else if (f == 1) { // -X
-        nb_solid = ((occ << 1u) & uvec2(0xEEEEEEEEu)) | ((nb & uvec2(0x88888888u)) >> 3u);
-    } else if (f == 2) { // +Y
-        nb_solid = ((occ >> 4u) & uvec2(0x0FFF0FFFu)) | ((nb & uvec2(0x000F000Fu)) << 12u);
-    } else if (f == 3) { // -Y
-        nb_solid = ((occ << 4u) & uvec2(0xFFF0FFF0u)) | ((nb & uvec2(0xF000F000u)) >> 12u);
-    } else if (f == 4) { // +Z
-        nb_solid.x = (occ.x >> 16u) | (occ.y << 16u);
-        nb_solid.y = (occ.y >> 16u) | (nb.x  << 16u);
-    } else { // -Z
-        nb_solid.x = (nb.y  >> 16u) | (occ.x << 16u);
-        nb_solid.y = (occ.x >> 16u) | (occ.y << 16u);
-    }
-    return occ & ~nb_solid;
 }
 
 vec3 exposed_local_centroid(uvec2 m, int cnt) {
@@ -135,7 +94,7 @@ bool bm_point_is_solid(vec3 wp) {
     ivec3 bc = iv >> 2;
     if (!super_has_brick(bc)) return false;
     uint bi1 = load_brick_idx(bc);
-    if (bi1 == 0u) return false;
+    if (bi1 == 0u || bi1 > counts.x) return false;
     int vbit = ((iv.z & 3) << 4) | ((iv.y & 3) << 2) | (iv.x & 3);
     return brick_bit_is_set(brick_geom[bi1 - 1u].occ_coord.xy, vbit);
 }
@@ -155,11 +114,13 @@ float trace_brickmap_shadow(vec3 ro_world, vec3 rd, float max_dist_m, bool ignor
         abs(rd.z) > 1e-6 ? (1.0 / rd.z) : 1e30
     );
 
-    for (int step = 0; step < 96; ++step) {
+    bool exited_vol = false;
+    for (int step = 0; step < 160; ++step) {
         if (t_cur >= t_max) break;
         vec3 p = ro_v + rd * t_cur;
         ivec3 iv = ivec3(floor(p));
         if (any(lessThan(iv, ivec3(0))) || any(greaterThanEqual(iv, BM_VOX_DIM))) {
+            exited_vol = true;
             break;
         }
         ivec3 bc = iv >> 2;
@@ -167,17 +128,17 @@ float trace_brickmap_shadow(vec3 ro_world, vec3 rd, float max_dist_m, bool ignor
         int s_idx = (sc.z * BM_SUPER_DIM.y + sc.y) * BM_SUPER_DIM.x + sc.x;
         uvec2 sm = super_grid[s_idx];
         if ((sm.x | sm.y) == 0u) {
-            t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 16) + 1e-3, t_cur + 1.0);
+            t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 16) + 1e-3, t_cur + 0.04);
             continue;
         }
         int s_bit = ((bc.z & 3) << 4) | ((bc.y & 3) << 2) | (bc.x & 3);
         if (!brick_bit_is_set(sm, s_bit)) {
-            t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 4) + 1e-3, t_cur + 0.5);
+            t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 4) + 1e-3, t_cur + 0.04);
             continue;
         }
         uint bi1 = load_brick_idx(bc);
-        if (bi1 == 0u) {
-            t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 4) + 1e-3, t_cur + 0.5);
+        if (bi1 == 0u || bi1 > counts.x) {
+            t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 4) + 1e-3, t_cur + 0.04);
             continue;
         }
         BrickGeom hit_g = brick_geom[bi1 - 1u];
@@ -187,9 +148,9 @@ float trace_brickmap_shadow(vec3 ro_world, vec3 rd, float max_dist_m, bool ignor
                 return 0.0;
             }
         }
-        t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 1) + 1e-3, t_cur + 0.25);
+        t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, 1) + 1e-3, t_cur + 0.04);
     }
-    return 1.0;
+    return (t_cur >= t_max || exited_vol) ? 1.0 : 0.0;
 }
 
 void main() {
@@ -233,7 +194,7 @@ void main() {
         int exposed_cnt = bitCount(exp_mask.x) + bitCount(exp_mask.y);
 
         if (exposed_cnt == 0) {
-            brick_rad[bi].face_rad[f] = vec4(0.0);
+            brick_rad[bi].face_rad[f] = uvec2(0u);
             continue;
         }
 
@@ -276,12 +237,51 @@ void main() {
                     vis_max = max(vis_max, v);
                 }
                 if (vis_cnt > 0.5) {
+                    bool straddling = (vis_min < 0.01 && vis_max > 0.5);
+                    // Distinguish enclosed roof/wall-corner straddling bricks (must stay strongly conservative
+                    // to seal dark rooms) from open-sky exterior shadow borders (deserve smooth 4-tap penumbra).
+                    bool enclosed_straddle = straddling && (trace_brickmap_shadow(p_face, vec3(0.0, 1.0, 0.0), 10.0, false) < 0.5);
+                    if (straddling && !enclosed_straddle && exposed_cnt >= 4) {
+                        if (!bm_point_is_solid(p_face)) {
+                            vis_sum += trace_brickmap_shadow(p_face, sun_dir, 64.0, false);
+                            vis_cnt += 1.0;
+                        }
+                        uint mid_x = exp_mask.x & 0xFFFF0000u;
+                        if (mid_x != 0u) {
+                            vec3 mp = exposed_bit_air_pt(base_iv, findLSB(mid_x), nf, vox);
+                            if (!bm_point_is_solid(mp)) {
+                                vis_sum += trace_brickmap_shadow(mp, sun_dir, 64.0, false);
+                                vis_cnt += 1.0;
+                            }
+                            int msb_mx = findMSB(mid_x);
+                            if (msb_mx != findLSB(mid_x)) {
+                                vec3 mp2 = exposed_bit_air_pt(base_iv, msb_mx, nf, vox);
+                                if (!bm_point_is_solid(mp2)) {
+                                    vis_sum += trace_brickmap_shadow(mp2, sun_dir, 64.0, false);
+                                    vis_cnt += 1.0;
+                                }
+                            }
+                        }
+                        uint mid_y = exp_mask.y & 0x0000FFFFu;
+                        if (mid_y != 0u) {
+                            int lsb_my = findLSB(mid_y);
+                            vec3 mp_lo = exposed_bit_air_pt(base_iv, 32 + lsb_my, nf, vox);
+                            if (!bm_point_is_solid(mp_lo)) {
+                                vis_sum += trace_brickmap_shadow(mp_lo, sun_dir, 64.0, false);
+                                vis_cnt += 1.0;
+                            }
+                            int msb_my = findMSB(mid_y);
+                            if (msb_my != lsb_my) {
+                                vec3 mp_hi = exposed_bit_air_pt(base_iv, 32 + msb_my, nf, vox);
+                                if (!bm_point_is_solid(mp_hi)) {
+                                    vis_sum += trace_brickmap_shadow(mp_hi, sun_dir, 64.0, false);
+                                    vis_cnt += 1.0;
+                                }
+                            }
+                        }
+                    }
                     float vis_avg = vis_sum / vis_cnt;
-                    // Corner/overhang bricks (partially abutted by a perpendicular slab) stay conservative
-                    // so 1 sunlit exterior lip voxel never illuminates the shadowed inner crease.
-                    sun_vis = (exposed_cnt < 16 && vis_min < 0.01 && vis_max > 0.5)
-                        ? mix(vis_avg, vis_min, 0.72)
-                        : vis_avg;
+                    sun_vis = enclosed_straddle ? mix(vis_avg, 0.0, 0.92) : vis_avg;
                 } else {
                     sun_vis = trace_brickmap_shadow(p_face, sun_dir, 64.0, false);
                 }
@@ -290,13 +290,47 @@ void main() {
 
         float sky_vis = 0.0;
         if (amb > 1e-4 && nf.y >= -0.15) {
-            vec3 dir_z = normalize(nf * 0.35 + vec3(0.0, 0.94, 0.0));
-            vec3 dir_h = normalize(nf * 0.82 + vec3(0.0, 0.57, 0.0));
-            sky_vis = 0.65 * trace_brickmap_shadow(p_face, dir_z, 14.0, false)
-                    + 0.35 * trace_brickmap_shadow(p_face, dir_h, 14.0, false);
+            if (nf.y > 0.55) {
+                // Upward floor faces: sample zenith + 4 diagonal 44°-elevation sky-escape rays so
+                // floating objects don't collapse brickmap sky bounce into a second vertical shadow,
+                // while sealed dark rooms still block all 5 hemisphere rays.
+                float vz = trace_brickmap_shadow(p_face, vec3(0.0, 1.0, 0.0), 14.0, false);
+                float vd = 0.25 * (
+                    trace_brickmap_shadow(p_face, vec3( 0.719, 0.695,  0.000), 10.0, false) +
+                    trace_brickmap_shadow(p_face, vec3(-0.719, 0.695,  0.000), 10.0, false) +
+                    trace_brickmap_shadow(p_face, vec3( 0.000, 0.695,  0.719), 10.0, false) +
+                    trace_brickmap_shadow(p_face, vec3( 0.000, 0.695, -0.719), 10.0, false)
+                );
+                sky_vis = 0.20 * vz + 0.80 * vd;
+            } else {
+                vec3 dir_z = normalize(nf * 0.35 + vec3(0.0, 0.94, 0.0));
+                vec3 dir_h = normalize(nf * 0.82 + vec3(0.0, 0.57, 0.0));
+                float vz_c = trace_brickmap_shadow(p_face, dir_z, 14.0, false);
+                float vh_c = trace_brickmap_shadow(p_face, dir_h, 14.0, false);
+                float sv_min = 0.65 * vz_c + 0.35 * vh_c;
+                float sv_max = sv_min;
+                if (exp_mask.x != 0u) {
+                    vec3 tp0 = exposed_bit_air_pt(base_iv, findLSB(exp_mask.x), nf, vox);
+                    if (!bm_point_is_solid(tp0)) {
+                        float s0 = 0.65 * trace_brickmap_shadow(tp0, dir_z, 14.0, false) + 0.35 * trace_brickmap_shadow(tp0, dir_h, 14.0, false);
+                        sv_min = min(sv_min, s0);
+                        sv_max = max(sv_max, s0);
+                    }
+                }
+                if (exp_mask.y != 0u) {
+                    vec3 tp1 = exposed_bit_air_pt(base_iv, 32 + findMSB(exp_mask.y), nf, vox);
+                    if (!bm_point_is_solid(tp1)) {
+                        float s1 = 0.65 * trace_brickmap_shadow(tp1, dir_z, 14.0, false) + 0.35 * trace_brickmap_shadow(tp1, dir_h, 14.0, false);
+                        sv_min = min(sv_min, s1);
+                        sv_max = max(sv_max, s1);
+                    }
+                }
+                sky_vis = (sv_min < 0.05 && sv_max > 0.35) ? sv_min : 0.5 * (sv_min + sv_max);
+            }
         }
 
-        vec3 rad = albedo * (sun_col * (ndotl * sun_vis) + sky_col * (amb * sky_vis)) + emissive * 0.40;
+        const float INV_PI = 0.318309886;
+        vec3 rad = (albedo * INV_PI) * (sun_col * (ndotl * sun_vis)) + albedo * (sky_col * (amb * sky_vis)) + emissive * 0.40;
 
         for (uint ei = 0u; ei < n_emit; ++ei) {
             vec3 to_l = emitters[ei].pos_radius.xyz - p_face;
@@ -317,9 +351,9 @@ void main() {
 
             float sh_dist = dist - max(src_r * 1.15, 0.35);
             float vis_e = (sh_dist > 0.15) ? trace_brickmap_shadow(p_face, L, sh_dist, true) : 1.0;
-            rad += max(emitters[ei].rad_kind.rgb, vec3(0.0)) * (ndotl_e * att * vis_e * 0.65) * albedo;
+            rad += max(emitters[ei].rad_kind.rgb, vec3(0.0)) * (ndotl_e * att * vis_e * 0.65) * (albedo * INV_PI);
         }
 
-        brick_rad[bi].face_rad[f] = vec4(max(rad, vec3(0.0)), 1.0);
+        brick_rad[bi].face_rad[f] = pack_face_rad(vec4(clamp(rad, vec3(0.0), vec3(65000.0)), 1.0));
     }
 }

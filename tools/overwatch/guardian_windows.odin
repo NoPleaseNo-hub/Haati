@@ -320,10 +320,12 @@ _walk_remote_thread_pcs :: proc(h_proc: win32.HANDLE, tid: u32, pcs: []u64) -> (
 
 @(private = "file")
 _format_remote_stack :: proc(
-	b:          ^strings.Builder,
-	h_proc:     win32.HANDLE,
-	syms_ready: bool,
-	pcs:        []u64,
+	b:            ^strings.Builder,
+	h_proc:       win32.HANDLE,
+	syms_ready:   bool,
+	pcs:          []u64,
+	engine_root:  string,
+	project_root: string,
 ) -> (first_any_frame, first_user_frame: string, mentions_job_wait: bool, is_idle_wait: bool) {
 	if len(pcs) == 0 {
 		fmt.sbprintln(b, "  (no frames walked)")
@@ -351,7 +353,8 @@ _format_remote_stack :: proc(
 			disp32: win32.DWORD = 0
 			if win32.SymGetLineFromAddrW64(h_proc, win32.DWORD64(addr), &disp32, &line_info) != win32.FALSE && line_info.FileName != nil {
 				if df, derr := win32.wstring_to_utf8(line_info.FileName, -1, context.temp_allocator); derr == nil && df != "" {
-					file_loc = fmt.tprintf(" (%s:%d)", df, line_info.LineNumber)
+					red_df := ow.redact_report_path(df, engine_root, project_root, context.temp_allocator)
+					file_loc = fmt.tprintf(" (%s:%d)", red_df, line_info.LineNumber)
 				}
 			}
 		}
@@ -387,6 +390,8 @@ _append_busy_worker_stacks :: proc(
 	editor_pid:     u32,
 	main_thread_id: u32,
 	syms_ready:     bool,
+	engine_root:    string,
+	project_root:   string,
 ) {
 	snap := win32.CreateToolhelp32Snapshot(win32.TH32CS_SNAPTHREAD, 0)
 	if snap == nil || snap == win32.INVALID_HANDLE_VALUE do return
@@ -403,7 +408,7 @@ _append_busy_worker_stacks :: proc(
 			w_count, _ := _walk_remote_thread_pcs(h_proc, u32(te.th32ThreadID), w_pcs[:])
 			if w_count > 0 {
 				tmp_b := strings.builder_make(0, 1024, context.temp_allocator)
-				_, _, _, is_idle := _format_remote_stack(&tmp_b, h_proc, syms_ready, w_pcs[:w_count])
+				_, _, _, is_idle := _format_remote_stack(&tmp_b, h_proc, syms_ready, w_pcs[:w_count], engine_root, project_root)
 				if !is_idle {
 					if emitted == 0 {
 						fmt.sbprintln(b, "")
@@ -431,6 +436,8 @@ capture_remote_thread_hang_stack :: proc(
 	label:          string,
 	stall_ms:       f64,
 	allocator       := context.temp_allocator,
+	engine_root:    string = "",
+	project_root:   string = "",
 ) -> (top_frame: string, full_log: string) {
 	pcs: [48]u64
 
@@ -454,14 +461,14 @@ capture_remote_thread_hang_stack :: proc(
 	fmt.sbprintln(&b, "")
 	fmt.sbprintln(&b, "Stack Trace (Captured Out-of-Process via DbgHelp StackWalk64):")
 
-	first_any_frame, first_user_frame, mentions_job_wait, _ := _format_remote_stack(&b, h_proc, syms_ready, pcs[:pc_count])
+	first_any_frame, first_user_frame, mentions_job_wait, _ := _format_remote_stack(&b, h_proc, syms_ready, pcs[:pc_count], engine_root, project_root)
 	if mentions_job_wait {
-		_append_busy_worker_stacks(&b, h_proc, editor_pid, main_thread_id, syms_ready)
+		_append_busy_worker_stacks(&b, h_proc, editor_pid, main_thread_id, syms_ready, engine_root, project_root)
 	}
 
 	logs_dir, _ := filepath.join({logs_base_dir, "logs"}, context.temp_allocator)
 	_ = os.make_directory_all(logs_dir)
-	txt := strings.to_string(b)
+	txt := ow.redact_report_text(strings.to_string(b), engine_root, project_root, context.temp_allocator)
 	hang_pid_path, _  := filepath.join({logs_dir, fmt.tprintf("hang_%d.log", editor_pid)}, context.temp_allocator)
 	hang_last_path, _ := filepath.join({logs_dir, "hang_last.log"}, context.temp_allocator)
 	_ = os.write_entire_file(hang_pid_path, transmute([]u8)txt)
@@ -471,6 +478,7 @@ capture_remote_thread_hang_stack :: proc(
 	if chosen_top == "" {
 		chosen_top = ow.phase_name(phase)
 	}
+	chosen_top = ow.redact_report_text(chosen_top, engine_root, project_root, context.temp_allocator)
 	return strings.clone(chosen_top, allocator), strings.clone(txt, allocator)
 }
 
@@ -583,8 +591,11 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 		hb_ns     := intrinsics.atomic_load_explicit(&hdr.heartbeat_ns, .Acquire)
 		blk_depth := intrinsics.atomic_load_explicit(&hdr.legit_blocking_depth, .Acquire)
 		clean     := intrinsics.atomic_load_explicit(&hdr.clean_exit, .Acquire) != 0
+		if clean {
+			break
+		}
 		is_dbg    := ow.is_process_being_debugged(u32(cfg.editor_pid))
-		now_ns    := time.now()._nsec
+		now_ns    := time.tick_now()._nsec
 		stall_ms  := hb_ns > 0 ? f64(now_ns - hb_ns) / 1_000_000.0 : 0.0
 		stalled   := hb_ns > 0 && blk_depth <= 0 && !clean && !is_dbg && stall_ms >= f64(cfg.hang_timeout_ms)
 
@@ -601,6 +612,7 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 			stuck_label := ow.read_fixed_str(hdr.inflight_label[:])
 			if !hang_captured {
 				tid := intrinsics.atomic_load_explicit(&hdr.main_thread_id, .Acquire)
+				crashed_proj := guardian_extract_project_root(cfg)
 				top_f, full_l := capture_remote_thread_hang_stack(
 					h_proc,
 					u32(cfg.editor_pid),
@@ -610,6 +622,8 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 					stuck_label,
 					stall_ms,
 					context.allocator,
+					cfg.repo_root,
+					crashed_proj,
 				)
 				delete(last_hang_top)
 				delete(last_hang_excerpt)
@@ -629,7 +643,7 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 
 			if _hp.want_wait {
 				_hp.want_wait = false
-				snooze_until_ns = time.now()._nsec + i64(10 * time.Second)
+				snooze_until_ns = time.tick_now()._nsec + i64(10 * time.Second)
 				_hang_prompt_close()
 			} else if !cfg.headless {
 				_hp.editor_pid    = u32(cfg.editor_pid)
@@ -672,13 +686,17 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 	}
 	session_reset_for_reuse(&g_session)
 
+	was_hang_kill := hang_killed || intrinsics.atomic_load_explicit(&hdr.hang_kill_requested, .Acquire) != 0
+	if intrinsics.atomic_load_explicit(&hdr.clean_exit, .Acquire) != 0 && !was_hang_kill {
+		return 0
+	}
+
 	// Wait briefly until kernel confirms process exit code
 	_ = win32.WaitForSingleObject(h_proc, 1000)
 	exit_code: win32.DWORD = 0
 	_ = win32.GetExitCodeProcess(h_proc, &exit_code)
-	was_hang_kill := hang_killed || intrinsics.atomic_load_explicit(&hdr.hang_kill_requested, .Acquire) != 0
 
-	if (exit_code == 0 || intrinsics.atomic_load_explicit(&hdr.clean_exit, .Acquire) != 0) && !was_hang_kill {
+	if exit_code == 0 && !was_hang_kill {
 		return 0
 	}
 

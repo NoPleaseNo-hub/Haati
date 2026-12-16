@@ -1,7 +1,7 @@
 package main
 
-// `mh deps [name ...]` (docs/Plugins.md, "Plugin manifest"): gathers each
-// package's dependencies into its mh_plugin.json. Packages are the plugins in
+// `haati deps [name ...]` (docs/Plugins.md, "Plugin manifest"): gathers each
+// package's dependencies into its haati.plugin. Packages are the plugins in
 // plugins/ and the samples in plugins/<name>/samples/, installed or not. With
 // names, only those.
 //
@@ -20,12 +20,12 @@ package main
 // manual edit. A package without a manifest gets one, with a new guid.
 
 import "core:crypto"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import catalog "haati:engine/catalog"
 import "haati:prebuild/gen_facts"
 
 PLUGINS_DIR :: "plugins"
@@ -42,7 +42,7 @@ main :: proc() {
 	for arg in os.args[1:] {
 		dir, has := dirs[arg]
 		if !has {
-			fmt.eprintfln("mh deps: no plugin or sample named %q in %s/", arg, PLUGINS_DIR)
+			fmt.eprintfln("haati deps: no plugin or sample named %q in %s/", arg, PLUGINS_DIR)
 			os.exit(1)
 		}
 		append(&targets, gen_facts.Plugin_Folder{name = arg, dir = dir})
@@ -87,7 +87,7 @@ _gather :: proc(p: gen_facts.Plugin_Folder, dirs: map[string]string, owners: map
 	m, has_manifest, ok := gen_facts.plugin_manifest_read(p.dir)
 	path := strings.join({p.dir, gen_facts.PLUGIN_MANIFEST}, "/", context.temp_allocator)
 	if has_manifest && !ok {
-		fmt.eprintfln("mh deps: %s does not parse, fix or delete it", path)
+		fmt.eprintfln("haati deps: %s does not parse, fix or delete it", path)
 		return false
 	}
 	if !has_manifest {
@@ -95,7 +95,7 @@ _gather :: proc(p: gen_facts.Plugin_Folder, dirs: map[string]string, owners: map
 		m = gen_facts.Plugin_Manifest{name = p.name, guid = uuid.to_string(uuid.generate_v4(), context.temp_allocator)}
 	}
 	if m.name != p.name {
-		fmt.eprintfln("mh deps: %s names the plugin %q, its folder is %q", path, m.name, p.name)
+		fmt.eprintfln("haati deps: %s names the plugin %q, its folder is %q", path, m.name, p.name)
 		return false
 	}
 
@@ -124,24 +124,18 @@ _gather :: proc(p: gen_facts.Plugin_Folder, dirs: map[string]string, owners: map
 
 	m.dependencies = merged[:]
 	if !_write(path, m) {
-		fmt.eprintfln("mh deps: failed to write %s", path)
+		fmt.eprintfln("haati deps: failed to write %s", path)
 		return false
 	}
 	return true
 }
 
-// The manifest in a fixed key order, one dependency list per line.
+// The manifest in fixed Haati-KV key order (`haati.plugin`).
 _write :: proc(path: string, m: gen_facts.Plugin_Manifest) -> bool {
-	quote :: proc(s: string) -> string {
-		data, err := json.marshal(s, allocator = context.temp_allocator)
-		return string(data) if err == nil else "\"\""
-	}
-	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, "{{\n  \"name\": %s,\n  \"guid\": %s,\n  \"description\": %s,\n  \"dependencies\": [", quote(m.name), quote(m.guid), quote(m.description))
-	for d, i in m.dependencies {
-		if i > 0 do strings.write_string(&b, ", ")
-		strings.write_string(&b, quote(d))
-	}
-	strings.write_string(&b, "]\n}\n")
-	return os.write_entire_file(path, transmute([]byte)strings.to_string(b)) == nil
+	text := catalog.kv_format_plugin_manifest(
+		m.name, m.guid, m.description, m.dependencies,
+		m.editor_only, m.disabled_by_default,
+		context.temp_allocator,
+	)
+	return os.write_entire_file(path, transmute([]byte)text) == nil
 }

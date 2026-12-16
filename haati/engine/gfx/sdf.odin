@@ -13,12 +13,12 @@ WORLD_SDF_MAX_OBBS   :: 1024
 WORLD_SDF_MAX_HULLS  :: 2048
 WORLD_SDF_MAX_PLANES :: 32768
 WORLD_SDF_MAX_CUTS   :: 256
-WORLD_SDF_NEAR_SLOT  :: 10
-WORLD_SDF_FAR_SLOT   :: 11
+WORLD_SDF_NEAR_SLOT  :: 14
+WORLD_SDF_FAR_SLOT   :: 15
 LUMEN_MAX_EMITTERS   :: 32
 
 SDF_OBB :: struct {
-	center_pad:   [4]f32, // xyz = world center
+	center_pad:   [4]f32, // xyz = world center, w = shape_kind (0 = oriented box, 1 = ellipsoid/sphere)
 	axis_x_hx:    [4]f32, // xyz = unit local X, w = half-extent X
 	axis_y_hy:    [4]f32, // xyz = unit local Y, w = half-extent Y
 	axis_z_hz:    [4]f32, // xyz = unit local Z, w = half-extent Z
@@ -133,32 +133,65 @@ _sdf_init_fallbacks :: proc() -> bool {
 
 @(private)
 _sdf_clear_1x1_fallbacks :: proc(cmd: ^sdl.GPUCommandBuffer) {
-	if _sdf_gpu.fallback_1x1_cleared || _pass.active || cmd == nil || _gfx.device == nil do return
+	if _sdf_gpu.fallback_1x1_cleared || cmd == nil || _gfx.device == nil do return
 	if !_sdf_init_fallbacks() do return
-	_sdf_gpu.fallback_1x1_cleared = true
 	// Zero/transition the three 1x1x1 D3 fallback textures once via CopyPass (no compute shader needed).
 	tb := sdl.CreateGPUTransferBuffer(_gfx.device, {usage = .UPLOAD, size = 16})
 	if tb == nil do return
 	defer sdl.ReleaseGPUTransferBuffer(_gfx.device, tb)
 	mapped := sdl.MapGPUTransferBuffer(_gfx.device, tb, false)
 	if mapped == nil do return
-	// 8 bytes zero for R16G16B16A16_FLOAT, [2]u8 for R16_FLOAT (0x5640 = +100.0 in f16) at offset 8
+	// [0..8): zero R16G16B16A16_FLOAT (8-byte aligned), [8..10): R16_FLOAT +100.0 (2-byte aligned),
+	// [12..16): R8G8B8A8_UNORM fallback normal (4-byte aligned per Vulkan bufferOffset spec).
 	bytes := (cast(^[16]u8)mapped)
 	bytes^ = {}
-	bytes[8] = 0x40
-	bytes[9] = 0x56
-	bytes[10] = 128
-	bytes[11] = 255
+	bytes[8]  = 0x40
+	bytes[9]  = 0x56
 	bytes[12] = 128
 	bytes[13] = 255
+	bytes[14] = 128
+	bytes[15] = 255
 	sdl.UnmapGPUTransferBuffer(_gfx.device, tb)
 
 	cp := sdl.BeginGPUCopyPass(cmd)
 	if cp == nil do return
-	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 8, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.fallback_tex, w = 1, h = 1, d = 1}, false)
-	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 0, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.rad_fallback_tex, w = 1, h = 1, d = 1}, false)
-	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 10, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.norm_fallback_tex, w = 1, h = 1, d = 1}, false)
+	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 8,  pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.fallback_tex, w = 1, h = 1, d = 1}, false)
+	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 0,  pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.rad_fallback_tex, w = 1, h = 1, d = 1}, false)
+	sdl.UploadToGPUTexture(cp, {transfer_buffer = tb, offset = 12, pixels_per_row = 1, rows_per_layer = 1}, {texture = _sdf_gpu.norm_fallback_tex, w = 1, h = 1, d = 1}, false)
 	sdl.EndGPUCopyPass(cp)
+	_sdf_gpu.fallback_1x1_cleared = true
+}
+
+@(private = "file")
+_sdf_release_cascade_resources :: proc() {
+	if _gfx.device != nil {
+		if _sdf_gpu.pipe      != nil do sdl.ReleaseGPUComputePipeline(_gfx.device, _sdf_gpu.pipe)
+		if _sdf_gpu.tex_near  != nil do sdl.ReleaseGPUTexture(_gfx.device, _sdf_gpu.tex_near)
+		if _sdf_gpu.tex_far   != nil do sdl.ReleaseGPUTexture(_gfx.device, _sdf_gpu.tex_far)
+		if _sdf_gpu.rad_near  != nil do sdl.ReleaseGPUTexture(_gfx.device, _sdf_gpu.rad_near)
+		if _sdf_gpu.rad_far   != nil do sdl.ReleaseGPUTexture(_gfx.device, _sdf_gpu.rad_far)
+		if _sdf_gpu.norm_near != nil do sdl.ReleaseGPUTexture(_gfx.device, _sdf_gpu.norm_near)
+		if _sdf_gpu.norm_far  != nil do sdl.ReleaseGPUTexture(_gfx.device, _sdf_gpu.norm_far)
+		if _sdf_gpu.obb_buf   != nil do sdl.ReleaseGPUBuffer(_gfx.device, _sdf_gpu.obb_buf)
+		if _sdf_gpu.hull_buf  != nil do sdl.ReleaseGPUBuffer(_gfx.device, _sdf_gpu.hull_buf)
+		if _sdf_gpu.plane_buf != nil do sdl.ReleaseGPUBuffer(_gfx.device, _sdf_gpu.plane_buf)
+		if _sdf_gpu.cut_buf   != nil do sdl.ReleaseGPUBuffer(_gfx.device, _sdf_gpu.cut_buf)
+		if _sdf_gpu.transfer  != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, _sdf_gpu.transfer)
+	}
+	_sdf_gpu.pipe = nil
+	_sdf_gpu.tex_near = nil
+	_sdf_gpu.tex_far = nil
+	_sdf_gpu.rad_near = nil
+	_sdf_gpu.rad_far = nil
+	_sdf_gpu.norm_near = nil
+	_sdf_gpu.norm_far = nil
+	_sdf_gpu.obb_buf = nil
+	_sdf_gpu.hull_buf = nil
+	_sdf_gpu.plane_buf = nil
+	_sdf_gpu.cut_buf = nil
+	_sdf_gpu.transfer = nil
+	_sdf_gpu.has_baked = {}
+	_sdf_gpu.uploaded_gen = 0
 }
 
 @(private)
@@ -171,33 +204,19 @@ _sdf_ensure_init :: proc() -> bool {
 _sdf_init :: proc() -> bool {
 	if _gfx.device == nil do return false
 	if !_sdf_init_fallbacks() do return false
-
-	formats := sdl.GetGPUShaderFormats(_gfx.device)
-	info := sdl.GPUComputePipelineCreateInfo{
-		num_readonly_storage_buffers   = 4,
-		num_readwrite_storage_textures = 3,
-		num_uniform_buffers            = 1,
-		threadcount_x                  = 4,
-		threadcount_y                  = 4,
-		threadcount_z                  = 4,
-	}
-	if .MSL in formats {
-		info.format     = {.MSL}
-		info.entrypoint = "main0"
-		info.code       = raw_data(_SDF_BAKE_COMP_MSL)
-		info.code_size  = len(_SDF_BAKE_COMP_MSL)
-	} else if .SPIRV in formats {
-		info.format     = {.SPIRV}
-		info.entrypoint = "main"
-		info.code       = raw_data(_SDF_BAKE_COMP_SPV)
-		info.code_size  = len(_SDF_BAKE_COMP_SPV)
-	} else {
+	if !sdl.GPUTextureSupportsFormat(_gfx.device, .R16_FLOAT, .D3, {.SAMPLER, .COMPUTE_STORAGE_WRITE}) ||
+	   !sdl.GPUTextureSupportsFormat(_gfx.device, .R16G16B16A16_FLOAT, .D3, {.SAMPLER, .COMPUTE_STORAGE_WRITE}) ||
+	   !sdl.GPUTextureSupportsFormat(_gfx.device, .R8G8B8A8_UNORM, .D3, {.SAMPLER, .COMPUTE_STORAGE_WRITE}) {
 		return false
 	}
 
-	_sdf_gpu.pipe = sdl.CreateGPUComputePipeline(_gfx.device, info)
+	_sdf_gpu.pipe = _create_compute_pipeline(
+		_SDF_BAKE_COMP_SPV, _SDF_BAKE_COMP_MSL,
+		num_ro_buffers = 4, num_rw_textures = 3, num_uniform_buffers = 1,
+		threadcount_x = 4, threadcount_y = 4, threadcount_z = 4,
+	)
 	if _sdf_gpu.pipe == nil {
-		_sdf_shutdown()
+		_sdf_release_cascade_resources()
 		return false
 	}
 
@@ -246,7 +265,7 @@ _sdf_init :: proc() -> bool {
 	   _sdf_gpu.rad_near == nil || _sdf_gpu.rad_far == nil || _sdf_gpu.rad_fallback_tex == nil ||
 	   _sdf_gpu.norm_near == nil || _sdf_gpu.norm_far == nil || _sdf_gpu.norm_fallback_tex == nil ||
 	   _sdf_gpu.obb_buf == nil || _sdf_gpu.hull_buf == nil || _sdf_gpu.plane_buf == nil || _sdf_gpu.cut_buf == nil || _sdf_gpu.transfer == nil {
-		_sdf_shutdown()
+		_sdf_release_cascade_resources()
 		return false
 	}
 	return true
@@ -278,21 +297,27 @@ _sdf_shutdown :: proc() {
 _sdf_ensure_fallback_initialized :: proc(cmd: ^sdl.GPUCommandBuffer) {
 	if _sdf_gpu.fallback_cleared || cmd == nil do return
 	if !_sdf_ensure_init() do return
-	_sdf_gpu.fallback_cleared = true
 	inputs := [4]^sdl.GPUBuffer{_sdf_gpu.obb_buf, _sdf_gpu.hull_buf, _sdf_gpu.plane_buf, _sdf_gpu.cut_buf}
+	all_ok := true
 	for tex in ([3]struct {s: ^sdl.GPUTexture, r: ^sdl.GPUTexture, n: ^sdl.GPUTexture, d: u32}{
 		{_sdf_gpu.fallback_tex, _sdf_gpu.rad_fallback_tex, _sdf_gpu.norm_fallback_tex, 1},
 		{_sdf_gpu.tex_near, _sdf_gpu.rad_near, _sdf_gpu.norm_near, WORLD_SDF_DIM},
 		{_sdf_gpu.tex_far, _sdf_gpu.rad_far, _sdf_gpu.norm_far, WORLD_SDF_DIM},
 	}) {
-		if tex.s == nil || tex.r == nil || tex.n == nil do continue
+		if tex.s == nil || tex.r == nil || tex.n == nil {
+			all_ok = false
+			continue
+		}
 		out_rw := [3]sdl.GPUStorageTextureReadWriteBinding{
 			{texture = tex.s, layer = 0, mip_level = 0, cycle = false},
 			{texture = tex.r, layer = 0, mip_level = 0, cycle = false},
 			{texture = tex.n, layer = 0, mip_level = 0, cycle = false},
 		}
 		cpass := sdl.BeginGPUComputePass(cmd, &out_rw[0], 3, nil, 0)
-		if cpass == nil do continue
+		if cpass == nil {
+			all_ok = false
+			continue
+		}
 		sdl.BindGPUComputePipeline(cpass, _sdf_gpu.pipe)
 		sdl.BindGPUComputeStorageBuffers(cpass, 0, raw_data(inputs[:]), 4)
 		ubo := _SDF_Bake_UBO{origin_step = {0, 0, 0, 100.0}, counts = {tex.d, 0, 0, 0}}
@@ -300,6 +325,9 @@ _sdf_ensure_fallback_initialized :: proc(cmd: ^sdl.GPUCommandBuffer) {
 		groups := max(tex.d / 4, 1)
 		sdl.DispatchGPUCompute(cpass, groups, groups, groups)
 		sdl.EndGPUComputePass(cpass)
+	}
+	if all_ok {
+		_sdf_gpu.fallback_cleared = true
 	}
 }
 
@@ -317,7 +345,7 @@ _sdf_upload_primitives :: proc(
 	hulls:  []SDF_Hull,
 	planes: []SDF_Plane,
 	cuts:   []SDF_Cut_Sphere = nil,
-) -> (n_obb, n_hull, n_plane, n_cut: int) {
+) -> (n_obb, n_hull, n_plane, n_cut: int, ok: bool) {
 	n_obb   = min(len(obbs), WORLD_SDF_MAX_OBBS)
 	n_hull  = min(len(hulls), WORLD_SDF_MAX_HULLS)
 	n_plane = min(len(planes), WORLD_SDF_MAX_PLANES)
@@ -325,7 +353,7 @@ _sdf_upload_primitives :: proc(
 
 	if n_obb > 0 || n_hull > 0 || n_plane > 0 || n_cut > 0 {
 		mapped := cast([^]u8)sdl.MapGPUTransferBuffer(_gfx.device, _sdf_gpu.transfer, true)
-		if mapped == nil do return 0, 0, 0, 0
+		if mapped == nil do return 0, 0, 0, 0, false
 		off := 0
 		if n_obb > 0 {
 			sz := n_obb * size_of(SDF_OBB)
@@ -348,23 +376,23 @@ _sdf_upload_primitives :: proc(
 		}
 		sdl.UnmapGPUTransferBuffer(_gfx.device, _sdf_gpu.transfer)
 
-		if cp := sdl.BeginGPUCopyPass(_gfx.cmd); cp != nil {
-			if n_obb > 0 {
-				sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = 0}, {buffer = _sdf_gpu.obb_buf, size = u32(n_obb * size_of(SDF_OBB))}, false)
-			}
-			if n_hull > 0 {
-				sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = _SDF_OBB_BYTES}, {buffer = _sdf_gpu.hull_buf, size = u32(n_hull * size_of(SDF_Hull))}, false)
-			}
-			if n_plane > 0 {
-				sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = _SDF_OBB_BYTES + _SDF_HULL_BYTES}, {buffer = _sdf_gpu.plane_buf, size = u32(n_plane * size_of(SDF_Plane))}, false)
-			}
-			if n_cut > 0 {
-				sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = _SDF_OBB_BYTES + _SDF_HULL_BYTES + _SDF_PLANE_BYTES}, {buffer = _sdf_gpu.cut_buf, size = u32(n_cut * size_of(SDF_Cut_Sphere))}, false)
-			}
-			sdl.EndGPUCopyPass(cp)
+		cp := sdl.BeginGPUCopyPass(_gfx.cmd)
+		if cp == nil do return 0, 0, 0, 0, false
+		if n_obb > 0 {
+			sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = 0}, {buffer = _sdf_gpu.obb_buf, size = u32(n_obb * size_of(SDF_OBB))}, false)
 		}
+		if n_hull > 0 {
+			sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = _SDF_OBB_BYTES}, {buffer = _sdf_gpu.hull_buf, size = u32(n_hull * size_of(SDF_Hull))}, false)
+		}
+		if n_plane > 0 {
+			sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = _SDF_OBB_BYTES + _SDF_HULL_BYTES}, {buffer = _sdf_gpu.plane_buf, size = u32(n_plane * size_of(SDF_Plane))}, false)
+		}
+		if n_cut > 0 {
+			sdl.UploadToGPUBuffer(cp, {transfer_buffer = _sdf_gpu.transfer, offset = _SDF_OBB_BYTES + _SDF_HULL_BYTES + _SDF_PLANE_BYTES}, {buffer = _sdf_gpu.cut_buf, size = u32(n_cut * size_of(SDF_Cut_Sphere))}, false)
+		}
+		sdl.EndGPUCopyPass(cp)
 	}
-	return
+	return n_obb, n_hull, n_plane, n_cut, true
 }
 
 // Bakes one 64x64x64 3D World SDF + Radiance cascade (cascade_idx 0=near, 1=far) via compute pass.
@@ -400,7 +428,9 @@ sdf_bake_cascade :: proc(
 		n_plane = _sdf_gpu.uploaded_counts[2]
 		n_cut   = _sdf_gpu.uploaded_counts[3]
 	} else {
-		n_obb, n_hull, n_plane, n_cut = _sdf_upload_primitives(obbs, hulls, planes, cuts)
+		up_ok: bool
+		n_obb, n_hull, n_plane, n_cut, up_ok = _sdf_upload_primitives(obbs, hulls, planes, cuts)
+		if !up_ok do return
 		_sdf_gpu.uploaded_gen    = prim_gen
 		_sdf_gpu.uploaded_counts = {n_obb, n_hull, n_plane, n_cut}
 	}

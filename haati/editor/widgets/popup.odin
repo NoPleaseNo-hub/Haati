@@ -238,6 +238,14 @@ small_toggle_button :: proc(
 	return clicked
 }
 
+// A filter toggle. On: highlighted with on_color (or the theme's active-button
+// color when none given). Off: the theme's NORMAL button with a dimmed label.
+filter_toggle_button :: proc(label: cstring, on: ^bool, on_color := im.Vec4{}) {
+	if toggle_button(label, on^, {}, on_color, dim_inactive_text = true) {
+		on^ = !on^
+	}
+}
+
 @(private = "file")
 _end_scoped_style_color :: proc(count: i32) {
 	if count > 0 do im.PopStyleColor(count)

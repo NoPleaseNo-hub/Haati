@@ -6,6 +6,7 @@ package window
 
 import "core:fmt"
 import "core:math"
+import thm "haati:editor/theme"
 import "haati:editor/widgets"
 import im "haati:external/odin-imgui"
 
@@ -47,10 +48,10 @@ dock_drawer_apply_settings :: proc(drawers: ^[4]Dock_Drawer_Anim_State, settings
 		s := settings[i]
 		if !s.has_state do continue
 		is_vert := (i == int(Dock_Drawer_Edge.Left) || i == int(Dock_Drawer_Edge.Right))
-		min_c := DOCK_DRAWER_MIN_COMPACT_X if is_vert else DOCK_DRAWER_MIN_COMPACT_Y
+		min_c := thm.px(DOCK_DRAWER_MIN_COMPACT_X) if is_vert else thm.px(DOCK_DRAWER_MIN_COMPACT_Y)
 		drawers[i].is_compact    = s.is_compact
 		drawers[i].compact_size  = s.compact_size > 0 ? max(s.compact_size, min_c) : 0
-		drawers[i].expanded_size = s.expanded_size > 0 ? max(s.expanded_size, min_c + 24.0) : 0
+		drawers[i].expanded_size = s.expanded_size > 0 ? max(s.expanded_size, min_c + thm.px(24.0)) : 0
 		drawers[i].initialized   = false
 		drawers[i].animating     = false
 	}
@@ -94,9 +95,9 @@ dock_drawer_step_state :: proc(
 	is_dragging_resize: bool,
 ) -> (desired_size: f32, should_apply: bool) {
 	if st == nil do return observed_size, false
-	min_c := DOCK_DRAWER_MIN_COMPACT_X if is_vertical_edge else DOCK_DRAWER_MIN_COMPACT_Y
-	max_sz := max(max_avail * 0.72, min_c + 40.0)
-	def_compact := clamp(f32(72.0) if is_vertical_edge else f32(54.0), min_c, max_sz)
+	min_c := thm.px(DOCK_DRAWER_MIN_COMPACT_X) if is_vertical_edge else thm.px(DOCK_DRAWER_MIN_COMPACT_Y)
+	max_sz := max(max_avail * 0.72, min_c + thm.px(40.0))
+	def_compact := clamp(thm.px(72.0) if is_vertical_edge else thm.px(54.0), min_c, max_sz)
 
 	init_apply := false
 	if !st.initialized {
@@ -300,8 +301,8 @@ dock_draw_drawer_handles :: proc(
 		max_avail := max(par.Size.x if is_vert else par.Size.y, observed + (sib.Size.x if is_vert else sib.Size.y))
 
 		st := &drawers[ei]
-		btn_w: f32 = widgets.SHELF_TAB_THICKNESS if is_vert else widgets.SHELF_TAB_LENGTH
-		btn_h: f32 = widgets.SHELF_TAB_LENGTH if is_vert else widgets.SHELF_TAB_THICKNESS
+		btn_w: f32 = thm.px(widgets.SHELF_TAB_THICKNESS) if is_vert else thm.px(widgets.SHELF_TAB_LENGTH)
+		btn_h: f32 = thm.px(widgets.SHELF_TAB_LENGTH) if is_vert else thm.px(widgets.SHELF_TAB_THICKNESS)
 		win_pos: im.Vec2
 		switch edge {
 		case .Left:

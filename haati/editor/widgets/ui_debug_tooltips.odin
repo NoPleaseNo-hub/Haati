@@ -295,6 +295,11 @@ tooltip_unchecked_delayed :: proc(hover_key: u64, text: cstring, delay_sec: f32 
 	}
 }
 
+// Idle-delayed custom DrawList hover check (reuses the global stationary-cursor timer).
+tooltip_idle_hover_ready :: proc(hover_key: u64, delay_sec: f32 = -1.0) -> bool {
+	return _check_idle_hover_ready(hover_key ~ 0x9e3779b97f4a7c15, delay_sec)
+}
+
 // Idle-delayed custom DrawList tooltip with an attached red `UNSAFE:` hazard callout block.
 tooltip_unchecked_unsafe_delayed :: proc(hover_key: u64, text: cstring, unsafe_warning: cstring, delay_sec: f32 = -1.0, loc := #caller_location) {
 	impl_file     := _next_impl_file
@@ -321,11 +326,10 @@ _parse_file_and_line :: proc(s: string) -> (file: string, line: int, ok: bool) {
 }
 
 @(private = "file")
-_capture_code_jump :: proc(text: cstring, loc: runtime.Source_Code_Location, impl_file: string, impl_line: int, impl_label: string, settings_proc: proc()) {
+_clear_code_jump :: proc() {
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
-
 	if len(_code_jump.title) > 0       do delete(_code_jump.title)
 	if len(_code_jump.call_file) > 0   do delete(_code_jump.call_file)
 	if len(_code_jump.call_proc) > 0   do delete(_code_jump.call_proc)
@@ -335,6 +339,20 @@ _capture_code_jump :: proc(text: cstring, loc: runtime.Source_Code_Location, imp
 	if len(_code_jump.impl_file) > 0   do delete(_code_jump.impl_file)
 	if len(_code_jump.impl_label) > 0  do delete(_code_jump.impl_label)
 	_code_jump = {}
+}
+
+@(phase={key=engine.Phase.EditorShutdown, mode=Editor})
+_ui_debug_tooltips_shutdown :: proc() {
+	_clear_code_jump()
+}
+
+@(private = "file")
+_capture_code_jump :: proc(text: cstring, loc: runtime.Source_Code_Location, impl_file: string, impl_line: int, impl_label: string, settings_proc: proc()) {
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
+	_clear_code_jump()
 
 	raw_txt := string(text) if text != nil else ""
 	if nl := strings.index_byte(raw_txt, '\n'); nl >= 0 {
@@ -459,9 +477,12 @@ _tooltip_show :: proc(text: cstring, loc: runtime.Source_Code_Location, impl_fil
 	if im.IsMouseDown(.Left) do return
 	has_text   := text != nil && text != ""
 	has_unsafe := unsafe_warning != nil && unsafe_warning != ""
+	if !has_text && !ui_debug_tooltips && !has_settings && !has_unsafe {
+		return
+	}
 	pin_tooltip_to_current_viewport()
 	if !ui_debug_tooltips && !has_settings && !has_unsafe {
-		if has_text do im.SetTooltipUnformatted(text)
+		im.SetTooltipUnformatted(text)
 		return
 	}
 	if !im.BeginTooltip() do return

@@ -37,33 +37,6 @@ asset_guid_from_value :: proc(val: json.Value, v: any, allocator: runtime.Alloca
 			(cast(^engine.Asset_GUID)v.data)^ = engine.Asset_GUID(id)
 			return nil
 		}
-		// Fallback for legacy "[140, 80, ...]" string representations of [16]u8
-		if len(tv) >= 2 && tv[0] == '[' && tv[len(tv) - 1] == ']' {
-			raw: [16]u8
-			idx := 0
-			cur := 0
-			has_digit := false
-			for i := 1; i < len(tv) - 1; i += 1 {
-				ch := tv[i]
-				if ch >= '0' && ch <= '9' {
-					cur = cur * 10 + int(ch - '0')
-					has_digit = true
-				} else if has_digit {
-					if idx < 16 do raw[idx] = u8(clamp(cur, 0, 255))
-					idx += 1
-					cur = 0
-					has_digit = false
-				}
-			}
-			if has_digit && idx < 16 {
-				raw[idx] = u8(clamp(cur, 0, 255))
-				idx += 1
-			}
-			if idx == 16 {
-				(cast(^engine.Asset_GUID)v.data)^ = engine.Asset_GUID(raw)
-				return nil
-			}
-		}
 		return json.Unmarshal_Data_Error.Invalid_Data
 	case json.Array:
 		if len(tv) == 0 {
@@ -222,7 +195,23 @@ union_from_value :: proc(obj_val: json.Value, v: any, allocator: runtime.Allocat
     tid, known := engine.get_typeid_by_guid_ok(guid)
     if !known do return json.Unmarshal_Data_Error.Invalid_Data
 
+    // Validate `v` is a union and `tid` is an actual member variant whose size fits.
+    v_ti := runtime.type_info_base(type_info_of(v.id))
+    if v_ti == nil do return json.Unmarshal_Data_Error.Invalid_Data
+    union_ti, is_union := v_ti.variant.(^runtime.Type_Info_Union)
+    if !is_union do return json.Unmarshal_Data_Error.Invalid_Data
+    variant_allowed := false
+    for vt in union_ti.variants {
+        if vt != nil && vt.id == tid {
+            variant_allowed = true
+            break
+        }
+    }
+    if !variant_allowed do return json.Unmarshal_Data_Error.Invalid_Data
+
     ti := type_info_of(tid)
+    if ti == nil || ti.size > v_ti.size do return json.Unmarshal_Data_Error.Invalid_Data
+
     variant_ptr, alloc_err := mem.alloc(ti.size, ti.align, allocator)
     if alloc_err != nil do return json.Unmarshal_Data_Error.Invalid_Data
     mem.zero(variant_ptr, ti.size)
@@ -234,6 +223,7 @@ union_from_value :: proc(obj_val: json.Value, v: any, allocator: runtime.Allocat
     }
 
     if uerr := engine.unmarshal_value_over_reset(root, variant_ptr, tid, allocator = allocator); uerr != nil {
+        engine.type_cleanup_by_typeid(tid, variant_ptr)
         mem.free(variant_ptr, allocator)
         return uerr
     }

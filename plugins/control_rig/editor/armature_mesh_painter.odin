@@ -96,9 +96,9 @@ _weight_painter_raycast :: proc(ray: engine.Ray, adm: ^crig.ArmatureDeformedMesh
 	}
 
 	// 2. Load mesh indices
-	mesh_guid := adm.mesh
-	if engine.asset_guid_is_empty(mesh_guid) do return {}, {}, 0, false
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
+	mesh_guid, mesh_part, has_ref := crig.armature_resolve_mesh_ref(adm)
+	if !has_ref do return {}, {}, 0, false
+	mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
 	if !mok || mesh == nil || len(mesh.bind_indices) == 0 do return {}, {}, 0, false
 
 	indices := mesh.bind_indices
@@ -163,9 +163,9 @@ _weight_painter_raycast :: proc(ray: engine.Ray, adm: ^crig.ArmatureDeformedMesh
 _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx: int) {
 	if adm == nil || joint_idx < 0 || !weight_painter.has_hit do return
 
-	mesh_guid := adm.mesh
-	if engine.asset_guid_is_empty(mesh_guid) do return
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
+	mesh_guid, mesh_part, has_ref := crig.armature_resolve_mesh_ref(adm)
+	if !has_ref do return
+	mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
 	if !mok || mesh == nil do return
 
 	// If this bone is a custom bone and currently has NO weights assigned on the mesh,
@@ -185,11 +185,13 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 		copy(adm.custom_skin[:], mesh.skin)
 	}
 
-	R := max(0.01, weight_painter.radius)
+	R := max(0.002, weight_painter.radius)
 	brush_pos := weight_painter.hit_pos
 	strength := clamp(weight_painter.strength, 0.01, 1.0)
 	target_w := clamp(weight_painter.weight, 0.0, 1.0)
 	mode := weight_painter.mode
+
+	n_verts := min(len(adm.posed), len(adm.custom_skin))
 
 	// For Smooth mode: precalculate average weight of this joint across vertices in brush radius
 	avg_weight: f32 = 0.0
@@ -197,7 +199,7 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 	if mode == .Smooth {
 		sum_w: f32 = 0.0
 		r2 := R * R
-		for i in 0 ..< len(adm.posed) {
+		for i in 0 ..< n_verts {
 			v_pos := adm.posed[i].position
 			if linalg.length2(v_pos - brush_pos) <= r2 {
 				sv := &adm.custom_skin[i]
@@ -232,7 +234,7 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 	flow := clamp(weight_painter.flow_rate, 0.01, 1.0)
 
 	changed := false
-	for i in 0 ..< len(adm.posed) {
+	for i in 0 ..< n_verts {
 		v_pos := adm.posed[i].position
 		dist := linalg.distance(v_pos, brush_pos)
 		if dist > R do continue
@@ -253,30 +255,9 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 			}
 		}
 
-		if slot < 0 {
-			// If target weight is 0 or subtracting, don't allocate a slot for 0 weight!
-			if (mode == .Paint && target_w <= 0.001) || mode == .Subtract {
-				continue
-			}
-			// Find empty or minimum weight slot
-			min_k := 0
-			min_val: f32 = 999.0
-			for k in 0 ..< 4 {
-				if sv.weights[k] < 0.001 {
-					min_k = k
-					break
-				}
-				if sv.weights[k] < min_val {
-					min_val = sv.weights[k]
-					min_k = k
-				}
-			}
-			slot = min_k
-			sv.joints[slot] = u16(joint_idx)
-			sv.weights[slot] = 0.0
-		}
-
-		cur_w := sv.weights[slot]
+		// Compute desired weight BEFORE evicting any existing bone slot so `.Smooth` / `.Add`
+		// with zero delta NEVER silently erase the 4th influence on a 4-bone vertex!
+		cur_w := sv.weights[slot] if slot >= 0 else f32(0.0)
 		new_w := cur_w
 
 		switch mode {
@@ -300,6 +281,26 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 
 		diff := new_w - cur_w
 		if abs(diff) < 0.0001 do continue
+
+		if slot < 0 {
+			if new_w <= 0.0001 do continue
+			// Find empty or minimum weight slot only now that we know `new_w > 0`
+			min_k := 0
+			min_val: f32 = 999.0
+			for k in 0 ..< 4 {
+				if sv.weights[k] < 0.001 {
+					min_k = k
+					break
+				}
+				if sv.weights[k] < min_val {
+					min_val = sv.weights[k]
+					min_k = k
+				}
+			}
+			slot = min_k
+			sv.joints[slot] = u16(joint_idx)
+			sv.weights[slot] = 0.0
+		}
 
 		sv.weights[slot] = new_w
 
@@ -339,9 +340,17 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 				sv.joints[p_slot] = u16(parent_j_idx)
 				sv.weights[p_slot] += (-diff)
 			} else {
-				next_slot := (slot + 1) % 4
-				sv.weights[next_slot] += (-diff)
+				// No other influencing bones and no parent bone: keep vertex bound to this bone
+				// instead of dumping residual weight onto an arbitrary uninitialized slot (joint 0).
+				sv.weights[slot] = 1.0
+				new_w = 1.0
 			}
+		}
+
+		// If this bone's weight dropped to 0, zero its slot BEFORE enforcing partition of unity
+		// so a 100%-erased vertex's fallback weight on slot 0 is never clobbered afterwards.
+		if new_w <= 0.001 {
+			sv.weights[slot] = 0.0
 		}
 
 		// Enforce partition of unity: sum(weights) == 1.0
@@ -357,18 +366,38 @@ _weight_painter_apply_stroke :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx:
 			sv.weights[0] = 1.0
 		}
 
-		// If this bone's weight dropped to 0, clean up joint slot
-		if new_w <= 0.001 {
-			sv.weights[slot] = 0.0
-		}
-
 		changed = true
 	}
 
 	if changed {
-		adm.posed_frame = 0
+		crig.armature_mark_skin_dirty(adm)
 		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	}
+}
+
+weight_painter_deactivate :: proc() {
+	if weight_painter.is_painting {
+		undo.edit_session_end(&weight_painter.undo_sess)
+		weight_painter.is_painting = false
+	}
+	weight_painter.has_hit = false
+	crig.weight_painting_active = false
+	if scene_viewport_mode != .Control_Rig || character_edit_mode != .Bone_Mode {
+		crig.show_bone_weights_heatmap = false
+		crig.show_mesh_wireframe = false
+	}
+}
+
+@(phase={key=engine.Phase.ExitingEditMode, mode=Editor})
+_weight_painter_exiting_edit_mode :: proc() {
+	weight_painter_deactivate()
+	weight_painter.enabled = false
+}
+
+@(phase={key=engine.Phase.Shutdown, mode=Editor})
+_weight_painter_shutdown :: proc() {
+	weight_painter_deactivate()
+	weight_painter.enabled = false
 }
 
 weight_painter_frame :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx: int) {
@@ -465,9 +494,12 @@ weight_painter_frame :: proc(adm: ^crig.ArmatureDeformedMesh, joint_idx: int) {
 
 	if lmb_down && hit && joint_idx >= 0 {
 		if !weight_painter.is_painting {
-			// Begin stroke
-			weight_painter.undo_sess = undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Paint Mesh Weights")
-			weight_painter.is_painting = true
+			// Begin stroke targeting the ArmatureDeformedMesh component (not its owner Transform)
+			owned_adm, _ := engine.transform_get_comp(adm.owner, crig.ArmatureDeformedMesh)
+			if owned_adm.handle != {} {
+				weight_painter.undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned_adm.handle)}, "Paint Mesh Weights")
+				weight_painter.is_painting = true
+			}
 		}
 		_weight_painter_apply_stroke(adm, joint_idx)
 	} else if weight_painter.is_painting {

@@ -21,8 +21,8 @@ package asset_pipeline
 //   pointer to that instance (nil when the meta's importer mismatches).
 
 import "base:runtime"
+import "core:strings"
 import cgltf "vendor:cgltf"
-import "core:encoding/json"
 import "haati:engine"
 
 Importer_Desc :: struct {
@@ -37,7 +37,7 @@ Importer_Desc :: struct {
 // fan-out. Installed by the animation package's editor half at
 // ImportersInit: the clip format is that package's, and this one stays
 // plugin-agnostic. nil = the mesh importer lists clips but bakes none.
-Gltf_Clip_Baker :: proc(data: ^cgltf.data, an: ^cgltf.animation, settings: json.Value, out_path: string) -> bool
+Gltf_Clip_Baker :: proc(data: ^cgltf.data, an: ^cgltf.animation, settings: engine.Opaque_TLV, out_path: string, import_scale: f32 = 1.0) -> bool
 gltf_clip_baker: Gltf_Clip_Baker
 
 // What the editor's glTF extraction ("Assets/Extract Assets") writes for
@@ -48,7 +48,7 @@ gltf_clip_baker: Gltf_Clip_Baker
 // - `decorate`: puts the component that plays `clip` on `root`, the root of
 //   the scene extraction writes.
 Gltf_Clip_Extractor :: struct {
-	write:    proc(data: ^cgltf.data, an: ^cgltf.animation, out_path: string) -> bool,
+	write:    proc(data: ^cgltf.data, an: ^cgltf.animation, out_path: string, import_scale: f32 = 1.0) -> bool,
 	decorate: proc(root: engine.Transform_Handle, clip: engine.Asset_GUID),
 }
 gltf_clip_extractor: Gltf_Clip_Extractor
@@ -63,7 +63,9 @@ _importer_by_ext: map[string]string        // extension -> importer name
 // The importer name owning an extension ("" when none). The inspector's
 // asset funnel keys wrappers by it.
 importer_for_extension :: proc(ext: string) -> string {
-	return _importer_by_ext[ext] or_else ""
+	if ext == "" do return ""
+	low := strings.to_lower(ext, context.temp_allocator)
+	return _importer_by_ext[low] or_else ""
 }
 
 @(init)
@@ -106,7 +108,7 @@ register_builtin_importers :: proc() {
 	})
 	importer_register({
 		name         = "mesh",
-		version      = 4, // 2: artifacts carry skin data. 3: clips baked to the _a<i> fan-out. 4: re-bake the clips the startup sweep deleted
+		version      = 5, // 2: skin. 3: _a<i> clips. 4: sweep recovery. 5: RIGMESH3 magic + embedded Skeleton_Data
 		extensions   = _MESH_EXTS,
 		settings_tid = typeid_of(engine.MeshSettings),
 		run          = _import_mesh,

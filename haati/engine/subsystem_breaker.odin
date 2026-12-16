@@ -63,21 +63,15 @@ _sub_find_or_add :: proc(pkg_name: string) -> ^Subsystem_Breaker_Slot {
 
 @(private = "file")
 _sub_is_non_amputatable :: proc(pkg_name: string) -> bool {
-	return pkg_name == "physics3d" || pkg_name == "physics2d"
+	return pkg_name == "physics3d" || pkg_name == "physics2d" || pkg_name == "physics_sdf"
 }
 
 @(private = "file")
 _sub_freeze_dependents :: proc(failed_pkg: string) {
 	freeze_list: []string
 	switch failed_pkg {
-	case "animation":
-		freeze_list = {"control_rig", "animation_sequencer"}
-	case "sequencer":
-		freeze_list = {"animation_sequencer"}
-	case "control_rig":
-		freeze_list = {"animation_sequencer"}
-	case "cad_csg":
-		freeze_list = {"navmesh_runtime"}
+	case "motion":
+		freeze_list = {"control_rig"}
 	case "audio":
 		freeze_list = {"sequencer"}
 	}

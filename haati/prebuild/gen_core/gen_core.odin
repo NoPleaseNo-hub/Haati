@@ -5,7 +5,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:odin/parser"
 import "core:odin/ast"
-import "core:odin/tokenizer"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -20,13 +19,24 @@ ParsePackage :: proc(pkg_path: string) -> (^ast.Package, bool) {
 	return pkg, true
 }
 
-// ExtractString returns a string from a Basic_Lit (strips quotes).
+_unquote_odin_string :: proc(raw: string) -> string {
+	if len(raw) < 2 do return raw
+	if raw[0] == '"' || raw[0] == '`' {
+		if unquoted, _, err := strconv.unquote_string(raw, context.allocator); err == nil {
+			return unquoted
+		}
+		if raw[0] == raw[len(raw) - 1] {
+			return raw[1 : len(raw) - 1]
+		}
+	}
+	return raw
+}
+
+// ExtractString returns a string from a Basic_Lit (strips quotes and unescapes Odin string literals).
 ExtractString :: proc(expr: ^ast.Expr) -> string {
 	if expr == nil do return ""
 	if bl, ok := expr.derived.(^ast.Basic_Lit); ok {
-		s := bl.tok.text
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' do return s[1 : len(s)-1]
-		return s
+		return _unquote_odin_string(bl.tok.text)
 	}
 	return ""
 }
@@ -34,14 +44,18 @@ ExtractString :: proc(expr: ^ast.Expr) -> string {
 // BuildConstants builds a map of same-package string constant name -> value from the package AST.
 BuildConstants :: proc(pkg: ^ast.Package) -> map[string]string {
 	m: map[string]string
-	for _, file in pkg.files {
+	file_keys := make([dynamic]string, 0, len(pkg.files), context.temp_allocator)
+	for k in pkg.files do append(&file_keys, k)
+	slice.sort(file_keys[:])
+	for fk in file_keys {
+		file := pkg.files[fk]
 		for decl in file.decls {
 			v_decl, is_value := decl.derived.(^ast.Value_Decl)
 			if !is_value do continue
 			if len(v_decl.names) != 1 || len(v_decl.values) != 1 do continue
 			if _, is_struct := v_decl.values[0].derived.(^ast.Struct_Type); is_struct do continue
 			bl, ok := v_decl.values[0].derived.(^ast.Basic_Lit)
-			if !ok || len(bl.tok.text) < 2 || bl.tok.text[0] != '"' do continue
+			if !ok || len(bl.tok.text) < 2 || (bl.tok.text[0] != '"' && bl.tok.text[0] != '`') do continue
 			name := ""
 			if id, ok_id := v_decl.names[0].derived.(^ast.Ident); ok_id do name = id.name
 			if name != "" do m[name] = ExtractString(v_decl.values[0])
@@ -73,18 +87,17 @@ AttrElemKeyValue :: proc(elem: ^ast.Expr) -> (key: string, value: ^ast.Expr, fou
 	}
 }
 
-// StructFieldTag returns the raw tag string from an ast.Field (parser already filled field.tag).
+// StructFieldTag returns the unquoted tag string from an ast.Field (parser already filled field.tag).
+// Raw backtick tags preserve their content verbatim; double-quoted tags are unescaped once via strconv.unquote_string.
 StructFieldTag :: proc(field: ^ast.Field) -> string {
 	if field == nil do return ""
 	if field.tag.kind == .Invalid do return ""
-	s := field.tag.text
-	if len(s) >= 2 && s[0] == '`' && s[len(s)-1] == '`' do return s[1 : len(s)-1]
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' do return s[1 : len(s)-1]
-	return s
+	return _unquote_odin_string(field.tag.text)
 }
 
 // FileHasProc returns true if the file contains a proc declaration with the given name.
 FileHasProc :: proc(file: ^ast.File, name: string) -> bool {
+	if file == nil do return false
 	for decl in file.decls {
 		v_decl, is_value := decl.derived.(^ast.Value_Decl)
 		if !is_value do continue
@@ -95,6 +108,39 @@ FileHasProc :: proc(file: ^ast.File, name: string) -> bool {
 			if _, ok2 := v_decl.values[0].derived.(^ast.Proc_Lit); ok2 {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_decl_is_private_file :: proc(v_decl: ^ast.Value_Decl) -> bool {
+	for attr in v_decl.attributes {
+		if attr.elems == nil do continue
+		for elem in attr.elems {
+			k, v, ok := AttrElemKeyValue(elem)
+			if !ok || k != "private" || v == nil do continue
+			if ExtractString(v) == "file" do return true
+		}
+	}
+	return false
+}
+
+// PkgHasProc returns true if `name` is declared as a proc in `decl_file` OR as a
+// package-visible (not `@(private="file")`) proc in any other file of `pkg`.
+PkgHasProc :: proc(pkg: ^ast.Package, decl_file: ^ast.File, name: string) -> bool {
+	if FileHasProc(decl_file, name) do return true
+	if pkg == nil do return false
+	for _, f in pkg.files {
+		if f == nil || f == decl_file do continue
+		for decl in f.decls {
+			v_decl, is_value := decl.derived.(^ast.Value_Decl)
+			if !is_value || len(v_decl.names) == 0 || len(v_decl.values) == 0 do continue
+			id, ok := v_decl.names[0].derived.(^ast.Ident)
+			if !ok || id.name != name do continue
+			if _, ok2 := v_decl.values[0].derived.(^ast.Proc_Lit); !ok2 do continue
+			if _decl_is_private_file(v_decl) do continue
+			return true
 		}
 	}
 	return false
@@ -140,9 +186,7 @@ RenderValue :: proc(expr: ^ast.Expr) -> string {
 	if expr == nil do return ""
 	#partial switch ex in expr.derived {
 	case ^ast.Basic_Lit:
-		s := ex.tok.text
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' do return s[1 : len(s)-1]
-		return s
+		return _unquote_odin_string(ex.tok.text)
 	case ^ast.Ident:
 		return ex.name
 	case ^ast.Implicit_Selector_Expr:
@@ -173,16 +217,84 @@ RenderValue :: proc(expr: ^ast.Expr) -> string {
 		return fmt.tprintf("[%s]%s", len_str, elem)
 	case ^ast.Dynamic_Array_Type:
 		return fmt.tprintf("[dynamic]%s", RenderValue(ex.elem))
+	case ^ast.Map_Type:
+		return fmt.tprintf("map[%s]%s", RenderValue(ex.key), RenderValue(ex.value))
+	case ^ast.Bit_Set_Type:
+		elem := RenderValue(ex.elem)
+		if ex.underlying != nil {
+			return fmt.tprintf("bit_set[%s;%s]", elem, RenderValue(ex.underlying))
+		}
+		return fmt.tprintf("bit_set[%s]", elem)
+	case ^ast.Matrix_Type:
+		return fmt.tprintf("matrix[%s,%s]%s", RenderValue(ex.row_count), RenderValue(ex.column_count), RenderValue(ex.elem))
+	case ^ast.Bit_Field_Type:
+		sb := strings.builder_make(context.temp_allocator)
+		fmt.sbprintf(&sb, "bit_field %s {{", RenderValue(ex.backing_type))
+		for fld, fi in ex.fields {
+			if fi > 0 do strings.write_string(&sb, ",")
+			fmt.sbprintf(&sb, "%s:%s|%s", RenderValue(fld.name), RenderValue(fld.type), RenderValue(fld.bit_size))
+		}
+		strings.write_byte(&sb, '}')
+		return strings.to_string(sb)
+	case ^ast.Proc_Type:
+		sb := strings.builder_make(context.temp_allocator)
+		strings.write_string(&sb, "proc(")
+		if ex.params != nil {
+			for pf, pi in ex.params.list {
+				if pi > 0 do strings.write_string(&sb, ",")
+				strings.write_string(&sb, RenderValue(pf.type))
+			}
+		}
+		strings.write_byte(&sb, ')')
+		if ex.results != nil && len(ex.results.list) > 0 {
+			strings.write_string(&sb, "->(")
+			for rf, ri in ex.results.list {
+				if ri > 0 do strings.write_string(&sb, ",")
+				strings.write_string(&sb, RenderValue(rf.type))
+			}
+			strings.write_byte(&sb, ')')
+		}
+		return strings.to_string(sb)
+	case ^ast.Poly_Type:
+		if ex.specialization != nil {
+			return fmt.tprintf("$%s/%s", RenderValue(ex.type), RenderValue(ex.specialization))
+		}
+		return fmt.tprintf("$%s", RenderValue(ex.type))
+	case ^ast.Ellipsis:
+		return fmt.tprintf("..%s", RenderValue(ex.expr))
 	case ^ast.Unary_Expr:
 		if ex.op.text == "-" do return fmt.tprintf("-%s", RenderValue(ex.expr))
 		return ""
+	case ^ast.Field_Value:
+		lhs := RenderValue(ex.field)
+		rhs := RenderValue(ex.value)
+		if lhs != "" do return fmt.tprintf("%s = %s", lhs, rhs)
+		return rhs
+	case ^ast.Comp_Lit:
+		sb := strings.builder_make(context.temp_allocator)
+		strings.write_byte(&sb, '{')
+		for el, ei in ex.elems {
+			if ei > 0 do strings.write_string(&sb, ", ")
+			strings.write_string(&sb, RenderValue(el))
+		}
+		strings.write_byte(&sb, '}')
+		return strings.to_string(sb)
 	case ^ast.Call_Expr:
 		if ex.expr != nil && len(ex.args) == 1 {
 			if id, ok := ex.expr.derived.(^ast.Ident); ok && id.name == "nameof" {
 				if arg_id, ok_arg := ex.args[0].derived.(^ast.Ident); ok_arg do return arg_id.name
 			}
 		}
-		return ""
+		callee := RenderValue(ex.expr)
+		if callee == "" do return ""
+		sb := strings.builder_make(context.temp_allocator)
+		fmt.sbprintf(&sb, "%s(", callee)
+		for a, ai in ex.args {
+			if ai > 0 do strings.write_string(&sb, ", ")
+			strings.write_string(&sb, RenderValue(a))
+		}
+		strings.write_byte(&sb, ')')
+		return strings.to_string(sb)
 	case:
 		return ""
 	}
@@ -217,10 +329,14 @@ DeclAttrs :: proc(v_decl: ^ast.Value_Decl, constants: ^map[string]string = nil) 
 			key, val, ok := AttrElemKeyValue(elem)
 			if !ok do continue
 			args := Attr_Args{key = key}
+			if val == nil {
+				append(&out, args)
+				continue
+			}
 			if comp, comp_ok := val.derived.(^ast.Comp_Lit); comp_ok {
 				for sub in comp.elems {
 					k, v, kv_ok := AttrElemKeyValue(sub)
-					if !kv_ok do continue
+					if !kv_ok || v == nil do continue
 					if subcomp, sub_ok := v.derived.(^ast.Comp_Lit); sub_ok {
 						// one-level-deep nested literal (e.g. menu_assets_create={...})
 						nested := Attr_Args{key = k}
@@ -291,15 +407,18 @@ StructFields :: proc(v_decl: ^ast.Value_Decl) -> []Struct_Field {
 	for field_expr in st_fields.list {
 		f, ok := field_expr.derived.(^ast.Field)
 		if !ok || len(f.names) == 0 do continue
-		name := ""
-		if id, ok_id := f.names[0].derived.(^ast.Ident); ok_id do name = id.name
-		if name == "" do continue
-		append(&out, Struct_Field{
-			name = name,
-			type = RenderValue(f.type),
-			tag  = StructFieldTag(f),
-			line = f.names[0].pos.line,
-		})
+		type_str := RenderValue(f.type)
+		tag_str  := StructFieldTag(f)
+		for name_expr in f.names {
+			id, ok_id := name_expr.derived.(^ast.Ident)
+			if !ok_id || id.name == "" do continue
+			append(&out, Struct_Field{
+				name = id.name,
+				type = type_str,
+				tag  = tag_str,
+				line = name_expr.pos.line,
+			})
+		}
 	}
 	return out[:]
 }
@@ -457,9 +576,8 @@ TagOrigin :: proc(tag_text: string, file_path: string, line: int, decl_name: str
 // change. Returns false on failure.
 WriteGeneratedFile :: proc(path: string, content: string) -> bool {
 	if current, err := os.read_entire_file(path, context.temp_allocator); err == nil && string(current) == content do return true
-	// filepath.dir returns a view into path — nothing to free.
-	if dir := filepath.dir(path); dir != "." {
-		os.make_directory(dir)
+	if dir := filepath.dir(path); dir != "" && dir != "." {
+		_ = os.make_directory_all(dir)
 	}
 	if err := os.write_entire_file(path, transmute([]u8)(content)); err != nil {
 		fmt.eprintf("gen_core: failed to write %s\n", path)
@@ -471,12 +589,30 @@ WriteGeneratedFile :: proc(path: string, content: string) -> bool {
 
 // RemoveStaleFile deletes a generated file a checkout can still hold at a path
 // no generator writes any more (generated files are not committed), then its
-// directory when that is left empty. Removing a directory fails unless it is
-// empty, so a directory with other content stays.
+// directory ONLY when that directory is a real (non-symlink, non-junction)
+// empty directory. Never calls os.remove on a symlink/NTFS junction because
+// Win32 RemoveDirectoryW unlinks non-empty junctions unconditionally.
 RemoveStaleFile :: proc(path: string) {
 	if !os.exists(path) do return
-	_ = os.remove(path)
+	if err := os.remove(path); err != nil {
+		fmt.eprintf("gen_core: failed to remove stale %s: %v\n", path, err)
+		return
+	}
 	fmt.println("gen_core: removed stale", path)
-	if dir := filepath.dir(path); dir != "." do _ = os.remove(dir)
+	if dir := filepath.dir(path); dir != "" && dir != "." {
+		fi, serr := os.lstat(dir, context.temp_allocator)
+		if serr != nil || fi.type != .Directory do return
+		if h, oerr := os.open(dir); oerr == nil {
+			entries, rerr := os.read_dir(h, 1, context.temp_allocator)
+			os.close(h)
+			if rerr == nil {
+				empty := len(entries) == 0
+				os.file_info_slice_delete(entries, context.temp_allocator)
+				if empty {
+					_ = os.remove(dir)
+				}
+			}
+		}
+	}
 }
 

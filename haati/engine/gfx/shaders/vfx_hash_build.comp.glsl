@@ -34,11 +34,11 @@ void main() {
         if (p_idx < VFX_MAX_PARTICLES) {
             GpuParticle p = particles[p_idx];
             if (p.pos_age.w >= 0.0 && p.pos_age.w < p.vel_life.w) {
-                uint meta = floatBitsToUint(p.aux.w);
+                uint meta = p.meta;
                 uint e_idx = min(vfx_meta_emitter(meta), VFX_MAX_EMITTERS - 1u);
                 GpuVfxEmitter em = emitters[e_idx];
 
-                bool needs_hash = (em.p2p_params.x > 0.5) || (p.aux.z > 0.05) || (em.turbulence.w > 0.05);
+                bool needs_hash = (em.p2p_params.x > 0.5) || (p.heat > 0.05) || (em.turbulence.w > 0.05);
                 if (needs_hash) {
                     ivec3 cell = ivec3(floor(p.pos_age.xyz * params.x));
                     uint bucket = vfx_spatial_cell_hash(cell);

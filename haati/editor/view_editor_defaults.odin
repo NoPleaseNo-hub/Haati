@@ -9,6 +9,7 @@ package editor
 // wire style/auto-bake, and External IDE preset/path), and performs one-time
 // migration from legacy `UserSettings/editor_defaults.json`.
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:math"
 import "core:os"
@@ -94,13 +95,25 @@ _on_ide_sandbox_toggled :: proc(enabled: bool) {
 	)
 }
 
+@(private = "file")
+_on_ide_drum_focus_changed :: proc(enabled: bool, boost: f32, range_rows: f32) {
+	editor_visuals.code_ide_settings.ide_drum_focus_enabled = enabled
+	editor_visuals.code_ide_settings.ide_drum_focus_boost   = math.clamp(boost, 1.00, 3.00)
+	editor_visuals.code_ide_settings.ide_drum_focus_range   = math.clamp(range_rows, 2.0, 28.0)
+	_ = engine.project_settings_save(
+		"Code & Script IDE",
+		&editor_visuals.code_ide_settings,
+		typeid_of(editor_visuals.Code_IDE_Settings),
+	)
+}
+
 // Clamps and synchronizes the global wire style across settings, cache, and `node_canvas`.
 editor_defaults_apply_wire_style :: proc(style: nc.Canvas_Wire_Style) {
-	clamped := clamp(int(style), 0, 3)
+	clamped := clamp(int(style), 0, 4)
 	editor_visuals.code_ide_settings.graph_wire_style = editor_visuals.Graph_Wire_Style_Choice(clamped)
 	editor_defaults.graph_wire_style                  = i32(clamped)
 	editor_defaults.graph_wire_style_v2_set           = true
-	editor_defaults.graph_electronic_wires            = (clamped == int(editor_visuals.Graph_Wire_Style_Choice.Electronic_45))
+	editor_defaults.graph_electronic_wires            = (clamped == int(editor_visuals.Graph_Wire_Style_Choice.Electronic_45) || clamped == int(editor_visuals.Graph_Wire_Style_Choice.Electronic_75))
 	nc.set_global_wire_style(nc.Canvas_Wire_Style(clamped), false)
 }
 
@@ -154,7 +167,7 @@ editor_defaults_migrate_legacy :: proc() {
 	mig_app.keep_secondary_alive_min = leg.keep_secondary_alive_min
 	mig_app.background_fps_cap       = clamp(int(leg.background_fps_cap), 15, 144)
 
-	ws := leg.graph_wire_style_v2_set ? clamp(int(leg.graph_wire_style), 0, 3) : (leg.graph_electronic_wires ? 1 : 0)
+	ws := leg.graph_wire_style_v2_set ? clamp(int(leg.graph_wire_style), 0, 4) : (leg.graph_electronic_wires ? 1 : 0)
 	mig_ide := editor_visuals.code_ide_settings
 	mig_ide.ide_explorer_zoom       = math.clamp(leg.ide_explorer_zoom, 0.75, 2.00)
 	mig_ide.ide_code_zoom           = math.clamp(leg.ide_code_zoom, 0.75, 2.40)
@@ -167,16 +180,16 @@ editor_defaults_migrate_legacy :: proc() {
 	_ = os.make_directory_all(eng_dir)
 	opts := json.Marshal_Options{spec = .JSON, pretty = true, use_spaces = true, spaces = 2}
 	if ab, aerr := json.marshal(mig_app, opts, context.temp_allocator); aerr == nil && !os.exists(app_path) {
-		_ = os.write_entire_file(app_path, ab)
+		_ = engine.os_write_file_atomic(app_path, ab)
 	}
 	if ib, ierr := json.marshal(mig_ide, opts, context.temp_allocator); ierr == nil && !os.exists(ide_path) {
-		_ = os.write_entire_file(ide_path, ib)
+		_ = engine.os_write_file_atomic(ide_path, ib)
 	}
 }
 
 editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	app := &editor_visuals.appearance_settings
-	app.ui_scale               = math.clamp(app.ui_scale, 0.75, 1.75)
+	app.ui_scale               = math.clamp(app.ui_scale, 0.60, 2.50)
 	app.tooltip_idle_delay_sec = math.clamp(app.tooltip_idle_delay_sec, 0.10, 2.00)
 	app.background_fps_cap     = clamp(app.background_fps_cap, 15, 144)
 	app.foreground_fps_cap     = clamp(app.foreground_fps_cap, 0, 500)
@@ -190,6 +203,8 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	ide.ide_explorer_zoom       = math.clamp(ide.ide_explorer_zoom, 0.75, 2.00)
 	ide.ide_code_zoom           = math.clamp(ide.ide_code_zoom, 0.75, 2.40)
 	ide.ide_problems_zoom       = math.clamp(ide.ide_problems_zoom, 0.75, 2.00)
+	ide.ide_drum_focus_boost    = math.clamp(ide.ide_drum_focus_boost > 0.01 ? ide.ide_drum_focus_boost : 1.25, 1.00, 3.00)
+	ide.ide_drum_focus_range    = math.clamp(ide.ide_drum_focus_range >= 1.0 ? ide.ide_drum_focus_range : 5.0, 2.0, 28.0)
 
 	editor_defaults.ui_scale                 = app.ui_scale
 	editor_defaults.tooltip_idle_delay_sec   = app.tooltip_idle_delay_sec
@@ -206,11 +221,12 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 	editor_defaults.ide_show_error_lens      = ide.ide_show_error_lens
 	editor_defaults.graph_wire_style         = i32(ide.graph_wire_style)
 	editor_defaults.graph_wire_style_v2_set  = true
-	editor_defaults.graph_electronic_wires   = (ide.graph_wire_style == .Electronic_45)
+	editor_defaults.graph_electronic_wires   = (ide.graph_wire_style == .Electronic_45 || ide.graph_wire_style == .Electronic_75)
 	editor_defaults.graph_auto_bake_on_save  = ide.graph_auto_bake_on_save
 
 	wnd.set_main_scale(app.ui_scale)
 	widgets.tooltip_idle_delay_sec = app.tooltip_idle_delay_sec
+	widgets.animated_search_focus  = app.animated_search_focus
 	cs.configure_ide_defaults(
 		ide.ide_explorer_zoom,
 		ide.ide_code_zoom,
@@ -219,21 +235,28 @@ editor_defaults_sync_from_settings :: proc(sync_ide_panes := false) {
 		ide.ide_show_error_lens,
 		sync_ide_panes,
 		ide.problem_check_delay_sec,
+		ide.ide_drum_focus_enabled,
+		ide.ide_drum_focus_boost,
+		ide.ide_drum_focus_range,
 	)
+	cs.set_drum_focus_changed_cb(_on_ide_drum_focus_changed)
 	cs.set_sandbox_mode(ide.ide_sandbox_mode)
 	wolf_guard_set_enabled(ide.enable_wolf_guard)
 	nc.on_global_wire_style_changed = _on_global_wire_style_changed
 	nc.set_global_wire_style(nc.Canvas_Wire_Style(ide.graph_wire_style), false)
 	vs.configure_graph_studio_defaults(
-		ide.graph_wire_style == .Electronic_45,
+		ide.graph_wire_style == .Electronic_45 || ide.graph_wire_style == .Electronic_75,
 		ide.graph_auto_bake_on_save,
 	)
 
 	custom_exe := ide.custom_ide_executable
 	if custom_exe == "" {
 		custom_exe = file_explorer.settings.ide_executable
-	} else {
-		file_explorer.settings.ide_executable = custom_exe
+	} else if file_explorer.settings.ide_executable != custom_exe {
+		if file_explorer.settings.ide_executable != "" {
+			delete(file_explorer.settings.ide_executable, runtime.default_allocator())
+		}
+		file_explorer.settings.ide_executable = strings.clone(custom_exe, runtime.default_allocator())
 	}
 	file_explorer.set_external_ide_config(
 		ide.prefer_external_ide,

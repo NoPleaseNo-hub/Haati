@@ -25,20 +25,31 @@ BRICKMAP_SUPER_COUNT :: BRICKMAP_SUPER_X * BRICKMAP_SUPER_Y * BRICKMAP_SUPER_Z /
 
 BRICKMAP_MAX_BRICKS :: 65535
 
+// Packed 16-bit X/Y brick coordinate matching GLSL `(bx & 0xFFFF) | ((by & 0xFFFF) << 16)`.
+Brick_Coord_XY :: bit_field u32 {
+	bx: u16 | 16,
+	by: u16 | 16,
+}
+#assert(size_of(Brick_Coord_XY) == 4)
+
 // std430-matched 48-byte sparse brick geometry + material record.
 Brick_Geom :: struct {
-	occ_lo:       u32,    // bits 0..31 of 4x4x4 u64 occupancy bitmask (bit = vz*16 + vy*4 + vx)
-	occ_hi:       u32,    // bits 32..63
-	coord_xy:     u32,    // (bx & 0xFFFF) | ((by & 0xFFFF) << 16)
-	coord_z:      u32,    // bz
-	albedo_rough: [4]f32, // rgb = linear albedo, w = roughness
-	emissive_pad: [4]f32, // rgb = linear HDR emission, w = emissive flag
+	occ_lo:       u32,            // bits 0..31 of 4x4x4 u64 occupancy bitmask (bit = vz*16 + vy*4 + vx)
+	occ_hi:       u32,            // bits 32..63
+	coord_xy:     Brick_Coord_XY, // packed (bx, by) matching std430 uvec4.z
+	coord_z:      u32,            // bz
+	albedo_rough: [4]f32,         // rgb = linear albedo, w = roughness
+	emissive_pad: [4]f32,         // rgb = linear HDR emission, w = emissive flag
 }
+#assert(size_of(Brick_Geom) == 48)
 
-// std430-matched 96-byte 6-face directional surface radiance record (+X, -X, +Y, -Y, +Z, -Z).
+// std430-matched 48-byte fp16-packed 6-face directional surface radiance record (+X, -X, +Y, -Y, +Z, -Z).
+// Each face packs vec4(r, g, b, exposed) via GLSL packHalf2x16(rg) / packHalf2x16(ba),
+// halving brickmap radiance VRAM (12.6MB -> 6.3MB) and GI raymarch SSBO bandwidth.
 Brick_Rad :: struct {
-	face_rad: [6][4]f32,
+	face_rad: [6][2]u32,
 }
+#assert(size_of(Brick_Rad) == 48)
 
 Brickmap_Uniform_Data :: struct {
 	bm_origin_voxel: [4]f32, // xyz = world min origin snapped to 3.2m, w = 0.20m
@@ -128,51 +139,15 @@ _brickmap_ensure_init :: proc() -> bool {
 _brickmap_init :: proc() -> bool {
 	if _gfx.device == nil do return false
 
-	formats := sdl.GetGPUShaderFormats(_gfx.device)
-	info := sdl.GPUComputePipelineCreateInfo{
-		num_readonly_storage_buffers  = 3,
-		num_readwrite_storage_buffers = 1,
-		num_uniform_buffers           = 1,
-		threadcount_x                 = 64,
-		threadcount_y                 = 1,
-		threadcount_z                 = 1,
-	}
-	if .MSL in formats {
-		info.format     = {.MSL}
-		info.entrypoint = "main0"
-		info.code       = raw_data(_BRICKMAP_SHADE_MSL)
-		info.code_size  = len(_BRICKMAP_SHADE_MSL)
-	} else if .SPIRV in formats {
-		info.format     = {.SPIRV}
-		info.entrypoint = "main"
-		info.code       = raw_data(_BRICKMAP_SHADE_SPV)
-		info.code_size  = len(_BRICKMAP_SHADE_SPV)
-	} else {
-		return false
-	}
-
-	_brickmap_gpu.shade_pipe = sdl.CreateGPUComputePipeline(_gfx.device, info)
-
-	binfo := sdl.GPUComputePipelineCreateInfo{
-		num_readonly_storage_buffers  = 4,
-		num_readwrite_storage_buffers = 1,
-		num_uniform_buffers           = 1,
-		threadcount_x                 = 64,
-		threadcount_y                 = 1,
-		threadcount_z                 = 1,
-	}
-	if .MSL in formats {
-		binfo.format     = {.MSL}
-		binfo.entrypoint = "main0"
-		binfo.code       = raw_data(_BRICKMAP_BOUNCE_MSL)
-		binfo.code_size  = len(_BRICKMAP_BOUNCE_MSL)
-	} else if .SPIRV in formats {
-		binfo.format     = {.SPIRV}
-		binfo.entrypoint = "main"
-		binfo.code       = raw_data(_BRICKMAP_BOUNCE_SPV)
-		binfo.code_size  = len(_BRICKMAP_BOUNCE_SPV)
-	}
-	_brickmap_gpu.bounce_pipe = sdl.CreateGPUComputePipeline(_gfx.device, binfo)
+	_brickmap_gpu.shade_pipe = _create_compute_pipeline(
+		_BRICKMAP_SHADE_SPV, _BRICKMAP_SHADE_MSL,
+		num_ro_buffers = 3, num_rw_buffers = 1, num_uniform_buffers = 1, threadcount_x = 64,
+	)
+	if _brickmap_gpu.shade_pipe == nil do return false
+	_brickmap_gpu.bounce_pipe = _create_compute_pipeline(
+		_BRICKMAP_BOUNCE_SPV, _BRICKMAP_BOUNCE_MSL,
+		num_ro_buffers = 4, num_rw_buffers = 1, num_uniform_buffers = 1, threadcount_x = 64,
+	)
 
 	ro_usage := sdl.GPUBufferUsageFlags{.COMPUTE_STORAGE_READ, .GRAPHICS_STORAGE_READ}
 	rw_usage := sdl.GPUBufferUsageFlags{.COMPUTE_STORAGE_READ, .COMPUTE_STORAGE_WRITE, .GRAPHICS_STORAGE_READ}
@@ -214,20 +189,15 @@ _brickmap_shutdown :: proc() {
 
 brickmap_upload :: proc(origin: [3]f32, super_grid: []u64, brick_grid: []u16, bricks: []Brick_Geom) {
 	n_bricks := min(len(bricks), BRICKMAP_MAX_BRICKS)
-	_brickmap_gpu.brick_count = u32(n_bricks)
 	if n_bricks <= 0 {
+		_brickmap_gpu.brick_count = 0
 		_brickmap_gpu.uniform_data = {}
 		_brickmap_gpu.gpu_dirty = false
 		_brickmap_gpu.shade_dirty = false
 		return
 	}
 
-	_brickmap_gpu.uniform_data = Brickmap_Uniform_Data{
-		bm_origin_voxel = {origin.x, origin.y, origin.z, BRICKMAP_VOXEL_SIZE},
-		bm_info         = {1.0, f32(n_bricks), 1.0 / BRICKMAP_VOXEL_SIZE, 0.0},
-	}
 	_brickmap_gpu.gpu_dirty = true
-
 	if _pass.active || _gfx.cmd == nil || _gfx.device == nil {
 		return
 	}
@@ -247,11 +217,18 @@ brickmap_upload :: proc(origin: [3]f32, super_grid: []u64, brick_grid: []u16, br
 	runtime.mem_copy_non_overlapping(&mapped[_BM_SUPER_BYTES + _BM_GRID_BYTES], raw_data(bricks), geom_bytes)
 	sdl.UnmapGPUTransferBuffer(_gfx.device, _brickmap_gpu.transfer)
 
-	if cp := sdl.BeginGPUCopyPass(_gfx.cmd); cp != nil {
-		sdl.UploadToGPUBuffer(cp, {transfer_buffer = _brickmap_gpu.transfer, offset = 0}, {buffer = _brickmap_gpu.super_buf, size = _BM_SUPER_BYTES}, false)
-		sdl.UploadToGPUBuffer(cp, {transfer_buffer = _brickmap_gpu.transfer, offset = _BM_SUPER_BYTES}, {buffer = _brickmap_gpu.grid_buf, size = _BM_GRID_BYTES}, false)
-		sdl.UploadToGPUBuffer(cp, {transfer_buffer = _brickmap_gpu.transfer, offset = _BM_SUPER_BYTES + _BM_GRID_BYTES}, {buffer = _brickmap_gpu.geom_buf, size = u32(geom_bytes)}, false)
-		sdl.EndGPUCopyPass(cp)
+	cp := sdl.BeginGPUCopyPass(_gfx.cmd)
+	if cp == nil do return
+	sdl.UploadToGPUBuffer(cp, {transfer_buffer = _brickmap_gpu.transfer, offset = 0}, {buffer = _brickmap_gpu.super_buf, size = _BM_SUPER_BYTES}, false)
+	sdl.UploadToGPUBuffer(cp, {transfer_buffer = _brickmap_gpu.transfer, offset = _BM_SUPER_BYTES}, {buffer = _brickmap_gpu.grid_buf, size = _BM_GRID_BYTES}, false)
+	sdl.UploadToGPUBuffer(cp, {transfer_buffer = _brickmap_gpu.transfer, offset = _BM_SUPER_BYTES + _BM_GRID_BYTES}, {buffer = _brickmap_gpu.geom_buf, size = u32(geom_bytes)}, false)
+	sdl.EndGPUCopyPass(cp)
+
+	// Publish active brickmap metadata strictly AFTER GPU buffer upload succeeds.
+	_brickmap_gpu.brick_count = u32(n_bricks)
+	_brickmap_gpu.uniform_data = Brickmap_Uniform_Data{
+		bm_origin_voxel = {origin.x, origin.y, origin.z, BRICKMAP_VOXEL_SIZE},
+		bm_info         = {1.0, f32(n_bricks), 1.0 / BRICKMAP_VOXEL_SIZE, 0.0},
 	}
 	_brickmap_gpu.gpu_dirty = false
 	_brickmap_gpu.shade_dirty = true
@@ -282,7 +259,7 @@ _brickmap_hash_state :: proc(cfg: Post_FX_Config, n_emit: int) -> u64 {
 
 @(private)
 _brickmap_shade_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
-	if cmd == nil || _brickmap_gpu.brick_count == 0 do return
+	if cmd == nil || _brickmap_gpu.brick_count == 0 || _brickmap_gpu.gpu_dirty do return
 	if !_brickmap_ensure_init() || _brickmap_gpu.shade_pipe == nil {
 		return
 	}
@@ -353,5 +330,8 @@ _brickmap_gpu_buffers_and_uniforms :: proc() -> (
 	super_buf, grid_buf, geom_buf, rad_buf: ^sdl.GPUBuffer,
 	uniform_data: Brickmap_Uniform_Data,
 ) {
+	if !_brickmap_gpu.initialized && _gfx.device != nil {
+		_ = _brickmap_ensure_init()
+	}
 	return _brickmap_gpu.super_buf, _brickmap_gpu.grid_buf, _brickmap_gpu.geom_buf, _brickmap_gpu.rad_buf, _brickmap_gpu.uniform_data
 }

@@ -43,10 +43,59 @@ search_terms :: proc(query: string) -> []string {
 	return strings.fields(strings.to_lower(q, context.temp_allocator), context.temp_allocator)
 }
 
+@(private = "file")
+_Search_Terms_Cache :: struct {
+	count:     int,
+	term_len:  [engine.MAX_SEARCH_TERMS]int,
+	term_buf:  [engine.MAX_SEARCH_TERMS][64]u8,
+	lo_len:    [engine.MAX_SEARCH_TERMS]int,
+	lo_buf:    [engine.MAX_SEARCH_TERMS][64]u8,
+	norm_len:  [engine.MAX_SEARCH_TERMS]int,
+	norm_buf:  [engine.MAX_SEARCH_TERMS][64]u8,
+	raw_len:   int,
+	raw_buf:   [256]u8,
+	fnorm_len: int,
+	fnorm_buf: [256]u8,
+}
+
+@(private = "file")
+_search_cache: _Search_Terms_Cache
+
 // Case-insensitive, delimiter-smart match routed through engine.Prepared_Search_Query.
+// Caches the normalized query across consecutive rows sharing the same `terms` slice
+// (zero heap/temp allocations on rows 2..N of any list, combo, or table).
 search_match :: proc(text: string, terms: []string) -> bool {
 	if len(terms) == 0 do return true
+
+	// Check fixed-buffer cache hit (all terms fit within 64 bytes and match byte-for-byte).
+	can_cache := len(terms) <= engine.MAX_SEARCH_TERMS
+	cache_hit := can_cache && _search_cache.count == len(terms)
+	for t, i in terms {
+		if i >= engine.MAX_SEARCH_TERMS do break
+		if len(t) > 64 {
+			can_cache = false
+			cache_hit = false
+			break
+		}
+		if cache_hit {
+			if _search_cache.term_len[i] != len(t) || string(_search_cache.term_buf[i][:len(t)]) != t {
+				cache_hit = false
+			}
+		}
+	}
+
 	pq: engine.Prepared_Search_Query
+	if cache_hit {
+		pq.term_count = _search_cache.count
+		for i in 0 ..< pq.term_count {
+			pq.terms[i] = string(_search_cache.lo_buf[i][:_search_cache.lo_len[i]])
+			pq.term_norms[i] = string(_search_cache.norm_buf[i][:_search_cache.norm_len[i]])
+		}
+		pq.raw_lower = string(_search_cache.raw_buf[:_search_cache.raw_len])
+		pq.norm = string(_search_cache.fnorm_buf[:_search_cache.fnorm_len])
+		return engine.search_match_fields(&pq, text)
+	}
+
 	for t in terms {
 		if len(t) == 0 do continue
 		if pq.term_count >= engine.MAX_SEARCH_TERMS do break
@@ -63,6 +112,26 @@ search_match :: proc(text: string, terms: []string) -> bool {
 	} else {
 		joined := strings.join(pq.terms[:pq.term_count], " ", context.temp_allocator)
 		pq.raw_lower, pq.norm = engine.normalize_search_key(joined, context.temp_allocator)
+	}
+
+	if can_cache && pq.term_count == len(terms) && len(pq.raw_lower) <= len(_search_cache.raw_buf) && len(pq.norm) <= len(_search_cache.fnorm_buf) {
+		fits := true
+		for i in 0 ..< pq.term_count {
+			if len(pq.terms[i]) > 64 || len(pq.term_norms[i]) > 64 {
+				fits = false
+				break
+			}
+		}
+		if fits {
+			_search_cache.count = pq.term_count
+			for i in 0 ..< pq.term_count {
+				_search_cache.term_len[i] = copy(_search_cache.term_buf[i][:], terms[i])
+				_search_cache.lo_len[i] = copy(_search_cache.lo_buf[i][:], pq.terms[i])
+				_search_cache.norm_len[i] = copy(_search_cache.norm_buf[i][:], pq.term_norms[i])
+			}
+			_search_cache.raw_len = copy(_search_cache.raw_buf[:], pq.raw_lower)
+			_search_cache.fnorm_len = copy(_search_cache.fnorm_buf[:], pq.norm)
+		}
 	}
 	return engine.search_match_fields(&pq, text)
 }

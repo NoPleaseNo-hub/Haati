@@ -85,7 +85,7 @@ test_adv_human_all_typos_diagnostics_quickfix_and_autocomplete :: proc(t: ^testi
 		{"struct_sruct",     "package game\nHero :: sruct { hp: f32 }\n",             "struct",      "struct",   true},
 		{"class_decl",       "package game\nHero :: class { hp: f32 }\n",             "struct",      "struct",   false},
 		{"class_stmt",       "package game\nclass Hero { }\n",                        "no `class`",  "",         false},
-		{"single_colon_st",  "package game\nHero : struct { hp: f32 }\n",             "`::`",        "",         false},
+		{"single_colon_proc", "package game\nstep : proc() { }\n",                    "`::`",        "",         false},
 		{"single_colon_ty",  "package game\nHero : struck { hp: f32 }\n",             ":: struct",   "",         false},
 		{"proc_porc",        "package game\nstep :: porc() { }\n",                    "proc",        "proc",     true},
 		{"proc_pro",         "package game\nstep :: pro() { }\n",                     "proc",        "proc",     true},
@@ -374,6 +374,7 @@ test_adv_human_blueprint_v2_broken_wip_save_anyway_and_vault_reopen :: proc(t: ^
 	defer free_all(context.temp_allocator)
 
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
+	testing.expect(t, repo_root != "", "resolve_repo_root must locate repo root")
 	if repo_root == "" do return
 
 	tmp_dir, _ := filepath.join({repo_root, "builds", "_test_adv_human_wip"}, context.temp_allocator)

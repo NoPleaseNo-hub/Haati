@@ -22,6 +22,8 @@ ComponentEntry :: struct {
 	// Emitted into the Component menu registration and shown in the item's
 	// tooltip with debug tooltips on.
 	origin:          string,
+	file_path:       string,
+	line:            int,
 }
 
 PoolableEntry :: struct {
@@ -50,8 +52,11 @@ Component_GenComp :: struct {
 	max:             int,
 	has_on_destroy:  bool,
 	field_types:     []string,
+	schema_fields:   []string, // "name:type" pairs for hot_cartridge schema hash
 	ref_tags:        []string,
 	origin:          string,
+	file_path:       string,
+	line:            int,
 }
 
 
@@ -59,7 +64,6 @@ Component_GenComp :: struct {
 _register :: proc "contextless" () {
 	db.provider("components/provide", provide)
 	db.generator("components/generate", generate)
-	db.generator("components/scene", generate_scene_file)
 	db.generator("components/menus", generate_component_menus)
 	db.generator("components/ext", generate_ext_components)
 }
@@ -145,9 +149,11 @@ provide :: proc(w: ^db.World) -> bool {
 		// compile only into the editor binary, so their components could not
 		// load in the app build.
 		if args, has_comp := gen_facts.attr_find(attr_set, "component"); has_comp && !is_union {
-			if strings.has_suffix(decl.pkg_path, "/editor") {
+			if decl.pkg_path == "haati/editor" || strings.has_prefix(decl.pkg_path, "haati/editor/") ||
+			   decl.pkg_path == "haati/engine_editor" || strings.has_prefix(decl.pkg_path, "haati/engine_editor/") ||
+			   strings.has_suffix(decl.pkg_path, "/editor") || strings.contains(decl.pkg_path, "/editor/") {
 				fmt.eprintf("components_gen: @(component) %s in editor package %s — components belong in the package root\n", type_name, decl.pkg_path)
-				continue
+				return false
 			}
 			has_comp_base := false
 			if db.has(fields, entity) {
@@ -174,7 +180,8 @@ provide :: proc(w: ^db.World) -> bool {
 			// source for every @(typ_guid) type, component or not.
 			on_destroy_name := strings.concatenate({"on_destroy_", type_name})
 			defer delete(on_destroy_name)
-			field_types := _collect_field_types(entity, decl.pkg_path, fields, struct_by_name)
+			field_types, schema_fields := _collect_field_types(entity, decl.pkg_path, fields, struct_by_name)
+			rel_file := gen_facts.decl_rel_path(decl)
 			db.set(_components, entity, Component_GenComp{
 				kind            = .Component,
 				snake_name      = snake,
@@ -183,10 +190,13 @@ provide :: proc(w: ^db.World) -> bool {
 				pkg             = decl.pkg.name,
 				pkg_path        = decl.pkg_path,
 				max             = gen_facts.attr_int(args, "max"),
-				has_on_destroy  = gen_core.FileHasProc(decl.file, on_destroy_name),
+				has_on_destroy  = gen_core.PkgHasProc(decl.pkg, decl.file, on_destroy_name),
 				field_types     = field_types[:],
+				schema_fields   = schema_fields[:],
 				ref_tags        = _split_tags(args.fields["ref_tags"]),
-				origin          = gen_facts.attr_origin(args, gen_facts.decl_rel_path(decl), decl.decl.pos.line, type_name),
+				origin          = gen_facts.attr_origin(args, rel_file, decl.decl.pos.line, type_name),
+				file_path       = rel_file,
+				line            = decl.decl.pos.line,
 			})
 			continue
 		}
@@ -207,8 +217,9 @@ provide :: proc(w: ^db.World) -> bool {
 // Every field type of the struct, then of every same-package struct those
 // fields name, and so on: the types undo may have to write back (see
 // _write_pointer_types). Visited structs are followed once.
-_collect_field_types :: proc(root: db.Entity, pkg_path: string, fields: ^db.Comps(gen_facts.Fields_GenComp), struct_by_name: map[string]db.Entity) -> []string {
+_collect_field_types :: proc(root: db.Entity, pkg_path: string, fields: ^db.Comps(gen_facts.Fields_GenComp), struct_by_name: map[string]db.Entity) -> (types: []string, schema: []string) {
 	out: [dynamic]string
+	sch: [dynamic]string
 	visited := make(map[db.Entity]bool, context.temp_allocator)
 	work := make([dynamic]db.Entity, context.temp_allocator)
 	append(&work, root)
@@ -218,13 +229,14 @@ _collect_field_types :: proc(root: db.Entity, pkg_path: string, fields: ^db.Comp
 		visited[e] = true
 		for f in db.get(fields, e).fields {
 			append(&out, f.type)
+			append(&sch, fmt.aprintf("%s:%s", f.name, f.type))
 			if named, pkg, _, ok := gen_facts.unwrap_named_type(f.type); ok && pkg == "" {
 				key := fmt.tprintf("%s/%s", pkg_path, named)
 				if nested, found := struct_by_name[key]; found do append(&work, nested)
 			}
 		}
 	}
-	return out[:]
+	return out[:], sch[:]
 }
 
 // _ComponentData rebuilds the two sorted entry lists the old collect/generate
@@ -258,6 +270,8 @@ _collect_data :: proc(w: ^db.World) -> _ComponentData {
 				field_types     = component.field_types,
 				ref_tags        = component.ref_tags,
 				origin          = component.origin,
+				file_path       = component.file_path,
+				line            = component.line,
 			})
 		case .Poolable:
 			append(&data.poolable_entries, PoolableEntry{
@@ -304,7 +318,8 @@ generate_component_menus :: proc(w: ^db.World) -> bool {
 	defer delete(menu_entries)
 	copy(menu_entries, data.entries[:])
 	slice.sort_by(menu_entries, proc(a, b: ComponentEntry) -> bool {
-		return a.menu_path < b.menu_path
+		if a.menu_path != b.menu_path do return a.menu_path < b.menu_path
+		return a.type_name < b.type_name
 	})
 
 	strings.write_string(&b, "register_component_menus :: proc() {\n")
@@ -326,16 +341,8 @@ generate_component_menus :: proc(w: ^db.World) -> bool {
 	strings.write_string(&b, "component_source_location :: proc(key: engine.TypeKey) -> (path: string, line: int, ok: bool) {\n")
 	strings.write_string(&b, "\t#partial switch key {\n")
 	for e in data.entries {
-		parts := strings.split(e.origin, "  ")
-		defer delete(parts)
-		if len(parts) >= 2 {
-			file_line := parts[1]
-			colon_idx := strings.last_index(file_line, ":")
-			if colon_idx > 0 {
-				file_path := file_line[:colon_idx]
-				line_str := file_line[colon_idx + 1:]
-				fmt.sbprintf(&b, "\tcase .%s:\n\t\treturn %q, %s, true\n", e.type_name, file_path, line_str)
-			}
+		if e.file_path != "" {
+			fmt.sbprintf(&b, "\tcase .%s:\n\t\treturn %q, %d, true\n", e.type_name, e.file_path, e.line)
 		}
 	}
 	strings.write_string(&b, "\tcase:\n\t\treturn \"\", 0, false\n")
@@ -359,28 +366,24 @@ _pool_type :: proc(b: ^strings.Builder, type_name: string, max: int) {
 _write_desc_registrations :: proc(b: ^strings.Builder, entries: []ComponentEntry, pkg_path: string, qual: string) {
 	for e in entries {
 		if e.pkg_path != pkg_path do continue
-		pool_t := fmt.tprintf("%sPool(%s, %d)", qual, e.type_name, e.max) if e.max > 0 else fmt.tprintf("%sPool(%s)", qual, e.type_name)
-		fmt.sbprintf(b, "\t\t%scomponent_register(%sComponent_Desc{{\n", qual, qual)
-		fmt.sbprintf(b, "\t\t\ttype_key  = .%s,\n", e.type_name)
-		fmt.sbprintf(b, "\t\t\ttype_guid = %s%s__Guid,\n", qual, e.type_name)
-		fmt.sbprintf(b, "\t\t\ttid       = typeid_of(%s),\n", e.type_name)
-		fmt.sbprintf(b, "\t\t\tptr_tid   = typeid_of(^%s),\n", e.type_name)
-		fmt.sbprintf(b, "\t\t\tpool_create = proc() -> rawptr {{ p := new(%s); %spool_init(p); return p }},\n", pool_t, qual)
-		fmt.sbprintf(b, "\t\t\tpool_destroy = proc(pool: rawptr) {{ p := cast(^%s)pool; %spool_free(p); free(p) }},\n", pool_t, qual)
-		fmt.sbprintf(b, "\t\t\tmake_entry = proc(pool: rawptr) -> %sPool_Entry {{ return %spool_make_entry(cast(^%s)pool) }},\n", qual, qual, pool_t)
-		fmt.sbprintf(b, "\t\t\teach_alive = proc(pool: rawptr, fn: proc(key: %sTypeKey, comp: rawptr)) {{\n\t\t\t\tit := %spool_iterator(cast(^%s)pool)\n\t\t\t\tfor data, _ in %spool_next(&it) do fn(.%s, data)\n\t\t\t}},\n", qual, qual, pool_t, qual, e.type_name)
+		fmt.sbprintf(b, "\t\t%scomponent_register_typed(%s, .%s, %s%s__Guid, ", qual, e.type_name, e.type_name, qual, e.type_name)
+		if e.max > 0 {
+			fmt.sbprintf(b, "%d", e.max)
+		} else {
+			fmt.sbprintf(b, "%sMAX", qual)
+		}
 		if e.has_on_destroy {
-			fmt.sbprintf(b, "\t\t\ton_destroy = proc(ptr: rawptr) {{ on_destroy_%s(cast(^%s)ptr) }},\n", e.type_name, e.type_name)
+			fmt.sbprintf(b, ", on_destroy = proc(ptr: rawptr) {{ on_destroy_%s(cast(^%s)ptr) }}", e.type_name, e.type_name)
 		}
 		if len(e.ref_tags) > 0 {
-			strings.write_string(b, "\t\t\tref_tags = {")
+			strings.write_string(b, ", ref_tags = {")
 			for tag, i in e.ref_tags {
 				if i > 0 do strings.write_string(b, ", ")
 				fmt.sbprintf(b, "%q", tag)
 			}
-			strings.write_string(b, "},\n")
+			strings.write_string(b, "}")
 		}
-		strings.write_string(b, "\t\t})\n")
+		strings.write_string(b, ")\n")
 	}
 	_write_pointer_types(b, entries, pkg_path, qual)
 }
@@ -595,296 +598,6 @@ generate :: proc(w: ^db.World) -> bool {
 	return true
 }
 
-generate_scene_file :: proc(w: ^db.World) -> bool {
-	// ONE record array for every component — no
-	// typed per-type sections. This file is now static apart from the emit
-	// plumbing; it stays generated so the scene format lives beside the
-	// component codegen that shapes it.
-	b := strings.builder_make()
-	defer strings.builder_destroy(&b)
-
-	strings.write_string(&b, "package engine\n\n")
-	strings.write_string(&b, "import \"core:encoding/json\"\n")
-	strings.write_string(&b, "import \"core:strings\"\n\n")
-
-	strings.write_string(&b, "@(typ_guid={guid = \"0d489fce-9c04-4e4d-be12-f3f590d60cea\"})\n")
-	strings.write_string(&b, "SceneFile :: struct {\n")
-	strings.write_string(&b, "\tschema_version: int,\n")
-	strings.write_string(&b, "\troot:          Local_ID,\n")
-	strings.write_string(&b, "\ttransforms:    [dynamic]Transform,\n")
-	strings.write_string(&b, "\tnested_scenes: [dynamic]NestedScene,\n")
-	strings.write_string(&b, "\tbreadcrumbs:   [dynamic]Breadcrumb,\n")
-	strings.write_string(&b, "\tcomponents:    [dynamic]json.Value, // guid-tagged records, every component type\n")
-	strings.write_string(&b, "}\n\n")
-
-	strings.write_string(&b, "_scene_load_as_child :: proc(sf: ^SceneFile, parent: Transform_Handle = {}, s: ^Scene = nil, transform_scope_guid: Asset_GUID = {}, skip_scene_local_id_registration := false) -> Transform_Handle {\n")
-	strings.write_string(&b, "\tw := ctx_world()\n\n")
-	strings.write_string(&b, "\tid_to_transform_handle := make(map[Local_ID]Handle, context.temp_allocator)\n")
-	strings.write_string(&b, "\n")
-	strings.write_string(&b, "\tif s != nil {\n")
-	strings.write_string(&b, "\t\tscene_file_remap_merge_metadata(sf, s)\n")
-	strings.write_string(&b, "\t\tfor &ns_data in sf.nested_scenes {\n")
-	strings.write_string(&b, "\t\t\tns_copy := ns_data\n")
-	strings.write_string(&b, "\t\t\tns_copy.overrides = make([dynamic]Override, len(ns_data.overrides))\n")
-	strings.write_string(&b, "\t\t\tfor i in 0..<len(ns_data.overrides) {\n")
-	strings.write_string(&b, "\t\t\t\tsrc := &ns_data.overrides[i]\n")
-	strings.write_string(&b, "\t\t\t\tns_copy.overrides[i] = Override{\n")
-	strings.write_string(&b, "\t\t\t\t\ttarget        = src.target,\n")
-	strings.write_string(&b, "\t\t\t\t\tproperty_path = strings.clone(src.property_path),\n")
-	strings.write_string(&b, "\t\t\t\t\tvalue         = json.clone_value(src.value),\n")
-	strings.write_string(&b, "\t\t\t\t}\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	// Removed_Component is plain data; Added_Component owns two strings.
-	strings.write_string(&b, "\t\t\tns_copy.removed_components = make([dynamic]Removed_Component, len(ns_data.removed_components))\n")
-	strings.write_string(&b, "\t\t\tfor i in 0..<len(ns_data.removed_components) {\n")
-	strings.write_string(&b, "\t\t\t\tns_copy.removed_components[i] = ns_data.removed_components[i]\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t\tns_copy.added_components = make([dynamic]Added_Component, len(ns_data.added_components))\n")
-	strings.write_string(&b, "\t\t\tfor i in 0..<len(ns_data.added_components) {\n")
-	strings.write_string(&b, "\t\t\t\tsrc := &ns_data.added_components[i]\n")
-	strings.write_string(&b, "\t\t\t\tns_copy.added_components[i] = Added_Component{\n")
-	strings.write_string(&b, "\t\t\t\t\towner     = src.owner,\n")
-	strings.write_string(&b, "\t\t\t\t\tlocal_id  = src.local_id,\n")
-	strings.write_string(&b, "\t\t\t\t\ttype_guid = strings.clone(src.type_guid),\n")
-	strings.write_string(&b, "\t\t\t\t\tjson      = strings.clone(src.json),\n")
-	strings.write_string(&b, "\t\t\t\t}\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t\tns_copy.removed_objects = make([dynamic]Removed_Object, len(ns_data.removed_objects))\n")
-	strings.write_string(&b, "\t\t\tfor i in 0..<len(ns_data.removed_objects) {\n")
-	strings.write_string(&b, "\t\t\t\tns_copy.removed_objects[i] = ns_data.removed_objects[i]\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t\tns_copy.added_objects = make([dynamic]Added_Object, len(ns_data.added_objects))\n")
-	strings.write_string(&b, "\t\t\tfor i in 0..<len(ns_data.added_objects) {\n")
-	strings.write_string(&b, "\t\t\t\tsrc := &ns_data.added_objects[i]\n")
-	strings.write_string(&b, "\t\t\t\tns_copy.added_objects[i] = Added_Object{\n")
-	strings.write_string(&b, "\t\t\t\t\tparent   = src.parent,\n")
-	strings.write_string(&b, "\t\t\t\t\tlocal_id = src.local_id,\n")
-	strings.write_string(&b, "\t\t\t\t\tjson     = strings.clone(src.json),\n")
-	strings.write_string(&b, "\t\t\t\t}\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t\tappend(&s.nested_scenes, ns_copy)\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\t// Own-file loads stash unknown records on the scene; nested-prefab\n\t// materializations (scoped guid) never do — their file owns them.\n\tid_to_ext_handle := _scene_load_ext_components(sf, asset_guid_is_empty(transform_scope_guid) ? s : nil)\n\n")
-	strings.write_string(&b, "\tfor &t_data in sf.transforms {\n")
-	strings.write_string(&b, "\t\thandle, t := pool_create(&w.transforms)\n")
-	strings.write_string(&b, "\t\thandle.type_key = .Transform\n")
-	strings.write_string(&b, "\t\tt^ = t_data\n")
-	strings.write_string(&b, "\t\tt.scene = s\n")
-	strings.write_string(&b, "\t\tif !asset_guid_is_empty(transform_scope_guid) {\n")
-	strings.write_string(&b, "\t\t\tt.scene_asset_guid = transform_scope_guid\n")
-	strings.write_string(&b, "\t\t} else if s != nil && !asset_guid_is_empty(s.asset_guid) {\n")
-	strings.write_string(&b, "\t\t\tt.scene_asset_guid = s.asset_guid\n")
-	strings.write_string(&b, "\t\t} else {\n")
-	strings.write_string(&b, "\t\t\tt.scene_asset_guid = {}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tif t.rotation == {0, 0, 0, 0} do t.rotation = QUAT_IDENTITY\n")
-	strings.write_string(&b, "\t\tt_data.name = \"\"\n")
-	strings.write_string(&b, "\t\tt_data.children = {}\n")
-	strings.write_string(&b, "\t\tt_data.components = {}\n")
-	strings.write_string(&b, "\t\tid_to_transform_handle[t_data.local_id] = handle\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tfor _, handle in id_to_transform_handle {\n")
-	strings.write_string(&b, "\t\tt := pool_get(&w.transforms, handle)\n")
-	strings.write_string(&b, "\t\tif t == nil do continue\n\n")
-	strings.write_string(&b, "\t\tif h, ok := resolve_handle(t.parent.pptr.local_id, id_to_transform_handle); ok {\n")
-	strings.write_string(&b, "\t\t\tt.parent.handle = h\n")
-	strings.write_string(&b, "\t\t}\n\n")
-	strings.write_string(&b, "\t\tfor &child in t.children {\n")
-	strings.write_string(&b, "\t\t\tif h, ok := resolve_handle(child.pptr.local_id, id_to_transform_handle); ok {\n")
-	strings.write_string(&b, "\t\t\t\tchild.handle = h\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n\n")
-	strings.write_string(&b, "\t\tfor &c in t.components {\n")
-	strings.write_string(&b, "\t\t\tif h, ok := resolve_handle(c.local_id, id_to_ext_handle); ok {\n")
-	strings.write_string(&b, "\t\t\t\tc.handle = h\n")
-	strings.write_string(&b, "\t\t\t\t_ext_set_owner(w, h, Transform_Handle(handle))\n")
-	strings.write_string(&b, "\t\t\t} else {\n")
-	strings.write_string(&b, "\t\t\t\t// An unknown component (stashed, its package missing): no\n")
-	strings.write_string(&b, "\t\t\t\t// instance. A zero handle would read as TypeKey 0.\n")
-	strings.write_string(&b, "\t\t\t\tc.handle = Handle{type_key = INVALID_TYPE_KEY}\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tif s != nil {\n")
-	strings.write_string(&b, "\t\tif !skip_scene_local_id_registration {\n")
-	strings.write_string(&b, "\t\t\tfor lid, h in id_to_transform_handle {\n")
-	strings.write_string(&b, "\t\t\t\t// First-registered entry wins (inner-prefab namespace protection),\n")
-	strings.write_string(&b, "\t\t\t\t// but a DEAD transform entry is a leftover of a destroyed object\n")
-	strings.write_string(&b, "\t\t\t\t// (destroy never unregisters) — repair it so restored content\n")
-	strings.write_string(&b, "\t\t\t\t// resolves again. Synthetic breadcrumb entries are never touched.\n")
-	strings.write_string(&b, "\t\t\t\tif prev, exists := bimap_get(&s.local_ids, lid); !exists || (prev.type_key == .Transform && !pool_valid(&w.transforms, prev)) {\n")
-	strings.write_string(&b, "\t\t\t\t\tbimap_insert(&s.local_ids, lid, h)\n")
-	strings.write_string(&b, "\t\t\t\t}\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t\tfor lid, h in id_to_ext_handle {\n")
-	strings.write_string(&b, "\t\t\t\tbimap_insert(&s.local_ids, lid, h)\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tfor bc in sf.breadcrumbs {\n")
-	strings.write_string(&b, "\t\t\tscene_breadcrumb_put(s, bc)\n")
-	strings.write_string(&b, "\t\t}\n")
-	// Resolve PPtr/Ref/Ref_Local handles for each live pooled object. Intra-file
-	// references resolve against THIS file's id->handle table (a nested prefab
-	// keeps its own local_id namespace — its ids never enter the host bimap);
-	// the scene bimap is the fallback for ids outside the file.
-	strings.write_string(&b, "\t\t_file_lookup := make(map[Local_ID]Handle, context.temp_allocator)\n")
-	strings.write_string(&b, "\t\tfor lid, h in id_to_transform_handle do _file_lookup[lid] = h\n")
-	strings.write_string(&b, "\t\tfor lid, h in id_to_ext_handle do _file_lookup[lid] = h\n")
-	strings.write_string(&b, "\t\tfor _, h in id_to_ext_handle {\n")
-	strings.write_string(&b, "\t\t\t_ext_resolve_refs(w, h, s, &_file_lookup)\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\troot_handle: Handle\n")
-	strings.write_string(&b, "\tif sf.root != 0 {\n")
-	strings.write_string(&b, "\t\tif h, ok := id_to_transform_handle[sf.root]; ok {\n")
-	strings.write_string(&b, "\t\t\troot_handle = h\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tif parent != {} && pool_valid(&w.transforms, Handle(parent)) && root_handle != {} {\n")
-	strings.write_string(&b, "\t\troot_t := pool_get(&w.transforms, root_handle)\n")
-	strings.write_string(&b, "\t\tif root_t != nil {\n")
-	strings.write_string(&b, "\t\t\troot_t.parent = make_transform_ref(parent)\n")
-	strings.write_string(&b, "\t\t\tp := pool_get(&w.transforms, Handle(parent))\n")
-	strings.write_string(&b, "\t\t\tif p != nil {\n")
-	strings.write_string(&b, "\t\t\t\tappend(&p.children, Ref{ pptr=PPtr{local_id = root_t.local_id}, handle = root_handle })\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tif s != nil {\n")
-	strings.write_string(&b, "\t\tnested_scene_ensure_host_pegs(s)\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\treturn Transform_Handle(root_handle)\n")
-	strings.write_string(&b, "}\n\n")
-
-	// `mapper` decides each record's new lid (nil = mint from the scene counter,
-	// the paste/duplicate behavior). nested_scene_resolve passes a composing
-	// mapper that projects a prefab instance into the host namespace; override
-	// capture passes an un-projecting one. One walk, three uses.
-	strings.write_string(&b, "_scene_file_remap_local_ids :: proc(sf: ^SceneFile, s: ^Scene, mapper: proc(user: rawptr, old: Local_ID) -> Local_ID = nil, user: rawptr = nil) {\n")
-	strings.write_string(&b, "\tif s == nil do return\n")
-	strings.write_string(&b, "\tremap := make(map[Local_ID]Local_ID)\n")
-	strings.write_string(&b, "\tdefer delete(remap)\n\n")
-	strings.write_string(&b, "\tfor &t in sf.transforms {\n")
-	strings.write_string(&b, "\t\tnew_id := _remap_new_id(s, mapper, user, t.local_id)\n")
-	strings.write_string(&b, "\t\tremap[t.local_id] = new_id\n")
-	strings.write_string(&b, "\t\tt.local_id = new_id\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\text_temps := _scene_file_remap_ext_begin(sf, s, &remap, mapper, user)\n")
-	strings.write_string(&b, "\tfor &ns in sf.nested_scenes { new_id := _remap_new_id(s, mapper, user, ns.local_id); remap[ns.local_id] = new_id; ns.local_id = new_id }\n")
-	strings.write_string(&b, "\tfor &bc in sf.breadcrumbs {\n")
-	strings.write_string(&b, "\t\told := bc.local_id\n")
-	strings.write_string(&b, "\t\tnew_id := _remap_new_id(s, mapper, user, old)\n")
-	strings.write_string(&b, "\t\tremap[old] = new_id\n")
-	strings.write_string(&b, "\t\tbc.local_id = new_id\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tfor &t in sf.transforms {\n")
-	strings.write_string(&b, "\t\tif t.parent.pptr.local_id != 0 {\n")
-	strings.write_string(&b, "\t\t\tif new_id, ok := remap[t.parent.pptr.local_id]; ok {\n")
-	strings.write_string(&b, "\t\t\t\tt.parent.pptr.local_id = new_id\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tfor &child in t.children {\n")
-	strings.write_string(&b, "\t\t\tif new_id, ok := remap[child.pptr.local_id]; ok {\n")
-	strings.write_string(&b, "\t\t\t\tchild.pptr.local_id = new_id\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tfor &c in t.components {\n")
-	strings.write_string(&b, "\t\t\tif new_id, ok := remap[c.local_id]; ok {\n")
-	strings.write_string(&b, "\t\t\t\tc.local_id = new_id\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tfor &ns in sf.nested_scenes {\n")
-	strings.write_string(&b, "\t\tif new_id, ok := remap[ns.transform_parent]; ok {\n")
-	strings.write_string(&b, "\t\t\tns.transform_parent = new_id\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tfor &bc in sf.breadcrumbs {\n")
-	strings.write_string(&b, "\t\tif new_id, ok := remap[bc.scene_instance]; ok {\n")
-	strings.write_string(&b, "\t\t\tbc.scene_instance = new_id\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\tfor &ns in sf.nested_scenes {\n")
-	strings.write_string(&b, "\t\tif ns.host_breadcrumb_id != 0 {\n")
-	strings.write_string(&b, "\t\t\tif nid, ok := remap[ns.host_breadcrumb_id]; ok {\n")
-	strings.write_string(&b, "\t\t\t\tns.host_breadcrumb_id = nid\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n")
-	strings.write_string(&b, "\tfor &bc in sf.breadcrumbs {\n")
-	strings.write_string(&b, "\t\tif asset_guid_is_empty(bc.scene_source.guid) {\n")
-	strings.write_string(&b, "\t\t\tif nid, ok := remap[bc.scene_source.local_id]; ok {\n")
-	strings.write_string(&b, "\t\t\t\tbc.scene_source.local_id = nid\n")
-	strings.write_string(&b, "\t\t\t}\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t}\n\n")
-	// Override.target is a PPtr in a foreign-prefab namespace (target.guid
-	// names the prefab), so it intentionally does NOT get remapped through
-	// this host scene's local_id remap.
-
-	strings.write_string(&b, "\tif new_root, ok := remap[sf.root]; ok {\n")
-	strings.write_string(&b, "\t\tsf.root = new_root\n")
-	strings.write_string(&b, "\t}\n\n")
-	strings.write_string(&b, "\t_scene_file_remap_ext_finish(ext_temps, &remap)\n")
-	strings.write_string(&b, "}\n\n")
-
-	strings.write_string(&b, "scene_file_destroy :: proc(sf: ^SceneFile) {\n")
-	strings.write_string(&b, "\tfor &t in sf.transforms {\n")
-	strings.write_string(&b, "\t\tdelete(t.name)\n")
-	strings.write_string(&b, "\t\tdelete(t.children)\n")
-	strings.write_string(&b, "\t\tdelete(t.components)\n")
-	strings.write_string(&b, "\t}\n")
-	strings.write_string(&b, "\tdelete(sf.transforms)\n")
-	strings.write_string(&b, "\tfor &ns in sf.nested_scenes {\n")
-	strings.write_string(&b, "\t\tfor &ov in ns.overrides {\n")
-	strings.write_string(&b, "\t\t\tdelete(ov.property_path)\n")
-	strings.write_string(&b, "\t\t\tjson.destroy_value(ov.value)\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tdelete(ns.overrides)\n")
-	strings.write_string(&b, "\t\tdelete(ns.removed_components)\n")
-	strings.write_string(&b, "\t\tfor &ac in ns.added_components {\n")
-	strings.write_string(&b, "\t\t\tdelete(ac.type_guid)\n")
-	strings.write_string(&b, "\t\t\tdelete(ac.json)\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tdelete(ns.added_components)\n")
-	strings.write_string(&b, "\t\tdelete(ns.removed_objects)\n")
-	strings.write_string(&b, "\t\tfor &ao in ns.added_objects {\n")
-	strings.write_string(&b, "\t\t\tdelete(ao.json)\n")
-	strings.write_string(&b, "\t\t}\n")
-	strings.write_string(&b, "\t\tdelete(ns.added_objects)\n")
-	strings.write_string(&b, "\t}\n")
-	strings.write_string(&b, "\tdelete(sf.nested_scenes)\n")
-	strings.write_string(&b, "\tdelete(sf.breadcrumbs)\n")
-	strings.write_string(&b, "\t_scene_file_destroy_ext(sf)\n")
-	strings.write_string(&b, "}\n\n")
-	// The lifecycle name (docs/Components.md), so type_cleanup covers a
-	// SceneFile like any other owning type.
-	strings.write_string(&b, "cleanup_SceneFile :: proc(sf: ^SceneFile) {\n")
-	strings.write_string(&b, "\tscene_file_destroy(sf)\n")
-	strings.write_string(&b, "\tsf^ = {}\n")
-	strings.write_string(&b, "}\n")
-
-	strings.write_string(&b, "\n")
-	// Record values are parsed/created fresh and always owned by the SceneFile
-	// (never shared with live world memory), so even the shallow destroy
-	// releases them fully.
-	strings.write_string(&b, "scene_file_destroy_shallow :: proc(sf: ^SceneFile) {\n")
-	strings.write_string(&b, "\tfor &t in sf.transforms {\n")
-	strings.write_string(&b, "\t\tdelete(t.name)\n")
-	strings.write_string(&b, "\t\tdelete(t.children)\n")
-	strings.write_string(&b, "\t\tdelete(t.components)\n")
-	strings.write_string(&b, "\t}\n")
-	strings.write_string(&b, "\tdelete(sf.transforms)\n")
-	strings.write_string(&b, "\tdelete(sf.nested_scenes)\n")
-	strings.write_string(&b, "\tdelete(sf.breadcrumbs)\n")
-	strings.write_string(&b, "\t_scene_file_destroy_ext(sf)\n")
-	strings.write_string(&b, "}\n")
-
-	db.emit(w, "haati/engine/scene_generated.odin", strings.to_string(b))
-	return true
-}
-
 // generate_ext_components: for every NON-engine package that declares
 // @(component) structs, emit a <pkg>/components_ext_generated.odin with
 // runtime Component_Desc registrations (pool/lifecycle thunks need the
@@ -965,6 +678,18 @@ generate_ext_components :: proc(w: ^db.World) -> bool {
 
 		path := fmt.tprintf("%s/components_ext_generated.odin", pkg_path)
 		db.emit(w, path, strings.to_string(b))
+	}
+
+	// Sweep any scanned package that lost its last @(component) so stale
+	// components_ext_generated.odin files don't break compilation with deleted TypeKeys.
+	for scanned in db.scanned_packages() {
+		emitted := false
+		for p in pkgs {
+			if p == scanned { emitted = true; break }
+		}
+		if !emitted {
+			db.remove_stale(w, fmt.tprintf("%s/components_ext_generated.odin", scanned))
+		}
 	}
 	return true
 }

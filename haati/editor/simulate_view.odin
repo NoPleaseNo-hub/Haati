@@ -11,6 +11,7 @@ import im "haati:external/odin-imgui"
 import "../engine"
 import "../engine/input"
 import sim "./simulate"
+import hooks "haati:editor/plugin_hooks"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
 import wnd "haati:editor/window"
@@ -26,13 +27,21 @@ simulate_init :: proc() {
         }
     }
     sim.install(sim.Hooks{
-        selection_ids    = _sim_selection_ids,
-        selection_clear  = sel_scene_clear,
-        selection_add_id = _sim_selection_add_id,
-        phase            = _sim_fire_phase,
-        host_name_load   = _sim_host_name_load,
-        host_name_store  = _sim_host_name_store,
+        selection_ids       = _sim_selection_ids,
+        selection_clear     = sel_scene_clear,
+        selection_add_id    = _sim_selection_add_id,
+        phase               = _sim_fire_phase,
+        host_name_load      = _sim_host_name_load,
+        host_name_store     = _sim_host_name_store,
+        pause_changed       = _sim_pause_changed,
+        editor_update       = _editor_only_update,
+        editor_fixed_update = _editor_only_fixed_update,
     }, hosts)
+}
+
+@(private="file")
+_sim_pause_changed :: proc(paused: bool) {
+    if hooks.audio.set_play_paused != nil do hooks.audio.set_play_paused(paused)
 }
 
 simulate_shutdown :: proc() {
@@ -61,6 +70,14 @@ sim_tick :: proc(dt: f32) {
 // A run is in progress (playing or paused).
 sim_is_active :: proc() -> bool {
     return sim.is_active()
+}
+
+sim_had_dirty_scene_at_start :: proc() -> bool {
+    return sim.had_dirty_scene_at_start()
+}
+
+sim_stop :: proc() {
+    sim.stop()
 }
 
 sim_is_paused :: proc() -> bool {
@@ -123,9 +140,7 @@ _play_start :: proc() {
         return
     }
     // Deferred by one frame so editor previews unwind first (see
-    // sim.request_start) — otherwise their restores land after the scene
-    // swap and tracks release at visibly different moments.
-    _leave_edit_mode_previews()
+    // sim.request_start) — ExitingEditMode fires once inside request_start.
     sim.request_start()
 }
 
@@ -161,12 +176,16 @@ _play_mode_exit :: proc() {
         menu.show_game = false
         _game_opened_for_play = false
     }
+    if menu.show_scene {
+        wnd.request_focus_by_title(icons.TITLE_SCENE)
+    }
 }
 
 @(private="file")
 _sim_fire_phase :: proc(p: sim.Phase) {
     switch p {
     case .ExitingEditMode:
+        scene_2d_stop_previews()
         wolf_guard_flush_now()
         console_clear_on_play()
         phase_editor_run(.ExitingEditMode)
@@ -207,14 +226,6 @@ simulate_menu_play :: proc() {
     }
 }
 
-// Editor previews pose the world for the render only. They end themselves on
-// ExitingEditMode, but that fires INSIDE start() — after the snapshot — so a
-// preview running when Play is pressed must be told here, a frame ahead.
-@(private = "file")
-_leave_edit_mode_previews :: proc() {
-    phase_editor_run(.ExitingEditMode)
-}
-
 @(menu_item={path="Edit/Pause", order=31, shortcut="Ctrl+Shift+P", enabled=sim_is_active})
 simulate_menu_pause :: proc() {
     f := im.GetFrameCount()
@@ -247,9 +258,7 @@ _draw_simulate_controls :: proc() {
     }
 
     _push_sim_button_bg(active, is_play_btn = true)
-    if im.ButtonWithFlags(active \
-        ? icons.ICON_MD_STOP + "###SimToggle" \
-        : icons.ICON_MD_PLAY_ARROW + "###SimToggle", sim_slot) && !_toolbar_measuring {
+    if widgets.icon_button_centered(active ? icons.ICON_MD_STOP : icons.ICON_MD_PLAY_ARROW, "###SimToggle", sim_slot) && !_toolbar_measuring {
         if active {
             sim.stop()
         } else {
@@ -266,7 +275,7 @@ _draw_simulate_controls :: proc() {
     im.SameLine(0, 1)
     arrow_slot := im.Vec2{im.CalcTextSize(icons.ICON_MD_EXPAND_MORE, nil, false, -1).x + style.FramePadding.x, 0}
     im.PushStyleVarImVec2(.FramePadding, {style.FramePadding.x * 0.5, style.FramePadding.y})
-    if im.ButtonWithFlags(icons.ICON_MD_EXPAND_MORE + "###SimPlayMode", arrow_slot) && !_toolbar_measuring {
+    if widgets.icon_button_centered(icons.ICON_MD_EXPAND_MORE, "###SimPlayMode", arrow_slot) && !_toolbar_measuring {
         im.OpenPopup("##sim_play_mode")
     }
     im.PopStyleVar()
@@ -297,13 +306,10 @@ _draw_simulate_controls :: proc() {
 
     im.SameLine(0, style.ItemSpacing.x)
     _push_sim_button_bg(active, is_play_btn = false, is_paused_highlight = active && paused)
-    if im.ButtonWithFlags(paused \
-        ? icons.ICON_MD_PLAY_CIRCLE + "###SimPause" \
-        : icons.ICON_MD_PAUSE + "###SimPause", pause_slot) && !_toolbar_measuring {
+    if widgets.icon_button_centered(paused ? icons.ICON_MD_PLAY_CIRCLE : icons.ICON_MD_PAUSE, "###SimPause", pause_slot) && !_toolbar_measuring {
         if active {
             sim.toggle_pause()
         } else {
-            _leave_edit_mode_previews()
             sim.request_start(paused = true)
         }
     }
@@ -312,8 +318,13 @@ _draw_simulate_controls :: proc() {
 
     im.SameLine(0, style.ItemSpacing.x)
     _push_sim_button_bg(active)
-    if im.Button(icons.ICON_MD_SKIP_NEXT + "###SimStep") && !_toolbar_measuring {
-        sim.step()
+    step_slot := im.Vec2{im.CalcTextSize(icons.ICON_MD_SKIP_NEXT, nil, false, -1).x + pad, 0}
+    if widgets.icon_button_centered(icons.ICON_MD_SKIP_NEXT, "###SimStep", step_slot) && !_toolbar_measuring {
+        if !active {
+            sim.request_start(paused = true, step_first = true)
+        } else {
+            sim.step()
+        }
     }
     _pop_sim_button_bg()
     widgets.tooltip("Step Frame")

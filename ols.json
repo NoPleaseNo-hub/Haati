@@ -2,8 +2,7 @@
     "$schema": "https://raw.githubusercontent.com/DanielGavin/ols/master/misc/ols.schema.json",
     "collections": [
         { "name": "haati", "path": "haati" },
-        { "name": "moonhug", "path": "haati" },
-        { "name": "packages", "path": "haati/packages" }
+        { "name": "moonhug", "path": "haati" }
     ],
     "checker_args": "-collection:haati=haati -collection:moonhug=haati -ignore-unknown-attributes",
     "enable_checker_only_saved": true,

@@ -46,7 +46,7 @@ void main() {
     vec3 g = texture(u_src, frag_uv + vec2(-2.0,  0.0) * ts).rgb;
     vec3 h = texture(u_src, frag_uv + vec2( 2.0,  0.0) * ts).rgb;
     vec3 i = texture(u_src, frag_uv + vec2(-1.0,  1.0) * ts).rgb;
-    vec3 j = texture(u_src, frag_uv + vec2( 0.0,  0.0) * ts).rgb; // inner center alias
+    vec3 j = e; // reuse center sample instead of redundant texture fetch
     vec3 k = texture(u_src, frag_uv + vec2( 1.0,  1.0) * ts).rgb;
     vec3 l = texture(u_src, frag_uv + vec2(-2.0,  2.0) * ts).rgb;
     vec3 m = texture(u_src, frag_uv + vec2( 0.0,  2.0) * ts).rgb;

@@ -12,7 +12,10 @@ import im "haati:external/odin-imgui"
 import cs "haati:editor/code_studio"
 import file_explorer "haati:editor/file_explorer"
 import icons "haati:editor/icons"
+import "inspector"
+import mat_studio "haati:editor/material_studio"
 import thm "haati:editor/theme"
+import "undo"
 import vs "haati:editor/visual_script"
 import widgets "haati:editor/widgets"
 import wnd "haati:editor/window"
@@ -31,7 +34,7 @@ _open_ide_bridge :: proc(abs_path: string, line: int) -> bool {
 open_in_blueprint_studio :: proc(path_hint: string) {
 	resolved_graph := ""
 	lo := strings.to_lower(path_hint, context.temp_allocator)
-	if strings.has_suffix(lo, ".bodin") || strings.has_suffix(lo, ".mhgraph") {
+	if strings.has_suffix(lo, ".bodin") {
 		resolved_graph = path_hint
 	} else if strings.has_suffix(lo, "_mhgraph_generated.odin") {
 		base := filepath.base(path_hint)
@@ -49,18 +52,21 @@ open_in_blueprint_studio :: proc(path_hint: string) {
 				resolved_graph = bodin_cand
 				break
 			}
-			mhg_cand, _ := filepath.join({root, "assets", "scripts", fmt.tprintf("%s.mhgraph", stem)}, context.temp_allocator)
-			if os.exists(mhg_cand) {
-				resolved_graph = mhg_cand
-				break
-			}
 		}
+		if resolved_graph == "" && os.exists(path_hint) {
+			resolved_graph = path_hint
+		}
+	} else if strings.has_suffix(lo, ".odin") && path_hint != "" {
+		// Lift ANY plain `.odin` file directly into Visual Graph (using sibling `.bodin` overlay if present).
+		resolved_graph = path_hint
 	}
 	if resolved_graph != "" {
-		vs.open_blueprint_in_studio(resolved_graph)
+		if !vs.open_blueprint_in_studio(resolved_graph) {
+			return
+		}
 	}
 	vs.set_studio_view_mode_graph()
-	wnd.open("mh_visual_script")
+	wnd.open("haati_visual_script")
 }
 
 studio_windows_init :: proc() {
@@ -71,25 +77,51 @@ studio_windows_init :: proc() {
 			wnd.open("odin_micro_studio")
 		}
 	}
-	// Auto-load the latest pre-built `hot_cartridge_latest` only when launching a project
-	// cleanly and the file matches this binary's component schema; purge/clear stale banners.
-	if !engine.is_project_hub_startup() {
-		dll_ext :: ".dll" when ODIN_OS == .Windows else (".dylib" when ODIN_OS == .Darwin else ".so")
-		latest_path := engine.engine_file_path(strings.concatenate({"builds/hot_cartridge_latest", dll_ext}, context.temp_allocator), context.temp_allocator)
-		if os.exists(latest_path) {
-			_, loaded := engine.hot_cartridge_load_dll(latest_path)
-			if !loaded {
-				engine.hot_cartridge_clear_status()
-				_ = os.remove(latest_path)
-			}
+	wnd.on_window_closing_hook = proc(id: string) -> bool {
+		if id != "odin_micro_studio" || !cs.has_unsaved_tabs() do return true
+		dirty_titles := cs.unsaved_tab_titles(context.temp_allocator)
+		names := len(dirty_titles) > 0 ? strings.join(dirty_titles, ", ", context.temp_allocator) : "open script tabs"
+		widgets.dialog_open(widgets.Dialog{
+			title       = "Unsaved Script Changes",
+			description = fmt.tprintf("You have unsaved edits in: %s.\nSave or discard before closing Odin Micro-Studio?", names),
+			icon        = icons.ICON_MD_WARNING,
+			buttons     = {
+				{
+					label      = "Save All & Close",
+					is_default = true,
+					action     = proc() {
+						_ = cs.save_all_dirty_tabs()
+						if !cs.has_unsaved_tabs() {
+							wnd.close("odin_micro_studio")
+						}
+					},
+				},
+				{
+					label     = "Discard & Close",
+					is_danger = true,
+					action    = proc() {
+						cs.discard_all_dirty_tabs()
+						wnd.close("odin_micro_studio")
+					},
+				},
+				{
+					label     = "Cancel",
+					is_cancel = true,
+				},
+			},
+		})
+		return false
+	}
+	file_explorer.on_asset_deleted = proc(guid: engine.Asset_GUID, path: string) {
+		_ = path
+		if !engine.asset_guid_is_empty(guid) {
+			undo.purge_asset(undo.get(), guid)
+			inspector.unload()
 		}
 	}
 }
 
 studio_windows_frame_tick :: proc() {
-	if engine.hot_cartridge_poll() {
-		_hotswap_flash_timer = 1.6
-	}
 	if _hotswap_flash_timer > 0 {
 		dt := im.GetCurrentContext() != nil ? im.GetIO().DeltaTime : f32(0.016)
 		_hotswap_flash_timer = max(_hotswap_flash_timer - dt, 0)
@@ -107,6 +139,9 @@ studio_windows_on_asset_db_refreshed :: proc() {
 
 studio_windows_shutdown :: proc() {
 	wnd.on_jump_to_fault_hook = nil
+	wnd.on_window_closing_hook = nil
+	file_explorer.on_asset_deleted = nil
+	mat_studio.mat_editor_shutdown()
 	vs.shutdown_visual_script_studio()
 	cs.shutdown_studio()
 	engine.hot_cartridge_unload_all()
@@ -117,7 +152,7 @@ odin_micro_studio_window :: proc() {
 	cs.draw_micro_studio_window()
 }
 
-@(editor_window={id="mh_visual_script", title="Blueprint Studio", icon="ACCOUNT_TREE", width=1280, height=800})
+@(editor_window={id="haati_visual_script", title="Blueprint Studio", icon="ACCOUNT_TREE", width=1280, height=800})
 unified_graph_studio_window :: proc() {
 	vs.draw_visual_script_studio_window()
 }
@@ -129,25 +164,44 @@ menu_open_odin_micro_studio :: proc() {
 
 @(menu_item={path="Window/Blueprint Studio", order=-11, shortcut=""})
 menu_open_unified_graph_studio :: proc() {
-	wnd.open("mh_visual_script")
+	wnd.open("haati_visual_script")
 }
 
-// Single unified entry point for F7 / Tools menu / top toolbar Hot-Swap button:
-// flushes open Scoped/Code Studio edits or unbaked Blueprint changes FIRST, then builds.
-// Guarded per ImGui frame so menu shortcuts + focused panes never double-fire or cancel.
+// Single unified entry point for F7 / Tools menu / top toolbar Compile & Rebuild button:
+// runs instant VM compile for pure Blueprint graphs, or flushes native Odin edits and triggers
+// zero-DLL native SHM Rebuild & Relaunch with full LLVM/Odin inlining.
 trigger_unified_hot_swap :: proc() {
 	if im.GetCurrentContext() != nil {
 		cur_f := im.GetFrameCount()
 		if cur_f == _last_hotswap_frame do return
 		_last_hotswap_frame = cur_f
 	}
+	if mat_studio.mat_editor_handle_compile_shortcut() {
+		_hotswap_flash_timer = 1.2
+		return
+	}
 	if cs.flush_and_trigger_hot_swap() {
 		return
 	}
-	if vs.trigger_bake_and_hot_swap() {
+	// If the user saved native `.odin` edits in Micro-Studio and pressed F7 / top Bolt,
+	// prioritize rebuilding `Haati.exe` instead of letting an unrelated background Blueprint intercept it!
+	if cs.needs_native_rebuild() && (cs.is_studio_window_focused() || !vs.has_unbaked_changes()) {
+		relaunch_request()
 		return
 	}
-	_ = engine.hot_cartridge_trigger_async_build(false)
+	if vs.trigger_bake_and_hot_swap() {
+		_hotswap_flash_timer = 1.2
+		return
+	}
+	relaunch_request()
+}
+
+@(menu_item={path="Tools/Capture Playtest Snapshot (F9)", order=95, shortcut="F9"})
+menu_capture_playtest_snapshot :: proc() {
+	_, _ = engine.playtest_capture_dump_now(
+		cs.capture_active_ide_snapshot(context.temp_allocator),
+		vs.active_blueprint_path(),
+	)
 }
 
 _process_hotswap_shortcut :: proc() {
@@ -172,7 +226,7 @@ _draw_hot_swap_toolbar_button :: proc() {
 	compiling   := hot_st == .Compiling
 	failed      := hot_st == .Compile_Failed || hot_st == .Schema_Changed
 	rolled_back := hot_st == .Rolled_Back
-	dirty       := vs.has_unbaked_changes() || cs.has_dirty_hot_buffers()
+	dirty       := vs.has_unbaked_changes() || cs.has_dirty_hot_buffers() || cs.needs_native_rebuild()
 	flashing    := _hotswap_flash_timer > 0 && !failed && !rolled_back && !compiling
 
 	bg_col := style.Colors[im.Col.Button]
@@ -208,23 +262,23 @@ _draw_hot_swap_toolbar_button :: proc() {
 	im.PopStyleColor(4)
 
 	if compiling {
-		widgets.tooltip(fmt.ctprintf("Hot-Swap Gameplay Scripts (F7)\n%s", hot_msg != "" ? hot_msg : "Compiling hot_cartridge library..."))
+		widgets.tooltip("Compile / Native Rebuild (F7)\nCompiling native binary...")
 	} else if failed {
-		tip_s := hot_err != "" ? hot_err : (hot_msg != "" ? hot_msg : "Hot-Swap compile failed — click to retry (F7)")
-		widgets.tooltip(fmt.ctprintf("Hot-Swap Gameplay Scripts (F7)\n%s", tip_s))
+		tip_s := hot_err != "" ? hot_err : (hot_msg != "" ? hot_msg : "Compile failed — click to retry (F7)")
+		widgets.tooltip(fmt.ctprintf("Compile / Native Rebuild (F7)\n%s", tip_s))
 	} else if rolled_back {
-		tip_s := hot_err != "" ? fmt.tprintf("%s\n%s", hot_msg, hot_err) : (hot_msg != "" ? hot_msg : "WolfGuard rolled back faulty script to last known-good generation")
-		widgets.tooltip(fmt.ctprintf("Hot-Swap Gameplay Scripts (F7)\n%s", tip_s))
+		tip_s := hot_err != "" ? fmt.tprintf("%s\n%s", hot_msg, hot_err) : (hot_msg != "" ? hot_msg : "WolfGuard isolated a script fault")
+		widgets.tooltip(fmt.ctprintf("Compile / Native Rebuild (F7)\n%s", tip_s))
 	} else if dirty {
-		widgets.tooltip("Hot-Swap Gameplay Scripts (F7)\nUnsaved Blueprint/Odin edits ready — flushes, bakes & hot-swaps live!")
+		widgets.tooltip("Compile / Native Rebuild (F7)\nUnsaved Blueprint/Odin edits ready — compiles VM live or triggers native SHM rebuild!")
 	} else if hot_gen > 0 {
-		widgets.tooltip(fmt.ctprintf("Hot-Swap Gameplay Scripts (F7)\nActive Gen #%d (%.0f ms)%s", hot_gen, hot_ms, hot_msg != "" ? fmt.tprintf("\n%s", hot_msg) : ""))
+		widgets.tooltip(fmt.ctprintf("Compile / Native Rebuild (F7)\nActive Gen #%d (%.0f ms)%s", hot_gen, hot_ms, hot_msg != "" ? fmt.tprintf("\n%s", hot_msg) : ""))
 	} else {
-		widgets.tooltip("Hot-Swap Gameplay Scripts (F7)\nFlushes open Code/Blueprint edits and hot-swaps gameplay library without restarting Play!")
+		widgets.tooltip("Compile / Native Rebuild (F7)\nCompiles Visual Graphs into the instant VM, or triggers native SHM Rebuild for Odin code & project libraries!")
 	}
 }
 
-@(menu_item={path="Tools/Hot-Swap Gameplay Cartridge", order=1, shortcut="F7"})
+@(menu_item={path="Tools/Compile & Native Rebuild", order=1, shortcut="F7"})
 menu_trigger_hot_cartridge_build :: proc() {
 	trigger_unified_hot_swap()
 }

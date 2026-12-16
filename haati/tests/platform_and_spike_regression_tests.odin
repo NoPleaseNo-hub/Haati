@@ -37,7 +37,7 @@ test_posix_xnu_shm_normalization_and_ipc_roundtrip :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	long_names := [?]string{
-		"Local\\MoonHug_Overwatch_IPC_987654321",
+		"Local\\Haati_Overwatch_IPC_987654321",
 		"Local\\Haati_WD_ResurrectTest_123456789_seq_42",
 		"/Haati_Very_Long_Shared_Memory_Segment_Name_Exceeding_Thirty_One_Bytes",
 		"short_shm",
@@ -198,6 +198,7 @@ test_bg_process_lifecycle_zero_handle_leak :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
 	odin_exe, found := engine.resolve_host_tool("odin", "tools/odin")
+	testing.expectf(t, found || os.exists(odin_exe), "expected bundled or PATH odin binary for BG_Process test (got %q)", odin_exe)
 	if !found && !os.exists(odin_exe) do return
 
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
@@ -415,11 +416,9 @@ test_headless_frame_loop_overwatch_zero_spikes_and_zero_transient_allocs :: proc
 @(test)
 test_gpu_vfx_has_active_work_and_idle_fast_path :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	tc := new(TestCtx)
-	defer free(tc)
-	setup(tc)
+	tc := test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer teardown(tc)
+	defer test_ctx_end(tc)
 
 	testing.expect(t, !engine.gpu_vfx_has_active_work(), "empty world without VFX emitters must report zero active GPU VFX work")
 	engine.gpu_vfx_tick(1.0 / 60.0)
@@ -445,11 +444,9 @@ test_gpu_vfx_has_active_work_and_idle_fast_path :: proc(t: ^testing.T) {
 @(test)
 test_transform_mutation_generation_tracks_edits :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	tc := new(TestCtx)
-	defer free(tc)
-	setup(tc)
+	tc := test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer teardown(tc)
+	defer test_ctx_end(tc)
 
 	h := engine.transform_new("Tracked", engine.Transform_Handle(tc.scene.root.handle))
 	_ = engine.transform_world(h)
@@ -545,11 +542,9 @@ test_render_filter_and_sort_parallel_parity :: proc(t: ^testing.T) {
 @(test)
 test_world_sdf_fast_skip_invalidates_on_transform_move :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	tc := new(TestCtx)
-	defer free(tc)
-	setup(tc)
+	tc := test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer teardown(tc)
+	defer test_ctx_end(tc)
 
 	prev_gfx_s := engine.graphics_settings
 	engine.graphics_settings.world_sdf_enabled = true

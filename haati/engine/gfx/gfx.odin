@@ -52,18 +52,32 @@ Texture :: struct {
 Mesh :: struct {
 	vbuf, ibuf:  ^sdl.GPUBuffer,
 	index_count: u32,
+	base_vertex: i32,
+}
+
+Blend_Mode :: enum u8 {
+	Opaque       = 0,
+	Alpha_Cutout = 1,
+	Alpha_Blend  = 2,
+	Additive     = 3,
 }
 
 _Pipeline_Kind :: enum u8 {
-	Tris,                // alpha-blended, depth test, NO depth write (sprites)
-	Tris_Depth,          // opaque, depth test + write, CCW backface-culled (meshes)
-	Tris_Depth_Front,    // opaque, depth test + write, CCW front-face culled (negative-scale mirrored meshes)
-	Tris_Depth_TwoSided, // opaque, depth test + write, cull NONE (double-sided meshes)
+	Tris,                // alpha-blended, depth test, NO depth write, cull NONE (sprites & two-sided transparent)
+	Tris_Depth,          // opaque/cutout, depth test + write, CCW backface-culled (meshes)
+	Tris_Depth_Front,    // opaque/cutout, depth test + write, CCW front-face culled (negative-scale mirrored meshes)
+	Tris_Depth_TwoSided, // opaque/cutout, depth test + write, cull NONE (double-sided meshes)
 	Tris_Overlay,        // alpha-blended, no depth test (gizmo solids, e.g. arrow cones)
 	Lines,               // depth-tested lines (selection outline)
 	Lines_Depth,         // depth test + WRITE (editor grid — occludes and is occluded
 	                     // by meshes regardless of draw order; sprites still cover it)
 	Lines_Overlay,       // no depth test (gizmos)
+	Tris_Additive,       // additive HDR blend (SRC_ALPHA, ONE), depth test, NO depth write, cull NONE
+	Tris_Alpha_Cull,              // alpha-blended, depth test, NO depth write, CCW backface-culled (single-sided glass/water)
+	Tris_UI_Overlay,              // post-PostFX direct-sRGB LDR swapchain UI pass (alpha-blended, no depth target)
+	Tris_Depth_Instanced,         // GPU-instanced opaque/cutout, depth test + write, CCW backface-culled
+	Tris_Depth_Front_Instanced,   // GPU-instanced opaque/cutout, depth test + write, CCW front-face culled (negative scale)
+	Tris_Depth_TwoSided_Instanced,// GPU-instanced opaque/cutout, depth test + write, cull NONE (double-sided)
 }
 
 // Returns true when the model matrix's 3x3 linear transform flips handedness
@@ -133,9 +147,10 @@ _Pending_Texture_Upload :: struct {
 
 _gfx: struct {
 	device:           ^sdl.GPUDevice,
-	swapchain_format: sdl.GPUTextureFormat,
-	hdr_format:       sdl.GPUTextureFormat,
-	depth_format:     sdl.GPUTextureFormat,
+	swapchain_format:   sdl.GPUTextureFormat,
+	hdr_format:         sdl.GPUTextureFormat,
+	depth_format:       sdl.GPUTextureFormat,
+	fluid_depth_format: sdl.GPUTextureFormat,
 	cmd:                  ^sdl.GPUCommandBuffer, // valid between frame_begin/frame_end
 	shader_table:         [dynamic]_Shader_Entry,
 	shader_ids:           map[string]u16,
@@ -143,16 +158,15 @@ _gfx: struct {
 	pipelines:            _Shader_Set, // = default_shader_entry.set (batch fast path)
 	skin_pipeline:        ^sdl.GPUComputePipeline,
 	deform_pipeline:      ^sdl.GPUComputePipeline,
-	sampler_linear:   ^sdl.GPUSampler,
-	sampler_nearest:  ^sdl.GPUSampler,
+	water_wave_pipeline:  ^sdl.GPUComputePipeline,
+	sampler_linear:          ^sdl.GPUSampler,
+	sampler_linear_no_aniso: ^sdl.GPUSampler, // non-anisotropic linear clamp for 1-mip atlases (probes, 3D SDF, post-FX)
+	sampler_nearest:         ^sdl.GPUSampler,
 	sampler_repeat:   ^sdl.GPUSampler, // linear + REPEAT — mesh draws (glTF's default wrap)
 	// 2x3 sampler table: [Linear/Nearest][0=Clamp, 1=Repeat, 2=Mirror] (`REV-08`)
 	samplers:         [Texture_Filter][3]^sdl.GPUSampler,
 	white_tex:        ^Texture,
 	window_hdr_rt:    ^Render_Target,
-	window_depth:     ^sdl.GPUTexture, // lazily sized to the swapchain
-	window_depth_w:   u32,
-	window_depth_h:   u32,
 	// SDL 3.4.14's Metal backend answers QueryGPUFence with the fence's BUSY
 	// state (3.4.16 answers signaled). Probed once at init, see _fence_probe.
 	fence_query_inverted:   bool,
@@ -356,8 +370,8 @@ Present_Mode :: enum u8 {
 
 // Window + GPU device + pipelines. show=false lets the caller apply saved
 // window geometry before show_window().
-init :: proc(title: cstring, width, height: i32, show := true) -> bool {
-	if !_platform_init(title, width, height, show) do return false
+init :: proc(title: cstring, width, height: i32, show := true, app_id: cstring = "com.haati.editor", fullscreen := false, borderless := false) -> bool {
+	if !_platform_init(title, width, height, show, app_id, fullscreen, borderless) do return false
 
 	gpu_debug := _gpu_validation_enabled()
 	// On Windows, prefer the Vulkan backend explicitly so SPIR-V shaders are
@@ -368,8 +382,16 @@ init :: proc(title: cstring, width, height: i32, show := true) -> bool {
 	if _gfx.device == nil {
 		_gfx.device = sdl.CreateGPUDevice({.SPIRV, .MSL}, gpu_debug, nil)
 	}
-	if _gfx.device == nil do return false
-	if !sdl.ClaimWindowForGPUDevice(_gfx.device, _platform.window) do return false
+	if _gfx.device == nil {
+		shutdown()
+		return false
+	}
+	if !sdl.ClaimWindowForGPUDevice(_gfx.device, _platform.window) {
+		sdl.DestroyGPUDevice(_gfx.device)
+		_gfx.device = nil
+		_platform_shutdown()
+		return false
+	}
 	_gfx.swapchain_format = sdl.GetGPUSwapchainTextureFormat(_gfx.device, _platform.window)
 	_gfx.user_present_mode = .VSync
 	_apply_main_present_mode(force = true)
@@ -377,18 +399,36 @@ init :: proc(title: cstring, width, height: i32, show := true) -> bool {
 	if sdl.GPUTextureSupportsFormat(_gfx.device, .R16G16B16A16_FLOAT, .D2, {.COLOR_TARGET, .SAMPLER}) {
 		_gfx.hdr_format = .R16G16B16A16_FLOAT
 	}
-	// Probe hardware depth format support (`REV-02`): D32_FLOAT -> D24_UNORM -> D16_UNORM
+	_gfx.fluid_depth_format = .R16_FLOAT
+	if sdl.GPUTextureSupportsFormat(_gfx.device, .R32_FLOAT, .D2, {.COLOR_TARGET, .SAMPLER}) {
+		_gfx.fluid_depth_format = .R32_FLOAT
+	}
+	// Probe hardware depth format support (`REV-02`): prefer formats supporting BOTH
+	// DEPTH_STENCIL_TARGET and SAMPLER so RT depth targets and graphics pipelines always agree!
 	_gfx.depth_format = _DEPTH_FORMAT
+	found_depth := false
 	for candidate in ([?]sdl.GPUTextureFormat{.D32_FLOAT, .D24_UNORM, .D16_UNORM}) {
-		if sdl.GPUTextureSupportsFormat(_gfx.device, candidate, .D2, {.DEPTH_STENCIL_TARGET}) {
+		if sdl.GPUTextureSupportsFormat(_gfx.device, candidate, .D2, {.DEPTH_STENCIL_TARGET, .SAMPLER}) {
 			_gfx.depth_format = candidate
+			found_depth = true
 			break
+		}
+	}
+	if !found_depth {
+		for candidate in ([?]sdl.GPUTextureFormat{.D32_FLOAT, .D24_UNORM, .D16_UNORM}) {
+			if sdl.GPUTextureSupportsFormat(_gfx.device, candidate, .D2, {.DEPTH_STENCIL_TARGET}) {
+				_gfx.depth_format = candidate
+				break
+			}
 		}
 	}
 	// Three frames in flight (with fallback to 2): lets CPU work and secondary multi-viewport window
 	// command buffers overlap smoothly without stalling on swapchain fences.
 	if !sdl.SetGPUAllowedFramesInFlight(_gfx.device, 3) {
-		if !sdl.SetGPUAllowedFramesInFlight(_gfx.device, 2) do return false
+		if !sdl.SetGPUAllowedFramesInFlight(_gfx.device, 2) {
+			shutdown()
+			return false
+		}
 	}
 	when ODIN_OS == .Darwin {
 		_fence_probe()
@@ -416,18 +456,42 @@ init :: proc(title: cstring, width, height: i32, show := true) -> bool {
 	_gfx.sampler_linear  = _gfx.samplers[.Linear][0]
 	_gfx.sampler_repeat  = _gfx.samplers[.Linear][1]
 	_gfx.sampler_nearest = _gfx.samplers[.Nearest][0]
+	_gfx.sampler_linear_no_aniso = sdl.CreateGPUSampler(_gfx.device, sdl.GPUSamplerCreateInfo{
+		min_filter        = .LINEAR,
+		mag_filter        = .LINEAR,
+		mipmap_mode       = .NEAREST,
+		address_mode_u    = .CLAMP_TO_EDGE,
+		address_mode_v    = .CLAMP_TO_EDGE,
+		address_mode_w    = .CLAMP_TO_EDGE,
+		enable_anisotropy = false,
+		max_anisotropy    = 1.0,
+		max_lod           = 0.0,
+	})
 
-	if !_create_pipelines() do return false
+	if !_create_pipelines() {
+		shutdown()
+		return false
+	}
 	// Heavy GPU pipelines and 3D render targets/compute buffers (postfx, skinning, deform,
 	// shadow atlas, reflection probes, World SDF cascades, brickmap, SDFGI, GPU particles)
 	// initialize lazily on first use — only 1x1 fallback textures & comparison sampler are
 	// allocated at boot so shaders binding `sampler3D`/`sampler2DShadow` always see valid images.
-	if !_shadow_init_fallback() do return false
-	if !_sdf_init_fallbacks() do return false
+	if !_shadow_init_fallback() {
+		shutdown()
+		return false
+	}
+	if !_sdf_init_fallbacks() {
+		shutdown()
+		return false
+	}
 
 	white := [4]u8{255, 255, 255, 255}
 	_gfx.white_tex = texture_create(white[:], 1, 1, mipmaps = false)
-	return _gfx.white_tex != nil
+	if _gfx.white_tex == nil {
+		shutdown()
+		return false
+	}
+	return true
 }
 
 shutdown :: proc() {
@@ -443,10 +507,10 @@ shutdown :: proc() {
 		_probe_gpu_shutdown()
 		_shadow_shutdown()
 		_deform_shutdown()
+		_water_compute_shutdown()
 		_skinning_shutdown()
 		if _gfx.white_tex != nil do texture_destroy(_gfx.white_tex)
 		if _gfx.window_hdr_rt != nil do rt_destroy(_gfx.window_hdr_rt)
-		if _gfx.window_depth != nil do sdl.ReleaseGPUTexture(_gfx.device, _gfx.window_depth)
 		for &entry in _gfx.shader_table {
 			if !entry.alive do continue
 			for p in entry.set {
@@ -459,9 +523,12 @@ shutdown :: proc() {
 		}
 		delete(_gfx.shader_table)
 		for name, _ in _gfx.shader_ids {
-			delete(name)
+			delete(name, runtime.default_allocator())
 		}
 		delete(_gfx.shader_ids)
+		if _gfx.sampler_linear_no_aniso != nil {
+			sdl.ReleaseGPUSampler(_gfx.device, _gfx.sampler_linear_no_aniso)
+		}
 		for f in Texture_Filter {
 			for s in _gfx.samplers[f] {
 				if s != nil do sdl.ReleaseGPUSampler(_gfx.device, s)
@@ -518,11 +585,29 @@ frame_end :: proc() {
 		_flush_pending_mesh_uploads(_gfx.cmd)
 		_flush_pending_deform(_gfx.cmd)
 		_flush_pending_skinning(_gfx.cmd)
+		_clear_pending_skinning()
+		_flush_pending_water_waves(_gfx.cmd)
 		// A pending swapchain capture rides THIS buffer, so it needs the fence
 		// this submit produces — the ordinary path takes the cheaper submit.
 		if d := _swapchain_take_pending(); d != nil {
-			_gpu_particles_cancel_queued_download()
+			has_vfx_dl := _gpu_particles_has_queued_download()
 			d.fence = sdl.SubmitGPUCommandBufferAndAcquireFence(_gfx.cmd)
+			if has_vfx_dl {
+				// Queue-ordered empty command buffer yields a dedicated non-blocking fence for the
+				// VFX download ring (eliminating main-thread WaitForGPUFences stalls on capture frames).
+				vfx_fence: ^sdl.GPUFence
+				if f_cmd := sdl.AcquireGPUCommandBuffer(_gfx.device); f_cmd != nil {
+					vfx_fence = sdl.SubmitGPUCommandBufferAndAcquireFence(f_cmd)
+				}
+				if vfx_fence != nil {
+					_gpu_particles_attach_download_fence(vfx_fence)
+				} else {
+					if d.fence != nil {
+						_ = sdl.WaitForGPUFences(_gfx.device, true, &d.fence, 1)
+					}
+					_gpu_particles_cancel_queued_download()
+				}
+			}
 		} else if _gpu_particles_has_queued_download() {
 			fence := sdl.SubmitGPUCommandBufferAndAcquireFence(_gfx.cmd)
 			_gpu_particles_attach_download_fence(fence)
@@ -532,7 +617,8 @@ frame_end :: proc() {
 		_gfx.cmd = nil
 	} else {
 		clear(&_pending_deform_dispatches)
-		clear(&_pending_skin_dispatches)
+		_clear_pending_skinning()
+		_clear_pending_water_waves()
 	}
 	// The swapchain image belongs to this frame only — a capture must not reach
 	// for it after submit.
@@ -544,11 +630,12 @@ command_buffer :: proc() -> ^sdl.GPUCommandBuffer {
 }
 
 _create_pipelines :: proc() -> bool {
-	_gfx.shader_table = make([dynamic]_Shader_Entry, 0, 16)
-	_gfx.shader_ids = make(map[string]u16)
+	_gfx.shader_table = make([dynamic]_Shader_Entry, 0, 16, runtime.default_allocator())
+	_gfx.shader_ids = make(map[string]u16, 16, runtime.default_allocator())
 	if !shader_register(DEFAULT_SHADER, _WORLD_VERT_SPV, _WORLD_VERT_MSL, _WORLD_FRAG_SPV, _WORLD_FRAG_MSL, writes_albedo = true) do return false
-	if !shader_register("lit", _WORLD_VERT_SPV, _WORLD_VERT_MSL, _LIT_FRAG_SPV, _LIT_FRAG_MSL, frag_samplers = 12, frag_uniform_buffers = 2, writes_albedo = true) do return false
-	if !shader_register("sdf_slime_lens", _WORLD_VERT_SPV, _WORLD_VERT_MSL, _SDF_SLIME_LENS_SPV, _SDF_SLIME_LENS_MSL, frag_samplers = 12, frag_uniform_buffers = 2, writes_albedo = true) do return false
+	if !shader_register("ui_overlay", _WORLD_VERT_SPV, _WORLD_VERT_MSL, _UI_QUAD_FRAG_SPV, _UI_QUAD_FRAG_MSL, writes_albedo = false) do return false
+	if !shader_register("lit", _WORLD_VERT_SPV, _WORLD_VERT_MSL, _LIT_FRAG_SPV, _LIT_FRAG_MSL, frag_samplers = 16, frag_uniform_buffers = 2, writes_albedo = true) do return false
+	if !shader_register("water", _WORLD_VERT_SPV, _WORLD_VERT_MSL, _WATER_FRAG_SPV, _WATER_FRAG_MSL, frag_samplers = 16, frag_uniform_buffers = 2, writes_albedo = true) do return false
 	if id, ok := _gfx.shader_ids[DEFAULT_SHADER]; ok {
 		_gfx.default_shader_entry = _gfx.shader_table[id]
 		_gfx.pipelines = _gfx.default_shader_entry.set
@@ -579,7 +666,13 @@ _shader_get_pipeline :: proc(entry_idx: int, kind: _Pipeline_Kind) -> ^sdl.GPUGr
 	if !e.alive do return nil
 	if p := e.set[kind]; p != nil do return p
 
-	vert := _create_shader(.VERTEX, 0, 1, e.vert_spv, e.vert_msl)
+	is_instanced := kind == .Tris_Depth_Instanced || kind == .Tris_Depth_Front_Instanced || kind == .Tris_Depth_TwoSided_Instanced
+	vert: ^sdl.GPUShader
+	if is_instanced {
+		vert = _create_shader(.VERTEX, 0, 1, _WORLD_INSTANCED_VERT_SPV, _WORLD_INSTANCED_VERT_MSL, num_storage_buffers = 1)
+	} else {
+		vert = _create_shader(.VERTEX, 0, 1, e.vert_spv, e.vert_msl)
+	}
 	frag := _create_shader(.FRAGMENT, e.samplers, e.ubos, e.frag_spv, e.frag_msl)
 	if vert == nil || frag == nil {
 		if vert != nil do sdl.ReleaseGPUShader(_gfx.device, vert)
@@ -609,21 +702,34 @@ _shader_get_pipeline :: proc(entry_idx: int, kind: _Pipeline_Kind) -> ^sdl.GPUGr
 		alpha_blend_op        = .ADD,
 		enable_blend          = true,
 	}
-	albedo_blend := alpha_blend
-	albedo_blend.enable_color_write_mask = true
-	if !e.writes_albedo {
-		albedo_blend.color_write_mask = {}
-	} else {
-		albedo_blend.color_write_mask = {.R, .G, .B}
+	additive_blend := sdl.GPUColorTargetBlendState{
+		src_color_blendfactor = .SRC_ALPHA,
+		dst_color_blendfactor = .ONE,
+		color_blend_op        = .ADD,
+		src_alpha_blendfactor = .ZERO,
+		dst_alpha_blendfactor = .ONE,
+		alpha_blend_op        = .ADD,
+		enable_blend          = true,
+	}
+	// Never write or alpha-blend into MRT1 `out_albedo` on transparent (`!depth_write`) or
+	// non-albedo pipelines so translucent geometry never corrupts SSR/GI surface albedo beneath it.
+	albedo_no_write := sdl.GPUColorTargetBlendState{
+		enable_color_write_mask = true,
+		color_write_mask        = {},
 	}
 
 	primitive: sdl.GPUPrimitiveType = .TRIANGLELIST
 	cull_mode: sdl.GPUCullMode = .NONE
 	depth_test := true
 	depth_write := false
+	is_additive := false
 	switch kind {
 	case .Tris:
 		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, true, false, .NONE
+	case .Tris_Alpha_Cull:
+		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, true, false, .BACK
+	case .Tris_Additive:
+		primitive, depth_test, depth_write, cull_mode, is_additive = .TRIANGLELIST, true, false, .NONE, true
 	case .Tris_Depth:
 		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, true, true, .BACK
 	case .Tris_Depth_Front:
@@ -638,16 +744,29 @@ _shader_get_pipeline :: proc(entry_idx: int, kind: _Pipeline_Kind) -> ^sdl.GPUGr
 		primitive, depth_test, depth_write, cull_mode = .LINELIST, true, true, .NONE
 	case .Lines_Overlay:
 		primitive, depth_test, depth_write, cull_mode = .LINELIST, false, false, .NONE
+	case .Tris_UI_Overlay:
+		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, false, false, .NONE
+	case .Tris_Depth_Instanced:
+		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, true, true, .BACK
+	case .Tris_Depth_Front_Instanced:
+		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, true, true, .FRONT
+	case .Tris_Depth_TwoSided_Instanced:
+		primitive, depth_test, depth_write, cull_mode = .TRIANGLELIST, true, true, .NONE
 	}
 
+	color_blend := sdl.GPUColorTargetBlendState{}
+	if !depth_write {
+		color_blend = additive_blend if is_additive else alpha_blend
+	}
+	is_ui_ldr := kind == .Tris_UI_Overlay
 	color_targets := [2]sdl.GPUColorTargetDescription{
 		{
-			format      = _gfx.hdr_format,
-			blend_state = alpha_blend,
+			format      = is_ui_ldr ? _gfx.swapchain_format : _gfx.hdr_format,
+			blend_state = color_blend,
 		},
 		{
 			format      = .R8G8B8A8_UNORM,
-			blend_state = {} if (e.writes_albedo && depth_write) else albedo_blend,
+			blend_state = {} if (e.writes_albedo && depth_write) else albedo_no_write,
 		},
 	}
 	info := sdl.GPUGraphicsPipelineCreateInfo{
@@ -672,9 +791,9 @@ _shader_get_pipeline :: proc(entry_idx: int, kind: _Pipeline_Kind) -> ^sdl.GPUGr
 		},
 		target_info = {
 			color_target_descriptions = &color_targets[0],
-			num_color_targets         = 2,
-			depth_stencil_format      = _depth_format(),
-			has_depth_stencil_target  = true,
+			num_color_targets         = is_ui_ldr ? 1 : 2,
+			depth_stencil_format      = is_ui_ldr ? .INVALID : _depth_format(),
+			has_depth_stencil_target  = !is_ui_ldr,
 		},
 	}
 	p := sdl.CreateGPUGraphicsPipeline(_gfx.device, info)
@@ -700,8 +819,8 @@ shader_exists :: proc(name: string) -> bool {
 
 // User shaders are fragment-only: the vertex stage is always the built-in
 // world vertex shader (fixed Vertex format + _Uniform contract). Resource
-// counts come from import-time reflection, not convention.
-shader_register_fragment :: proc(name: string, frag_spv, frag_msl: []u8, num_samplers, num_uniform_buffers: u32) -> bool {
+// counts and MRT `writes_albedo` come from import-time reflection, not convention.
+shader_register_fragment :: proc(name: string, frag_spv, frag_msl: []u8, num_samplers, num_uniform_buffers: u32, writes_albedo: bool = false) -> bool {
 	if shader_exists(name) do return false
 	if len(frag_spv) == 0 && len(frag_msl) == 0 do return false
 	alloc := runtime.default_allocator()
@@ -710,7 +829,7 @@ shader_register_fragment :: proc(name: string, frag_spv, frag_msl: []u8, num_sam
 	owned_msl := make([]u8, len(frag_msl), alloc)
 	copy(owned_msl, frag_msl)
 	if !shader_register(name, _WORLD_VERT_SPV, _WORLD_VERT_MSL, owned_spv, owned_msl,
-		frag_samplers = num_samplers, frag_uniform_buffers = num_uniform_buffers, owned_frag = true) {
+		frag_samplers = num_samplers, frag_uniform_buffers = num_uniform_buffers, writes_albedo = writes_albedo, owned_frag = true) {
 		delete(owned_spv, alloc)
 		delete(owned_msl, alloc)
 		return false
@@ -718,15 +837,28 @@ shader_register_fragment :: proc(name: string, frag_spv, frag_msl: []u8, num_sam
 	return true
 }
 
+// Atomically replaces an existing fragment shader registration (used for live in-memory
+// Material Studio preview shaders without touching disk assets).
+shader_register_or_replace_fragment :: proc(name: string, frag_spv, frag_msl: []u8, num_samplers, num_uniform_buffers: u32, writes_albedo: bool = true) -> bool {
+	if shader_exists(name) {
+		shader_unregister(name)
+	}
+	return shader_register_fragment(name, frag_spv, frag_msl, num_samplers, num_uniform_buffers, writes_albedo)
+}
+
 // Releases the shader's pipelines (SDL_GPU defers actual destruction past
 // in-flight frames). Used by shader hot-reload; unknown names are a no-op.
 shader_unregister :: proc(name: string) {
+	if name == DEFAULT_SHADER do return
 	id, ok := _gfx.shader_ids[name]
 	if !ok do return
 	idx := int(id)
+	if idx == 0 do return
 	if idx < len(_gfx.shader_table) && _gfx.shader_table[idx].alive {
-		for p in _gfx.shader_table[idx].set {
-			if p != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, p)
+		if _gfx.device != nil {
+			for p in _gfx.shader_table[idx].set {
+				if p != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, p)
+			}
 		}
 		if _gfx.shader_table[idx].owned_frag {
 			delete(_gfx.shader_table[idx].frag_spv, runtime.default_allocator())
@@ -735,7 +867,7 @@ shader_unregister :: proc(name: string) {
 		_gfx.shader_table[idx] = {}
 	}
 	key, _ := delete_key(&_gfx.shader_ids, name)
-	delete(key)
+	delete(key, runtime.default_allocator())
 }
 
 // Registers a shader pair in `_gfx.shader_table`. Pipelines per `_Pipeline_Kind`
@@ -765,10 +897,11 @@ shader_register :: proc(name: string, vert_spv, vert_msl, frag_spv, frag_msl: []
 		}
 	}
 	if slot < 0 {
+		if len(_gfx.shader_table) >= int(max(u16)) do return false
 		slot = len(_gfx.shader_table)
 		append(&_gfx.shader_table, entry)
 	}
-	_gfx.shader_ids[strings.clone(name)] = u16(slot)
+	_gfx.shader_ids[strings.clone(name, runtime.default_allocator())] = u16(slot)
 	return true
 }
 
@@ -848,9 +981,19 @@ texture_create :: proc(pixels: []u8, width, height: i32, mipmaps := true) -> ^Te
 // a render pass, falling back to its own command buffer otherwise.
 texture_upload_region :: proc(tex: ^Texture, x, y, width, height: i32, pixels: []u8) -> bool {
 	if _gfx.device == nil || tex == nil || tex.gpu == nil || x < 0 || y < 0 || width < 1 || height < 1 do return false
-	assert(len(pixels) == int(width * height * 4))
+	if i64(x) + i64(width) > i64(tex.width) || i64(y) + i64(height) > i64(tex.height) do return false
+	expected_bytes := i64(width) * i64(height) * 4
+	if expected_bytes <= 0 || i64(len(pixels)) != expected_bytes do return false
 	if _queue_texture_upload(tex.gpu, u32(x), u32(y), u32(width), u32(height), pixels, false) {
 		return true
+	}
+	// If the 16 MB staging ring filled mid-frame outside a render pass, flush queued uploads
+	// onto `_gfx.cmd` first so upload order on this texture is strictly FIFO, then retry.
+	if _gfx.cmd != nil && !_gfx.in_gpu_render_pass {
+		_flush_pending_mesh_uploads(_gfx.cmd)
+		if _queue_texture_upload(tex.gpu, u32(x), u32(y), u32(width), u32(height), pixels, false) {
+			return true
+		}
 	}
 	transfer := sdl.CreateGPUTransferBuffer(_gfx.device, sdl.GPUTransferBufferCreateInfo{usage = .UPLOAD, size = u32(len(pixels))})
 	if transfer == nil do return false
@@ -859,11 +1002,12 @@ texture_upload_region :: proc(tex: ^Texture, x, y, width, height: i32, pixels: [
 	if mapped == nil do return false
 	runtime.mem_copy_non_overlapping(mapped, raw_data(pixels), len(pixels))
 	sdl.UnmapGPUTransferBuffer(_gfx.device, transfer)
-	cmd := sdl.AcquireGPUCommandBuffer(_gfx.device)
+	use_frame_cmd := _gfx.cmd != nil && !_gfx.in_gpu_render_pass
+	cmd := use_frame_cmd ? _gfx.cmd : sdl.AcquireGPUCommandBuffer(_gfx.device)
 	if cmd == nil do return false
 	copy_pass := sdl.BeginGPUCopyPass(cmd)
 	if copy_pass == nil {
-		_ = sdl.SubmitGPUCommandBuffer(cmd)
+		if !use_frame_cmd do _ = sdl.SubmitGPUCommandBuffer(cmd)
 		return false
 	}
 	sdl.UploadToGPUTexture(copy_pass,
@@ -871,7 +1015,9 @@ texture_upload_region :: proc(tex: ^Texture, x, y, width, height: i32, pixels: [
 		{texture = tex.gpu, x = u32(x), y = u32(y), w = u32(width), h = u32(height), d = 1},
 		false)
 	sdl.EndGPUCopyPass(copy_pass)
-	_ = sdl.SubmitGPUCommandBuffer(cmd)
+	if !use_frame_cmd {
+		_ = sdl.SubmitGPUCommandBuffer(cmd)
+	}
 	return true
 }
 
@@ -895,7 +1041,15 @@ Texture_Download :: struct {
 // then texture_download_take (or _cancel). nil on failure.
 texture_download_begin :: proc(tex: ^Texture) -> ^Texture_Download {
 	if _gfx.device == nil || tex == nil || tex.gpu == nil || tex.width < 1 || tex.height < 1 do return nil
-	byte_count := u32(tex.width * tex.height * 4)
+	// Only 4-byte-per-pixel RGBA8/BGRA8 formats fit the w*h*4 transfer layout.
+	#partial switch tex.format {
+	case .R8G8B8A8_UNORM, .R8G8B8A8_UNORM_SRGB, .B8G8R8A8_UNORM, .B8G8R8A8_UNORM_SRGB:
+	case:
+		return nil
+	}
+	total_bytes := u64(tex.width) * u64(tex.height) * 4
+	if total_bytes == 0 || total_bytes > u64(max(u32)) do return nil
+	byte_count := u32(total_bytes)
 	transfer := sdl.CreateGPUTransferBuffer(_gfx.device, {usage = .DOWNLOAD, size = byte_count})
 	if transfer == nil do return nil
 	cmd := sdl.AcquireGPUCommandBuffer(_gfx.device)
@@ -929,7 +1083,7 @@ texture_download_begin :: proc(tex: ^Texture) -> ^Texture_Download {
 
 texture_download_ready :: proc(d: ^Texture_Download) -> bool {
 	// A swapchain capture has no fence until the frame it rides is submitted.
-	if d.fence == nil do return false
+	if d == nil || _gfx.device == nil || d.fence == nil do return false
 	return _fence_signaled(d.fence)
 }
 
@@ -957,7 +1111,9 @@ _fence_signaled :: proc(fence: ^sdl.GPUFence) -> bool {
 // The pixels as RGBA8 rows top-down, allocated with `allocator`. Frees the
 // download — call once, after texture_download_ready. nil slice on map failure.
 texture_download_take :: proc(d: ^Texture_Download, allocator := context.allocator) -> []u8 {
+	if d == nil do return nil
 	defer texture_download_cancel(d)
+	if _gfx.device == nil || d.transfer == nil || d.width < 1 || d.height < 1 do return nil
 	// QueryGPUFence only reports that the fence signalled; block until the
 	// buffer's contents are actually visible to the host before mapping.
 	// Without this the map raced the GPU's writes and the tail of the image
@@ -968,7 +1124,7 @@ texture_download_take :: proc(d: ^Texture_Download, allocator := context.allocat
 	}
 	mapped := sdl.MapGPUTransferBuffer(_gfx.device, d.transfer, false)
 	if mapped == nil do return nil
-	pixels := make([]u8, int(d.width * d.height * 4), allocator)
+	pixels := make([]u8, int(u64(d.width) * u64(d.height) * 4), allocator)
 	runtime.mem_copy_non_overlapping(raw_data(pixels), mapped, len(pixels))
 	sdl.UnmapGPUTransferBuffer(_gfx.device, d.transfer)
 	if d.bgra {
@@ -982,9 +1138,13 @@ texture_download_take :: proc(d: ^Texture_Download, allocator := context.allocat
 // Frees an in-flight download without taking the pixels (SDL defers the
 // actual GPU-side destruction past any pending work).
 texture_download_cancel :: proc(d: ^Texture_Download) {
-	if d.fence != nil do sdl.ReleaseGPUFence(_gfx.device, d.fence)
-	sdl.ReleaseGPUTransferBuffer(_gfx.device, d.transfer)
-	if d.scratch_texture != nil do sdl.ReleaseGPUTexture(_gfx.device, d.scratch_texture)
+	if d == nil do return
+	_swapchain_clear_pending_if(d)
+	if _gfx.device != nil {
+		if d.fence != nil do sdl.ReleaseGPUFence(_gfx.device, d.fence)
+		if d.transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, d.transfer)
+		if d.scratch_texture != nil do sdl.ReleaseGPUTexture(_gfx.device, d.scratch_texture)
+	}
 	free(d, runtime.default_allocator())
 }
 
@@ -1020,10 +1180,15 @@ mesh_create :: proc(vertices: []Vertex, indices: []u32) -> Mesh {
 	// Fast path: triple-buffered persistent staging ring inside active frame command buffer
 	// (zero transfer-buffer allocation and zero synchronous SubmitGPUCommandBuffer stall).
 	if _gfx.cmd != nil && (int(len(_gfx.upload_staging_cpu)) + int(vsize) + int(isize) + 32) <= _UPLOAD_RING_BYTES {
+		saved_cpu_len := len(_gfx.upload_staging_cpu)
+		saved_pend_len := len(_gfx.pending_mesh_uploads)
 		if _queue_buffer_upload(vbuf, raw_data(vertices), vsize) &&
 		   _queue_buffer_upload(ibuf, raw_data(indices), isize) {
 			return Mesh{vbuf = vbuf, ibuf = ibuf, index_count = u32(len(indices))}
 		}
+		// Roll back any partial vbuf upload so releasing `vbuf` on fallback failure can never GPU-UAF.
+		resize(&_gfx.upload_staging_cpu, saved_cpu_len)
+		resize(&_gfx.pending_mesh_uploads, saved_pend_len)
 	}
 
 	transfer := sdl.CreateGPUTransferBuffer(_gfx.device, {usage = .UPLOAD, size = vsize + isize})
@@ -1144,7 +1309,7 @@ dynamic_mesh_update :: proc(m: ^Dynamic_Mesh, vertices: []Vertex) {
 
 	cmd := _gfx.cmd
 	own_cmd := false
-	if cmd == nil {
+	if cmd == nil || _gfx.in_gpu_render_pass {
 		cmd = sdl.AcquireGPUCommandBuffer(_gfx.device)
 		own_cmd = true
 	}
@@ -1260,6 +1425,7 @@ _apply_main_present_mode :: proc(force := false) {
 	if _gfx.device == nil || _platform.window == nil do return
 	pw, ph: i32
 	_ = sdl.GetWindowSizeInPixels(_platform.window, &pw, &ph)
+	if pw <= 0 || ph <= 0 do return
 	size_changed := pw != _gfx.last_present_win_w || ph != _gfx.last_present_win_h
 	_gfx.last_present_win_w = pw
 	_gfx.last_present_win_h = ph

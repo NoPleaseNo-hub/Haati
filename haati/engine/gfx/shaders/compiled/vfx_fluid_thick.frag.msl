@@ -1,0 +1,66 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FluidThickUBO
+{
+    float4x4 u_proj;
+    float4 inv_res;
+};
+
+struct main0_out
+{
+    float4 out_thick [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 v_quad_uv [[user(locn0)]];
+    float3 v_view_center [[user(locn1)]];
+    float v_radius [[user(locn2)]];
+    float4 v_col [[user(locn3)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FluidThickUBO& _67 [[buffer(0)]], texture2d<float> u_scene_depth [[texture(0)]], sampler u_scene_depthSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float r2 = dot(in.v_quad_uv, in.v_quad_uv);
+    bool _18 = r2 > 1.0;
+    bool _27;
+    if (!_18)
+    {
+        _27 = in.v_radius <= 0.0;
+    }
+    else
+    {
+        _27 = _18;
+    }
+    if (_27)
+    {
+        discard_fragment();
+    }
+    float nz = sqrt(fast::max(0.0, 1.0 - r2));
+    float3 p_vs = in.v_view_center + float3(in.v_quad_uv * in.v_radius, in.v_radius * nz);
+    if (p_vs.z >= (-0.0199999995529651641845703125))
+    {
+        discard_fragment();
+    }
+    float4 clip = _67.u_proj * float4(p_vs, 1.0);
+    float frag_d = clip.z / fast::max(clip.w, 9.9999999747524270787835121154785e-07);
+    if ((frag_d <= 0.0) || (frag_d >= 1.0))
+    {
+        discard_fragment();
+    }
+    float2 uv = gl_FragCoord.xy * _67.inv_res.xy;
+    float scene_d = u_scene_depth.sample(u_scene_depthSmplr, uv).x;
+    if (frag_d >= (scene_d + 0.00019999999494757503271102905273438))
+    {
+        discard_fragment();
+    }
+    float w = ((((1.0 - r2) * nz) * in.v_radius) * 2.400000095367431640625) * fast::clamp(in.v_col.w, 0.07999999821186065673828125, 1.0);
+    float3 tint = fast::clamp(in.v_col.xyz, float3(0.0), float3(8.0));
+    out.out_thick = float4(tint * w, w);
+    return out;
+}
+

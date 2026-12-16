@@ -94,8 +94,9 @@ os_reveal_in_os :: proc(path: string) -> bool {
 	}
 	target := abs
 	if !os.is_dir(abs) {
-		context.allocator = context.temp_allocator
 		target = filepath.dir(abs)
 	}
 	return bg_process_spawn_detached(".", {"xdg-open", target})
 }
+
+os_shift_key_held :: proc() -> bool { return false }

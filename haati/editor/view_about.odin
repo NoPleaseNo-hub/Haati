@@ -24,8 +24,13 @@ draw_about_popup :: proc() {
         im.TextDisabled("Icons & Fonts: Material Symbols (Apache-2.0)  |  Phosphor Icons (MIT)  |  Wolf Guard icon by Lorc / game-icons.net (CC-BY 3.0)")
         im.TextDisabled("Fonts: Roboto & JetBrains Mono")
         im.Spacing()
-        im.TextDisabled("Platform: Windows x64 (.exe)")
-        im.TextDisabled("Troubleshooting: \"It works on my machine.\"  |  Source: \"Trust me bro.\"")
+        when ODIN_OS == .Windows {
+            im.TextDisabled("Platform: Windows x64 (.exe)")
+        } else when ODIN_OS == .Darwin {
+            im.TextDisabled("Platform: macOS")
+        } else {
+            im.TextDisabled("Platform: Linux / SteamOS")
+        }
         im.Spacing()
         im.Separator()
         im.Spacing()

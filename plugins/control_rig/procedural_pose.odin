@@ -3,6 +3,7 @@ package control_rig
 // Procedural Rig Pose representation for bipedal characters.
 // Stores all key effector targets and pole vectors in character local space.
 
+import "core:math"
 import "core:math/linalg"
 import engine "haati:engine"
 
@@ -59,43 +60,6 @@ default_rest_pose :: proc() -> Procedural_Pose {
 	p.right_elbow_pole = {-0.55, 1.15, -0.4}
 
 	return p
-}
-
-_quat_nlerp :: proc(a, b: [4]f32, t: f32) -> [4]f32 {
-	qa := engine.quat_to_native(a)
-	qb := engine.quat_to_native(b)
-	q := linalg.quaternion_nlerp(qa, qb, t)
-	return engine.quat_from_native(q)
-}
-
-procedural_pose_lerp :: proc(a, b: Procedural_Pose, t: f32) -> Procedural_Pose {
-	res: Procedural_Pose
-	res.pelvis_pos = linalg.lerp(a.pelvis_pos, b.pelvis_pos, t)
-	res.pelvis_rot = _quat_nlerp(a.pelvis_rot, b.pelvis_rot, t)
-
-	res.chest_pos  = linalg.lerp(a.chest_pos, b.chest_pos, t)
-	res.chest_rot  = _quat_nlerp(a.chest_rot, b.chest_rot, t)
-
-	res.head_pos   = linalg.lerp(a.head_pos, b.head_pos, t)
-	res.head_rot   = _quat_nlerp(a.head_rot, b.head_rot, t)
-
-	res.left_foot_pos   = linalg.lerp(a.left_foot_pos, b.left_foot_pos, t)
-	res.left_foot_rot   = _quat_nlerp(a.left_foot_rot, b.left_foot_rot, t)
-	res.left_knee_pole  = linalg.lerp(a.left_knee_pole, b.left_knee_pole, t)
-
-	res.right_foot_pos  = linalg.lerp(a.right_foot_pos, b.right_foot_pos, t)
-	res.right_foot_rot  = _quat_nlerp(a.right_foot_rot, b.right_foot_rot, t)
-	res.right_knee_pole = linalg.lerp(a.right_knee_pole, b.right_knee_pole, t)
-
-	res.left_hand_pos   = linalg.lerp(a.left_hand_pos, b.left_hand_pos, t)
-	res.left_hand_rot   = _quat_nlerp(a.left_hand_rot, b.left_hand_rot, t)
-	res.left_elbow_pole = linalg.lerp(a.left_elbow_pole, b.left_elbow_pole, t)
-
-	res.right_hand_pos   = linalg.lerp(a.right_hand_pos, b.right_hand_pos, t)
-	res.right_hand_rot   = _quat_nlerp(a.right_hand_rot, b.right_hand_rot, t)
-	res.right_elbow_pole = linalg.lerp(a.right_elbow_pole, b.right_elbow_pole, t)
-
-	return res
 }
 
 Pose_Preset :: enum {
@@ -221,6 +185,7 @@ control_rig_update_from_pose :: proc(rig: ^ControlRig, pose: Procedural_Pose) {
 
 	rig.pelvis.position = pose.pelvis_pos
 	rig.pelvis.rotation = pose.pelvis_rot
+	rig.spine.position  = math.lerp(pose.pelvis_pos, pose.chest_pos, f32(0.45))
 	rig.chest.position  = pose.chest_pos
 	rig.chest.rotation  = pose.chest_rot
 	rig.head.position   = pose.head_pos

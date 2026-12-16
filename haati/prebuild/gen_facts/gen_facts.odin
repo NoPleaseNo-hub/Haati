@@ -230,7 +230,8 @@ runnable_packages :: proc(w: ^db.World) -> [dynamic]Runnable_Pkg {
 		decl := db.get(decls, entity)
 		if decl.name != "main" do continue
 		if !strings.has_prefix(decl.pkg_path, "haati/packages/") do continue
-		if strings.has_suffix(decl.pkg_path, "/editor") do continue
+		rest := decl.pkg_path[len("haati/packages/"):]
+		if rest == "" || strings.index_byte(rest, '/') >= 0 do continue
 		dup := false
 		for r in out do if r.path == decl.pkg_path { dup = true; break }
 		if !dup do append(&out, Runnable_Pkg{name = decl.pkg.name, path = decl.pkg_path})

@@ -1,18 +1,16 @@
 package clipboard
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:strings"
 import "core:fmt"
 import "core:reflect"
 import engine "../../engine"
-import ser "../../engine/serialization"
 import "../../engine/log"
 
 // The editor's one clipboard. It holds what the last copy took, of one kind:
-// a value (a field or a component, as JSON), hierarchy objects, or project
-// files. Each copy clears the rest, so a paste never brings back something
-// copied before the last copy.
+// a value (a field or a component, as a compact zero-JSON binary reflection
+// snapshot), hierarchy objects, or project files. Each copy clears the rest,
+// so a paste never brings back something copied before the last copy.
 Clipboard :: struct {
 	json_data:       [dynamic]byte,
 	json_tid:        typeid,
@@ -65,22 +63,16 @@ copy :: proc(v: any) -> bool {
 		return false
 	}
 
-	ser.Run_Before_Serialize(ptr, tid, false)
-	defer ser.Run_Before_Serialize(ptr, tid, true)
-	opts := json.Marshal_Options {
-		spec       = .JSON,
-		pretty     = false,
-		use_spaces = false,
-		spaces     = 0,
-	}
-	bytes, err := json.marshal(x, opts, allocator = context.allocator)
-	if err != nil {
-		log.error(fmt.tprintf("clipboard.copy: marshal failed: %v", err))
+	bytes, enc_ok := engine.binary_snapshot_encode_tagged(ptr, tid, false, context.temp_allocator)
+	if !enc_ok {
+		log.error(fmt.tprintf("clipboard.copy: binary snapshot encode failed for %v", tid))
 		return false
 	}
-	defer delete(bytes)
 
 	clear_all()
+	if _clipboard.json_data.allocator.procedure == nil {
+		_clipboard.json_data = make([dynamic]byte, 0, len(bytes), runtime.default_allocator())
+	}
 	append(&_clipboard.json_data, ..bytes)
 	_clipboard.json_tid = tid
 	return true
@@ -98,7 +90,7 @@ can_paste :: proc(tid: typeid) -> bool {
 	return len(_clipboard.json_data) > 0 && _clipboard.json_tid == tid && tid != nil
 }
 
-paste :: proc(dst: any) -> bool {
+paste :: proc(dst: any, scene: ^engine.Scene = nil) -> bool {
 	if len(_clipboard.json_data) == 0 || _clipboard.json_tid == nil {
 		return false
 	}
@@ -111,28 +103,38 @@ paste :: proc(dst: any) -> bool {
 	}
 	ptr := x.data
 	tid := x.id
-	ptr_tid, ptr_tid_ok := engine.get_pointer_typeid_by_typeid(tid)
-	if !ptr_tid_ok {
-		log.error(fmt.tprintf("clipboard.paste: no pointer typeid registered for %v — call engine.register_pointer_type($T) during init", tid))
+	if !engine.binary_snapshot_replace_tagged(_clipboard.json_data[:], ptr, tid, false, context.allocator) {
+		log.error(fmt.tprintf("clipboard.paste: binary snapshot decode failed for %v", tid))
 		return false
 	}
-	target := any{data = &ptr, id = ptr_tid}
-	um_err := json.unmarshal_any(_clipboard.json_data[:], target, json.DEFAULT_SPECIFICATION, context.allocator)
-	if um_err != nil {
-		log.error(fmt.tprintf("clipboard.paste: unmarshal failed: %v", um_err))
-		return false
+	if scene != nil {
+		engine._resolve_refs_in_value(ptr, type_info_of(tid), scene, nil, false, true)
 	}
-	ser.Run_After_Deserialize(ptr, tid)
 	return true
 }
 
-// Pastes component JSON values onto `comp_ptr` while preserving instance identity
-// (`CompData`: `owner`, `local_id`, `enabled`), then runs `engine.type_on_validate`.
+// Pastes component snapshot values onto `comp_ptr` while preserving instance identity
+// (`CompData`: `owner`, `local_id`, `enabled`, `nested_owned`), rebinds refs in the
+// component's owning scene, and runs `engine.type_on_validate`.
 paste_component_values :: proc(comp_ptr: rawptr, comp_tid: typeid, type_key: engine.TypeKey) -> bool {
 	if comp_ptr == nil || comp_tid == nil || !can_paste(comp_tid) do return false
 	base := (cast(^engine.CompData)comp_ptr)^
-	if !paste(any{data = comp_ptr, id = comp_tid}) do return false
+	owner_scene: ^engine.Scene
+	if w := engine.ctx_world(); w != nil {
+		if ot := engine.pool_get(&w.transforms, engine.Handle(base.owner)); ot != nil {
+			owner_scene = ot.scene
+		}
+	}
+	if !engine.binary_snapshot_replace_tagged(_clipboard.json_data[:], comp_ptr, comp_tid, false, context.allocator) {
+		log.error(fmt.tprintf("clipboard.paste_component_values: binary snapshot decode failed for %v", comp_tid))
+		return false
+	}
+	// Restore destination identity (owner, local_id, enabled, nested_owned) BEFORE resolving refs
+	// and invoking After_Deserialize / type_on_validate so hooks always see the true owner.
 	(cast(^engine.CompData)comp_ptr)^ = base
+	if owner_scene != nil {
+		engine._resolve_refs_in_value(comp_ptr, type_info_of(comp_tid), owner_scene, nil, false, true)
+	}
 	engine.type_on_validate(type_key, comp_ptr)
 	return true
 }
@@ -155,6 +157,9 @@ has_hierarchy :: proc() -> bool {
 // Project files to paste, by path: `cut` moves them on paste, else they copy.
 copy_files :: proc(paths: []string, cut: bool) {
 	clear_all()
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
 	for p in paths do append(&_clipboard.files, strings.clone(p, runtime.default_allocator()))
 	_clipboard.files_cut = cut
 }

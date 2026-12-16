@@ -78,55 +78,118 @@ float sd_obb_n(thread const float3& p, thread const SDF_OBB& b, thread float3& o
     float3 rel = p - b.center_pad.xyz;
     float3 q = float3(dot(rel, b.axis_x_hx.xyz), dot(rel, b.axis_y_hy.xyz), dot(rel, b.axis_z_hz.xyz));
     float3 half_ext = fast::max(float3(b.axis_x_hx.w, b.axis_y_hy.w, b.axis_z_hz.w), float3(0.0199999995529651641845703125));
+    if (b.center_pad.w > 0.5)
+    {
+        bool _93 = abs(half_ext.x - half_ext.y) < 0.001000000047497451305389404296875;
+        bool _104;
+        if (_93)
+        {
+            _104 = abs(half_ext.x - half_ext.z) < 0.001000000047497451305389404296875;
+        }
+        else
+        {
+            _104 = _93;
+        }
+        if (_104)
+        {
+            float ql = length(q);
+            float3 _114;
+            if (ql > 9.9999999747524270787835121154785e-07)
+            {
+                _114 = q / float3(ql);
+            }
+            else
+            {
+                _114 = float3(0.0, 1.0, 0.0);
+            }
+            float3 ln = _114;
+            float3 wn = ((b.axis_x_hx.xyz * ln.x) + (b.axis_y_hy.xyz * ln.y)) + (b.axis_z_hz.xyz * ln.z);
+            float l2 = dot(wn, wn);
+            float3 _154;
+            if (l2 > 9.9999999392252902907785028219223e-09)
+            {
+                _154 = wn * rsqrt(l2);
+            }
+            else
+            {
+                _154 = float3(0.0, 1.0, 0.0);
+            }
+            out_n = _154;
+            return ql - half_ext.x;
+        }
+        float3 qn = q / half_ext;
+        float3 qg = qn / half_ext;
+        float k0 = length(qn);
+        float k1 = length(qg);
+        if ((k0 <= 9.9999999747524270787835121154785e-07) || (k1 <= 9.9999999747524270787835121154785e-07))
+        {
+            out_n = float3(0.0, 1.0, 0.0);
+            return -fast::min(half_ext.x, fast::min(half_ext.y, half_ext.z));
+        }
+        float3 ln_1 = qg / float3(k1);
+        float3 wn_1 = ((b.axis_x_hx.xyz * ln_1.x) + (b.axis_y_hy.xyz * ln_1.y)) + (b.axis_z_hz.xyz * ln_1.z);
+        float l2_1 = dot(wn_1, wn_1);
+        float3 _231;
+        if (l2_1 > 9.9999999392252902907785028219223e-09)
+        {
+            _231 = wn_1 * rsqrt(l2_1);
+        }
+        else
+        {
+            _231 = float3(0.0, 1.0, 0.0);
+        }
+        out_n = _231;
+        return (k0 * (k0 - 1.0)) / k1;
+    }
     float3 d = abs(q) - half_ext;
     float max_d = fast::max(d.x, fast::max(d.y, d.z));
-    float3 ln;
+    float3 ln_2;
     if (max_d > 0.0)
     {
         float3 md = fast::max(d, float3(0.0));
         float3 s = float3((q.x >= 0.0) ? 1.0 : (-1.0), (q.y >= 0.0) ? 1.0 : (-1.0), (q.z >= 0.0) ? 1.0 : (-1.0));
-        ln = md * s;
+        ln_2 = md * s;
     }
     else
     {
-        bool _129 = d.x >= d.y;
-        bool _137;
-        if (_129)
+        bool _293 = d.x >= d.y;
+        bool _301;
+        if (_293)
         {
-            _137 = d.x >= d.z;
+            _301 = d.x >= d.z;
         }
         else
         {
-            _137 = _129;
+            _301 = _293;
         }
-        if (_137)
+        if (_301)
         {
-            ln = float3((q.x >= 0.0) ? 1.0 : (-1.0), 0.0, 0.0);
+            ln_2 = float3((q.x >= 0.0) ? 1.0 : (-1.0), 0.0, 0.0);
         }
         else
         {
             if (d.y >= d.z)
             {
-                ln = float3(0.0, (q.y >= 0.0) ? 1.0 : (-1.0), 0.0);
+                ln_2 = float3(0.0, (q.y >= 0.0) ? 1.0 : (-1.0), 0.0);
             }
             else
             {
-                ln = float3(0.0, 0.0, (q.z >= 0.0) ? 1.0 : (-1.0));
+                ln_2 = float3(0.0, 0.0, (q.z >= 0.0) ? 1.0 : (-1.0));
             }
         }
     }
-    float3 wn = ((b.axis_x_hx.xyz * ln.x) + (b.axis_y_hy.xyz * ln.y)) + (b.axis_z_hz.xyz * ln.z);
-    float l2 = dot(wn, wn);
-    float3 _192;
-    if (l2 > 9.9999999392252902907785028219223e-09)
+    float3 wn_2 = ((b.axis_x_hx.xyz * ln_2.x) + (b.axis_y_hy.xyz * ln_2.y)) + (b.axis_z_hz.xyz * ln_2.z);
+    float l2_2 = dot(wn_2, wn_2);
+    float3 _355;
+    if (l2_2 > 9.9999999392252902907785028219223e-09)
     {
-        _192 = wn * rsqrt(l2);
+        _355 = wn_2 * rsqrt(l2_2);
     }
     else
     {
-        _192 = float3(0.0, 1.0, 0.0);
+        _355 = float3(0.0, 1.0, 0.0);
     }
-    out_n = _192;
+    out_n = _355;
     return length(fast::max(d, float3(0.0))) + fast::min(max_d, 0.0);
 }
 
@@ -140,7 +203,7 @@ float sd_aabb(thread const float3& p, thread const float3& bmin, thread const fl
 }
 
 static inline __attribute__((always_inline))
-float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, thread const uint& n_hull, thread const uint& max_planes, thread const uint& n_cuts, thread const float& max_d, const device OBBBuffer& v_262, const device HullBuffer& v_316, const device PlaneBuffer& v_392, const device CutSphereBuffer& v_437)
+float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, thread const uint& n_hull, thread const uint& max_planes, thread const uint& n_cuts, thread const float& max_d, const device OBBBuffer& v_423, const device HullBuffer& v_477, const device PlaneBuffer& v_557, const device CutSphereBuffer& v_602)
 {
     float best = max_d;
     SDF_OBB param_1;
@@ -148,15 +211,15 @@ float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, th
     for (uint i = 0u; i < n_obb; i++)
     {
         float3 param = p;
-        param_1.center_pad = v_262.obbs[i].center_pad;
-        param_1.axis_x_hx = v_262.obbs[i].axis_x_hx;
-        param_1.axis_y_hy = v_262.obbs[i].axis_y_hy;
-        param_1.axis_z_hz = v_262.obbs[i].axis_z_hz;
-        param_1.albedo_rough = v_262.obbs[i].albedo_rough;
-        param_1.emissive_pow = v_262.obbs[i].emissive_pow;
-        float _286 = sd_obb_n(param, param_1, param_2);
+        param_1.center_pad = v_423.obbs[i].center_pad;
+        param_1.axis_x_hx = v_423.obbs[i].axis_x_hx;
+        param_1.axis_y_hy = v_423.obbs[i].axis_y_hy;
+        param_1.axis_z_hz = v_423.obbs[i].axis_z_hz;
+        param_1.albedo_rough = v_423.obbs[i].albedo_rough;
+        param_1.emissive_pow = v_423.obbs[i].emissive_pow;
+        float _447 = sd_obb_n(param, param_1, param_2);
         float3 n_tmp = param_2;
-        best = fast::min(best, _286);
+        best = fast::min(best, _447);
         if ((n_cuts == 0u) && (best <= 0.0))
         {
             return best;
@@ -165,10 +228,10 @@ float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, th
     SDF_Hull h;
     for (uint i_1 = 0u; i_1 < n_hull; i_1++)
     {
-        h.aabb_min_first = v_316.hulls[i_1].aabb_min_first;
-        h.aabb_max_count = v_316.hulls[i_1].aabb_max_count;
-        h.albedo_rough = v_316.hulls[i_1].albedo_rough;
-        h.emissive_pow = v_316.hulls[i_1].emissive_pow;
+        h.aabb_min_first = v_477.hulls[i_1].aabb_min_first;
+        h.aabb_max_count = v_477.hulls[i_1].aabb_max_count;
+        h.albedo_rough = v_477.hulls[i_1].albedo_rough;
+        h.emissive_pow = v_477.hulls[i_1].emissive_pow;
         float3 param_3 = p;
         float3 param_4 = h.aabb_min_first.xyz;
         float3 param_5 = h.aabb_max_count.xyz;
@@ -179,17 +242,17 @@ float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, th
         }
         uint first_p = uint(fast::max(h.aabb_min_first.w + 0.5, 0.0));
         uint cnt_p = uint(fast::max(h.aabb_max_count.w + 0.5, 0.0));
-        bool _360 = cnt_p == 0u;
-        bool _369;
-        if (!_360)
+        bool _525 = (cnt_p == 0u) || (first_p > max_planes);
+        bool _534;
+        if (!_525)
         {
-            _369 = (first_p + cnt_p) > max_planes;
+            _534 = cnt_p > (max_planes - first_p);
         }
         else
         {
-            _369 = _360;
+            _534 = _525;
         }
-        if (_369)
+        if (_534)
         {
             best = fast::min(best, aabb_d);
             continue;
@@ -197,7 +260,7 @@ float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, th
         float hull_d = -max_d;
         for (uint pi = 0u; pi < cnt_p; pi++)
         {
-            float4 pl = v_392.planes[first_p + pi];
+            float4 pl = v_557.planes[first_p + pi];
             hull_d = fast::max(hull_d, dot(pl.xyz, p) + pl.w);
         }
         best = fast::min(best, hull_d);
@@ -208,78 +271,79 @@ float eval_point_sdf_shadow(thread const float3& p, thread const uint& n_obb, th
     }
     for (uint ci = 0u; ci < n_cuts; ci++)
     {
-        float4 cut = v_437.cuts[ci];
+        float4 cut = v_602.cuts[ci];
         float carve_d = cut.w - length(p - cut.xyz);
         best = fast::max(best, carve_d);
     }
     return best;
 }
 
-kernel void main0(const device OBBBuffer& v_262 [[buffer(0)]], constant SDFBakeUBO& _468 [[buffer(0)]], const device HullBuffer& v_316 [[buffer(1)]], const device PlaneBuffer& v_392 [[buffer(2)]], const device CutSphereBuffer& v_437 [[buffer(3)]], texture3d<float, access::write> u_sdf_out [[texture(0)]], texture3d<float, access::write> u_rad_out [[texture(1)]], texture3d<float, access::write> u_norm_out [[texture(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void main0(const device OBBBuffer& v_423 [[buffer(1)]], constant SDFBakeUBO& _633 [[buffer(0)]], const device HullBuffer& v_477 [[buffer(2)]], const device PlaneBuffer& v_557 [[buffer(3)]], const device CutSphereBuffer& v_602 [[buffer(4)]], texture3d<float, access::write> u_sdf_out [[texture(0)]], texture3d<float, access::write> u_rad_out [[texture(1)]], texture3d<float, access::write> u_norm_out [[texture(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint3 gid = gl_GlobalInvocationID;
-    uint dim = _468.counts.x;
-    bool _475 = gid.x >= dim;
-    bool _483;
-    if (!_475)
+    uint dim = _633.counts.x;
+    bool _640 = gid.x >= dim;
+    bool _648;
+    if (!_640)
     {
-        _483 = gid.y >= dim;
+        _648 = gid.y >= dim;
     }
     else
     {
-        _483 = _475;
+        _648 = _640;
     }
-    bool _491;
-    if (!_483)
+    bool _656;
+    if (!_648)
     {
-        _491 = gid.z >= dim;
+        _656 = gid.z >= dim;
     }
     else
     {
-        _491 = _483;
+        _656 = _648;
     }
-    if (_491)
+    if (_656)
     {
         return;
     }
-    float3 world_p = _468.origin_step.xyz + ((float3(gid) + float3(0.5)) * _468.origin_step.w);
-    float max_d = _468.origin_step.w * float(dim);
+    float3 world_p = _633.origin_step.xyz + ((float3(gid) + float3(0.5)) * _633.origin_step.w);
+    float max_d = _633.origin_step.w * float(dim);
     float best_d = max_d;
     float3 best_n = float3(0.0, 1.0, 0.0);
     float3 best_albedo = float3(0.64999997615814208984375);
     float3 best_emissive = float3(0.0);
-    uint n_obb = _468.counts.y;
+    uint n_obb = _633.counts.y;
     SDF_OBB param_1;
     float3 param_2;
     for (uint i = 0u; i < n_obb; i++)
     {
         float3 param = world_p;
-        param_1.center_pad = v_262.obbs[i].center_pad;
-        param_1.axis_x_hx = v_262.obbs[i].axis_x_hx;
-        param_1.axis_y_hy = v_262.obbs[i].axis_y_hy;
-        param_1.axis_z_hz = v_262.obbs[i].axis_z_hz;
-        param_1.albedo_rough = v_262.obbs[i].albedo_rough;
-        param_1.emissive_pow = v_262.obbs[i].emissive_pow;
-        float _554 = sd_obb_n(param, param_1, param_2);
+        param_1.center_pad = v_423.obbs[i].center_pad;
+        param_1.axis_x_hx = v_423.obbs[i].axis_x_hx;
+        param_1.axis_y_hy = v_423.obbs[i].axis_y_hy;
+        param_1.axis_z_hz = v_423.obbs[i].axis_z_hz;
+        param_1.albedo_rough = v_423.obbs[i].albedo_rough;
+        param_1.emissive_pow = v_423.obbs[i].emissive_pow;
+        float _719 = sd_obb_n(param, param_1, param_2);
         float3 on = param_2;
-        float od = _554;
+        float od = _719;
         if (od < best_d)
         {
             best_d = od;
             best_n = on;
-            best_albedo = v_262.obbs[i].albedo_rough.xyz;
-            best_emissive = v_262.obbs[i].emissive_pow.xyz;
+            best_albedo = v_423.obbs[i].albedo_rough.xyz;
+            best_emissive = v_423.obbs[i].emissive_pow.xyz;
         }
     }
-    uint n_hull = _468.counts.z;
-    uint max_planes = _468.counts.w;
+    uint n_hull = _633.counts.z;
+    uint max_planes = _633.counts.w;
     SDF_Hull h;
+    float _865;
     for (uint i_1 = 0u; i_1 < n_hull; i_1++)
     {
-        h.aabb_min_first = v_316.hulls[i_1].aabb_min_first;
-        h.aabb_max_count = v_316.hulls[i_1].aabb_max_count;
-        h.albedo_rough = v_316.hulls[i_1].albedo_rough;
-        h.emissive_pow = v_316.hulls[i_1].emissive_pow;
+        h.aabb_min_first = v_477.hulls[i_1].aabb_min_first;
+        h.aabb_max_count = v_477.hulls[i_1].aabb_max_count;
+        h.albedo_rough = v_477.hulls[i_1].albedo_rough;
+        h.emissive_pow = v_477.hulls[i_1].emissive_pow;
         float3 param_3 = world_p;
         float3 param_4 = h.aabb_min_first.xyz;
         float3 param_5 = h.aabb_max_count.xyz;
@@ -290,17 +354,17 @@ kernel void main0(const device OBBBuffer& v_262 [[buffer(0)]], constant SDFBakeU
         }
         uint first_p = uint(fast::max(h.aabb_min_first.w + 0.5, 0.0));
         uint cnt_p = uint(fast::max(h.aabb_max_count.w + 0.5, 0.0));
-        bool _631 = cnt_p == 0u;
-        bool _640;
-        if (!_631)
+        bool _800 = (cnt_p == 0u) || (first_p > max_planes);
+        bool _809;
+        if (!_800)
         {
-            _640 = (first_p + cnt_p) > max_planes;
+            _809 = cnt_p > (max_planes - first_p);
         }
         else
         {
-            _640 = _631;
+            _809 = _800;
         }
-        if (_640)
+        if (_809)
         {
             if (aabb_d < best_d)
             {
@@ -314,7 +378,7 @@ kernel void main0(const device OBBBuffer& v_262 [[buffer(0)]], constant SDFBakeU
         float3 hull_n = float3(0.0, 1.0, 0.0);
         for (uint pi = 0u; pi < cnt_p; pi++)
         {
-            float4 pl = v_392.planes[first_p + pi];
+            float4 pl = v_557.planes[first_p + pi];
             float pd = dot(pl.xyz, world_p) + pl.w;
             if (pd > hull_d)
             {
@@ -322,19 +386,28 @@ kernel void main0(const device OBBBuffer& v_262 [[buffer(0)]], constant SDFBakeU
                 hull_n = pl.xyz;
             }
         }
-        if (hull_d < best_d)
+        if (hull_d > 0.0)
         {
-            best_d = hull_d;
+            _865 = fast::max(hull_d, aabb_d);
+        }
+        else
+        {
+            _865 = hull_d;
+        }
+        float eff_hull_d = _865;
+        if (eff_hull_d < best_d)
+        {
+            best_d = eff_hull_d;
             best_n = hull_n;
             best_albedo = h.albedo_rough.xyz;
             best_emissive = h.emissive_pow.xyz;
         }
     }
-    uint n_cuts = uint(fast::max(_468.sky_col_pad.w + 0.5, 0.0));
-    float3 _749;
+    uint n_cuts = uint(fast::max(_633.sky_col_pad.w + 0.5, 0.0));
+    float3 _930;
     for (uint ci = 0u; ci < n_cuts; ci++)
     {
-        float4 cut = v_437.cuts[ci];
+        float4 cut = v_602.cuts[ci];
         float3 dvec = world_p - cut.xyz;
         float dlen = length(dvec);
         float carve_d = cut.w - dlen;
@@ -343,69 +416,69 @@ kernel void main0(const device OBBBuffer& v_262 [[buffer(0)]], constant SDFBakeU
             best_d = carve_d;
             if (dlen > 9.9999997473787516355514526367188e-05)
             {
-                _749 = -(dvec / float3(dlen));
+                _930 = -(dvec / float3(dlen));
             }
             else
             {
-                _749 = float3(0.0, 1.0, 0.0);
+                _930 = float3(0.0, 1.0, 0.0);
             }
-            best_n = _749;
+            best_n = _930;
         }
     }
     u_sdf_out.write(float4(fast::clamp(best_d, -max_d, max_d), 0.0, 0.0, 0.0), uint3(int3(gid)));
-    float4 rad_out = float4(fast::max(best_emissive, float3(0.0)), 0.0);
+    float4 rad_out = float4(fast::min(fast::max(best_emissive, float3(0.0)), float3(65000.0)), 0.0);
     float4 norm_out = float4(0.5, 1.0, 0.5, 0.0);
-    bool _785 = best_d > 0.00200000009499490261077880859375;
-    bool _794;
-    if (_785)
+    bool _969 = best_d > 0.00200000009499490261077880859375;
+    bool _978;
+    if (_969)
     {
-        _794 = best_d < (_468.origin_step.w * 1.25);
+        _978 = best_d < (_633.origin_step.w * 1.25);
     }
     else
     {
-        _794 = _785;
+        _978 = _969;
     }
-    if (_794)
+    if (_978)
     {
-        float sh_bias = fast::min(_468.origin_step.w * 0.449999988079071044921875, 0.1500000059604644775390625);
+        float sh_bias = fast::min(_633.origin_step.w * 0.449999988079071044921875, 0.1500000059604644775390625);
         float3 surf_p = world_p + (best_n * (fast::max(0.0, -best_d) + sh_bias));
         float sun_vis = 1.0;
         float ndotl = 0.0;
-        if (_468.sun_dir_int.w > 0.5)
+        if (_633.sun_dir_int.w > 0.5)
         {
-            ndotl = fast::max(dot(best_n, _468.sun_dir_int.xyz), 0.0);
+            ndotl = fast::max(dot(best_n, _633.sun_dir_int.xyz), 0.0);
             if (ndotl > 0.00999999977648258209228515625)
             {
                 float t_sh = sh_bias;
-                float t_sh_max = _468.origin_step.w * float(dim);
-                float sh_hit = fast::min(_468.origin_step.w * 0.14000000059604644775390625, 0.039999999105930328369140625);
-                float sh_min = fast::min(_468.origin_step.w * 0.3499999940395355224609375, 0.14000000059604644775390625);
+                float t_sh_max = _633.origin_step.w * float(dim);
+                float sh_hit = fast::min(_633.origin_step.w * 0.14000000059604644775390625, 0.039999999105930328369140625);
+                float sh_min = fast::min(_633.origin_step.w * 0.3499999940395355224609375, 0.14000000059604644775390625);
                 for (int s = 0; s < 20; s++)
                 {
                     if (t_sh >= t_sh_max)
                     {
                         break;
                     }
-                    float3 param_6 = surf_p + (_468.sun_dir_int.xyz * t_sh);
+                    float3 param_6 = surf_p + (_633.sun_dir_int.xyz * t_sh);
                     uint param_7 = n_obb;
                     uint param_8 = n_hull;
                     uint param_9 = max_planes;
                     uint param_10 = n_cuts;
                     float param_11 = max_d;
-                    float ds = eval_point_sdf_shadow(param_6, param_7, param_8, param_9, param_10, param_11, v_262, v_316, v_392, v_437);
+                    float ds = eval_point_sdf_shadow(param_6, param_7, param_8, param_9, param_10, param_11, v_423, v_477, v_557, v_602);
                     if (ds < sh_hit)
                     {
                         sun_vis = 0.0;
                         break;
                     }
-                    sun_vis = fast::min(sun_vis, fast::clamp(ds / (_468.origin_step.w * 0.64999997615814208984375), 0.0, 1.0));
+                    sun_vis = fast::min(sun_vis, fast::clamp(ds / (_633.origin_step.w * 0.64999997615814208984375), 0.0, 1.0));
                     t_sh += fast::max(ds * 0.85000002384185791015625, sh_min);
                 }
             }
         }
-        float3 direct_lit = best_albedo * (((_468.sun_col_amb.xyz * ndotl) * sun_vis) + (_468.sky_col_pad.xyz * _468.sun_col_amb.w));
+        float3 direct_lit = ((best_albedo * 0.3183098733425140380859375) * (_633.sun_col_amb.xyz * (ndotl * sun_vis))) + (best_albedo * (_633.sky_col_pad.xyz * _633.sun_col_amb.w));
         float3 rad = direct_lit + (best_emissive * 0.300000011920928955078125);
-        rad_out = float4(fast::max(rad, float3(0.0)), 1.0);
+        rad_out = float4(fast::min(fast::max(rad, float3(0.0)), float3(65000.0)), 1.0);
         norm_out = float4((best_n * 0.5) + float3(0.5), 1.0);
     }
     u_rad_out.write(rad_out, uint3(int3(gid)));

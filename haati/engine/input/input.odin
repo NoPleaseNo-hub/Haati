@@ -54,6 +54,7 @@ _input: struct {
 	// image instead, in which case the platform leaves it alone.
 	viewport_pos:    [2]f32,
 	viewport_size:   [2]f32,
+	viewport_scale:  [2]f32, // pixel_size / window_size when using platform default viewport (HiDPI)
 	viewport_custom: bool,
 	// Application focus (core.application_is_focused, docs/Simulate.md):
 	// the window's focus standalone, the Game view's in the editor, which
@@ -128,6 +129,21 @@ default_viewport :: proc(size: [2]f32) {
 	if _input.viewport_custom do return
 	_input.viewport_pos = {}
 	_input.viewport_size = size
+	_input.viewport_scale = {1, 1}
+}
+
+// default_viewport_dpi sets the standalone platform viewport in framebuffer
+// pixels while mapping SDL logical window coordinates onto it seamlessly on HiDPI displays.
+default_viewport_dpi :: proc(logical_size, pixel_size: [2]f32) {
+	if _input.viewport_custom do return
+	_input.viewport_pos = {}
+	if pixel_size.x > 0 && pixel_size.y > 0 && logical_size.x > 0 && logical_size.y > 0 {
+		_input.viewport_size  = pixel_size
+		_input.viewport_scale = {pixel_size.x / logical_size.x, pixel_size.y / logical_size.y}
+	} else {
+		_input.viewport_size  = logical_size
+		_input.viewport_scale = {1, 1}
+	}
 }
 
 // set_viewport declares the game's screen in window coordinates: an editor
@@ -135,7 +151,15 @@ default_viewport :: proc(size: [2]f32) {
 set_viewport :: proc(pos, size: [2]f32) {
 	_input.viewport_pos = pos
 	_input.viewport_size = size
+	_input.viewport_scale = {1, 1}
 	_input.viewport_custom = true
+}
+
+@(private = "file")
+_viewport_scale :: #force_inline proc() -> [2]f32 {
+	sx := _input.viewport_scale.x > 0 ? _input.viewport_scale.x : 1.0
+	sy := _input.viewport_scale.y > 0 ? _input.viewport_scale.y : 1.0
+	return {sx, sy}
 }
 
 // The game's screen size, the pair to mouse_position for unprojecting.
@@ -148,7 +172,7 @@ viewport_pos :: proc() -> [2]f32 {
 }
 
 mouse_in_viewport :: proc() -> bool {
-	p := _mouse_pos() - _input.viewport_pos
+	p := (_mouse_pos() - _input.viewport_pos) * _viewport_scale()
 	return p.x >= 0 && p.y >= 0 && p.x < _input.viewport_size.x && p.y < _input.viewport_size.y
 }
 
@@ -460,7 +484,7 @@ mouse_released :: proc(b: Mouse_Button) -> bool {
 // The mouse in viewport coordinates (see set_viewport), y down. Frozen while
 // blocked, so nothing in the game follows the cursor.
 mouse_position :: proc() -> [2]f32 {
-	return _mouse_pos() - _input.viewport_pos
+	return (_mouse_pos() - _input.viewport_pos) * _viewport_scale()
 }
 
 // This frame's accumulated raw mouse motion (SDL xrel/yrel). Unlike imgui's

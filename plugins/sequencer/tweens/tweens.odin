@@ -98,6 +98,10 @@ TweenRotateLocalTo :: struct {
 	from: [4]f32 `json:"-" inspect:"-"`,
 }
 
+reset_TweenRotateLocalTo :: proc(s: ^TweenRotateLocalTo) {
+	s.to = engine.QUAT_IDENTITY
+}
+
 evaluate_TweenRotateLocalTo :: proc(s: ^TweenRotateLocalTo, t: f32, ctx: ^core.Tween_Ctx) {
 	tr := _subject(s.target, ctx)
 	if tr == nil do return
@@ -105,6 +109,10 @@ evaluate_TweenRotateLocalTo :: proc(s: ^TweenRotateLocalTo, t: f32, ctx: ^core.T
 		s.captured = true
 		s.from = tr.rotation
 	}
-	tr.rotation = engine.quat_from_native(linalg.quaternion_slerp(
-		engine.quat_to_native(s.from), engine.quat_to_native(s.to), t))
+	id_q := engine.quat_to_native(engine.QUAT_IDENTITY)
+	q_from := engine.quat_to_native(s.from) if linalg.length2(s.from) > 1e-6 else id_q
+	q_to   := engine.quat_to_native(s.to)   if linalg.length2(s.to)   > 1e-6 else id_q
+	q_from = linalg.quaternion_normalize(q_from)
+	q_to   = linalg.quaternion_normalize(q_to)
+	tr.rotation = engine.quat_from_native(linalg.quaternion_slerp(q_from, q_to, t))
 }

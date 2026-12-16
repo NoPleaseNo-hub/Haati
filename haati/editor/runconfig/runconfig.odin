@@ -101,7 +101,13 @@ _is_rc_flag :: proc(arg: string) -> bool {
 // live-scene snapshot). "" when launched bare or from the Play button — the
 // config's own pinned scene then applies.
 scene_arg :: proc() -> string {
-	for arg in os.args[1:] {
+	args := os.args[1:]
+	for i := 0; i < len(args); i += 1 {
+		arg := args[i]
+		if arg == "--project" || arg == "--out" || arg == "--catalog" {
+			i += 1
+			continue
+		}
 		if !strings.has_prefix(arg, "--") do return arg
 	}
 	return ""
@@ -117,11 +123,17 @@ play :: proc(cfg: Config, scene := "") {
 	if dev_run() {
 		// No export: the game reads the editor's in-place catalog, the way it
 		// does under Simulate. Pass --catalog explicitly so any stale <exe>_data
-		// beside the binary never shadows library/catalog.json.
+		// beside the binary never shadows library/catalog.bin (and respect HAATI_PROJECT).
+		cat_flag := "--catalog"
+		if proj_root := strings.trim_space(os.get_env("HAATI_PROJECT", context.temp_allocator)); proj_root != "" {
+			if pc, perr := filepath.join({proj_root, "library", "catalog.bin"}, context.temp_allocator); perr == nil && pc != "" {
+				cat_flag = fmt.tprintf("--catalog=%s", pc)
+			}
+		}
 		if scene != "" && scene_arg() == "" {
-			build_and_run(cfg, "--catalog", scene)
+			build_and_run(cfg, cat_flag, scene)
 		} else {
-			build_and_run(cfg, "--catalog")
+			build_and_run(cfg, cat_flag)
 		}
 	}
 	if _, ok := build(cfg); !ok do exit_build_failed(cfg.package_path)
@@ -155,17 +167,39 @@ build_and_run :: proc(cfg: Config, extra: ..string) {
 // forwarded by the run procs), never the build.
 export_data :: proc(out: string, scene := "") -> bool {
 	if !chdir_repo_root() do return false
-	data_dir := fmt.tprintf("%s_data", out)
+	norm_out, _ := strings.replace_all(out, "\\", "/", context.temp_allocator)
+	data_dir := fmt.tprintf("%s_data", norm_out)
 	// Run-only (Shift): keep the last build's staged data.
 	if run_only() {
-		if !os.exists(fmt.tprintf("%s/catalog.json", data_dir)) {
+		cat_bin, _ := filepath.join({data_dir, "catalog.bin"}, context.temp_allocator)
+		if !os.exists(cat_bin) {
 			fmt.eprintf("run config: no staged data at %s — build first (run without Shift)\n", data_dir)
 			return false
 		}
 		return true
 	}
-	if !catalog.export_from("haati/library/catalog.json", data_dir, scene, root = "haati") {
+	proj_root := strings.trim_space(os.get_env("HAATI_PROJECT", context.temp_allocator))
+	src_root := "haati"
+	src_catalog := "haati/library/catalog.bin"
+	fb_root := ""
+	fb_art := ""
+	if proj_root != "" {
+		cand, cerr := filepath.join({proj_root, "library", "catalog.bin"}, context.temp_allocator)
+		if cerr != nil || !os.exists(cand) {
+			fmt.eprintf("run config: missing external project catalog %s — open the project in the editor or import assets first\n", cand)
+			return false
+		}
+		src_root = proj_root
+		src_catalog = cand
+		fb_root = "haati"
+		fb_art = "haati/library/artifacts"
+	}
+	if !catalog.export_from(src_catalog, data_dir, scene, root = src_root, fallback_root = fb_root, fallback_artifact_dir = fb_art) {
 		fmt.eprintf("run config: data export failed for %s (is the editor's catalog current?)\n", out)
+		return false
+	}
+	if !catalog.stage_runtime_extras(src_root, data_dir, proj_root != "") {
+		fmt.eprintf("run config: runtime extras staging failed for %s\n", out)
 		return false
 	}
 	return true
@@ -184,13 +218,22 @@ exit_build_failed :: proc(what: string) {
 run_build :: proc(out: string) {
 	if build_only() do os.exit(0)
 	if !chdir_repo_root() do os.exit(1)
-	rel := strings.concatenate({out, EXE_SUFFIX}, context.temp_allocator)
+	norm_out, _ := strings.replace_all(out, "\\", "/", context.temp_allocator)
+	rel := strings.concatenate({norm_out, EXE_SUFFIX}, context.temp_allocator)
 	cwd, _ := os.get_working_directory(context.temp_allocator)
-	abs, _ := filepath.join({cwd, rel}, context.temp_allocator)
-	// The game normalizes its own cwd to moonhug/, so the catalog path is
-	// spelled from there.
+	abs := rel
+	if !filepath.is_abs(rel) {
+		abs, _ = filepath.join({cwd, rel}, context.temp_allocator)
+	}
+	data_dir := fmt.tprintf("%s_data", norm_out)
+	cat_abs: string
+	if filepath.is_abs(data_dir) {
+		cat_abs, _ = filepath.join({data_dir, "catalog.bin"}, context.temp_allocator)
+	} else {
+		cat_abs, _ = filepath.join({cwd, data_dir, "catalog.bin"}, context.temp_allocator)
+	}
 	cmd := make([dynamic]string, context.temp_allocator)
-	append(&cmd, abs, fmt.tprintf("--catalog=../%s_data/catalog.json", out))
+	append(&cmd, abs, fmt.tprintf("--catalog=%s", cat_abs))
 	if scene := scene_arg(); scene != "" do append(&cmd, scene)
 	os.exit(spawn(cmd[:]))
 }
@@ -228,8 +271,14 @@ build :: proc(cfg: Config) -> (exe: string, ok: bool) {
 	cmd := make([dynamic]string, context.temp_allocator)
 	append(&cmd, odin_exe, "build", cfg.package_path)
 	// Every package in this repo needs these flags (`moonhug` kept as compatibility alias for `haati`).
-	append(&cmd, "-ignore-unknown-attributes", "-collection:haati=haati", "-collection:moonhug=haati")
+	append(&cmd, "-ignore-unknown-attributes", "-collection:haati=haati")
+	if proj_root := strings.trim_space(os.get_env("HAATI_PROJECT", context.temp_allocator)); proj_root != "" {
+		append(&cmd, fmt.tprintf("-collection:project=%s", proj_root))
+	}
 	append(&cmd, ..cfg.flags)
+	if lf := _host_extra_linker_flags(); lf != "" {
+		append(&cmd, lf)
+	}
 	append(&cmd, fmt.tprintf("-out:%s", rel))
 
 	if spawn(cmd[:]) != 0 do return "", false
@@ -237,6 +286,33 @@ build :: proc(cfg: Config) -> (exe: string, ok: bool) {
 	cwd, _ := os.get_working_directory(context.temp_allocator)
 	abs, _ := filepath.join({cwd, rel}, context.temp_allocator)
 	return abs, true
+}
+
+@(private = "file")
+_host_extra_linker_flags :: proc() -> string {
+	cwd, _ := os.get_working_directory(context.temp_allocator)
+	when ODIN_OS == .Linux {
+		parts := make([dynamic]string, 0, 4, context.temp_allocator)
+		append(&parts, "-Wl,-rpath,$ORIGIN", "-Wl,-export-dynamic")
+		if os.is_dir("haati/lib/linux") {
+			abs_lib, _ := filepath.join({cwd, "haati", "lib", "linux"}, context.temp_allocator)
+			append(&parts, fmt.tprintf("-L%s", abs_lib), fmt.tprintf("-Wl,-rpath,%s", abs_lib))
+		}
+		return fmt.tprintf("-extra-linker-flags:%s", strings.join(parts[:], " ", context.temp_allocator))
+	} else when ODIN_OS == .Darwin {
+		parts := make([dynamic]string, 0, 8, context.temp_allocator)
+		append(&parts, "-Wl,-rpath,@executable_path", "-Wl,-rpath,@executable_path/../Frameworks", "-Wl,-rpath,@loader_path")
+		abs_darwin, _ := filepath.join({cwd, "haati", "lib", "darwin"}, context.temp_allocator)
+		for lib_dir in ([?]string{abs_darwin, "/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib"}) {
+			if os.is_dir(lib_dir) {
+				append(&parts, fmt.tprintf("-L%s", lib_dir), fmt.tprintf("-Wl,-rpath,%s", lib_dir))
+			}
+		}
+		return fmt.tprintf("-extra-linker-flags:%s", strings.join(parts[:], " ", context.temp_allocator))
+	} else {
+		_ = cwd
+		return ""
+	}
 }
 
 @(private = "file")
@@ -271,11 +347,27 @@ run :: proc(exe: string, extra: ..string) -> int {
 	return spawn(cmd[:])
 }
 
+@(private = "file")
+_bundled_odin_env :: proc(allocator := context.temp_allocator) -> []string {
+	abs_odin, aerr := filepath.abs("tools/odin", context.temp_allocator)
+	if aerr != nil || !os.is_dir(abs_odin) do return nil
+	cur, err := os.environ(allocator)
+	if err != nil do return nil
+	out := make([dynamic]string, 0, len(cur) + 1, allocator)
+	for kv in cur {
+		if eq := strings.index_byte(kv, '='); eq > 0 && strings.equal_fold(kv[:eq], "ODIN_ROOT") do continue
+		append(&out, kv)
+	}
+	append(&out, fmt.aprintf("ODIN_ROOT=%s", abs_odin, allocator = allocator))
+	return out[:]
+}
+
 // Runs any command to completion with this process's stdio and working
 // directory, returning its exit code (negative when it could not start).
 spawn :: proc(command: []string) -> int {
 	p, err := os.process_start({
 		command = command,
+		env     = _bundled_odin_env(),
 		stdout  = os.stdout,
 		stderr  = os.stderr,
 		stdin   = os.stdin,

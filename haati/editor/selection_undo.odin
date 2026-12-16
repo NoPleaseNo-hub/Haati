@@ -28,6 +28,9 @@ _sel_undo_baseline: undo.Selection_State
 @(private="file")
 _sel_undo_baseline_valid: bool
 
+@(private="file")
+_sel_undo_last_rev: u64
+
 selection_undo_install :: proc() {
 	undo.set_selection_hooks(selection_capture_state, selection_apply_state)
 }
@@ -35,6 +38,7 @@ selection_undo_install :: proc() {
 selection_undo_shutdown :: proc() {
 	undo.selection_state_destroy(&_sel_undo_baseline)
 	_sel_undo_baseline_valid = false
+	_sel_undo_last_rev = 0
 }
 
 // Snapshot of both selection domains in recreate-robust form: scene items as
@@ -43,17 +47,20 @@ selection_undo_shutdown :: proc() {
 selection_capture_state :: proc() -> undo.Selection_State {
 	w := engine.ctx_world()
 	as_items :: proc(w: ^engine.World, handles: []engine.Transform_Handle) -> []undo.Selection_Scene_Item {
-		items := make([dynamic]undo.Selection_Scene_Item)
-		if w == nil do return items[:]
+		if w == nil || len(handles) == 0 do return nil
+		tmp := make([dynamic]undo.Selection_Scene_Item, 0, len(handles), context.temp_allocator)
 		for h in handles {
 			t := engine.pool_get(&w.transforms, engine.Handle(h))
 			if t == nil do continue
-			append(&items, undo.Selection_Scene_Item{
+			append(&tmp, undo.Selection_Scene_Item{
 				scene    = undo.scene_ref(t.scene),
 				local_id = t.local_id,
 			})
 		}
-		return items[:]
+		if len(tmp) == 0 do return nil
+		out := make([]undo.Selection_Scene_Item, len(tmp))
+		copy(out, tmp[:])
+		return out
 	}
 	items := as_items(w, sel_scene_items())
 	// The Inspector's kept objects, only meaningful while the project holds
@@ -62,13 +69,19 @@ selection_capture_state :: proc() -> undo.Selection_State {
 	if sel_in_project() do kept = as_items(w, sel_scene_inspected())
 	// Project items as PPtr{guid, sub_id} — the guid survives renames, sub_id
 	// carries a selected sub-asset (a sprite slice).
-	proj := make([dynamic]engine.PPtr)
-	for e in sel_proj_entries() {
+	proj_entries := sel_proj_entries()
+	proj_tmp := make([dynamic]engine.PPtr, 0, len(proj_entries), context.temp_allocator)
+	for e in proj_entries {
 		if guid, ok := engine.asset_db_get_guid(e.path); ok {
-			append(&proj, engine.PPtr{guid = engine.Asset_GUID(guid), local_id = e.sub_id})
+			append(&proj_tmp, engine.PPtr{guid = engine.Asset_GUID(guid), local_id = e.sub_id})
 		}
 	}
-	return undo.Selection_State{scene = items, proj = proj[:], kept = kept}
+	proj: []engine.PPtr
+	if len(proj_tmp) > 0 {
+		proj = make([]engine.PPtr, len(proj_tmp))
+		copy(proj, proj_tmp[:])
+	}
+	return undo.Selection_State{scene = items, proj = proj, kept = kept}
 }
 
 selection_apply_state :: proc(state: undo.Selection_State) {
@@ -82,19 +95,12 @@ selection_apply_state :: proc(state: undo.Selection_State) {
 			if tH, ok := engine.scene_find_selectable_transform_local_id(sc, it.local_id); ok do _sel_restore_kept(tH)
 		}
 	}
-	restored_scene := false
 	for it in state.scene {
 		sc := undo.resolve_scene(it.scene)
 		if sc == nil do continue
 		tH, ok := engine.scene_find_selectable_transform_local_id(sc, it.local_id)
 		if !ok do continue
 		_sel_restore_scene(tH)
-		// Reveal: unfold every ancestor so the restored selection is visible.
-		_hierarchy_open_ancestors(tH)
-		restored_scene = true
-	}
-	if restored_scene {
-		_hierarchy_scroll_to_sel = true
 	}
 	active := ""
 	for r in state.proj {
@@ -128,6 +134,7 @@ selection_undo_track :: proc() {
 	if !_sel_undo_baseline_valid {
 		_sel_undo_baseline = selection_capture_state()
 		_sel_undo_baseline_valid = true
+		_sel_undo_last_rev = sel_revision()
 		return
 	}
 
@@ -141,10 +148,33 @@ selection_undo_track :: proc() {
 			undo.selection_state_destroy(&_sel_undo_baseline)
 		}
 		_sel_undo_baseline = selection_capture_state()
+		_sel_undo_last_rev = sel_revision()
 		return
 	}
 
+	// Fast-path: zero heap allocations on idle frames when selection revision
+	// has not changed and all currently selected scene handles remain valid.
+	cur_rev := sel_revision()
+	if cur_rev == _sel_undo_last_rev {
+		all_valid := true
+		if len(_sel_scene) > 0 {
+			w := engine.ctx_world()
+			if w == nil {
+				all_valid = false
+			} else {
+				for h in _sel_scene {
+					if !engine.pool_valid(&w.transforms, engine.Handle(h)) {
+						all_valid = false
+						break
+					}
+				}
+			}
+		}
+		if all_valid do return
+	}
+
 	cur := selection_capture_state()
+	_sel_undo_last_rev = cur_rev
 	if undo.selection_state_equal(_sel_undo_baseline, cur) {
 		undo.selection_state_destroy(&cur)
 		return
@@ -155,6 +185,7 @@ selection_undo_track :: proc() {
 	undo.push_selection(s, _sel_undo_baseline, cur, label)
 	undo.activity_take(s) // our own push isn't "activity" for next frame
 	_sel_undo_baseline = selection_capture_state()
+	_sel_undo_last_rev = sel_revision()
 }
 
 @(private="file")

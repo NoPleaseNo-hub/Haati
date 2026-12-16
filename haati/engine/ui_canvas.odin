@@ -476,11 +476,16 @@ canvas_world_corners :: proc(r: Rect) -> [4][3]f32 {
 // node's rect in its PARENT's unrotated space; `xform` maps that space, and
 // the space the node's own children resolve in, to canvas space.
 Node_Rect :: struct {
-	tH:      Transform_Handle,
-	rect:    Rect,
-	xform:   matrix[4, 4]f32,
-	driven:  bool, // the rect came from a layout provider, not the node's own anchors and size
-	z_index: i32,  // accumulated explicit integer Z-order for 2D/UI sorting
+	tH:              Transform_Handle,
+	rect:            Rect,
+	xform:           matrix[4, 4]f32,
+	driven:          bool, // the rect came from a layout provider, not the node's own anchors and size
+	z_index:         i32,  // accumulated explicit integer Z-order for 2D/UI sorting
+	alpha:           f32,  // accumulated CanvasGroup alpha multiplier (0..1)
+	interactable:    bool, // accumulated CanvasGroup interactable flag
+	blocks_raycasts: bool, // accumulated CanvasGroup blocks_raycasts flag
+	has_clip:        bool, // true when inside one or more RectMask2D clip bounds
+	clip_rect:       Rect, // intersected canvas-space clip rect
 }
 
 // The transform that lifts a node `depth` off the canvas plane and rotates
@@ -527,6 +532,43 @@ canvas_layout_register :: proc(p: Canvas_Layout_Provider) {
 	append(&_canvas_layout_providers, p)
 }
 
+// Per-node clip / group cascade hook (packages/mhgui RectMask2D & CanvasGroup).
+Canvas_Node_Modifier :: struct {
+	has_clip:             bool,
+	clip_rect:            Rect, // canvas-space clip rectangle
+	has_group:            bool,
+	alpha:                f32,
+	interactable:         bool,
+	blocks_raycasts:      bool,
+	ignore_parent_groups: bool,
+}
+
+Canvas_Node_Modifier_Provider :: proc(tH: Transform_Handle, rect: Rect, xform: matrix[4, 4]f32) -> (mod: Canvas_Node_Modifier, ok: bool)
+
+_canvas_node_modifiers: [dynamic]Canvas_Node_Modifier_Provider
+
+canvas_node_modifier_register :: proc(p: Canvas_Node_Modifier_Provider) {
+	if p == nil do return
+	context.allocator = runtime.default_allocator()
+	if _canvas_node_modifiers == nil do _canvas_node_modifiers = make([dynamic]Canvas_Node_Modifier_Provider)
+	for existing in _canvas_node_modifiers {
+		if existing == p do return
+	}
+	append(&_canvas_node_modifiers, p)
+}
+
+@(private = "file")
+_rect_intersect :: proc(a, b: Rect) -> Rect {
+	x0 := max(a.pos.x, b.pos.x)
+	y0 := max(a.pos.y, b.pos.y)
+	x1 := min(a.pos.x + a.size.x, b.pos.x + b.size.x)
+	y1 := min(a.pos.y + a.size.y, b.pos.y + b.size.y)
+	return Rect{
+		pos  = {x0, y0},
+		size = {max(x1 - x0, 0), max(y1 - y0, 0)},
+	}
+}
+
 // Resolves the rect of the canvas node (always `root`, the canvas drives it)
 // and of every active node under it, appended to `out` in draw order. A node
 // without a RectTransform passes its parent's rect through, so plain grouping
@@ -535,15 +577,28 @@ canvas_layout_register :: proc(p: Canvas_Layout_Provider) {
 canvas_resolve_rects :: proc(canvas_tH: Transform_Handle, root: Rect, out: ^[dynamic]Node_Rect) {
 	w := ctx_world()
 	Entry :: struct {
-		tH:       Transform_Handle,
-		parent:   Rect,
-		xform:    matrix[4, 4]f32, // the parent's space -> canvas space
-		forced:   Rect, // the rect a layout assigned
-		laid:     bool, // forced is set
-		parent_z: i32,
+		tH:              Transform_Handle,
+		parent:          Rect,
+		xform:           matrix[4, 4]f32, // the parent's space -> canvas space
+		forced:          Rect, // the rect a layout assigned
+		laid:            bool, // forced is set
+		parent_z:        i32,
+		alpha:           f32,
+		interactable:    bool,
+		blocks_raycasts: bool,
+		has_clip:        bool,
+		clip_rect:       Rect,
 	}
 	stack := make([dynamic]Entry, context.temp_allocator)
-	append(&stack, Entry{tH = canvas_tH, parent = root, xform = linalg.MATRIX4F32_IDENTITY, parent_z = 0})
+	append(&stack, Entry{
+		tH              = canvas_tH,
+		parent          = root,
+		xform           = linalg.MATRIX4F32_IDENTITY,
+		parent_z        = 0,
+		alpha           = 1.0,
+		interactable    = true,
+		blocks_raycasts = true,
+	})
 	children := make([dynamic]Transform_Handle, context.temp_allocator)
 	laid := make([dynamic]Rect, context.temp_allocator)
 	for len(stack) > 0 {
@@ -569,7 +624,47 @@ canvas_resolve_rects :: proc(canvas_tH: Transform_Handle, root: Rect, out: ^[dyn
 				xform = e.xform * rect_affine(rect.pos + rect.size * rt.pivot, rt.anchored_position.z, rot, t.scale)
 			}
 		}
-		append(out, Node_Rect{e.tH, rect, xform, e.laid, node_z})
+
+		alpha := e.alpha
+		interactable := e.interactable
+		blocks_raycasts := e.blocks_raycasts
+		has_clip := e.has_clip
+		clip_rect := e.clip_rect
+		for mod_fn in _canvas_node_modifiers {
+			if mod, ok := mod_fn(e.tH, rect, xform); ok {
+				if mod.has_group {
+					if mod.ignore_parent_groups {
+						alpha = 1.0
+						interactable = true
+						blocks_raycasts = true
+					}
+					alpha = clamp(alpha * clamp(mod.alpha, 0.0, 1.0), 0.0, 1.0)
+					interactable = interactable && mod.interactable
+					blocks_raycasts = blocks_raycasts && mod.blocks_raycasts
+				}
+				if mod.has_clip {
+					if has_clip {
+						clip_rect = _rect_intersect(clip_rect, mod.clip_rect)
+					} else {
+						has_clip = true
+						clip_rect = mod.clip_rect
+					}
+				}
+			}
+		}
+
+		append(out, Node_Rect{
+			tH              = e.tH,
+			rect            = rect,
+			xform           = xform,
+			driven          = e.laid,
+			z_index         = node_z,
+			alpha           = alpha,
+			interactable    = interactable,
+			blocks_raycasts = blocks_raycasts,
+			has_clip        = has_clip,
+			clip_rect       = clip_rect,
+		})
 
 		// A layout container arranges the active RectTransform children; the
 		// rest pass the rect through as usual.
@@ -596,7 +691,17 @@ canvas_resolve_rects :: proc(canvas_tH: Transform_Handle, root: Rect, out: ^[dyn
 		slot := len(children) - 1
 		#reverse for child in t.children {
 			ch := Transform_Handle(child.handle)
-			entry := Entry{tH = ch, parent = rect, xform = xform, parent_z = node_z}
+			entry := Entry{
+				tH              = ch,
+				parent          = rect,
+				xform           = xform,
+				parent_z        = node_z,
+				alpha           = alpha,
+				interactable    = interactable,
+				blocks_raycasts = blocks_raycasts,
+				has_clip        = has_clip,
+				clip_rect       = clip_rect,
+			}
 			if slot >= 0 && children[slot] == ch {
 				if has_layout {
 					entry.forced = laid[slot]
@@ -720,6 +825,7 @@ rect_transform_set_world_position :: proc(tH: Transform_Handle, world: [3]f32) -
 	if !found do return false
 	// Back into the parent's space: x and y against the anchor reference, z
 	// as depth off the parent's plane.
+	if abs(linalg.determinant(f.parent_xform)) < 1e-10 do return false
 	local := (linalg.inverse(f.parent_xform) * [4]f32{world.x, world.y, world.z, 1}).xyz
 	f.rt.anchored_position = {local.x - f.anchor_ref.x, local.y - f.anchor_ref.y, local.z}
 	return true
@@ -742,15 +848,28 @@ Graphic :: struct {
 
 // One quad in the node's rect space, canvas units, bottom-left origin.
 Graphic_Quad :: struct {
-	pos:     [2]f32,
-	size:    [2]f32,
-	skew:    [2]f32, // x shift of the bottom and the top edge (italic text); zero = a rect
-	uvs:     [4][2]f32, // bl, br, tr, tl
-	texture: Asset_GUID,
+	pos:                [2]f32,
+	size:               [2]f32,
+	skew:               [2]f32, // x shift of the bottom and the top edge (italic text); zero = a rect
+	uvs:                [4][2]f32, // bl, br, tr, tl
+	texture:            Asset_GUID,
+	custom_corners:     [4][2]f32, // optional arbitrary 2D quad vertices (bl, br, tr, tl) for radial fills
+	has_custom_corners: bool,
+	corner_colors:      [4][4]f32, // optional per-corner vertex colors (bl, br, tr, tl) for dual-color / gradient / rich text
+	has_corner_colors:  bool,
+	use_unlit_solid:    bool,      // true = untextured unlit solid quad (e.g. rich-text <mark> highlight bar)
 }
 
 // The quad's corners through the node's transform, skew applied.
 graphic_quad_corners :: proc(q: Graphic_Quad, m: matrix[4, 4]f32) -> [4][3]f32 {
+	if q.has_custom_corners {
+		return {
+			rect_apply(m, q.custom_corners[0]),
+			rect_apply(m, q.custom_corners[1]),
+			rect_apply(m, q.custom_corners[2]),
+			rect_apply(m, q.custom_corners[3]),
+		}
+	}
 	x0, y0 := q.pos.x, q.pos.y
 	x1, y1 := x0 + q.size.x, y0 + q.size.y
 	return {
@@ -847,17 +966,42 @@ canvas_collect_graphics :: proc(view: Render_View, out: ^[dynamic]Render_Command
 		clear(&nodes)
 		canvas_resolve_rects(canvas.owner, root, &nodes)
 		for n, i in nodes {
+			if n.alpha <= 1e-4 do continue
 			_, cr := transform_get_comp(n.tH, CanvasRenderer)
 			if cr == nil || !cr.enabled do continue
 			comp, g, desc, ok := node_graphic(n.tH)
 			if !ok do continue
+
+			is_ui_ov := (!in_world && view.kind == .Game)
+			has_scissor := false
+			scissor_rect: [4]i32
+			if n.has_clip && is_ui_ov {
+				px_x0 := (n.clip_rect.pos.x + tracked_off.x) * scale
+				px_x1 := (n.clip_rect.pos.x + n.clip_rect.size.x + tracked_off.x) * scale
+				px_y_bot := (n.clip_rect.pos.y + tracked_off.y) * scale
+				px_y_top := (n.clip_rect.pos.y + n.clip_rect.size.y + tracked_off.y) * scale
+				sx0 := i32(math.floor(clamp(px_x0, 0.0, view.width)))
+				sx1 := i32(math.ceil(clamp(px_x1, 0.0, view.width)))
+				sy0 := i32(math.floor(clamp(view.height - px_y_top, 0.0, view.height)))
+				sy1 := i32(math.ceil(clamp(view.height - px_y_bot, 0.0, view.height)))
+				sw := sx1 - sx0
+				sh := sy1 - sy0
+				if sw <= 0 || sh <= 0 do continue
+				has_scissor = true
+				scissor_rect = {sx0, sy0, sw, sh}
+			}
+
 			clear(&quads)
 			desc.populate(comp, n.rect, &quads)
 			key: Sort_Key
 			key[0] = sort_key_word(CANVAS_SORTING_LAYER, canvas.sort_order, 0, 0)
 			key[1] = sort_key_word(0, n.z_index, 0, u16(i))
+			eff_color := g.color * cr.tint if cr.tinted else g.color
+			eff_color.a *= n.alpha
+			tint_mul := cr.tint if cr.tinted else [4]f32{1, 1, 1, 1}
+			tint_mul.a *= n.alpha
 			for q in quads {
-				if asset_guid_is_empty(q.texture) do continue
+				if !q.use_unlit_solid && asset_guid_is_empty(q.texture) do continue
 				corners: [4][3]f32
 				if in_world {
 					corners = graphic_quad_corners(q, canvas_xform * n.xform)
@@ -869,16 +1013,27 @@ canvas_collect_graphics :: proc(view: Render_View, out: ^[dynamic]Render_Command
 				} else {
 					corners = graphic_quad_corners(q, n.xform)
 				}
+				dq := Draw_Quad{
+					texture       = q.use_unlit_solid ? Asset_GUID{} : q.texture,
+					material      = q.use_unlit_solid ? Asset_GUID{} : g.material,
+					corners       = corners,
+					uvs           = q.uvs,
+					color         = eff_color,
+					is_ui_overlay = is_ui_ov,
+					has_scissor   = has_scissor,
+					scissor_rect  = scissor_rect,
+					untextured    = q.use_unlit_solid,
+				}
+				if q.has_corner_colors {
+					dq.has_corner_colors = true
+					for ci in 0 ..< 4 {
+						dq.corner_colors[ci] = q.corner_colors[ci] * tint_mul
+					}
+				}
 				append(out, Render_Command{
 					key     = key,
 					owner   = n.tH,
-					variant = Draw_Quad{
-						texture  = q.texture,
-						material = g.material,
-						corners  = corners,
-						uvs      = q.uvs,
-						color    = g.color * cr.tint if cr.tinted else g.color,
-					},
+					variant = dq,
 				})
 			}
 		}
@@ -922,7 +1077,16 @@ ui_submit_pressed :: proc() -> bool {
 	return input.key_pressed(.RETURN) || input.key_pressed(.KP_ENTER) || input.key_pressed(.SPACE) || input.gamepad_pressed(.SOUTH)
 }
 
-ui_nav_move_pressed :: proc() -> [2]i32 {
+ui_cancel_pressed :: proc() -> bool {
+	return input.key_pressed(.ESCAPE) || input.gamepad_pressed(.EAST)
+}
+
+@(private = "file")
+_ui_stick_last_dir: [2]i32
+@(private = "file")
+_ui_stick_repeat_timer: f32
+
+ui_nav_move_pressed :: proc(dt: f32 = 0) -> [2]i32 {
 	dir: [2]i32
 	if input.key_pressed(.LEFT) || input.gamepad_pressed(.DPAD_LEFT)   do dir.x -= 1
 	if input.key_pressed(.RIGHT) || input.gamepad_pressed(.DPAD_RIGHT) do dir.x += 1
@@ -932,9 +1096,89 @@ ui_nav_move_pressed :: proc() -> [2]i32 {
 		if input.key_down(.LSHIFT) || input.key_down(.RSHIFT) do dir.y -= 1
 		else do dir.y += 1
 	}
+
+	// Left thumbstick directional repeat (deadzone 0.55, 0.35s initial delay, 0.15s repeat).
+	sx := input.gamepad_axis(.LEFTX)
+	sy := input.gamepad_axis(.LEFTY)
+	sdir: [2]i32
+	if abs(sx) >= 0.55 || abs(sy) >= 0.55 {
+		if abs(sx) >= abs(sy) {
+			sdir.x = sx > 0 ? 1 : -1
+		} else {
+			sdir.y = sy > 0 ? 1 : -1
+		}
+	}
+	if sdir == {0, 0} {
+		_ui_stick_last_dir = {}
+		_ui_stick_repeat_timer = 0
+	} else if sdir != _ui_stick_last_dir {
+		_ui_stick_last_dir = sdir
+		_ui_stick_repeat_timer = 0.35
+		if dir == {0, 0} do dir = sdir
+	} else if dt > 0 {
+		_ui_stick_repeat_timer -= dt
+		if _ui_stick_repeat_timer <= 0 {
+			_ui_stick_repeat_timer = 0.15
+			if dir == {0, 0} do dir = sdir
+		}
+	}
+
 	dir.x = clamp(dir.x, -1, 1)
 	dir.y = clamp(dir.y, -1, 1)
 	return dir
+}
+
+// Converts a viewport pixel coordinate (origin top-left, y down) into normalized
+// `[0..1, 0..1]` local rect coordinates inside UI node `tH` (used by Slider drag).
+canvas_screen_to_node_normalized :: proc(tH: Transform_Handle, point: [2]f32, viewport: [2]f32) -> (uv: [2]f32, ok: bool) {
+	canvas_tH := canvas_of(tH)
+	if canvas_tH == {} do return {}, false
+	root, xform, in_world := canvas_placement(canvas_tH, viewport)
+	_, canvas := transform_get_comp(canvas_tH, Canvas)
+	cp: [2]f32
+	if in_world {
+		cam := camera_active()
+		if canvas != nil && canvas.render_mode == .ScreenSpaceCamera {
+			if _, rc := transform_get_comp(Transform_Handle(canvas.render_camera.handle), Camera); rc != nil do cam = rc
+		}
+		if cam == nil do return {}, false
+		ray := camera_screen_ray(cam, point, viewport)
+		origin := (xform * [4]f32{0, 0, 0, 1}).xyz
+		normal := linalg.normalize0((xform * [4]f32{0, 0, 1, 0}).xyz)
+		denom := linalg.dot(ray.direction, normal)
+		if math.abs(denom) < 1e-6 do return {}, false
+		t := linalg.dot(origin - ray.origin, normal) / denom
+		if t < 0 || abs(linalg.determinant(xform)) < 1e-10 do return {}, false
+		local := linalg.inverse(xform) * [4]f32{ray.origin.x + ray.direction.x * t, ray.origin.y + ray.direction.y * t, ray.origin.z + ray.direction.z * t, 1}
+		cp = local.xy
+	} else {
+		scale := canvas_scale(canvas_tH, viewport)
+		cp = {point.x / max(scale, 0.0001), (viewport.y - point.y) / max(scale, 0.0001)}
+		if canvas != nil && canvas.render_mode == .ScreenSpace3DTracked {
+			if cam := camera_active(); cam != nil {
+				rv := camera_render_view(cam, viewport.x, viewport.y)
+				tracked_off, vis := canvas_tracked_screen_offset(canvas, rv, root, scale)
+				if !vis do return {}, false
+				cp -= tracked_off
+			}
+		}
+	}
+	nodes := make([dynamic]Node_Rect, context.temp_allocator)
+	canvas_resolve_rects(canvas_tH, root, &nodes)
+	for n in nodes {
+		if n.tH != tH do continue
+		if n.rect.size.x <= 1e-5 || n.rect.size.y <= 1e-5 do return {}, false
+		lp := cp
+		if abs(linalg.determinant(n.xform)) > 1e-10 {
+			lp = (linalg.inverse(n.xform) * [4]f32{cp.x, cp.y, 0, 1}).xy
+		}
+		uv = {
+			clamp((lp.x - n.rect.pos.x) / n.rect.size.x, 0.0, 1.0),
+			clamp((lp.y - n.rect.pos.y) / n.rect.size.y, 0.0, 1.0),
+		}
+		return uv, true
+	}
+	return {}, false
 }
 
 canvas_pointer_update :: proc() {
@@ -1009,6 +1253,7 @@ canvas_raycast :: proc(point: [2]f32, viewport: [2]f32) -> Transform_Handle {
 			if math.abs(denom) < 1e-6 do continue
 			t := linalg.dot(origin - ray.origin, normal) / denom
 			if t < 0 do continue
+			if abs(linalg.determinant(xform)) < 1e-10 do continue
 			local := linalg.inverse(xform) * [4]f32{ray.origin.x + ray.direction.x * t, ray.origin.y + ray.direction.y * t, ray.origin.z + ray.direction.z * t, 1}
 			cp = local.xy
 		} else {
@@ -1029,6 +1274,13 @@ canvas_raycast :: proc(point: [2]f32, viewport: [2]f32) -> Transform_Handle {
 		best_z: i32 = min(i32)
 		has_canvas_hit := false
 		for n in nodes {
+			if !n.blocks_raycasts do continue
+			if n.has_clip {
+				if cp.x < n.clip_rect.pos.x || cp.x > n.clip_rect.pos.x + n.clip_rect.size.x ||
+				   cp.y < n.clip_rect.pos.y || cp.y > n.clip_rect.pos.y + n.clip_rect.size.y {
+					continue
+				}
+			}
 			_, cr := transform_get_comp(n.tH, CanvasRenderer)
 			if cr == nil || !cr.enabled do continue
 			_, g, _, ok := node_graphic(n.tH)
@@ -1057,6 +1309,8 @@ _quad_reversed :: proc(c: [4][3]f32) -> bool {
 @(private = "file")
 _point_in_quad :: proc(p: [2]f32, c: [4][3]f32) -> bool {
 	in_tri :: proc(p, a, b, c: [2]f32) -> bool {
+		area2 := (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+		if abs(area2) <= 1e-6 do return false
 		s1 := (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
 		s2 := (c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x)
 		s3 := (a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x)

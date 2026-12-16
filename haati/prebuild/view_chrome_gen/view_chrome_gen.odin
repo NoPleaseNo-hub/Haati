@@ -177,19 +177,19 @@ generate :: proc(w: ^db.World) -> bool {
 		qualified := gen_facts.qualified_ident(_PKG_NAME, e.source_pkg, e.name)
 		switch e.kind {
 		case .Tab_Bar:
-			fmt.sbprintf(&b, "\tview_tab_bar_add_item(\"%s\", %s, %d, origin = %q)\n", e.view, qualified, e.order, e.origin)
+			fmt.sbprintf(&b, "\tview_tab_bar_add_item(%q, %s, %d, origin = %q)\n", e.view, qualified, e.order, e.origin)
 		case .Toolbar:
 			zone := e.view == "left" ? ".Left" : e.view == "center" ? ".Center" : ".Right"
 			fmt.sbprintf(&b, "\ttoolbar_add_item(%s, %s, %d, origin = %q)\n", zone, qualified, e.order, e.origin)
 		case .Toggle:
-			fmt.sbprintf(&b, "\tview_menu_add_toggle(\"%s\", \"%s\", &%s, %d", e.view, e.label, qualified, e.order)
+			fmt.sbprintf(&b, "\tview_menu_add_toggle(%q, %q, &%s, %d", e.view, e.label, qualified, e.order)
 			if e.enabled != "" {
 				fmt.sbprintf(&b, ", %s", gen_facts.qualified_ident(_PKG_NAME, e.source_pkg, e.enabled))
 			}
 			// Named, so the optional arguments in between need no filler.
 			fmt.sbprintf(&b, ", origin = %q)\n", e.origin)
 		case .Action:
-			fmt.sbprintf(&b, "\tview_menu_add_action(\"%s\", \"%s\", %s, %d", e.view, e.label, qualified, e.order)
+			fmt.sbprintf(&b, "\tview_menu_add_action(%q, %q, %s, %d", e.view, e.label, qualified, e.order)
 			if e.enabled != "" || e.checked != "" {
 				enabled := e.enabled != "" ? gen_facts.qualified_ident(_PKG_NAME, e.source_pkg, e.enabled) : "nil"
 				fmt.sbprintf(&b, ", %s", enabled)

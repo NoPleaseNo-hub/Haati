@@ -3,13 +3,16 @@ package engine
 
 import "base:runtime"
 import "core:os"
+import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 
 BG_Process :: struct {
 	proc_h: os.Process,
 	active: bool,
 	pid:    int,
+	pgid:   int,
 }
 
 @(private = "file")
@@ -30,8 +33,8 @@ _reap_detached_children :: proc() {
 	for i in 0 ..< _reaper.count {
 		ph := _reaper.procs[i]
 		st, err := os.process_wait(ph, 0)
-		if err != nil || st.exited {
-			_ = os.process_close(ph)
+		if err != .Timeout && (err != nil || st.exited) {
+			// os.process_wait closes the process handle when it returns non-Timeout.
 		} else {
 			_reaper.procs[write_i] = ph
 			write_i += 1
@@ -59,7 +62,6 @@ bg_process_spawn_detached :: proc(working_dir: string, command: []string, env: [
 		sync.mutex_unlock(&_reaper.mu)
 	} else {
 		sync.mutex_unlock(&_reaper.mu)
-		_ = os.process_close(ph)
 	}
 	return true
 }
@@ -89,6 +91,15 @@ bg_process_start_to_file :: proc(
 		for c in command do append(&wrapped, c)
 		actual_cmd = wrapped[:]
 	}
+	// Place managed build/helper trees into their own session/process group BEFORE exec
+	// when `/usr/bin/setsid` is available (Linux/SteamOS), so `bg_process_kill` terminates
+	// the entire descendant tree (`odin run` -> `mh_relaunch` -> `prebuild` -> `odin build`).
+	if len(actual_cmd) > 0 && actual_cmd[0] != "/usr/bin/setsid" && !strings.has_prefix(actual_cmd[0], "-") && os.exists("/usr/bin/setsid") {
+		s_wrap := make([dynamic]string, 0, len(actual_cmd) + 1, context.temp_allocator)
+		append(&s_wrap, "/usr/bin/setsid")
+		for c in actual_cmd do append(&s_wrap, c)
+		actual_cmd = s_wrap[:]
+	}
 
 	prev_a := context.allocator
 	context.allocator = runtime.default_allocator()
@@ -101,14 +112,42 @@ bg_process_start_to_file :: proc(
 	})
 	context.allocator = prev_a
 	if err != nil do return {}, false
-	return BG_Process{proc_h = ph, active = true, pid = ph.pid}, true
+
+	// Best-effort `setpgid` fallback for macOS / systems without `/usr/bin/setsid`.
+	pgid := 0
+	if ph.pid > 0 {
+		_ = posix.setpgid(posix.pid_t(ph.pid), posix.pid_t(ph.pid))
+		my_pg := posix.getpgid(0)
+		ch_pg := posix.getpgid(posix.pid_t(ph.pid))
+		if ch_pg == posix.pid_t(ph.pid) && ch_pg != my_pg {
+			pgid = ph.pid
+		}
+	}
+	return BG_Process{proc_h = ph, active = true, pid = ph.pid, pgid = pgid}, true
+}
+
+@(private = "file")
+_posix_kill_process_tree :: proc(p: ^BG_Process) {
+	if p == nil do return
+	// Re-check pgid in case `/usr/bin/setsid` completed `setsid()` just after spawn returned.
+	pg := p.pgid
+	my_pg := posix.getpgid(0)
+	if pg <= 0 && p.pid > 0 {
+		ch_pg := posix.getpgid(posix.pid_t(p.pid))
+		if ch_pg == posix.pid_t(p.pid) && ch_pg != my_pg {
+			pg = p.pid
+		}
+	}
+	if pg > 0 && posix.pid_t(pg) != my_pg {
+		_ = posix.killpg(posix.pid_t(pg), .SIGKILL)
+	}
+	_ = os.process_kill(p.proc_h)
 }
 
 bg_process_poll :: proc(p: ^BG_Process) -> (exited: bool, exit_code: int) {
 	if p == nil || !p.active do return true, 0
 	st, err := os.process_wait(p.proc_h, 0)
-	if err != nil || !st.exited do return false, 0
-	_ = os.process_close(p.proc_h)
+	if err == .Timeout || (err == nil && !st.exited) do return false, 0
 	p^ = {}
 	return true, st.exit_code
 }
@@ -120,21 +159,32 @@ bg_process_wait :: proc(p: ^BG_Process, timeout_ms: u32 = 25000) -> (exited: boo
 
 	st, err := os.process_wait(p.proc_h, time.Duration(timeout_ms) * time.Millisecond)
 	if err != nil || !st.exited {
-		_ = os.process_kill(p.proc_h)
+		_posix_kill_process_tree(p)
 		_, _ = os.process_wait(p.proc_h, 250 * time.Millisecond)
-		_ = os.process_close(p.proc_h)
 		p^ = {}
 		return false, -1
 	}
-	_ = os.process_close(p.proc_h)
 	p^ = {}
 	return true, st.exit_code
 }
 
 bg_process_kill :: proc(p: ^BG_Process) {
 	if p == nil || !p.active do return
-	_ = os.process_kill(p.proc_h)
+	_posix_kill_process_tree(p)
 	_, _ = os.process_wait(p.proc_h, 150 * time.Millisecond)
-	_ = os.process_close(p.proc_h)
 	p^ = {}
+}
+
+bg_process_detach :: proc(p: ^BG_Process) {
+	if p == nil || !p.active do return
+	ph := p.proc_h
+	p^ = {}
+	st, err := os.process_wait(ph, 0)
+	if err != .Timeout && (err != nil || st.exited) do return
+	sync.mutex_lock(&_reaper.mu)
+	if _reaper.count < len(_reaper.procs) {
+		_reaper.procs[_reaper.count] = ph
+		_reaper.count += 1
+	}
+	sync.mutex_unlock(&_reaper.mu)
 }

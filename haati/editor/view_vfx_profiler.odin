@@ -6,6 +6,7 @@ import thm "haati:editor/theme"
 import "haati:editor/widgets"
 import "../engine"
 import "../engine/gfx"
+import vfx_bench "haati:engine_editor/vfx_bench"
 import im "haati:external/odin-imgui"
 
 @(private = "file")
@@ -73,15 +74,15 @@ gpu_vfx_profiler_window_draw :: proc() {
 	im.Separator()
 	widgets.text_coloredf(p.accent, "Live GPU Stress Presets (Active Scene)")
 	if im.Button(fmt.ctprintf("%s 64K SDF Sparks", icons.ICON_MD_PLAY_ARROW)) {
-		engine.gpu_vfx_spawn_stress_scene_preset(0)
+		vfx_bench.spawn_stress_scene_preset(0)
 	}
 	im.SameLine()
 	if im.Button(fmt.ctprintf("%s 64K Boids + Heat Smoke", icons.ICON_MD_PLAY_ARROW)) {
-		engine.gpu_vfx_spawn_stress_scene_preset(1)
+		vfx_bench.spawn_stress_scene_preset(1)
 	}
 	im.SameLine()
 	if im.Button(fmt.ctprintf("%s 1,024 Ribbons", icons.ICON_MD_PLAY_ARROW)) {
-		engine.gpu_vfx_spawn_stress_scene_preset(2)
+		vfx_bench.spawn_stress_scene_preset(2)
 	}
 	im.SameLine()
 	if im.Button("Clear GPU Pool") {
@@ -99,8 +100,8 @@ gpu_vfx_profiler_window_draw :: proc() {
 	im.Checkbox("Include HDR Indirect Render", &_vfx_prof_state.bench_measure_render)
 
 	if im.Button(fmt.ctprintf("%s Run Differential GPU Stage Benchmark", icons.ICON_MD_PLAY_ARROW), {-1, 28}) {
-		_ = gfx.gpu_particles_bake_benchmark_sdf_room()
-		_ = gfx.gpu_particles_run_headless_benchmark(gfx.Gpu_Vfx_Benchmark_Config{
+		_ = vfx_bench.bake_benchmark_sdf_room()
+		_ = vfx_bench.run_headless_benchmark(vfx_bench.Benchmark_Config{
 			name            = "Profiler Interactive GPU Torture",
 			particle_count  = u32(_vfx_prof_state.bench_particle_count),
 			steps           = 12,
@@ -121,7 +122,7 @@ gpu_vfx_profiler_window_draw :: proc() {
 		})
 	}
 
-	bench := gfx.gpu_particles_last_benchmark()
+	bench := vfx_bench.last_benchmark()
 	if bench.ok {
 		im.Spacing()
 		widgets.textf(

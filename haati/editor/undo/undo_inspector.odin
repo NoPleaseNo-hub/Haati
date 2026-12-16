@@ -130,6 +130,8 @@ edit_inspector_field_begin :: proc(field_ptr: rawptr, field_tid: typeid, label :
 			kind = .Raw, raw_ptr = o.base_ptr, raw_tid = o.raw_tid,
 			field_ptr = field_ptr, field_tid = field_tid,
 		}
+	case .Scene:
+		return {}
 	}
 	return edit_session_begin({target}, label)
 }

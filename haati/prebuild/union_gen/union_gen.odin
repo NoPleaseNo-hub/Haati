@@ -111,13 +111,14 @@ _Row :: struct {
 generate :: proc(w: ^db.World) -> bool {
 	decls   := db.get_comps_DeclInfo()
 	_unions := db.get_comps(w, Union_GenComp)
-	if _unions == nil do return true
 
 	rows := make([dynamic]_Row, context.temp_allocator)
-	m := db.all_of(db.r(decls), db.r(_unions)); defer db.matcher_destroy(&m)
-	for entity in db.matched(w, &m) {
-		decl := db.get(decls, entity)
-		append(&rows, _Row{pkg_path = decl.pkg_path, pkg = decl.pkg.name, name = decl.name})
+	if _unions != nil {
+		m := db.all_of(db.r(decls), db.r(_unions)); defer db.matcher_destroy(&m)
+		for entity in db.matched(w, &m) {
+			decl := db.get(decls, entity)
+			append(&rows, _Row{pkg_path = decl.pkg_path, pkg = decl.pkg.name, name = decl.name})
+		}
 	}
 	// Deterministic output: by package, then by type name.
 	slice.sort_by(rows[:], proc(a, b: _Row) -> bool {
@@ -125,6 +126,7 @@ generate :: proc(w: ^db.World) -> bool {
 		return a.name < b.name
 	})
 
+	emitted_pkgs := make(map[string]bool, 8, context.temp_allocator)
 	i := 0
 	for i < len(rows) {
 		first := rows[i]
@@ -149,7 +151,15 @@ generate :: proc(w: ^db.World) -> bool {
 		}
 		strings.write_string(&b, "}\n")
 		db.emit(w, fmt.tprintf("%s/unions_generated.odin", first.pkg_path), strings.to_string(b))
+		emitted_pkgs[first.pkg_path] = true
 		i = j
+	}
+
+	// Sweep any scanned package that lost its last guid-tagged union.
+	for scanned in db.scanned_packages() {
+		if scanned not_in emitted_pkgs {
+			db.remove_stale(w, fmt.tprintf("%s/unions_generated.odin", scanned))
+		}
 	}
 	return true
 }

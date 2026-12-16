@@ -24,6 +24,7 @@ import "core:os"
 import "core:strings"
 import "core:testing"
 
+import cc "haati:editor/code_canvas"
 import cs "haati:editor/code_studio"
 import vs "haati:editor/visual_script"
 import engine "haati:engine"
@@ -84,13 +85,13 @@ State :: struct {
 	testing.expect(t, found_points, "`points: [dynamic]f32` must preserve Container=.Dynamic_Array")
 	testing.expect(t, found_tags, "`tags: []string` must preserve Container=.Slice")
 
-	v2_txt := engine.vg_serialize_bodin_v2(&g1, allocator = context.temp_allocator)
-	testing.expect(t, strings.contains(v2_txt, "75"), "`.bodin` V2 serialization must persist fixed_len=75")
+	v3_bin := engine.vg_serialize_bodin_v3(&g1, allocator = context.temp_allocator)
+	testing.expect(t, engine.vg_is_bodin_v3_bytes(v3_bin), "`.bodin` V3 binary serialization must emit HTBDN003")
 
 	g2: engine.Visual_Graph
 	defer engine.vg_destroy_graph(&g2)
-	_, _, _, parsed_ok := engine.vg_parse_bodin_v2(&g2, v2_txt)
-	testing.expect(t, parsed_ok, "`.bodin` V2 must parse roundtrip back into Visual_Graph")
+	_, _, _, parsed_ok := engine.vg_parse_bodin_v3(&g2, v3_bin)
+	testing.expect(t, parsed_ok, "`.bodin` V3 binary must parse roundtrip back into Visual_Graph")
 
 	transpiled, _ := vs.transpile_graph_to_odin(&g2, context.temp_allocator)
 	testing.expect(t, strings.contains(transpiled, "variable_b: [75][3]f32"), "Transpiled Odin must reconstruct exact `variable_b: [75][3]f32`")
@@ -291,16 +292,19 @@ check_mode :: proc(st: ^State) {
 
 @(test)
 test_multicursor_expand_sel_extract_proc_rename_and_dataflow :: proc(t: ^testing.T) {
-	// 1. Cascading multi-cursor insert & backspace from highest byte offset downward
+	// 1. Cascading multi-cursor insert & backspace via native code_canvas Piece-Table
 	mc_src := "a_val := 1\nb_val := 2\nc_val := 3\n"
-	extras := [2]cs.Multi_Cursor_Point{
-		{pos = 16, sel_start = 16, sel_end = 16}, // on line 2 (`b_val`)
-		{pos = 27, sel_start = 27, sel_end = 27}, // on line 3 (`c_val`)
-	}
-	ins_out, new_p, new_ex := cs.apply_multicursor_insert(mc_src, 5, 5, 5, extras[:], "_ok", context.temp_allocator)
+	c: cc.Canvas
+	cc.canvas_init(&c, mc_src)
+	defer cc.canvas_destroy(&c)
+	cc.canvas_set_cursor(&c, 5)
+	append(&c.cursors, cc.Cursor{pos = 16, anchor = 16}, cc.Cursor{pos = 27, anchor = 27})
+	_ = cc.canvas_insert_text(&c, "_ok")
+	ins_out := cc.canvas_text(&c)
 	testing.expect(t, strings.contains(ins_out, "a_val_ok := 1") && strings.contains(ins_out, "b_val_ok := 2") && strings.contains(ins_out, "c_val_ok := 3"), "Multi-cursor insert must update all 3 lines cleanly without offset drift")
 
-	del_out, _, _ := cs.apply_multicursor_backspace(ins_out, new_p, new_p, new_p, new_ex, context.temp_allocator)
+	_ = cc.canvas_backspace(&c)
+	del_out := cc.canvas_text(&c)
 	testing.expect(t, strings.contains(del_out, "a_val_o := 1") && strings.contains(del_out, "b_val_o := 2"), "Multi-cursor backspace must delete 1 byte per cursor cleanly")
 
 	// 2. AST Expand Selection (`Ctrl+W`) produces strictly growing nested spans
@@ -370,22 +374,37 @@ good_proc :: proc() {
 
 @(test)
 test_reflection_probe_lru_continuity_and_shader_contracts :: proc(t: ^testing.T) {
-	// Verify Milestone A render fixes & shader uniform contracts stay intact
+	// 1. Behavioral reflection-probe budget & clamping contracts
 	testing.expect(t, gfx.PROBE_UBO_MAX >= 16, "Reflection probe UBO capacity must support active + warm LRU probes")
+	low_f, low_p, low_s := engine.gi_probe_effective_limits({quality_preset = .Low})
+	med_f, med_p, med_s := engine.gi_probe_effective_limits({quality_preset = .Medium})
+	hi_f, hi_p, hi_s    := engine.gi_probe_effective_limits({quality_preset = .High})
+	testing.expect(t, low_f < med_f && med_f < hi_f, "Low < Medium < High faces_per_frame progression")
+	testing.expect(t, low_p < med_p && med_p <= hi_p && hi_p <= gfx.PROBE_UBO_MAX, "probe budget progression must fit PROBE_UBO_MAX")
+	testing.expect(t, low_s > med_s && med_s > hi_s, "higher quality presets must tighten probe grid spacing")
+	cus_f, cus_p, cus_s := engine.gi_probe_effective_limits({
+		quality_preset    = .Custom,
+		faces_per_frame   = 99,
+		max_active_probes = 999,
+		grid_spacing_m    = 1.0,
+	})
+	testing.expect(t, cus_f == 6 && cus_p == gfx.PROBE_UBO_MAX && cus_s == 6.0, "Custom preset must clamp out-of-range limits safely")
 
+	// 2. Compiled shader binary presence & valid SPIR-V magic for post/denoise/GTAO passes
+	required_shaders := [?]string{
+		"haati/engine/gfx/shaders/compiled/gtao_blur.frag.spv",
+		"haati/engine/gfx/shaders/compiled/lumen_denoise.frag.spv",
+		"haati/engine/gfx/shaders/compiled/composite_tonemap.frag.spv",
+	}
+	for spv_path in required_shaders {
+		spv_bytes, err := os.read_entire_file(spv_path, context.temp_allocator)
+		ok_magic := err == nil && len(spv_bytes) >= 20 &&
+			(u32(spv_bytes[0]) | (u32(spv_bytes[1]) << 8) | (u32(spv_bytes[2]) << 16) | (u32(spv_bytes[3]) << 24)) == 0x07230203
+		testing.expect(t, ok_magic, "compiled SPIR-V shader blob must exist with valid magic header")
+	}
+
+	// 3. Public GLSL helper function contract (not internal local variable names)
 	lc_b, err_lc := os.read_entire_file("haati/engine/gfx/shaders/lighting_common.glsl", context.temp_allocator)
-	testing.expect(t, err_lc == nil && strings.contains(string(lc_b), "eval_probe_sdf_vis"), "`lighting_common.glsl` must include local prop-skirt `eval_probe_sdf_vis` continuity bypass")
-	testing.expect(t, err_lc == nil && strings.contains(string(lc_b), "eval_sdf_segment_vis") && strings.contains(string(lc_b), "dot(n, dir) < 0.35"), "`lighting_common.glsl` must preserve behind-wall SDF cutoff while allowing grazing prop skirt bypass")
-
-	gb_b, err_gb := os.read_entire_file("haati/engine/gfx/shaders/gtao_blur.frag.glsl", context.temp_allocator)
-	testing.expect(t, err_gb == nil && strings.contains(string(gb_b), "inv_proj") && strings.contains(string(gb_b), "reconstruct_view_normal") && strings.contains(string(gb_b), "facing_z"), "`gtao_blur.frag.glsl` must include normal-aware oblique depth relaxation")
-
-	ld_b, err_ld := os.read_entire_file("haati/engine/gfx/shaders/lumen_denoise.frag.glsl", context.temp_allocator)
-	testing.expect(t, err_ld == nil && strings.contains(string(ld_b), "facing_z"), "`lumen_denoise.frag.glsl` must relax grazing oblique wall normal/depth stops")
-
-	ct_b, err_ct := os.read_entire_file("haati/engine/gfx/shaders/composite_tonemap.frag.glsl", context.temp_allocator)
-	testing.expect(t, err_ct == nil && strings.contains(string(ct_b), "up_depth_sig"), "`composite_tonemap.frag.glsl` must relax oblique wall upsample bilateral stops")
-
-	rp_b, err_rp := os.read_entire_file("haati/engine/reflection_probes.odin", context.temp_allocator)
-	testing.expect(t, err_rp == nil && strings.contains(string(rp_b), "prev_cam_pos") && strings.contains(string(rp_b), "sl.in_active_set || !sl.valid"), "`reflection_probes.odin` must retain warm valid LRU probes across camera motion")
+	testing.expect(t, err_lc == nil && strings.contains(string(lc_b), "eval_probe_sdf_vis(") && strings.contains(string(lc_b), "eval_sdf_segment_vis("),
+		"`lighting_common.glsl` must expose probe SDF visibility helper functions")
 }

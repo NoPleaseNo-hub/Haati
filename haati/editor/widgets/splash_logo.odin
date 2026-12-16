@@ -1,5 +1,11 @@
 package widgets
 
+import "core:math"
+import stbi "vendor:stb/image"
+
+import gfx "haati:engine/gfx"
+import im "haati:external/odin-imgui"
+
 // Animated Haati splash logo for the loading screen (progress_overlay.odin)
 // and the Themes & Visuals preview.
 //
@@ -10,10 +16,6 @@ package widgets
 // troughs, two tinted enlarged passes give a pulsing ice-blue halo, and two
 // expanding rings sell the "ripple" outward.
 
-import "core:math"
-import gfx "haati:engine/gfx"
-import im "haati:external/odin-imgui"
-import stbi "vendor:stb/image"
 
 @(private = "file")
 _SPLASH_PNG := #load("../../../EditorIcon.png")

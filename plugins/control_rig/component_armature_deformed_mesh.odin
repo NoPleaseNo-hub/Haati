@@ -9,16 +9,44 @@ package control_rig
 // 3. Auto Material & Texture Resolution: Automatically associates textured materials so meshes never render blank.
 // 4. Control Rig Synergy: Directly syncs with ControlRig component bone resolvers and Euphoria dynamics.
 
-import "core:encoding/uuid"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
 import "core:strings"
-import cgltf "vendor:cgltf"
 import engine "haati:engine"
 import gfx "haati:engine/gfx"
 import cad_csg "haati:packages/cad_csg"
+import motion "haati:packages/motion"
 import physics3d "haati:packages/physics3d"
+
+@(init)
+_register_armature_motion_hooks :: proc "contextless" () {
+	context = {}
+	motion.motion_register_armature_hooks(_motion_resolve_armature_target, _motion_invalidate_armature_owner)
+}
+
+@(private = "file")
+_motion_resolve_armature_target :: proc(w: ^engine.World, node: engine.Transform_Handle) -> (mesh_guid: engine.Asset_GUID, part: i32, root_bone: engine.Transform_Handle, ok: bool) {
+	if w == nil || node == {} do return {}, 0, {}, false
+	_, adm := engine.transform_get_comp(node, ArmatureDeformedMesh)
+	if adm == nil || !adm.enabled do return {}, 0, {}, false
+	g := adm.mesh
+	p := adm.bound_part
+	if engine.asset_guid_is_empty(g) {
+		if _, mf := engine.transform_get_comp(node, engine.MeshFilter); mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
+			g = mf.mesh.guid
+			if mp, mok := engine.mesh_filter_part(mf); mok do p = mp
+		}
+	}
+	if engine.asset_guid_is_empty(g) do return {}, 0, {}, false
+	rb := engine.resolve_ref_local_transform(w, adm.root_bone.handle)
+	return g, p, rb, true
+}
+
+@(private = "file")
+_motion_invalidate_armature_owner :: proc(w: ^engine.World, owner: engine.Transform_Handle) {
+	invalidate_character_smr_palettes(w, owner)
+}
 
 @(component={menu="Animation/ArmatureDeformedMesh"})
 @(typ_guid={guid = "9b4c718a-64d2-4e89-a215-3e91f07b1d42"})
@@ -53,6 +81,10 @@ ArmatureDeformedMesh :: struct {
 	joints:                 [dynamic]engine.Transform_Handle `json:"-" inspect:"-"`,
 	posed:                  [dynamic]gfx.Vertex `json:"-" inspect:"-"`,
 	gpu:                    gfx.Dynamic_Mesh `json:"-" inspect:"-"`,
+	gpu_skinned:            gfx.Skinned_Mesh `json:"-" inspect:"-"`,
+	custom_skin_gpu:        gfx.Skin_Source `json:"-" inspect:"-"`,
+	custom_skin_dirty:      bool `json:"-" inspect:"-"`,
+	using_gpu_skin:         bool `json:"-" inspect:"-"`,
 	gpu_wire:               gfx.Mesh `json:"-" inspect:"-"`,
 	bound_guid:             engine.Asset_GUID `json:"-" inspect:"-"`,
 	bound_part:             i32 `json:"-" inspect:"-"`,
@@ -62,6 +94,7 @@ ArmatureDeformedMesh :: struct {
 	is_skinned:             bool `json:"-" inspect:"-"`,
 	posed_min:              [3]f32 `json:"-" inspect:"-"`,
 	posed_max:              [3]f32 `json:"-" inspect:"-"`,
+	posed_ok:               bool `json:"-" inspect:"-"`,
 
 	// Performance & pose caching
 	last_palette:           [dynamic]matrix[4, 4]f32 `json:"-" inspect:"-"`,
@@ -80,6 +113,7 @@ reset_ArmatureDeformedMesh :: proc(adm: ^ArmatureDeformedMesh) {
 	adm.auto_resolve_materials = true
 	adm.cast_shadows = true
 	adm.bound_ready = false
+	adm.posed_frame = max(u64)
 	adm.last_heatmap_idx = -1
 }
 
@@ -88,9 +122,17 @@ on_destroy_ArmatureDeformedMesh :: proc(adm: ^ArmatureDeformedMesh) {
 }
 
 cleanup_ArmatureDeformedMesh :: proc(adm: ^ArmatureDeformedMesh) {
-	if adm.bound_ready {
+	if adm.gpu.index_count > 0 || adm.gpu.mesh.vbuf != nil {
 		gfx.dynamic_mesh_destroy(&adm.gpu)
-		if adm.gpu_wire.ibuf != nil do gfx.dynamic_mesh_destroy_wire_indices(&adm.gpu_wire)
+	}
+	if adm.gpu_skinned.vbuf != nil || adm.gpu_skinned.index_count > 0 {
+		gfx.skinned_mesh_destroy(&adm.gpu_skinned)
+	}
+	if adm.custom_skin_gpu.bind != nil {
+		gfx.skin_source_destroy(&adm.custom_skin_gpu)
+	}
+	if adm.gpu_wire.ibuf != nil {
+		gfx.dynamic_mesh_destroy_wire_indices(&adm.gpu_wire)
 	}
 	if !engine.asset_guid_is_empty(adm.ghoul_clipped_guid) {
 		engine.mesh_remove_procedural(adm.ghoul_clipped_guid)
@@ -109,24 +151,7 @@ cleanup_ArmatureDeformedMesh :: proc(adm: ^ArmatureDeformedMesh) {
 
 armature_deformed_mesh_rebind :: proc(adm: ^ArmatureDeformedMesh) {
 	adm.bound_ready = false
-}
-
-@(private = "file")
-_spawn_gltf_bone_tree :: proc(data: ^cgltf.data, node: ^cgltf.node, parent: engine.Transform_Handle) -> engine.Transform_Handle {
-	name := string(node.name) if node.name != nil && len(string(node.name)) > 0 else fmt.tprintf("node_%d", cgltf.node_index(data, node))
-	tH := engine.transform_new(name, parent)
-	w := engine.ctx_world()
-	t := engine.pool_get(&w.transforms, engine.Handle(tH))
-	if t != nil {
-		if node.has_translation do t.position = node.translation
-		if node.has_rotation do t.rotation = node.rotation
-		if node.has_scale do t.scale = node.scale
-	}
-	for child in node.children {
-		if child.mesh != nil && len(child.children) == 0 do continue
-		_spawn_gltf_bone_tree(data, child, tH)
-	}
-	return tH
+	adm.posed_frame = max(u64)
 }
 
 armature_deformed_mesh_spawn_skeleton :: proc(adm: ^ArmatureDeformedMesh) {
@@ -136,16 +161,10 @@ armature_deformed_mesh_spawn_skeleton :: proc(adm: ^ArmatureDeformedMesh) {
 	owner_h := engine.Transform_Handle(adm.owner)
 	if owner_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(owner_h)) do return
 
-	mesh_guid := adm.mesh
-	if engine.asset_guid_is_empty(mesh_guid) {
-		_, mf := engine.transform_get_comp(owner_h, engine.MeshFilter)
-		if mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
-			mesh_guid = mf.mesh.guid
-		}
-	}
-	if engine.asset_guid_is_empty(mesh_guid) do return
+	mesh_guid, mesh_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return
 
-	// 1. Clean up any existing "Armature" subtree under owner to prevent duplicate/corrupted bones
+	// 1. Clean up any existing "Armature" subtree under owner to prevent duplicate bones
 	ot := engine.pool_get(&w.transforms, engine.Handle(owner_h))
 	if ot != nil {
 		to_destroy := make([dynamic]engine.Transform_Handle, context.temp_allocator)
@@ -161,42 +180,22 @@ armature_deformed_mesh_spawn_skeleton :: proc(adm: ^ArmatureDeformedMesh) {
 		}
 	}
 
-	// 2. Attempt glTF parsing to reconstruct the true hierarchical bone tree with authentic rest orientations
-	source_path, path_ok := engine.asset_db_get_path(uuid.Identifier(mesh_guid))
-	gltf_spawned := false
-	armature_root_h: engine.Transform_Handle = {}
+	// 2. Spawn hierarchical bone tree directly from RIGMESH3 embedded Skeleton_Data (zero runtime cgltf).
+	joint_names, _, skel, skel_ok := engine.mesh_load_skeleton(mesh_guid, mesh_part, context.temp_allocator)
+	if !skel_ok || len(joint_names) == 0 do return
 
-	if path_ok {
-		path_c := strings.clone_to_cstring(source_path, context.temp_allocator)
-		opts := cgltf.options{}
-		data, parse_res := cgltf.parse_file(opts, path_c)
-		if parse_res == .success {
-			defer cgltf.free(data)
-			for &node in data.nodes {
-				if node.parent == nil {
-					if node.mesh != nil && len(node.children) == 0 do continue
-					h := _spawn_gltf_bone_tree(data, &node, owner_h)
-					if armature_root_h == {} do armature_root_h = h
-					gltf_spawned = true
-				}
-			}
-		}
-	}
-
-	// 3. Fallback if glTF source file was not available
-	if !gltf_spawned {
-		mesh, ok := engine.mesh_load(mesh_guid, adm.bound_part)
-		if !ok || mesh == nil || len(mesh.joint_names) == 0 do return
-
-		armature_root_h = engine.transform_new("Armature", owner_h)
-		for i in 0 ..< len(mesh.joint_names) {
-			name := mesh.joint_names[i]
-			b_h := engine.transform_new(name, armature_root_h)
-			if i < len(mesh.inverse_binds) {
-				bind_m := linalg.inverse(mesh.inverse_binds[i])
-				pos := bind_m[3].xyz
-				engine.transform_set_local_position(b_h, pos)
-			}
+	armature_root_h := engine.transform_new("Armature", owner_h)
+	spawned := make([]engine.Transform_Handle, len(joint_names), context.temp_allocator)
+	for ji_u16 in skel.topo_order {
+		ji := int(ji_u16)
+		p_idx := int(skel.parent_indices[ji])
+		parent_h := spawned[p_idx] if (p_idx >= 0 && p_idx < len(spawned) && spawned[p_idx] != {}) else armature_root_h
+		b_h := engine.transform_new(joint_names[ji], parent_h)
+		spawned[ji] = b_h
+		if bt := engine.pool_get(&w.transforms, engine.Handle(b_h)); bt != nil {
+			bt.position = skel.rest_local_pos[ji]
+			bt.rotation = skel.rest_local_rot[ji]
+			bt.scale    = skel.rest_local_scale[ji]
 		}
 	}
 
@@ -204,6 +203,7 @@ armature_deformed_mesh_spawn_skeleton :: proc(adm: ^ArmatureDeformedMesh) {
 		adm.root_bone = engine.Ref_Local{handle = engine.Handle(armature_root_h)}
 	}
 	adm.bound_ready = false
+	adm.posed_frame = max(u64)
 
 	if s := engine.sm_scene_get_active(); s != nil {
 		s.dirty = true
@@ -218,7 +218,7 @@ armature_deformed_mesh_reset_bind_pose :: proc(adm: ^ArmatureDeformedMesh) {
 	if owner_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(owner_h)) do return
 
 	adm.bound_ready = false
-	adm.posed_frame = 0
+	adm.posed_frame = max(u64)
 
 	// When resetting to bind pose, we keep the rig active and will sync controls to rest pose
 	_, rig := engine.transform_get_comp(owner_h, ControlRig)
@@ -228,14 +228,8 @@ armature_deformed_mesh_reset_bind_pose :: proc(adm: ^ArmatureDeformedMesh) {
 		s.dirty = true
 	}
 
-	mesh_guid := adm.mesh
-	if engine.asset_guid_is_empty(mesh_guid) {
-		_, mf := engine.transform_get_comp(owner_h, engine.MeshFilter)
-		if mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
-			mesh_guid = mf.mesh.guid
-		}
-	}
-	if engine.asset_guid_is_empty(mesh_guid) do return
+	mesh_guid, mesh_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return
 
 	search_root := owner_h
 	if adm.root_bone.handle != {} && engine.pool_valid(&w.transforms, adm.root_bone.handle) {
@@ -271,97 +265,64 @@ armature_deformed_mesh_reset_bind_pose :: proc(adm: ^ArmatureDeformedMesh) {
 		}
 	}
 
-	source_path, path_ok := engine.asset_db_get_path(uuid.Identifier(mesh_guid))
-	gltf_reset := false
-
-	if path_ok {
-		path_c := strings.clone_to_cstring(source_path, context.temp_allocator)
-		opts := cgltf.options{}
-		data, parse_res := cgltf.parse_file(opts, path_c)
-		if parse_res == .success {
-			defer cgltf.free(data)
-			for &node in data.nodes {
-				if node.name == nil do continue
-				name := string(node.name)
-				if len(name) == 0 do continue
-
-				bone_h, found := _adm_find_bone_recursive(search_root, name)
-				if !found && search_root != owner_h {
-					bone_h, found = _adm_find_bone_recursive(owner_h, name)
-				}
-				// Crucial safety check: NEVER modify the actor itself or the scene root!
-				if found && bone_h != {} && bone_h != owner_h {
-					bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
-					if bt != nil && bt.parent.handle != {} {
-						bt.position = node.translation if node.has_translation else [3]f32{0, 0, 0}
-						bt.rotation = node.rotation if node.has_rotation else [4]f32{0, 0, 0, 1}
-						bt.scale = node.scale if node.has_scale else [3]f32{1, 1, 1}
-						gltf_reset = true
-					}
-				}
+	joint_names, _, skel, skel_ok := engine.mesh_load_skeleton(mesh_guid, mesh_part, context.temp_allocator)
+	if skel_ok && len(joint_names) > 0 {
+		j_count := len(joint_names)
+		bone_handles := make([]engine.Transform_Handle, j_count, context.temp_allocator)
+		for jn, i in joint_names {
+			bone_h, found := _adm_find_bone_recursive(search_root, jn)
+			if !found && search_root != owner_h {
+				bone_h, found = _adm_find_bone_recursive(owner_h, jn)
+			}
+			if found && bone_h != {} && bone_h != owner_h {
+				bone_handles[i] = bone_h
 			}
 		}
-	}
 
-	if !gltf_reset {
-		mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-		if mok && mesh != nil && len(mesh.joint_names) > 0 {
-			mesh_mats := make([]matrix[4, 4]f32, len(mesh.inverse_binds), context.temp_allocator)
-			for i in 0 ..< len(mesh.inverse_binds) {
-				mesh_mats[i] = linalg.inverse(mesh.inverse_binds[i])
-			}
+		// Compute model-space bind world matrices in topological order so joints sitting under ANY
+		// non-joint ancestor wrapper (`Armature`, `RootNode`, `Skeleton`, `Armature.001`, etc.) convert
+		// cleanly into their scene parent's local space without double-applying folded RIGMESH3 transforms!
+		actor_tw := engine.transform_world(owner_h)
+		actor_world := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
+		world_mats := make([]matrix[4, 4]f32, j_count, context.temp_allocator)
+		use_topo := len(skel.topo_order) == j_count
+		for step in 0 ..< j_count {
+			i := int(skel.topo_order[step]) if use_topo else step
+			if i < 0 || i >= j_count do continue
+			p_idx := int(skel.parent_indices[i]) if i < len(skel.parent_indices) else -1
+			local_m := engine.trs_matrix(skel.rest_local_pos[i], skel.rest_local_rot[i], skel.rest_local_scale[i])
+			world_mats[i] = (actor_world if p_idx < 0 else world_mats[p_idx]) * local_m
 
-			for i in 0 ..< len(mesh.joint_names) {
-				name := mesh.joint_names[i]
-				bone_h, found := _adm_find_bone_recursive(search_root, name)
-				if !found && search_root != owner_h {
-					bone_h, found = _adm_find_bone_recursive(owner_h, name)
-				}
-				if found && bone_h != {} && bone_h != owner_h && i < len(mesh.inverse_binds) {
-					bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
-					if bt == nil || bt.parent.handle == {} do continue
+			bone_h := bone_handles[i]
+			if bone_h == {} || bone_h == owner_h do continue
+			bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
+			if bt == nil || bt.parent.handle == {} do continue
 
-					m_parent := linalg.MATRIX4F32_IDENTITY
-					if bt.parent.handle != {} {
-						parent_h := engine.Transform_Handle(bt.parent.handle)
-						parent_t := engine.pool_get(&w.transforms, engine.Handle(parent_h))
-						if parent_t != nil {
-							for p_idx in 0 ..< len(mesh.joint_names) {
-								if strings.equal_fold(mesh.joint_names[p_idx], parent_t.name) && p_idx < len(mesh_mats) {
-									m_parent = mesh_mats[p_idx]
-									break
-								}
-							}
-						}
-					}
-
-					m_bone := mesh_mats[i]
-					m_local := linalg.inverse(m_parent) * m_bone
-
-					bt.position = m_local[3].xyz
-					col0 := m_local[0].xyz
-					col1 := m_local[1].xyz
-					col2 := m_local[2].xyz
-					sx := linalg.length(col0)
-					sy := linalg.length(col1)
-					sz := linalg.length(col2)
-					bt.scale = [3]f32{sx, sy, sz}
-					c0 := col0 / sx if sx > 0.0001 else [3]f32{1, 0, 0}
-					c1 := col1 / sy if sy > 0.0001 else [3]f32{0, 1, 0}
-					c2 := col2 / sz if sz > 0.0001 else [3]f32{0, 0, 1}
-					rot_mat := matrix[3, 3]f32{
-						c0.x, c1.x, c2.x,
-						c0.y, c1.y, c2.y,
-						c0.z, c1.z, c2.z,
-					}
-					bt.rotation = engine.quat_from_native(linalg.quaternion_from_matrix3(rot_mat))
+			expected_parent := owner_h if p_idx < 0 else bone_handles[p_idx]
+			scene_parent := engine.Transform_Handle(bt.parent.handle)
+			is_folded_parent := (p_idx < 0 && scene_parent != owner_h) ||
+				(p_idx >= 0 && (expected_parent == {} || scene_parent != expected_parent))
+			if !is_folded_parent {
+				bt.position = skel.rest_local_pos[i]
+				bt.rotation = skel.rest_local_rot[i]
+				bt.scale    = skel.rest_local_scale[i]
+			} else if engine.pool_valid(&w.transforms, engine.Handle(scene_parent)) {
+				ptw := engine.transform_world(scene_parent)
+				pw := engine.trs_matrix(ptw.position, ptw.rotation, ptw.scale)
+				if abs(linalg.determinant(pw)) > 1e-12 {
+					bt.position, bt.rotation, bt.scale = engine.trs_decompose(linalg.matrix4_inverse(pw) * world_mats[i])
+				} else {
+					bt.position = skel.rest_local_pos[i]
+					bt.rotation = skel.rest_local_rot[i]
+					bt.scale    = skel.rest_local_scale[i]
 				}
 			}
+			engine.wg_mark_transform_dirty(engine.Handle(bone_h))
 		}
 	}
 
 	adm.bound_ready = false
-	adm.posed_frame = 0
+	adm.posed_frame = max(u64)
 
 	target_rig := rig
 	if target_rig == nil && ot != nil && ot.parent.handle != {} {
@@ -386,6 +347,81 @@ armature_deformed_mesh_reset_bind_pose :: proc(adm: ^ArmatureDeformedMesh) {
 	}
 }
 
+@(private = "file")
+_adm_on_mesh_reimported :: proc(guid: engine.Asset_GUID) {
+	w := engine.ctx_world()
+	if w == nil do return
+	pool := armature_deformed_meshes(w)
+	if pool == nil do return
+	it := engine.pool_iterator(pool)
+	for adm, _ in engine.pool_next(&it) {
+		resolved_guid, _, has_ref := armature_resolve_mesh_ref(adm)
+		if adm.bound_guid != guid && adm.mesh != guid && (!has_ref || resolved_guid != guid) do continue
+		if adm.gpu.index_count > 0 || adm.gpu.mesh.vbuf != nil {
+			gfx.dynamic_mesh_destroy(&adm.gpu)
+		}
+		gfx.skinned_mesh_destroy(&adm.gpu_skinned)
+		if adm.custom_skin_gpu.bind != nil {
+			gfx.skin_source_destroy(&adm.custom_skin_gpu)
+		}
+		if adm.gpu_wire.ibuf != nil {
+			gfx.dynamic_mesh_destroy_wire_indices(&adm.gpu_wire)
+		}
+		clear(&adm.posed)
+		adm.bound_ready = false
+		adm.using_gpu_skin = false
+		adm.posed_ok = false
+		adm.posed_frame = max(u64)
+		if _, rig := engine.transform_get_comp(adm.owner, ControlRig); rig != nil {
+			rig.bones.bound = false
+		}
+		if _, hpd := engine.transform_get_comp(adm.owner, HandPoseDriver); hpd != nil {
+			hpd.left_calib.bound = false
+			hpd.right_calib.bound = false
+		}
+	}
+	// Also invalidate ControlRig / HandPoseDriver on characters using plain SkinnedMeshRenderer / MeshFilter.
+	_entity_uses_mesh_guid :: proc(w: ^engine.World, ent: engine.Transform_Handle, guid: engine.Asset_GUID) -> bool {
+		if ent == {} || !engine.pool_valid(&w.transforms, engine.Handle(ent)) do return false
+		if _, smr := engine.transform_get_comp(ent, engine.SkinnedMeshRenderer); smr != nil && smr.bound_guid == guid do return true
+		if _, mf := engine.transform_get_comp(ent, engine.MeshFilter); mf != nil && mf.mesh.guid == guid do return true
+		if t := engine.pool_get(&w.transforms, engine.Handle(ent)); t != nil {
+			for ch in t.children {
+				ch_h := engine.Transform_Handle(ch.handle)
+				if _, smr := engine.transform_get_comp(ch_h, engine.SkinnedMeshRenderer); smr != nil && smr.bound_guid == guid do return true
+				if _, mf := engine.transform_get_comp(ch_h, engine.MeshFilter); mf != nil && mf.mesh.guid == guid do return true
+			}
+		}
+		return false
+	}
+	if rpool := control_rigs(w); rpool != nil {
+		rit := engine.pool_iterator(rpool)
+		for rig, _ in engine.pool_next(&rit) {
+			if _entity_uses_mesh_guid(w, rig.owner, guid) {
+				rig.bones.bound = false
+			}
+		}
+	}
+	if hpool := hand_pose_drivers(w); hpool != nil {
+		hit := engine.pool_iterator(hpool)
+		for hpd, _ in engine.pool_next(&hit) {
+			if _entity_uses_mesh_guid(w, hpd.owner, guid) {
+				hpd.left_calib.bound = false
+				hpd.right_calib.bound = false
+			}
+		}
+	}
+}
+
+@(private = "file")
+_adm_ensure_reimport_hook :: proc() {
+	@(static) hooked := false
+	if !hooked {
+		hooked = true
+		engine.asset_pipeline_add_reimport_hook(_adm_on_mesh_reimported)
+	}
+}
+
 // Collector registered into engine.render_register_collector
 @(phase={key=engine.Phase.ImportersInit, order=3})
 armature_deformed_mesh_package_init :: proc() {
@@ -393,6 +429,42 @@ armature_deformed_mesh_package_init :: proc() {
 	if done do return
 	done = true
 	engine.render_register_collector(_collect_armature_deformed_meshes)
+	_adm_ensure_reimport_hook()
+}
+
+// Gameplay-phase Ghoul CSG damage & dismemberment sync (runs ONCE per simulation tick
+// AFTER physics_interpolate_update at order=1000 so Ghoul skinning has zero 1-frame lag).
+@(update={order=1050})
+_armature_deformed_mesh_ghoul_update :: proc(dt: f32) {
+	_ = dt
+	w := engine.ctx_world()
+	if w == nil do return
+	pool := armature_deformed_meshes(w)
+	if pool == nil || pool.count == 0 do return
+	it := engine.pool_iterator(pool)
+	for adm, _ in engine.pool_next(&it) {
+		if !adm.enabled do continue
+		owner_h := engine.Transform_Handle(adm.owner)
+		if !engine.pool_valid(&w.transforms, engine.Handle(owner_h)) do continue
+		if !engine.transform_active_in_hierarchy(adm.owner) do continue
+		mesh_guid := adm.mesh
+		part: i32 = 0
+		if engine.asset_guid_is_empty(mesh_guid) {
+			_, mf := engine.transform_get_comp(owner_h, engine.MeshFilter)
+			if mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
+				mesh_guid = mf.mesh.guid
+				if p, ok := engine.mesh_filter_part(mf); ok do part = p
+			}
+		}
+		if engine.asset_guid_is_empty(mesh_guid) do continue
+		mesh, mesh_ok := engine.mesh_load(mesh_guid, part)
+		if !mesh_ok || !engine.mesh_is_skinned(mesh) do continue
+		if adm.bound_ready && !_adm_joints_alive(adm) do adm.bound_ready = false
+		if !_adm_bind(adm, mesh, mesh_guid, part, owner_h) do continue
+		if !_adm_has_any_joint_csg(adm, w) && !adm.ghoul_active do continue
+		_adm_skin_pose(adm, mesh, owner_h, allow_world_mutations = true)
+		adm.posed_frame = gfx.frame_index
+	}
 }
 
 @(private = "file")
@@ -430,6 +502,15 @@ _collect_armature_deformed_meshes :: proc(view: engine.Render_View, out: ^[dynam
 
 		// 1. Static Mesh Branch (armor, weapon, prop, or unrigged model)
 		if !is_mesh_skinned {
+			if adm.bound_ready || len(adm.joints) > 0 || len(adm.posed) > 0 {
+				adm.bound_ready = false
+				adm.bound_guid  = {}
+				adm.bound_part  = -1
+				adm.posed_ok    = false
+				clear(&adm.joints)
+				clear(&adm.posed)
+				clear(&adm.last_palette)
+			}
 			if !adm.allow_static_mesh do continue
 
 			actor_tw := engine.transform_world(owner_h)
@@ -461,16 +542,27 @@ _collect_armature_deformed_meshes :: proc(view: engine.Render_View, out: ^[dynam
 
 		if !_adm_bind(adm, mesh, mesh_guid, part, owner_h) do continue
 
-		_adm_skin_pose(adm, mesh, owner_h)
-		adm.posed_frame = gfx.frame_index
+		if adm.posed_frame != gfx.frame_index {
+			_adm_skin_pose(adm, mesh, owner_h)
+			adm.posed_frame = gfx.frame_index
+		}
+		if adm.posed_ok && !engine.render_view_frustum_test_aabb(view, adm.posed_min, adm.posed_max, linalg.MATRIX4F32_IDENTITY) {
+			continue
+		}
 
-		// Hardware wireframe overlay: if active, draws topological line edges directly over posed vertices
+		active_mesh := &adm.gpu_skinned.mesh if adm.using_gpu_skin else &adm.gpu.mesh
+
+		// Hardware wireframe overlay: lazily created only when weight painting/heatmap wireframe is active
 		wire_mesh_ptr: ^gfx.Mesh = nil
 		wire_col := [4]f32{0, 0, 0, 0}
 		is_heatmap := ((show_bone_weights_heatmap && active_heatmap_joint_idx >= 0) || weight_painting_active) && heatmap_shading_unlit
-		if show_mesh_wireframe && adm.gpu_wire.index_count > 0 && adm.gpu_wire.ibuf != nil {
-			if weight_painting_active || show_bone_weights_heatmap {
-				adm.gpu_wire.vbuf = adm.gpu.mesh.vbuf
+		if show_mesh_wireframe && (weight_painting_active || show_bone_weights_heatmap) && active_mesh.vbuf != nil {
+			if adm.gpu_wire.ibuf == nil && len(mesh.bind_indices) > 0 {
+				adm.gpu_wire = gfx.dynamic_mesh_create_wire_indices(mesh.bind_indices, active_mesh.vbuf)
+			}
+			if adm.gpu_wire.index_count > 0 && adm.gpu_wire.ibuf != nil {
+				adm.gpu_wire.vbuf        = active_mesh.vbuf
+				adm.gpu_wire.base_vertex = active_mesh.base_vertex
 				wire_mesh_ptr = &adm.gpu_wire
 				wire_col = wireframe_overlay_color
 			}
@@ -480,23 +572,27 @@ _collect_armature_deformed_meshes :: proc(view: engine.Render_View, out: ^[dynam
 		use_ghoul_mesh := adm.ghoul_active && !is_heatmap && !engine.asset_guid_is_empty(adm.ghoul_clipped_guid) && engine.mesh_is_cached(adm.ghoul_clipped_guid)
 		draw_mats := adm.materials[:]
 		if use_ghoul_mesh && !engine.asset_guid_is_empty(adm.ghoul_cut_material_guid) {
-			ext_mats := make([]engine.Asset_GUID, len(adm.materials) + 1, context.temp_allocator)
-			copy(ext_mats[:len(adm.materials)], adm.materials[:])
-			ext_mats[len(adm.materials)] = adm.ghoul_cut_material_guid
+			sub_n := max(len(mesh.submeshes), 1)
+			ext_mats := make([]engine.Asset_GUID, sub_n + 1, context.temp_allocator)
+			copy(ext_mats[:min(len(adm.materials), sub_n)], adm.materials[:])
+			ext_mats[sub_n] = adm.ghoul_cut_material_guid
 			draw_mats = ext_mats
 		}
 		append(out, engine.Render_Command{
 			owner   = owner_h,
 			variant = engine.Draw_Mesh{
-				mesh          = adm.ghoul_clipped_guid if use_ghoul_mesh else mesh_guid,
-				part          = 0 if use_ghoul_mesh else part,
-				materials     = draw_mats,
-				model         = linalg.MATRIX4F32_IDENTITY,
-				skinned       = nil if use_ghoul_mesh else &adm.gpu.mesh,
-				wire_mesh     = nil if use_ghoul_mesh else wire_mesh_ptr,
-				wire_color    = wire_col,
-				unlit_heatmap = is_heatmap,
-				no_shadow     = !adm.cast_shadows,
+				mesh             = adm.ghoul_clipped_guid if use_ghoul_mesh else mesh_guid,
+				part             = 0 if use_ghoul_mesh else part,
+				materials        = draw_mats,
+				model            = linalg.MATRIX4F32_IDENTITY,
+				skinned          = nil if use_ghoul_mesh else active_mesh,
+				wire_mesh        = nil if use_ghoul_mesh else wire_mesh_ptr,
+				wire_color       = wire_col,
+				unlit_heatmap    = is_heatmap,
+				no_shadow        = !adm.cast_shadows,
+				has_world_bounds = adm.posed_ok,
+				world_bounds_min = adm.posed_min,
+				world_bounds_max = adm.posed_max,
 			},
 		})
 	}
@@ -569,18 +665,29 @@ _adm_bind :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, guid: engine.A
 		}
 	}
 
-	if adm.bound_ready && adm.bound_guid == guid && adm.bound_part == part && adm.bound_root == root {
-		if adm.gpu_wire.ibuf == nil && len(mesh.bind_indices) > 0 {
-			adm.gpu_wire = gfx.dynamic_mesh_create_wire_indices(mesh.bind_indices, adm.gpu.mesh.vbuf)
-		}
+	_adm_ensure_reimport_hook()
+	gpu_ibuf_ok := gfx.device() == nil || adm.gpu_skinned.vbuf == nil ||
+		(adm.gpu_skinned.mesh.ibuf == mesh.gpu.ibuf && adm.gpu_skinned.vertex_count == mesh.skin_gpu.vertex_count && adm.gpu_skinned.mesh.index_count == mesh.gpu.index_count)
+	if adm.bound_ready && adm.bound_guid == guid && adm.bound_part == part && adm.bound_root == root && gpu_ibuf_ok {
 		return true
 	}
 
-	if adm.bound_ready {
+	if adm.gpu.index_count > 0 || adm.gpu.mesh.vbuf != nil {
 		gfx.dynamic_mesh_destroy(&adm.gpu)
-		if adm.gpu_wire.ibuf != nil do gfx.dynamic_mesh_destroy_wire_indices(&adm.gpu_wire)
+	}
+	if adm.gpu_skinned.vbuf != nil || adm.gpu_skinned.index_count > 0 {
+		gfx.skinned_mesh_destroy(&adm.gpu_skinned)
+	}
+	if adm.custom_skin_gpu.bind != nil {
+		gfx.skin_source_destroy(&adm.custom_skin_gpu)
+	}
+	if adm.gpu_wire.ibuf != nil {
+		gfx.dynamic_mesh_destroy_wire_indices(&adm.gpu_wire)
 	}
 	adm.bound_ready = false
+	adm.posed_frame = max(u64)
+	adm.posed_ok = false
+	adm.using_gpu_skin = false
 
 	if adm.joints == nil do adm.joints = make([dynamic]engine.Transform_Handle)
 	clear(&adm.joints)
@@ -601,13 +708,16 @@ _adm_bind :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, guid: engine.A
 	indices := mesh.bind_indices
 	if len(indices) == 0 do return false
 
-	adm.gpu = gfx.dynamic_mesh_create(len(mesh.bind_vertices), indices)
-	if adm.gpu.index_count == 0 do return false
-
-	adm.gpu_wire = gfx.dynamic_mesh_create_wire_indices(indices, adm.gpu.mesh.vbuf)
-
-	if adm.posed == nil do adm.posed = make([dynamic]gfx.Vertex)
-	resize(&adm.posed, len(mesh.bind_vertices))
+	total_joints := len(mesh.inverse_binds) + len(adm.custom_inverse_binds)
+	if gfx.device() != nil && mesh.skin_gpu.bind != nil && mesh.gpu.ibuf != nil {
+		adm.gpu_skinned = gfx.skinned_mesh_create(
+			int(mesh.skin_gpu.vertex_count),
+			max(total_joints, 1),
+			mesh.gpu.ibuf,
+			mesh.gpu.index_count,
+		)
+	}
+	adm.custom_skin_dirty = len(adm.custom_skin) == len(mesh.bind_vertices)
 
 	adm.bound_guid = guid
 	adm.bound_part = part
@@ -617,7 +727,19 @@ _adm_bind :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, guid: engine.A
 }
 
 @(private = "file")
-_adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: engine.Transform_Handle) {
+_adm_has_any_joint_csg :: proc(adm: ^ArmatureDeformedMesh, w: ^engine.World) -> bool {
+	if adm == nil || w == nil do return false
+	for jh in adm.joints {
+		if jh == {} || !engine.pool_valid(&w.transforms, engine.Handle(jh)) do continue
+		if _, vol := engine.transform_get_comp(jh, cad_csg.CSGVolume); vol != nil && vol.enabled {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: engine.Transform_Handle, allow_world_mutations := false, force_cpu := false) {
 	w := engine.ctx_world()
 	if w == nil do return
 
@@ -674,13 +796,41 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		}
 	}
 
+	is_heatmap_active := (show_bone_weights_heatmap || weight_painting_active) && active_heatmap_joint_idx >= 0
+	heatmap_changed := (adm.last_heatmap_idx != active_heatmap_joint_idx) || (adm.last_heatmap_show != is_heatmap_active)
+	skin_changed := (len(adm.custom_skin) != adm.last_skin_count) || adm.custom_skin_dirty
+	force_recompute := (adm.posed_frame == max(u64))
+	need_ghoul_scan := _adm_has_any_joint_csg(adm, w) || adm.ghoul_active
+
+	_requeue_idle_gpu_skin :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, palette: []matrix[4, 4]f32) {
+		// Shared GPU skinning pool cycles per frame (`cycle = true`); re-queue the cached
+		// palette onto this frame's slice so idle meshes never alias or reference freed pools.
+		if adm.using_gpu_skin && gfx.device() != nil && adm.gpu_skinned.vbuf != nil && adm.gpu_skinned.queued_frame != gfx.frame_index {
+			src := (len(adm.custom_skin) == len(mesh.bind_vertices) && adm.custom_skin_gpu.bind != nil) ? adm.custom_skin_gpu : mesh.skin_gpu
+			if src.bind != nil {
+				gfx.skinned_mesh_pose(&adm.gpu_skinned, src, palette)
+			}
+		}
+	}
+
+	if !palette_changed && !heatmap_changed && !skin_changed && !force_cpu && !force_recompute && !need_ghoul_scan && adm.posed_ok {
+		_requeue_idle_gpu_skin(adm, mesh, palette)
+		return
+	}
+
 	// Check for bone-attached Ghoul CSG wounds, Clip Plane slices, and Mesh Boolean cuts!
-	bone_world_hulls := make([][dynamic]cad_csg.CSG_Convex, total_joints, context.temp_allocator)
-	joint_damaged    := make([]bool, total_joints, context.temp_allocator)
-	joint_severed    := make([]bool, total_joints, context.temp_allocator)
-	is_trunk_bone    := make([]bool, total_joints, context.temp_allocator)
-	ghoul_sig: u64   = 0
+	bone_world_hulls: [][dynamic]cad_csg.CSG_Convex
+	joint_damaged:    []bool
+	joint_severed:    []bool
+	ghoul_sig:        u64 = 0
 	any_joint_damaged := false
+	cut_mat_override: engine.Asset_GUID = {}
+
+	if need_ghoul_scan {
+		bone_world_hulls = make([][dynamic]cad_csg.CSG_Convex, total_joints, context.temp_allocator)
+		joint_damaged    = make([]bool, total_joints, context.temp_allocator)
+		joint_severed    = make([]bool, total_joints, context.temp_allocator)
+		is_trunk_bone   := make([]bool, total_joints, context.temp_allocator)
 
 	// Identify core torso/trunk bones (`Hips`, `Pelvis`, `Spine`, `Chest`, `Torso`, `Root`)
 	// so slicing or blasting the pelvis/spine carves a wound gash without deleting the entire upper body!
@@ -724,14 +874,17 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		}
 	}
 
-	cut_mat_override: engine.Asset_GUID = {}
 	for j in 0 ..< min(total_joints, len(adm.joints)) {
 		jh := adm.joints[j]
 		if jh == {} || !engine.pool_valid(&w.transforms, engine.Handle(jh)) do continue
 		_, vol := engine.transform_get_comp(jh, cad_csg.CSGVolume)
 		if vol == nil || !vol.enabled do continue
-		if !vol.compiled {
-			cad_csg.csg_volume_rebuild(vol)
+		if .Compiled not_in vol.runtime_flags {
+			if allow_world_mutations {
+				cad_csg.csg_volume_rebuild(vol)
+			} else {
+				continue
+			}
 		}
 
 		// Gather surviving local hulls from `vol.chunks` (or fallback to `vol.runtime_hulls`)
@@ -777,6 +930,9 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		// to bone `j`'s proximal joint origin `{0, 0, 0}` (where bone `j` attaches to its parent bone!).
 		// Trunk bones (`Hips`, `Pelvis`, `Spine`, `Chest`) are exempt so slicing the pelvis never deletes the torso!
 		if !is_trunk_bone[j] && len(local_hulls) > 1 {
+			btw := engine.transform_world(jh)
+			bone_scale := max(max(abs(btw.scale.x), abs(btw.scale.y)), abs(btw.scale.z))
+			inv_s := f32(1.0) / max(bone_scale, f32(1e-4))
 			n_lh := len(local_hulls)
 			keep_lh := make([]bool, n_lh, context.temp_allocator)
 			bfs_q   := make([dynamic]int, 0, n_lh, context.temp_allocator)
@@ -784,7 +940,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 			for lh, hi in local_hulls {
 				in_root := true
 				for p in lh.planes {
-					tol_r: f32 = 0.035 if (!p.uv_lock_brush || p.mat_slot >= 1) else 0.095
+					tol_r: f32 = (0.035 if (!p.uv_lock_brush || p.mat_slot >= 1) else 0.095) * inv_s
 					// Distance from origin `{0,0,0}` to plane: `dot(n, 0) - d = -p.dist`
 					if -p.dist > tol_r {
 						in_root = false
@@ -804,7 +960,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 					head += 1
 					for nj in 0 ..< n_lh {
 						if keep_lh[nj] do continue
-						if cad_csg.convex_touches(local_hulls[curr], local_hulls[nj], 0.025) {
+						if cad_csg.convex_touches(local_hulls[curr], local_hulls[nj], 0.025 * inv_s) {
 							keep_lh[nj] = true
 							append(&bfs_q, nj)
 						}
@@ -822,8 +978,8 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 				}
 				local_hulls = pruned_hulls
 
-				// Also purge disconnected distal hulls from `vol.chunks` so their physics colliders are removed!
-				if pruned_any {
+				// Also purge disconnected distal hulls from `vol.chunks` during simulation update (never inside render collection!)
+				if pruned_any && allow_world_mutations {
 					for _, ch in vol.chunks {
 						if ch == nil do continue
 						for hi := len(ch.destructible_hulls) - 1; hi >= 0; hi -= 1 {
@@ -857,6 +1013,8 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		jtw := engine.transform_world(jh)
 		sc := jtw.scale
 		for ax in 0 ..< 3 do if abs(sc[ax]) < 1e-4 do sc[ax] = 1.0
+		j_scale := max(max(abs(sc.x), abs(sc.y)), abs(sc.z))
+		j_min_ext := 0.003 * max(j_scale, f32(1e-3))
 		j_model := engine.trs_matrix(jtw.position, jtw.rotation, sc)
 		j_inv_t := linalg.transpose(linalg.inverse(j_model))
 
@@ -877,7 +1035,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 				wp.dist   = linalg.dot(n_w, pt_w)
 				append(&wh.planes, wp)
 			}
-			if cad_csg.convex_rebuild_bounds_and_prune(&wh, prune_redundant = false, min_extent = 0.003) {
+			if cad_csg.convex_rebuild_bounds_and_prune(&wh, prune_redundant = false, min_extent = j_min_ext) {
 				append(&w_hulls, wh)
 			}
 		}
@@ -927,12 +1085,15 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 				}
 				if joint_damaged[p_idx] && !is_trunk_bone[p_idx] {
 					j_pos := engine.transform_world(jh).position
+					p_tw := engine.transform_world(adm.joints[p_idx])
+					p_sc := max(max(abs(p_tw.scale.x), abs(p_tw.scale.y)), abs(p_tw.scale.z))
+					cut_tol := 0.025 * max(p_sc, f32(1e-3))
 					inside_any := false
 					for wh in bone_world_hulls[p_idx] {
 						in_h := true
 						for p in wh.planes {
 							if p.uv_lock_brush && p.mat_slot == 0 do continue
-							if linalg.dot(p.normal, j_pos) - p.dist > 0.025 {
+							if linalg.dot(p.normal, j_pos) - p.dist > cut_tol {
 								in_h = false
 								break
 							}
@@ -953,12 +1114,13 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		}
 
 		// Retire physics colliders & primitive wireframe colliders on all completely severed child bones
-		// so zero floating green/orange colliders remain in mid-air after dismemberment!
+		// ONLY during simulation update (never mutating physics/CSG state from the render collector!).
 		for j in 0 ..< min(total_joints, len(adm.joints)) {
 			if !joint_severed[j] do continue
 			jh := adm.joints[j]
 			if jh == {} || !engine.pool_valid(&w.transforms, engine.Handle(jh)) do continue
 			ghoul_sig = (ghoul_sig ~ u64(j * 997 + 0x5E7E)) * 1099511628211
+			if !allow_world_mutations do continue
 			if _, vol_s := engine.transform_get_comp(jh, cad_csg.CSGVolume); vol_s != nil {
 				for _, ch_s in vol_s.chunks {
 					if ch_s == nil do continue
@@ -978,14 +1140,11 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 			if _, sph_s := engine.transform_get_comp(jh, physics3d.SphereCollider);  sph_s != nil do sph_s.enabled = false
 		}
 	}
+	} // end if need_ghoul_scan
 
-	is_heatmap_active := (show_bone_weights_heatmap || weight_painting_active) && active_heatmap_joint_idx >= 0
-	heatmap_changed := (adm.last_heatmap_idx != active_heatmap_joint_idx) || (adm.last_heatmap_show != is_heatmap_active)
-	skin_changed := (len(adm.custom_skin) != adm.last_skin_count)
 	ghoul_changed := (ghoul_sig != adm.last_ghoul_blast_sig)
-	force_recompute := (adm.posed_frame == 0)
-
-	if !palette_changed && !heatmap_changed && !skin_changed && !ghoul_changed && !force_recompute {
+	if !palette_changed && !heatmap_changed && !skin_changed && !ghoul_changed && !force_cpu && !force_recompute && adm.posed_ok {
+		_requeue_idle_gpu_skin(adm, mesh, palette)
 		return
 	}
 
@@ -1000,10 +1159,56 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 	adm.last_skin_count      = len(adm.custom_skin)
 	adm.last_ghoul_blast_sig = ghoul_sig
 
+	// GPU compute skinning fast path (default when not heatmap, Ghoul CSG wounded, or CPU-readback forced)
+	if !force_cpu && !is_heatmap_active && !any_joint_damaged && gfx.device() != nil && mesh.skin_gpu.bind != nil {
+		if adm.gpu_skinned.vbuf == nil || adm.gpu_skinned.mesh.ibuf != mesh.gpu.ibuf || adm.gpu_skinned.vertex_count != mesh.skin_gpu.vertex_count || adm.gpu_skinned.mesh.index_count != mesh.gpu.index_count || int(adm.gpu_skinned.joint_count) < max(total_joints, 1) {
+			gfx.skinned_mesh_destroy(&adm.gpu_skinned)
+			if mesh.gpu.ibuf != nil {
+				adm.gpu_skinned = gfx.skinned_mesh_create(int(mesh.skin_gpu.vertex_count), max(total_joints, 1), mesh.gpu.ibuf, mesh.gpu.index_count)
+			}
+		}
+		src := mesh.skin_gpu
+		if len(adm.custom_skin) == len(mesh.bind_vertices) {
+			if adm.custom_skin_dirty || adm.custom_skin_gpu.bind == nil {
+				if adm.custom_skin_gpu.bind != nil {
+					gfx.skin_source_destroy(&adm.custom_skin_gpu)
+				}
+				adm.custom_skin_gpu = gfx.skin_source_create(mesh.bind_vertices, adm.custom_skin[:])
+				adm.custom_skin_dirty = false
+			}
+			if adm.custom_skin_gpu.bind != nil {
+				src = adm.custom_skin_gpu
+			}
+		} else {
+			adm.custom_skin_dirty = false
+		}
+		if adm.gpu_skinned.vbuf != nil && src.bind != nil {
+			if lo_g, hi_g, ok_g := engine.skinned_mesh_compute_world_bounds(mesh, palette); ok_g {
+				adm.posed_min = lo_g
+				adm.posed_max = hi_g
+				adm.posed_ok  = true
+			}
+			gfx.skinned_mesh_pose(&adm.gpu_skinned, src, palette)
+			adm.using_gpu_skin = true
+			adm.ghoul_active   = false
+			return
+		}
+	}
+
+	// CPU fallback (weight heatmaps, active Ghoul CSG wounds, headless tools, or geometry extraction)
+	if len(adm.posed) != len(mesh.bind_vertices) {
+		if adm.posed == nil do adm.posed = make([dynamic]gfx.Vertex)
+		resize(&adm.posed, len(mesh.bind_vertices))
+	}
+	if gfx.device() != nil && adm.gpu.index_count == 0 && len(mesh.bind_indices) > 0 {
+		adm.gpu = gfx.dynamic_mesh_create(len(mesh.bind_vertices), mesh.bind_indices)
+	}
+
 	lo := [3]f32{max(f32), max(f32), max(f32)}
 	hi := [3]f32{min(f32), min(f32), min(f32)}
 
 	use_custom_skin := len(adm.custom_skin) == len(mesh.bind_vertices)
+	if !use_custom_skin && len(mesh.skin) < len(mesh.bind_vertices) do return
 	num_palette := len(palette)
 	vert_dom_j := make([]int, len(mesh.bind_vertices), context.temp_allocator)
 
@@ -1012,9 +1217,11 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		sv := use_custom_skin ? adm.custom_skin[i] : mesh.skin[i]
 
 		c0, c1, c2, c3: [3]f32
+		nrm: [3]f32
 		total: f32
 		dom_j := -1
 		dom_w: f32 = 0.0
+		bn := v.normal
 
 		for k in 0 ..< 4 {
 			wgt := sv.weights[k]
@@ -1026,10 +1233,19 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 				dom_j = ji
 			}
 			pm := palette[ji]
-			c0 += pm[0].xyz * wgt
-			c1 += pm[1].xyz * wgt
-			c2 += pm[2].xyz * wgt
+			m0 := pm[0].xyz
+			m1 := pm[1].xyz
+			m2 := pm[2].xyz
+			c0 += m0 * wgt
+			c1 += m1 * wgt
+			c2 += m2 * wgt
 			c3 += pm[3].xyz * wgt
+			// Signed cofactor matrix (matches skin.comp.glsl) for exact non-uniform/mirrored normals
+			cf0 := linalg.cross(m1, m2)
+			det_sign: f32 = -1.0 if linalg.dot(m0, cf0) < 0.0 else 1.0
+			cf1 := linalg.cross(m2, m0)
+			cf2 := linalg.cross(m0, m1)
+			nrm += (cf0 * bn.x + cf1 * bn.y + cf2 * bn.z) * (wgt * det_sign)
 			total += wgt
 		}
 		vert_dom_j[i] = dom_j
@@ -1037,12 +1253,22 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 		if total > 0 {
 			inv_total := 1.0 / total
 			v.position = (c0 * v.position.x + c1 * v.position.y + c2 * v.position.z + c3) * inv_total
-			nrm := c0 * v.normal.x + c1 * v.normal.y + c2 * v.normal.z
-			v.normal = linalg.normalize0(nrm)
+			nlen := linalg.length(nrm)
+			v.normal = (nrm / nlen) if nlen > 1e-6 else bn
 		} else if adm.anchor_to_actor {
 			// Vertices without bone weight anchor to the actor's level transform!
 			p4 := actor_m * [4]f32{v.position.x, v.position.y, v.position.z, 1}
 			v.position = p4.xyz
+			m0 := actor_m[0].xyz
+			m1 := actor_m[1].xyz
+			m2 := actor_m[2].xyz
+			cf0 := linalg.cross(m1, m2)
+			det_sign: f32 = -1.0 if linalg.dot(m0, cf0) < 0.0 else 1.0
+			cf1 := linalg.cross(m2, m0)
+			cf2 := linalg.cross(m0, m1)
+			an := (cf0 * bn.x + cf1 * bn.y + cf2 * bn.z) * det_sign
+			alen := linalg.length(an)
+			v.normal = (an / alen) if alen > 1e-6 else bn
 		}
 
 		// Weight Heatmap overlay
@@ -1067,8 +1293,12 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 	if len(mesh.bind_vertices) > 0 {
 		adm.posed_min = lo
 		adm.posed_max = hi
+		adm.posed_ok  = true
 	}
-	gfx.dynamic_mesh_update(&adm.gpu, adm.posed[:])
+	adm.using_gpu_skin = false
+	if gfx.device() != nil && adm.gpu.index_count > 0 {
+		gfx.dynamic_mesh_update(&adm.gpu, adm.posed[:])
+	}
 
 	// Build exact Ghoul CSG boolean-clipped & wound-capped procedural mesh when any bone is sliced/blasted/cut!
 	if !any_joint_damaged || is_heatmap_active || len(mesh.bind_indices) < 3 {
@@ -1084,6 +1314,11 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 	out_inds  := make([dynamic]u32, 0, len(mesh.bind_indices) + 512, context.temp_allocator)
 	buf_a     := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
 	buf_b     := make([dynamic]gfx.Vertex, 0, 16, context.temp_allocator)
+	char_scale := max((linalg.length(actor_m[0].xyz) + linalg.length(actor_m[1].xyz) + linalg.length(actor_m[2].xyz)) / 3.0, f32(1e-4))
+	ghoul_aabb_pad  := f32(0.08) * char_scale
+	ghoul_plane_eps := max(f32(1e-4) * char_scale, f32(1e-6))
+	ghoul_near_band := f32(0.085) * char_scale
+	ghoul_cap_pad   := f32(0.004) * char_scale
 
 	// Sutherland-Hodgman 3D vertex polygon clipper against a single half-space plane `(n, d)`
 	// Preserves original vertex colors so multi-material white stripes / decals never turn red!
@@ -1215,13 +1450,13 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 
 			fully_inside_single_hull := false
 			for wh in bone_world_hulls[dmg_j] {
-				if !cad_csg.aabb_overlaps(t_min, t_max, wh.aabb_min, wh.aabb_max, 0.08) do continue
+				if !cad_csg.aabb_overlaps(t_min, t_max, wh.aabb_min, wh.aabb_max, ghoul_aabb_pad) do continue
 				in_wh := true
 				for p in wh.planes {
 					if p.uv_lock_brush && p.mat_slot == 0 do continue
-					if linalg.dot(p.normal, v0.position) - p.dist > 1e-4 ||
-					   linalg.dot(p.normal, v1.position) - p.dist > 1e-4 ||
-					   linalg.dot(p.normal, v2.position) - p.dist > 1e-4 {
+					if linalg.dot(p.normal, v0.position) - p.dist > ghoul_plane_eps ||
+					   linalg.dot(p.normal, v1.position) - p.dist > ghoul_plane_eps ||
+					   linalg.dot(p.normal, v2.position) - p.dist > ghoul_plane_eps {
 						in_wh = false
 						break
 					}
@@ -1243,7 +1478,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 			// Clip triangle `(v0, v1, v2)` against the surviving convex hulls of `bone_world_hulls[dmg_j]`
 			// (only clipping against newly created cut/partition planes `!p.uv_lock_brush` so uncut outer skin is 100% preserved!)
 			for wh in bone_world_hulls[dmg_j] {
-				if !cad_csg.aabb_overlaps(t_min, t_max, wh.aabb_min, wh.aabb_max, 0.08) do continue
+				if !cad_csg.aabb_overlaps(t_min, t_max, wh.aabb_min, wh.aabb_max, ghoul_aabb_pad) do continue
 				clear(&buf_a)
 				append(&buf_a, v0, v1, v2)
 				for p in wh.planes {
@@ -1296,7 +1531,7 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 				f_d := linalg.dot(f.normal, f.verts[0])
 				near_cnt := 0
 				for sp in skin_pts_j {
-					if abs(linalg.dot(f.normal, sp) - f_d) <= 0.085 {
+					if abs(linalg.dot(f.normal, sp) - f_d) <= ghoul_near_band {
 						near_cnt += 1
 					}
 				}
@@ -1306,12 +1541,12 @@ _adm_skin_pose :: proc(adm: ^ArmatureDeformedMesh, mesh: ^engine.Mesh, owner: en
 					dir_w := linalg.normalize0(u_ax * math.cos(ang) + v_ax * math.sin(ang))
 					max_sup: f32 = -1e9
 					for sp in skin_pts_j {
-						if use_near && abs(linalg.dot(f.normal, sp) - f_d) > 0.085 do continue
+						if use_near && abs(linalg.dot(f.normal, sp) - f_d) > ghoul_near_band do continue
 						pr := linalg.dot(dir_w, sp)
 						if pr > max_sup do max_sup = pr
 					}
 					if max_sup > -1e8 {
-						cad_csg.clip_polygon_by_plane(cap_poly_a[:], cad_csg.CSG_Plane{normal = dir_w, dist = max_sup + 0.004}, &cap_poly_b)
+						cad_csg.clip_polygon_by_plane(cap_poly_a[:], cad_csg.CSG_Plane{normal = dir_w, dist = max_sup + ghoul_cap_pad}, &cap_poly_b)
 						cap_poly_a, cap_poly_b = cap_poly_b, cap_poly_a
 						if len(cap_poly_a) < 3 do break
 					}
@@ -1424,11 +1659,13 @@ armature_get_bone_weight_stats :: proc(adm: ^ArmatureDeformedMesh, bone_h: engin
 	j_idx := armature_get_bone_joint_index(adm, bone_h)
 	if j_idx < 0 do return 0, 0, 0
 
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
+	mesh_guid, mesh_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return 0, 0, 0
+	mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
 	if !mok || mesh == nil do return 0, 0, 0
 
 	use_custom := len(adm.custom_skin) == len(mesh.bind_vertices)
+	if !use_custom && len(mesh.skin) < len(mesh.bind_vertices) do return 0, 0, 0
 	total_sum: f32 = 0
 
 	for i in 0 ..< len(mesh.bind_vertices) {
@@ -1473,14 +1710,13 @@ armature_sync_custom_inverse_binds :: proc(adm: ^ArmatureDeformedMesh) {
 	owner_h := engine.Transform_Handle(adm.owner)
 	actor_tw := engine.transform_world(owner_h)
 	actor_m := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
-	inv_actor_m := linalg.inverse(actor_m)
+	has_inv_actor := abs(linalg.determinant(actor_m)) > 1e-12
+	inv_actor_m := linalg.inverse(actor_m) if has_inv_actor else linalg.MATRIX4F32_IDENTITY
 
 	search_root := engine.Transform_Handle(adm.root_bone.handle)
 	if search_root == {} do search_root = owner_h
 
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-	base_joints := mok && mesh != nil ? len(mesh.joint_names) : 0
+	base_joints, _ := armature_resolve_base_joint_count(adm)
 
 	for i in 0 ..< num_custom {
 		name := adm.custom_joint_names[i]
@@ -1516,11 +1752,13 @@ armature_sync_custom_inverse_binds :: proc(adm: ^ArmatureDeformedMesh) {
 			}
 
 			// If this slot is uninitialized (identity matrix):
-			if adm.custom_inverse_binds[i] == linalg.MATRIX4F32_IDENTITY {
+			if adm.custom_inverse_binds[i] == linalg.MATRIX4F32_IDENTITY && has_inv_actor {
 				bone_tw := engine.transform_world(bone_h)
 				bone_m := engine.trs_matrix(bone_tw.position, bone_tw.rotation, bone_tw.scale)
 				local_bone_m := inv_actor_m * bone_m
-				adm.custom_inverse_binds[i] = linalg.inverse(local_bone_m)
+				if abs(linalg.determinant(local_bone_m)) > 1e-12 {
+					adm.custom_inverse_binds[i] = linalg.inverse(local_bone_m)
+				}
 			}
 		}
 	}
@@ -1546,9 +1784,7 @@ armature_set_bone_rest_pose :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.T
 	}
 
 	// Fallback: match via adm.joints if bone was renamed
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-	base_joints := mok && mesh != nil ? len(mesh.joint_names) : 0
+	base_joints, _ := armature_resolve_base_joint_count(adm)
 	if custom_idx < 0 {
 		for j in 0 ..< len(adm.joints) {
 			if adm.joints[j] == bone_h && j >= base_joints {
@@ -1577,11 +1813,13 @@ armature_set_bone_rest_pose :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.T
 
 	actor_m := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
 	bone_m := engine.trs_matrix(bone_tw.position, bone_tw.rotation, bone_tw.scale)
+	if abs(linalg.determinant(actor_m)) <= 1e-12 do return false
 
 	local_bone_m := linalg.inverse(actor_m) * bone_m
+	if abs(linalg.determinant(local_bone_m)) <= 1e-12 do return false
 	adm.custom_inverse_binds[custom_idx] = linalg.inverse(local_bone_m)
 
-	adm.posed_frame = 0
+	adm.posed_frame = max(u64)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return true
 }
@@ -1627,16 +1865,30 @@ armature_add_child_bone :: proc(adm: ^ArmatureDeformedMesh, parent_bone_h: engin
 	actor_m := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
 	bone_m := engine.trs_matrix(bone_tw.position, bone_tw.rotation, bone_tw.scale)
 
-	local_bone_m := linalg.inverse(actor_m) * bone_m
-	inv_bind := linalg.inverse(local_bone_m)
+	inv_bind := linalg.MATRIX4F32_IDENTITY
+	if abs(linalg.determinant(actor_m)) > 1e-12 {
+		local_bone_m := linalg.inverse(actor_m) * bone_m
+		if abs(linalg.determinant(local_bone_m)) > 1e-12 {
+			inv_bind = linalg.inverse(local_bone_m)
+		}
+	}
 
-	// 3. Register in custom_joint_names and custom_inverse_binds
+	// 3. Register in custom_joint_names and custom_inverse_binds, ensuring `adm.joints` is
+	//    aligned to `base_joints + custom_idx` even if the armature has not been bound yet.
+	base_joints, _ := armature_resolve_base_joint_count(adm)
+	expected_pre := base_joints + len(adm.custom_joint_names)
+	if len(adm.joints) < expected_pre {
+		armature_deformed_mesh_rebind(adm)
+		for len(adm.joints) < expected_pre {
+			append(&adm.joints, engine.Transform_Handle{})
+		}
+	}
 	append(&adm.custom_joint_names, strings.clone(bone_name))
 	append(&adm.custom_inverse_binds, inv_bind)
 	append(&adm.joints, new_bone_h)
 
 	// Invalidate frame pose to force re-evaluation
-	adm.posed_frame = 0
+	adm.posed_frame = max(u64)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return new_bone_h, true
 }
@@ -1654,8 +1906,9 @@ armature_apply_spherical_weight_falloff :: proc(adm: ^ArmatureDeformedMesh, bone
 	parent_h := engine.Transform_Handle(bt.parent.handle)
 	parent_j_idx := armature_get_bone_joint_index(adm, parent_h)
 
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
+	mesh_guid, mesh_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return 0
+	mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
 	if !mok || mesh == nil do return 0
 
 	// Lazy initialize custom_skin copy if empty
@@ -1665,13 +1918,17 @@ armature_apply_spherical_weight_falloff :: proc(adm: ^ArmatureDeformedMesh, bone
 		copy(adm.custom_skin[:], mesh.skin)
 	}
 
-	// Bone position in actor local mesh space
+	// Bone position in actor local mesh space (accounting for actor scale)
 	owner_h := engine.Transform_Handle(adm.owner)
 	actor_tw := engine.transform_world(owner_h)
 	bone_tw := engine.transform_world(bone_h)
 
-	inv_actor_rot := linalg.quaternion_inverse(engine.quat_to_native(actor_tw.rotation))
+	inv_actor_rot := linalg.quaternion_inverse(safe_quat_native(engine.quat_to_native(actor_tw.rotation)))
 	bone_local_pos := linalg.quaternion128_mul_vector3(inv_actor_rot, bone_tw.position - actor_tw.position)
+	sx := abs(actor_tw.scale.x) > 1e-6 ? actor_tw.scale.x : f32(1.0)
+	sy := abs(actor_tw.scale.y) > 1e-6 ? actor_tw.scale.y : f32(1.0)
+	sz := abs(actor_tw.scale.z) > 1e-6 ? actor_tw.scale.z : f32(1.0)
+	bone_local_pos = {bone_local_pos.x / sx, bone_local_pos.y / sy, bone_local_pos.z / sz}
 
 	affected_count := 0
 	clamp_max := clamp(max_weight, 0.05, 1.0)
@@ -1757,79 +2014,44 @@ armature_apply_spherical_weight_falloff :: proc(adm: ^ArmatureDeformedMesh, bone
 		affected_count += 1
 	}
 
-	adm.posed_frame = 0
+	adm.custom_skin_dirty = true
+	adm.posed_frame = max(u64)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return affected_count
 }
 
-armature_add_bilateral_chest_bones :: proc(adm: ^ArmatureDeformedMesh) -> (left_h, right_h: engine.Transform_Handle, ok: bool) {
-	if adm == nil do return {}, {}, false
-	l_h, r_h, _, traced_ok := smart_auto_rig_breasts_via_line_traces(adm, attach_colliders = true)
-	if traced_ok do return l_h, r_h, true
+// Marks custom skin weights dirty and forces GPU/CPU skin re-upload & recompute on next frame.
+armature_mark_skin_dirty :: proc(adm: ^ArmatureDeformedMesh) {
+	if adm == nil do return
+	adm.custom_skin_dirty = true
+	adm.posed_frame = max(u64)
+}
 
-	w := engine.ctx_world()
-	if w == nil do return {}, {}, false
-
-	owner_h := engine.Transform_Handle(adm.owner)
-	bones: Humanoid_Bones
-	if !skeleton_bind_humanoid(&bones, owner_h) {
-		// Fallback: look for chest or spine bone directly
-		chest_h, found := _adm_find_bone_recursive(owner_h, "chest")
-		if !found do chest_h, found = _adm_find_bone_recursive(owner_h, "spine_02")
-		if !found do chest_h, found = _adm_find_bone_recursive(owner_h, "spine")
-		if !found do return {}, {}, false
-		bones.chest = chest_h
+// Resolves `(mesh_guid, part)` for an ArmatureDeformedMesh, falling back to sibling `MeshFilter`.
+armature_resolve_mesh_ref :: proc(adm: ^ArmatureDeformedMesh) -> (guid: engine.Asset_GUID, part: i32, ok: bool) {
+	if adm == nil do return {}, 0, false
+	if !engine.asset_guid_is_empty(adm.mesh) {
+		return adm.mesh, adm.bound_part, true
 	}
-
-	chest_bone := bones.chest != {} ? bones.chest : bones.spine
-	if chest_bone == {} do return {}, {}, false
-
-	// Clean out existing breast bones if they already exist
-	existing_l, has_l := _adm_find_bone_recursive(chest_bone, "breast_l")
-	if has_l && existing_l != {} do armature_remove_custom_bone(adm, existing_l)
-	existing_r, has_r := _adm_find_bone_recursive(chest_bone, "breast_r")
-	if has_r && existing_r != {} do armature_remove_custom_bone(adm, existing_r)
-
-	// Anatomical pectoral placement relative to chest bone
-	left_pos  := [3]f32{ 0.075, -0.04, 0.11}
-	right_pos := [3]f32{-0.075, -0.04, 0.11}
-
-	ok_l, ok_r: bool
-	left_h, ok_l = armature_add_child_bone(adm, chest_bone, "breast_l", left_pos)
-	right_h, ok_r = armature_add_child_bone(adm, chest_bone, "breast_r", right_pos)
-	if !ok_l || !ok_r do return left_h, right_h, false
-
-	// Apply smooth spherical weight falloff
-	armature_apply_spherical_weight_falloff(adm, left_h, radius = 0.11, max_weight = 0.75)
-	armature_apply_spherical_weight_falloff(adm, right_h, radius = 0.11, max_weight = 0.75)
-
-	// Attach SpringBone component to both with tailored soft-tissue dynamics
-	_, l_raw := engine.transform_add_comp(left_h, .SpringBone)
-	if l_raw != nil {
-		sb := cast(^SpringBone)l_raw
-		sb.stiffness     = 42.0
-		sb.damping       = 0.68
-		sb.gravity       = {0, -0.8, 0}
-		sb.drag          = 0.06
-		sb.max_angle_deg = 28.0
-		sb.bone_length   = 0.08
-		sb.forward_axis  = {0, 0, 1}
+	if _, mf := engine.transform_get_comp(adm.owner, engine.MeshFilter); mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
+		p: i32 = 0
+		if mp, pok := engine.mesh_filter_part(mf); pok do p = mp
+		return mf.mesh.guid, p, true
 	}
+	return {}, 0, false
+}
 
-	_, r_raw := engine.transform_add_comp(right_h, .SpringBone)
-	if r_raw != nil {
-		sb := cast(^SpringBone)r_raw
-		sb.stiffness     = 42.0
-		sb.damping       = 0.68
-		sb.gravity       = {0, -0.8, 0}
-		sb.drag          = 0.06
-		sb.max_angle_deg = 28.0
-		sb.bone_length   = 0.08
-		sb.forward_axis  = {0, 0, 1}
+// Resolves base skeleton joint count (works with GPU `mesh_load` and headless `mesh_load_skeleton`).
+armature_resolve_base_joint_count :: proc(adm: ^ArmatureDeformedMesh) -> (count: int, ok: bool) {
+	mesh_guid, part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return 0, false
+	if mesh, mok := engine.mesh_load(mesh_guid, part); mok && mesh != nil {
+		return len(mesh.joint_names), len(mesh.joint_names) > 0
 	}
-
-	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
-	return left_h, right_h, true
+	if jn, _, _, sok := engine.mesh_load_skeleton(mesh_guid, part, context.temp_allocator); sok {
+		return len(jn), len(jn) > 0
+	}
+	return 0, false
 }
 
 armature_remove_custom_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.Transform_Handle) -> bool {
@@ -1839,7 +2061,23 @@ armature_remove_custom_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.T
 
 	bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
 	if bt == nil do return false
+
+	// First recursively remove any child custom bones so `transform_destroy(bone_h)`
+	// never leaves orphaned entries in `adm.custom_joint_names` / `custom_inverse_binds`.
+	if len(bt.children) > 0 {
+		child_hs := make([dynamic]engine.Transform_Handle, 0, len(bt.children), context.temp_allocator)
+		for ch in bt.children {
+			if ch.handle != {} do append(&child_hs, engine.Transform_Handle(ch.handle))
+		}
+		for ch_h in child_hs {
+			_ = armature_remove_custom_bone(adm, ch_h)
+		}
+		bt = engine.pool_get(&w.transforms, engine.Handle(bone_h))
+		if bt == nil do return false
+	}
 	bone_name := bt.name
+
+	armature_sync_custom_inverse_binds(adm)
 
 	// Find in custom_joint_names
 	custom_idx := -1
@@ -1850,9 +2088,10 @@ armature_remove_custom_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.T
 		}
 	}
 
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-	base_joints := mok && mesh != nil ? len(mesh.joint_names) : 0
+	base_joints, bj_ok := armature_resolve_base_joint_count(adm)
+	if (!bj_ok || base_joints <= 0) && (len(adm.joints) > 0 || len(adm.custom_skin) > 0) {
+		return false
+	}
 
 	// Fallback: match via adm.joints handle if bone was renamed
 	if custom_idx < 0 {
@@ -1917,7 +2156,9 @@ armature_remove_custom_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.T
 	// Remove from custom arrays
 	delete(adm.custom_joint_names[custom_idx])
 	ordered_remove(&adm.custom_joint_names, custom_idx)
-	ordered_remove(&adm.custom_inverse_binds, custom_idx)
+	if custom_idx < len(adm.custom_inverse_binds) {
+		ordered_remove(&adm.custom_inverse_binds, custom_idx)
+	}
 
 	// Remove from joints array
 	for j in 0 ..< len(adm.joints) {
@@ -1930,14 +2171,15 @@ armature_remove_custom_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.T
 	// Destroy transform entity
 	engine.transform_destroy(bone_h)
 
+	adm.custom_skin_dirty = len(adm.custom_skin) > 0
 	adm.bound_ready = false
-	adm.posed_frame = 0
+	adm.posed_frame = max(u64)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return true
 }
 
-// Renames a skeleton bone (both transform entity and custom_joint_names registration).
-// Prevents phantom / ghost bones from emerging after renaming.
+// Renames a CUSTOM skeleton bone (both transform entity and custom_joint_names registration).
+// Refuses renaming base glTF skeleton bones so mesh joint-name bindings can never be broken.
 armature_rename_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.Transform_Handle, new_name: string) -> bool {
 	if adm == nil || bone_h == {} do return false
 	cleaned := strings.trim_space(new_name)
@@ -1948,41 +2190,39 @@ armature_rename_bone :: proc(adm: ^ArmatureDeformedMesh, bone_h: engine.Transfor
 	bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
 	if bt == nil do return false
 
-	old_name := bt.name
+	old_name := strings.clone(bt.name, context.temp_allocator)
+	base_joints, _ := armature_resolve_base_joint_count(adm)
+
+	// Verify this is a custom bone (never allow renaming base glTF skeleton joints!).
+	custom_idx := -1
+	for j in base_joints ..< len(adm.joints) {
+		if adm.joints[j] == bone_h {
+			c_idx := j - base_joints
+			if c_idx >= 0 && c_idx < len(adm.custom_joint_names) {
+				custom_idx = c_idx
+			}
+			break
+		}
+	}
+	if custom_idx < 0 {
+		for i in 0 ..< len(adm.custom_joint_names) {
+			if strings.equal_fold(adm.custom_joint_names[i], old_name) {
+				custom_idx = i
+				break
+			}
+		}
+	}
+	if custom_idx < 0 do return false
 
 	// 1. Rename the transform entity
 	delete(bt.name)
 	bt.name = strings.clone(cleaned)
 
-	// 2. Synchronize adm.custom_joint_names by old name
-	renamed_custom := false
-	for i in 0 ..< len(adm.custom_joint_names) {
-		if strings.equal_fold(adm.custom_joint_names[i], old_name) {
-			delete(adm.custom_joint_names[i])
-			adm.custom_joint_names[i] = strings.clone(cleaned)
-			renamed_custom = true
-			break
-		}
-	}
+	// 2. Synchronize adm.custom_joint_names
+	delete(adm.custom_joint_names[custom_idx])
+	adm.custom_joint_names[custom_idx] = strings.clone(cleaned)
 
-	// 3. Fallback: match by joint index in adm.joints
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-	base_joints := mok && mesh != nil ? len(mesh.joint_names) : 0
-	if !renamed_custom {
-		for j in 0 ..< len(adm.joints) {
-			if adm.joints[j] == bone_h && j >= base_joints {
-				c_idx := j - base_joints
-				if c_idx < len(adm.custom_joint_names) {
-					delete(adm.custom_joint_names[c_idx])
-					adm.custom_joint_names[c_idx] = strings.clone(cleaned)
-				}
-				break
-			}
-		}
-	}
-
-	adm.posed_frame = 0
+	adm.posed_frame = max(u64)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return true
 }
@@ -1997,9 +2237,10 @@ armature_clean_ghost_bones :: proc(adm: ^ArmatureDeformedMesh) -> int {
 	search_root := engine.Transform_Handle(adm.root_bone.handle)
 	if search_root == {} do search_root = owner_h
 
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-	base_joints := mok && mesh != nil ? len(mesh.joint_names) : 0
+	base_joints, bj_ok := armature_resolve_base_joint_count(adm)
+	if (!bj_ok || base_joints <= 0) && (len(adm.joints) > 0 || len(adm.custom_skin) > 0) {
+		return 0
+	}
 
 	removed := 0
 	i := 0
@@ -2029,7 +2270,23 @@ armature_clean_ghost_bones :: proc(adm: ^ArmatureDeformedMesh) -> int {
 		}
 
 		if !found && !has_live_handle {
-			// Truly a ghost bone! Purge it
+			// Truly a ghost bone! Remap custom skin weights & indices before removing so remaining
+			// custom bones never index wrong vertex groups or out-of-range joints.
+			for &sv in adm.custom_skin {
+				tot_w: f32 = 0.0
+				for pk in 0 ..< 4 {
+					if int(sv.joints[pk]) == joint_idx {
+						sv.joints[pk] = 0
+						sv.weights[pk] = 0.0
+					} else if int(sv.joints[pk]) > joint_idx {
+						sv.joints[pk] -= 1
+					}
+					tot_w += sv.weights[pk]
+				}
+				if tot_w > 0.0001 {
+					for pk in 0 ..< 4 do sv.weights[pk] /= tot_w
+				}
+			}
 			delete(adm.custom_joint_names[i])
 			ordered_remove(&adm.custom_joint_names, i)
 			if i < len(adm.custom_inverse_binds) {
@@ -2045,7 +2302,9 @@ armature_clean_ghost_bones :: proc(adm: ^ArmatureDeformedMesh) -> int {
 	}
 
 	if removed > 0 {
-		adm.posed_frame = 0
+		adm.custom_skin_dirty = len(adm.custom_skin) > 0
+		adm.bound_ready = false
+		adm.posed_frame = max(u64)
 		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	}
 	return removed
@@ -2086,42 +2345,101 @@ armature_mirror_bone_and_weights :: proc(adm: ^ArmatureDeformedMesh, bone_h: eng
 	opp_name, name_ok := armature_get_mirrored_bone_name(bt.name)
 	if !name_ok do return false
 
-	parent_h := engine.Transform_Handle(bt.parent.handle)
-	mirrored_pos := [3]f32{-bt.position.x, bt.position.y, bt.position.z}
+	actor_h := engine.Transform_Handle(adm.owner)
+	search_root := engine.Transform_Handle(adm.root_bone.handle)
+	if search_root == {} do search_root = actor_h
 
-	opp_h, found := _adm_find_bone_recursive(parent_h, opp_name)
+	parent_h := engine.Transform_Handle(bt.parent.handle)
+	target_parent_h := parent_h
+	if pt := engine.pool_get(&w.transforms, engine.Handle(parent_h)); pt != nil {
+		if opp_p_name, pok := armature_get_mirrored_bone_name(pt.name); pok {
+			opp_ph, pfound := _adm_find_bone_recursive(search_root, opp_p_name)
+			if (!pfound || opp_ph == {}) && search_root != actor_h {
+				opp_ph, pfound = _adm_find_bone_recursive(actor_h, opp_p_name)
+			}
+			if pfound && opp_ph != {} {
+				target_parent_h = opp_ph
+			}
+		}
+	}
+	actor_tw := engine.transform_world(actor_h)
+	actor_m  := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
+	has_actor_m := abs(linalg.determinant(actor_m)) > 1e-12
+	inv_actor_m := linalg.inverse(actor_m) if has_actor_m else linalg.MATRIX4F32_IDENTITY
+	mirrored_pos := [3]f32{-bt.position.x, bt.position.y, bt.position.z}
+	mirrored_rot := [4]f32{bt.rotation.x, -bt.rotation.y, -bt.rotation.z, bt.rotation.w}
+	if has_actor_m {
+		bone_wp := engine.transform_world_position(bone_h)
+		bone_ap := (inv_actor_m * [4]f32{bone_wp.x, bone_wp.y, bone_wp.z, 1.0}).xyz
+		mir_wp  := (actor_m * [4]f32{-bone_ap.x, bone_ap.y, bone_ap.z, 1.0}).xyz
+		ptw     := engine.transform_world(target_parent_h)
+		pm      := engine.trs_matrix(ptw.position, ptw.rotation, ptw.scale)
+		if abs(linalg.determinant(pm)) > 1e-12 {
+			mirrored_pos = (linalg.inverse(pm) * [4]f32{mir_wp.x, mir_wp.y, mir_wp.z, 1.0}).xyz
+		}
+		// Sagittal conjugation S * R_bone_actor * S in actor space, transformed into target_parent_h local space
+		q_actor := safe_quat_native(engine.quat_to_native(actor_tw.rotation))
+		q_bone  := safe_quat_native(engine.quat_to_native(engine.transform_world_rotation(bone_h)))
+		q_par   := safe_quat_native(engine.quat_to_native(ptw.rotation))
+		q_a     := safe_quat_native(linalg.quaternion_inverse(q_actor) * q_bone)
+		q_a_mir := safe_quat_native(quaternion(x = q_a.x, y = -q_a.y, z = -q_a.z, w = q_a.w))
+		q_w_mir := safe_quat_native(q_actor * q_a_mir)
+		mirrored_rot = engine.quat_from_native(safe_quat_native(linalg.quaternion_inverse(q_par) * q_w_mir))
+	}
+
+	opp_h, found := _adm_find_bone_recursive(target_parent_h, opp_name)
 	if !found || opp_h == {} {
-		h, ok := armature_add_child_bone(adm, parent_h, opp_name, mirrored_pos)
+		h, ok := armature_add_child_bone(adm, target_parent_h, opp_name, mirrored_pos)
 		if !ok do return false
 		opp_h = h
+		if ot := engine.pool_get(&w.transforms, engine.Handle(opp_h)); ot != nil {
+			ot.rotation = mirrored_rot
+			engine.wg_mark_transform_dirty(engine.Handle(opp_h))
+		}
+		armature_set_bone_rest_pose(adm, opp_h)
 	} else {
 		engine.transform_set_local_position(opp_h, mirrored_pos)
+		if ot := engine.pool_get(&w.transforms, engine.Handle(opp_h)); ot != nil {
+			ot.rotation = mirrored_rot
+			engine.wg_mark_transform_dirty(engine.Handle(opp_h))
+		}
 		armature_set_bone_rest_pose(adm, opp_h)
 	}
 
-	// Copy SpringBone if present
+	// Copy SpringBone if present (reuse existing SpringBone if already mirrored)
 	_, src_sb := engine.transform_get_comp(bone_h, SpringBone)
 	if src_sb != nil {
-		_, opp_raw := engine.transform_add_comp(opp_h, .SpringBone)
-		if opp_raw != nil {
-			opp_sb := cast(^SpringBone)opp_raw
+		_, opp_sb := engine.transform_get_or_add_comp(opp_h, SpringBone)
+		if opp_sb != nil {
 			opp_sb.stiffness     = src_sb.stiffness
 			opp_sb.damping       = src_sb.damping
 			opp_sb.gravity       = src_sb.gravity
 			opp_sb.drag          = src_sb.drag
 			opp_sb.max_angle_deg = src_sb.max_angle_deg
 			opp_sb.bone_length   = src_sb.bone_length
-			opp_sb.forward_axis  = src_sb.forward_axis
+			fwd_mir := src_sb.forward_axis
+			if has_actor_m {
+				src_q := safe_quat_native(engine.quat_to_native(engine.transform_world_rotation(bone_h)))
+				opp_q := safe_quat_native(engine.quat_to_native(engine.transform_world_rotation(opp_h)))
+				fwd_w := linalg.quaternion128_mul_vector3(src_q, src_sb.forward_axis)
+				fwd_a := (inv_actor_m * [4]f32{fwd_w.x, fwd_w.y, fwd_w.z, 0.0}).xyz
+				fwd_mw := (actor_m * [4]f32{-fwd_a.x, fwd_a.y, fwd_a.z, 0.0}).xyz
+				fwd_mir = safe_normalize(linalg.quaternion128_mul_vector3(linalg.quaternion_inverse(opp_q), fwd_mw), src_sb.forward_axis)
+			}
+			opp_sb.forward_axis  = fwd_mir
+			opp_sb.initialized   = false
 		}
 	}
 
 	// Authentic 1:1 Symmetrical Vertex Weight Mirroring across X=0
-	mesh_guid := adm.mesh
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
+	mesh_guid, mesh_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return true
+	mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
 	if !mok || mesh == nil || len(mesh.bind_vertices) == 0 do return true
 
 	// Ensure custom_skin is allocated
 	if len(adm.custom_skin) != len(mesh.bind_vertices) {
+		if len(mesh.skin) < len(mesh.bind_vertices) do return true
 		if adm.custom_skin == nil do adm.custom_skin = make([dynamic]engine.Mesh_Skin_Vertex)
 		resize(&adm.custom_skin, len(mesh.bind_vertices))
 		copy(adm.custom_skin[:], mesh.skin)
@@ -2131,21 +2449,85 @@ armature_mirror_bone_and_weights :: proc(adm: ^ArmatureDeformedMesh, bone_h: eng
 	opp_j_idx := armature_get_bone_joint_index(adm, opp_h)
 	if src_j_idx < 0 || opp_j_idx < 0 do return true
 
-	// 1. Clear any existing weights for opp_j_idx on target side
+	// Resolve opposite bone's true parent joint index for BOTH base skeleton bones AND custom bones.
+	opp_parent_j_idx := -1
+	if ot := engine.pool_get(&w.transforms, engine.Handle(opp_h)); ot != nil && ot.parent.handle != {} {
+		opp_parent_j_idx = armature_get_bone_joint_index(adm, engine.Transform_Handle(ot.parent.handle))
+	}
+	if opp_parent_j_idx < 0 && opp_j_idx < len(mesh.skeleton.parent_indices) {
+		opp_parent_j_idx = int(mesh.skeleton.parent_indices[opp_j_idx])
+	}
+	if opp_parent_j_idx == opp_j_idx do opp_parent_j_idx = -1
+
+	// 1. Clear any existing weights for opp_j_idx on target side, preserving partition of unity
+	//    so vertices whose source weight was erased never collapse to zero total weight.
 	for i in 0 ..< len(adm.custom_skin) {
 		sv := &adm.custom_skin[i]
+		cleared_slot := -1
 		for k in 0 ..< 4 {
-			if int(sv.joints[k]) == opp_j_idx {
+			if int(sv.joints[k]) == opp_j_idx && sv.weights[k] > 0.0 {
 				sv.weights[k] = 0.0
-				break
+				cleared_slot = k
+			}
+		}
+		if cleared_slot >= 0 {
+			rem_sum: f32 = 0.0
+			for k in 0 ..< 4 do rem_sum += sv.weights[k]
+			if rem_sum > 0.001 {
+				for k in 0 ..< 4 do sv.weights[k] /= rem_sum
+			} else if opp_parent_j_idx >= 0 {
+				sv.joints[cleared_slot]  = u16(opp_parent_j_idx)
+				sv.weights[cleared_slot] = 1.0
 			}
 		}
 	}
 
-	// 2. Map every vertex weighted on src_j_idx to its geometric mirror across X=0
+	// 2. Map every vertex weighted on src_j_idx to its geometric mirror across X=0.
+	//    Snapshot `src_skin` before mutating `adm.custom_skin` so centerline / symmetric writes never corrupt later reads,
+	//    and scale search tolerances relative to bind-mesh diagonal so cm-scale and giant meshes mirror identically.
+	src_skin := make([]engine.Mesh_Skin_Vertex, len(adm.custom_skin), context.temp_allocator)
+	copy(src_skin, adm.custom_skin[:])
+
+	mesh_diag := linalg.length(mesh.aabb_max - mesh.aabb_min)
+	if mesh_diag < 1e-5 {
+		bmin := mesh.bind_vertices[0].position
+		bmax := bmin
+		for bv in mesh.bind_vertices {
+			bmin = linalg.min(bmin, bv.position)
+			bmax = linalg.max(bmax, bv.position)
+		}
+		mesh_diag = linalg.length(bmax - bmin)
+	}
+	mesh_diag = max(mesh_diag, f32(0.01))
+	max_d := max(mesh_diag * f32(0.025), f32(1e-3))
+	max_d2 := max_d * max_d
+	coinc_eps := max(mesh_diag * f32(1e-4), f32(1e-5))
+	coinc_eps2 := coinc_eps * coinc_eps
+
+	// Build an O(V) 3D spatial hash grid (cell width = `max_d`) once so both mirror lookup
+	// and coincident UV-seam fan-out execute via exact O(1) 27-neighbor cell queries.
+	inv_cell := 1.0 / max(max_d, f32(1e-4))
+	v_grid := make(map[[3]i32][dynamic]int, len(mesh.bind_vertices), context.temp_allocator)
+	for bv, j in mesh.bind_vertices {
+		p := bv.position
+		key := [3]i32{
+			i32(math.floor(p.x * inv_cell)),
+			i32(math.floor(p.y * inv_cell)),
+			i32(math.floor(p.z * inv_cell)),
+		}
+		if bucket, ok := &v_grid[key]; ok {
+			append(bucket, j)
+		} else {
+			nb := make([dynamic]int, 0, 4, context.temp_allocator)
+			append(&nb, j)
+			v_grid[key] = nb
+		}
+	}
+	coinc_targets := make([dynamic]int, 0, 8, context.temp_allocator)
+
 	for i in 0 ..< len(mesh.bind_vertices) {
 		src_w: f32 = 0.0
-		sv_src := adm.custom_skin[i]
+		sv_src := src_skin[i]
 		for k in 0 ..< 4 {
 			if int(sv_src.joints[k]) == src_j_idx {
 				src_w = sv_src.weights[k]
@@ -2158,94 +2540,121 @@ armature_mirror_bone_and_weights :: proc(adm: ^ArmatureDeformedMesh, bone_h: eng
 		p_src := mesh.bind_vertices[i].position
 		p_target := [3]f32{-p_src.x, p_src.y, p_src.z}
 
-		// Find closest vertex in bind vertices
+		// Find closest vertex within `max_d` via O(1) 27-neighbor spatial hash query
 		best_j := -1
-		best_d2: f32 = 1e20
-
-		// Fast windowed check
-		eps := f32(0.015) // 15mm tolerance window
-		for j in 0 ..< len(mesh.bind_vertices) {
-			pj := mesh.bind_vertices[j].position
-			if abs(pj.y - p_target.y) > eps do continue
-			if abs(pj.z - p_target.z) > eps do continue
-			if abs(pj.x - p_target.x) > eps do continue
-
-			d2 := linalg.length2(pj - p_target)
-			if d2 < best_d2 {
-				best_d2 = d2
-				best_j = j
-			}
-		}
-
-		// Fallback check across all vertices
-		if best_j < 0 {
-			for j in 0 ..< len(mesh.bind_vertices) {
-				pj := mesh.bind_vertices[j].position
-				d2 := linalg.length2(pj - p_target)
-				if d2 < best_d2 {
-					best_d2 = d2
-					best_j = j
+		best_d2 := max_d2
+		tcx := i32(math.floor(p_target.x * inv_cell))
+		tcy := i32(math.floor(p_target.y * inv_cell))
+		tcz := i32(math.floor(p_target.z * inv_cell))
+		for dz in i32(-1) ..= i32(1) {
+			for dy in i32(-1) ..= i32(1) {
+				for dx in i32(-1) ..= i32(1) {
+					bucket, ok := v_grid[{tcx + dx, tcy + dy, tcz + dz}]
+					if !ok do continue
+					for j in bucket {
+						d2 := linalg.length2(mesh.bind_vertices[j].position - p_target)
+						if d2 < best_d2 {
+							best_d2 = d2
+							best_j = j
+						}
+					}
 				}
 			}
 		}
 
-		if best_j >= 0 && best_d2 < 0.0025 { // within 5 cm threshold
-			sv_opp := &adm.custom_skin[best_j]
-
-			// Assign slot for opp_j_idx
-			slot := -1
-			for k in 0 ..< 4 {
-				if int(sv_opp.joints[k]) == opp_j_idx {
-					slot = k
-					break
+		if best_j >= 0 && best_d2 < max_d2 {
+			// Gather ALL coincident vertices at `best_p` via O(1) 27-neighbor lookup so split UV/hard-normal seams never tear!
+			best_p := mesh.bind_vertices[best_j].position
+			clear(&coinc_targets)
+			bcx := i32(math.floor(best_p.x * inv_cell))
+			bcy := i32(math.floor(best_p.y * inv_cell))
+			bcz := i32(math.floor(best_p.z * inv_cell))
+			for dz in i32(-1) ..= i32(1) {
+				for dy in i32(-1) ..= i32(1) {
+					for dx in i32(-1) ..= i32(1) {
+						bucket, ok := v_grid[{bcx + dx, bcy + dy, bcz + dz}]
+						if !ok do continue
+						for tj in bucket {
+							if tj != best_j {
+								ptj := mesh.bind_vertices[tj].position
+								if abs(ptj.x - best_p.x) > coinc_eps || abs(ptj.y - best_p.y) > coinc_eps || abs(ptj.z - best_p.z) > coinc_eps do continue
+								if linalg.length2(ptj - best_p) > coinc_eps2 do continue
+							}
+							append(&coinc_targets, tj)
+						}
+					}
 				}
 			}
-			if slot < 0 {
-				min_k := 0
-				min_val: f32 = 999.0
+			for tj in coinc_targets {
+				sv_opp := &adm.custom_skin[tj]
+
+				// Assign slot for opp_j_idx
+				slot := -1
 				for k in 0 ..< 4 {
-					if sv_opp.weights[k] < 0.001 {
-						min_k = k
+					if int(sv_opp.joints[k]) == opp_j_idx {
+						slot = k
 						break
 					}
-					if sv_opp.weights[k] < min_val {
-						min_val = sv_opp.weights[k]
-						min_k = k
-					}
 				}
-				slot = min_k
-				sv_opp.joints[slot] = u16(opp_j_idx)
-			}
+				if slot < 0 {
+					min_k := 0
+					min_val: f32 = 999.0
+					for k in 0 ..< 4 {
+						if sv_opp.weights[k] < 0.001 {
+							min_k = k
+							break
+						}
+						if sv_opp.weights[k] < min_val {
+							min_val = sv_opp.weights[k]
+							min_k = k
+						}
+					}
+					slot = min_k
+					sv_opp.joints[slot] = u16(opp_j_idx)
+				}
 
-			sv_opp.weights[slot] = src_w
+				sv_opp.weights[slot] = src_w
 
-			// Scale other slots to sum to 1.0 - src_w
-			rem := max(0.0, 1.0 - src_w)
-			other_sum: f32 = 0.0
-			for k in 0 ..< 4 {
-				if k != slot do other_sum += sv_opp.weights[k]
-			}
-			if other_sum > 0.001 {
+				// Scale other slots to sum to 1.0 - src_w
+				rem := max(0.0, 1.0 - src_w)
+				other_sum: f32 = 0.0
 				for k in 0 ..< 4 {
-					if k != slot {
-						sv_opp.weights[k] = (sv_opp.weights[k] / other_sum) * rem
+					if k != slot do other_sum += sv_opp.weights[k]
+				}
+				if other_sum > 0.001 {
+					for k in 0 ..< 4 {
+						if k != slot {
+							sv_opp.weights[k] = (sv_opp.weights[k] / other_sum) * rem
+						}
+					}
+				} else {
+					if opp_parent_j_idx >= 0 && opp_parent_j_idx != opp_j_idx && rem > 0.001 {
+						p_slot := (slot + 1) % 4
+						for k in 0 ..< 4 {
+							if k != slot && int(sv_opp.joints[k]) == opp_parent_j_idx {
+								p_slot = k
+								break
+							}
+						}
+						sv_opp.joints[p_slot] = u16(opp_parent_j_idx)
+						sv_opp.weights[p_slot] = rem
+					} else {
+						sv_opp.weights[slot] = 1.0
 					}
 				}
-			} else {
-				p_slot := (slot + 1) % 4
-				sv_opp.weights[p_slot] = rem
-			}
 
-			// Enforce partition of unity
-			tot: f32 = 0.0
-			for k in 0 ..< 4 do tot += sv_opp.weights[k]
-			if tot > 0.001 {
-				for k in 0 ..< 4 do sv_opp.weights[k] /= tot
+				// Enforce partition of unity
+				tot: f32 = 0.0
+				for k in 0 ..< 4 do tot += sv_opp.weights[k]
+				if tot > 0.001 {
+					for k in 0 ..< 4 do sv_opp.weights[k] /= tot
+				}
 			}
 		}
 	}
 
-	adm.posed_frame = 0
+	adm.custom_skin_dirty = len(adm.custom_skin) > 0
+	adm.posed_frame = max(u64)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	return true
 }
@@ -2273,14 +2682,8 @@ instantiate_gltf_model_auto :: proc(
 	mesh, mok := engine.mesh_load(mesh_guid, 0)
 	is_skeletal = mok && mesh != nil && engine.mesh_is_skinned(mesh)
 	if !is_skeletal {
-		if source_path, pok := engine.asset_db_get_path(uuid.Identifier(mesh_guid)); pok && len(source_path) > 0 {
-			path_c := strings.clone_to_cstring(source_path, context.temp_allocator)
-			opts := cgltf.options{}
-			if data, parse_res := cgltf.parse_file(opts, path_c); parse_res == .success {
-				is_skeletal = len(data.skins) > 0
-				cgltf.free(data)
-			}
-		}
+		_, _, _, skel_ok := engine.mesh_load_skeleton(mesh_guid, 0, context.temp_allocator)
+		is_skeletal = skel_ok
 	}
 
 	new_tH = engine.transform_new(safe_name, parent)
@@ -2337,24 +2740,33 @@ armature_extract_posed_local_geometry :: proc(
 		return nil, nil, {}, false
 	}
 	_, adm := engine.transform_get_comp(target_h, ArmatureDeformedMesh)
-	if adm == nil || !adm.enabled || engine.asset_guid_is_empty(adm.mesh) {
+	if adm == nil || !adm.enabled {
 		return nil, nil, {}, false
 	}
-	mesh, mok := engine.mesh_load(adm.mesh, adm.bound_part)
+	resolved_guid, resolved_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref {
+		return nil, nil, {}, false
+	}
+	mesh, mok := engine.mesh_load(resolved_guid, resolved_part)
 	if !mok || mesh == nil || len(mesh.bind_vertices) < 3 || len(mesh.bind_indices) < 3 {
 		return nil, nil, {}, false
 	}
 	if engine.mesh_is_skinned(mesh) {
 		if !adm.bound_ready || !_adm_joints_alive(adm) {
-			_ = _adm_bind(adm, mesh, adm.mesh, adm.bound_part, target_h)
+			_ = _adm_bind(adm, mesh, resolved_guid, resolved_part, target_h)
 		}
 		if adm.bound_ready {
-			_adm_skin_pose(adm, mesh, target_h)
+			_adm_skin_pose(adm, mesh, target_h, force_cpu = true)
 		}
 	}
 
 	tw := engine.transform_world(target_h)
-	inv_model := linalg.inverse(engine.trs_matrix(tw.position, tw.rotation, tw.scale))
+	model := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
+	if abs(linalg.determinant(model)) <= 1e-12 {
+		return nil, nil, {}, false
+	}
+	inv_model := linalg.inverse(model)
+	norm_model := linalg.transpose(model)
 
 	src_v := adm.posed[:] if (len(adm.posed) == len(mesh.bind_vertices) && engine.mesh_is_skinned(mesh)) else mesh.bind_vertices
 	out_v := make([]gfx.Vertex, len(src_v), allocator)
@@ -2362,15 +2774,16 @@ armature_extract_posed_local_geometry :: proc(
 		out_v[i] = v
 		if len(adm.posed) == len(mesh.bind_vertices) && engine.mesh_is_skinned(mesh) {
 			// `adm.posed` vertices are in world space; transform back to `target_h` local space!
+			// Normals use `(inv_model^-1)^T = transpose(model)` for exact non-uniform/mirrored scale.
 			lp4 := inv_model * [4]f32{v.position.x, v.position.y, v.position.z, 1.0}
-			ln4 := inv_model * [4]f32{v.normal.x, v.normal.y, v.normal.z, 0.0}
+			ln4 := norm_model * [4]f32{v.normal.x, v.normal.y, v.normal.z, 0.0}
 			out_v[i].position = lp4.xyz
 			out_v[i].normal   = linalg.normalize0(ln4.xyz)
 		}
 	}
 	out_i := make([]u32, len(mesh.bind_indices), allocator)
 	copy(out_i, mesh.bind_indices)
-	return out_v, out_i, adm.mesh, true
+	return out_v, out_i, resolved_guid, true
 }
 
 // Ensures `adm.posed` is bound and evaluated for the current bone transforms, returning world-space posed vertices,
@@ -2378,23 +2791,24 @@ armature_extract_posed_local_geometry :: proc(
 armature_ensure_posed_world_geometry :: proc(
 	adm: ^ArmatureDeformedMesh,
 ) -> (world_verts: []gfx.Vertex, indices: []u32, mesh: ^engine.Mesh, ok: bool) {
-	if adm == nil || engine.asset_guid_is_empty(adm.mesh) do return nil, nil, nil, false
+	resolved_guid, resolved_part, has_ref := armature_resolve_mesh_ref(adm)
+	if !has_ref do return nil, nil, nil, false
 	w := engine.ctx_world()
 	if w == nil do return nil, nil, nil, false
 	owner_h := engine.Transform_Handle(adm.owner)
 	if owner_h == {} || !engine.pool_valid(&w.transforms, engine.Handle(owner_h)) do return nil, nil, nil, false
 
-	m, mok := engine.mesh_load(adm.mesh, adm.bound_part)
+	m, mok := engine.mesh_load(resolved_guid, resolved_part)
 	if !mok || m == nil || len(m.bind_vertices) < 3 || len(m.bind_indices) < 3 {
 		return nil, nil, nil, false
 	}
 	if engine.mesh_is_skinned(m) {
 		if !adm.bound_ready || !_adm_joints_alive(adm) {
-			_ = _adm_bind(adm, m, adm.mesh, adm.bound_part, owner_h)
+			_ = _adm_bind(adm, m, resolved_guid, resolved_part, owner_h)
 		}
 		if adm.bound_ready {
-			adm.posed_frame = 0
-			_adm_skin_pose(adm, m, owner_h)
+			adm.posed_frame = max(u64)
+			_adm_skin_pose(adm, m, owner_h, force_cpu = true)
 		}
 	}
 	if len(adm.posed) == len(m.bind_vertices) {

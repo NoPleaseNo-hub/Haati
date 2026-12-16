@@ -15,6 +15,8 @@ package engine
 // std140 layout (member names/offsets/block size) is stored in the artifact
 // and fed per-draw from Material.properties.
 
+import "core:encoding/endian"
+import "core:mem"
 import "core:strings"
 
 @(typ_guid={guid="fa4de399-c86a-47fa-821f-ddd6276562ad"})
@@ -42,13 +44,18 @@ Shader_Texture :: struct {
 
 // Fragment sampler slots the engine will bind per draw (SDL_GPU wants the
 // exact count the pipeline declares). Shaders with more samplers fail import.
-SHADER_MAX_SAMPLERS             :: 12
-SHADER_PROBE_SAMPLER_BINDING    :: 6
-SHADER_SHADOW_SAMPLER_BINDING   :: 7
-SHADER_DDGI_IRRADIANCE_BINDING  :: 8
-SHADER_DDGI_DEPTH_BINDING       :: 9
-SHADER_WORLD_SDF_NEAR_BINDING   :: 10
-SHADER_WORLD_SDF_FAR_BINDING    :: 11
+// Slots 0..9 are user material textures (10 samplers); slots 10..15 are engine globals.
+SHADER_MAX_SAMPLERS             :: 16
+SHADER_USER_MAX_SAMPLERS        :: 10
+SHADER_PROBE_SAMPLER_BINDING    :: 10
+SHADER_SHADOW_SAMPLER_BINDING   :: 11
+SHADER_DDGI_IRRADIANCE_BINDING  :: 12
+SHADER_DDGI_DEPTH_BINDING       :: 13
+SHADER_WORLD_SDF_NEAR_BINDING   :: 14
+SHADER_WORLD_SDF_FAR_BINDING    :: 15
+
+// Artifact header flags bitmask.
+SHADER_ARTIFACT_FLAG_WRITES_ALBEDO :: u32(1 << 0)
 
 // Artifact layout (little-endian): header | spirv | msl | property table
 // (per property: offset u32 | size u32 | name_len u32 | name bytes) |
@@ -62,9 +69,12 @@ SHADER_WORLD_SDF_FAR_BINDING    :: 11
 // v8 upgraded the 4096x4096 shadow atlas to variable-resolution 2048px CSM,
 // world-space normal-offset bias, 3x3 bilinear tent PCF, and cascade cross-fade;
 // v9 added DDGI toroidal irradiance/depth atlas bindings (slots 8 & 9) & LightUBO v9;
-// v10 added 2-cascade World SDF 3D sampler bindings (slots 10 & 11) & LightUBO v10.
+// v10 added 2-cascade World SDF 3D sampler bindings (slots 10 & 11) & LightUBO v10;
+// v11 bumped SHADER_MAX_SAMPLERS to 16 (slots 0..9 user textures, 10..15 engine globals)
+// and added `flags` reflecting MRT `out_albedo` (`location = 1`) for SSR parity.
+// v12 removed dead DDGI UBO fields & sampler bindings from `LightUBO` (`lighting_common.glsl`).
 // Stale artifacts fail the magic check and shader_load reimports from source.
-SHADER_ARTIFACT_MAGIC :: "MHSHDR10"
+SHADER_ARTIFACT_MAGIC :: "MHSHDR12"
 
 Shader_Artifact_Header :: struct #packed {
     magic:               [8]u8,
@@ -75,6 +85,7 @@ Shader_Artifact_Header :: struct #packed {
     block_size:          u32, // material UBO byte size; 0 = no property block
     property_count:      u32,
     texture_count:       u32,
+    flags:               u32, // SHADER_ARTIFACT_FLAG_*
 }
 
 
@@ -84,7 +95,7 @@ Shader_Artifact_Header :: struct #packed {
 _shader_artifact_parse :: proc(blob: []u8, allocator := context.allocator) -> (header: Shader_Artifact_Header, spv: []u8, msl: []u8, properties: []Shader_Property, textures: []Shader_Texture, ok: bool) {
     hdr_sz := u64(size_of(Shader_Artifact_Header))
     if u64(len(blob)) < hdr_sz do return
-    header = (^Shader_Artifact_Header)(raw_data(blob))^
+    mem.copy_non_overlapping(&header, raw_data(blob), size_of(Shader_Artifact_Header))
     if string(header.magic[:]) != SHADER_ARTIFACT_MAGIC do return
     payload_start := hdr_sz + u64(header.spv_len) + u64(header.msl_len)
     if payload_start > u64(len(blob)) do return
@@ -108,9 +119,10 @@ _shader_artifact_parse :: proc(blob: []u8, allocator := context.allocator) -> (h
     props = make([dynamic]Shader_Property, 0, int(header.property_count), allocator)
     for _ in 0 ..< header.property_count {
         if len(blob) - cursor < 12 do return
-        offset := (^u32)(raw_data(blob[cursor:]))^
-        size := (^u32)(raw_data(blob[cursor + 4:]))^
-        name_len_u32 := (^u32)(raw_data(blob[cursor + 8:]))^
+        offset, ok_o := endian.get_u32(blob[cursor : cursor + 4], .Little)
+        size, ok_s := endian.get_u32(blob[cursor + 4 : cursor + 8], .Little)
+        name_len_u32, ok_n := endian.get_u32(blob[cursor + 8 : cursor + 12], .Little)
+        if !ok_o || !ok_s || !ok_n do return
         cursor += 12
         if u64(name_len_u32) > u64(len(blob) - cursor) do return
         name_len := int(name_len_u32)
@@ -124,8 +136,9 @@ _shader_artifact_parse :: proc(blob: []u8, allocator := context.allocator) -> (h
     texs = make([dynamic]Shader_Texture, 0, int(header.texture_count), allocator)
     for _ in 0 ..< header.texture_count {
         if len(blob) - cursor < 8 do return
-        binding := (^u32)(raw_data(blob[cursor:]))^
-        name_len_u32 := (^u32)(raw_data(blob[cursor + 4:]))^
+        binding, ok_b := endian.get_u32(blob[cursor : cursor + 4], .Little)
+        name_len_u32, ok_n := endian.get_u32(blob[cursor + 4 : cursor + 8], .Little)
+        if !ok_b || !ok_n do return
         cursor += 8
         if u64(name_len_u32) > u64(len(blob) - cursor) do return
         name_len := int(name_len_u32)

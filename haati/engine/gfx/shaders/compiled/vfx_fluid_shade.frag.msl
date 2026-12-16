@@ -1,0 +1,367 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FluidShadeUBO
+{
+    float4x4 u_inv_proj;
+    float4x4 u_inv_view;
+    float4 inv_res_params;
+    float4 sun_dir_amb;
+    float4 sun_col_gel;
+    float4 sky_top;
+    float4 sky_horizon;
+};
+
+struct main0_out
+{
+    float4 out_fluid [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 reconstruct_view_pos(thread const float2& uv, thread const float& linear_z, constant FluidShadeUBO& v_55)
+{
+    float2 ndc = float2((uv.x * 2.0) - 1.0, ((1.0 - uv.y) * 2.0) - 1.0);
+    float4 p = v_55.u_inv_proj * float4(ndc, 0.5, 1.0);
+    float3 ray = p.xyz / float3(fast::max(p.w, 9.9999999747524270787835121154785e-07));
+    float scale = linear_z / fast::max(-ray.z, 9.9999997473787516355514526367188e-05);
+    return ray * scale;
+}
+
+static inline __attribute__((always_inline))
+float linearize_scene_z(thread const float2& uv, thread const float& d01, constant FluidShadeUBO& v_55)
+{
+    float2 ndc = float2((uv.x * 2.0) - 1.0, ((1.0 - uv.y) * 2.0) - 1.0);
+    float4 p = v_55.u_inv_proj * float4(ndc, d01, 1.0);
+    return fast::max(-(p.z / fast::max(p.w, 9.9999999747524270787835121154785e-07)), 0.001000000047497451305389404296875);
+}
+
+static inline __attribute__((always_inline))
+float2 sample_probe_atlas_uv(thread const float3& dir, thread const int& slot)
+{
+    float ax = abs(dir.x);
+    float ay = abs(dir.y);
+    float az = abs(dir.z);
+    int face = 0;
+    float2 fuv = float2(0.5);
+    if ((ax >= ay) && (ax >= az))
+    {
+        if (dir.x >= 0.0)
+        {
+            face = 0;
+            fuv = float2(0.5 + (0.5 * (dir.z / fast::max(ax, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(ax, 9.9999999747524270787835121154785e-07))));
+        }
+        else
+        {
+            face = 1;
+            fuv = float2(0.5 - (0.5 * (dir.z / fast::max(ax, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(ax, 9.9999999747524270787835121154785e-07))));
+        }
+    }
+    else
+    {
+        if (ay >= az)
+        {
+            if (dir.y >= 0.0)
+            {
+                face = 2;
+                fuv = float2(0.5 + (0.5 * (dir.x / fast::max(ay, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.z / fast::max(ay, 9.9999999747524270787835121154785e-07))));
+            }
+            else
+            {
+                face = 3;
+                fuv = float2(0.5 + (0.5 * (dir.x / fast::max(ay, 9.9999999747524270787835121154785e-07))), 0.5 + (0.5 * (dir.z / fast::max(ay, 9.9999999747524270787835121154785e-07))));
+            }
+        }
+        else
+        {
+            if (dir.z >= 0.0)
+            {
+                face = 4;
+                fuv = float2(0.5 - (0.5 * (dir.x / fast::max(az, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(az, 9.9999999747524270787835121154785e-07))));
+            }
+            else
+            {
+                face = 5;
+                fuv = float2(0.5 + (0.5 * (dir.x / fast::max(az, 9.9999999747524270787835121154785e-07))), 0.5 - (0.5 * (dir.y / fast::max(az, 9.9999999747524270787835121154785e-07))));
+            }
+        }
+    }
+    float2 local_uv = fast::clamp(fuv, float2(0.0078125), float2(0.9921875));
+    int col = ((slot % 4) * 6) + face;
+    int row = slot / 4;
+    float2 px = float2(float(col * 64) + (local_uv.x * 64.0), float(row * 64) + (local_uv.y * 64.0));
+    return px / float2(2048.0);
+}
+
+static inline __attribute__((always_inline))
+float3 eval_env_reflection(thread const float3& R_ws, constant FluidShadeUBO& v_55, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr)
+{
+    float3 _313;
+    if (v_55.sky_top.w > 0.5)
+    {
+        _313 = float3(0.039999999105930328369140625, 0.0500000007450580596923828125, 0.070000000298023223876953125);
+    }
+    else
+    {
+        _313 = fast::max(v_55.sky_top.xyz, float3(0.0199999995529651641845703125));
+    }
+    float3 sky_up = _313;
+    float3 _333;
+    if (v_55.sky_top.w > 0.5)
+    {
+        _333 = float3(0.07999999821186065673828125, 0.0900000035762786865234375, 0.119999997317790985107421875);
+    }
+    else
+    {
+        _333 = fast::max(v_55.sky_horizon.xyz, float3(0.0199999995529651641845703125));
+    }
+    float3 sky_hor = _333;
+    float3 gnd_col = sky_hor * 0.25;
+    float3 _354;
+    if (R_ws.y >= 0.0)
+    {
+        _354 = mix(sky_hor, sky_up, float3(pow(fast::clamp(R_ws.y, 0.0, 1.0), 0.550000011920928955078125)));
+    }
+    else
+    {
+        _354 = mix(sky_hor, gnd_col, float3(fast::clamp((-R_ws.y) * 1.39999997615814208984375, 0.0, 1.0)));
+    }
+    float3 env_sky = _354;
+    int _383;
+    if (v_55.inv_res_params.w >= (-0.5))
+    {
+        _383 = int(floor(v_55.inv_res_params.w + 0.5));
+    }
+    else
+    {
+        _383 = -1;
+    }
+    int p_slot = _383;
+    bool _398 = (p_slot >= 0) && (p_slot < 64);
+    bool _405;
+    if (_398)
+    {
+        _405 = v_55.sky_horizon.w > 0.00999999977648258209228515625;
+    }
+    else
+    {
+        _405 = _398;
+    }
+    if (_405)
+    {
+        float3 param = R_ws;
+        int param_1 = p_slot;
+        float2 puv = sample_probe_atlas_uv(param, param_1);
+        float3 p_col = u_probe_atlas.sample(u_probe_atlasSmplr, puv).xyz;
+        bool _427 = !any(isnan(p_col));
+        bool _434;
+        if (_427)
+        {
+            _434 = !any(isinf(p_col));
+        }
+        else
+        {
+            _434 = _427;
+        }
+        if (_434)
+        {
+            p_col = fast::clamp(p_col, float3(0.0), float3(12.0));
+            return mix(env_sky, p_col * v_55.sky_horizon.w, float3(0.800000011920928955078125));
+        }
+    }
+    return env_sky;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FluidShadeUBO& v_55 [[buffer(0)]], texture2d<float> u_fluid_depth [[texture(0)]], texture2d<float> u_fluid_thick [[texture(1)]], texture2d<float> u_hdr [[texture(2)]], texture2d<float> u_scene_depth [[texture(3)]], texture2d<float> u_probe_atlas [[texture(4)]], sampler u_fluid_depthSmplr [[sampler(0)]], sampler u_fluid_thickSmplr [[sampler(1)]], sampler u_hdrSmplr [[sampler(2)]], sampler u_scene_depthSmplr [[sampler(3)]], sampler u_probe_atlasSmplr [[sampler(4)]])
+{
+    main0_out out = {};
+    float d0 = u_fluid_depth.sample(u_fluid_depthSmplr, in.frag_uv).x;
+    if (d0 <= 9.9999997473787516355514526367188e-05)
+    {
+        out.out_fluid = float4(0.0);
+        return out;
+    }
+    float4 th_raw = u_fluid_thick.sample(u_fluid_thickSmplr, in.frag_uv);
+    float thick = fast::max(th_raw.w, 0.0);
+    if (thick <= 0.0040000001899898052215576171875)
+    {
+        out.out_fluid = float4(0.0);
+        return out;
+    }
+    float3 tint = fast::clamp(th_raw.xyz / float3(fast::max(thick, 9.9999997473787516355514526367188e-05)), float3(0.0199999995529651641845703125), float3(6.0));
+    float2 px = v_55.inv_res_params.xy;
+    float2 param = in.frag_uv;
+    float param_1 = d0;
+    float3 P0 = reconstruct_view_pos(param, param_1, v_55);
+    float dR = u_fluid_depth.sample(u_fluid_depthSmplr, fast::clamp(in.frag_uv + float2(px.x, 0.0), float2(0.0), float2(1.0))).x;
+    float dL = u_fluid_depth.sample(u_fluid_depthSmplr, fast::clamp(in.frag_uv - float2(px.x, 0.0), float2(0.0), float2(1.0))).x;
+    float dD = u_fluid_depth.sample(u_fluid_depthSmplr, fast::clamp(in.frag_uv + float2(0.0, px.y), float2(0.0), float2(1.0))).x;
+    float dU = u_fluid_depth.sample(u_fluid_depthSmplr, fast::clamp(in.frag_uv - float2(0.0, px.y), float2(0.0), float2(1.0))).x;
+    float3 ddx = float3(1.0, 0.0, 0.0);
+    bool hasR = dR > 9.9999997473787516355514526367188e-05;
+    bool hasL = dL > 9.9999997473787516355514526367188e-05;
+    if (hasR && hasL)
+    {
+        float2 param_2 = in.frag_uv + float2(px.x, 0.0);
+        float param_3 = dR;
+        float3 dxR = reconstruct_view_pos(param_2, param_3, v_55) - P0;
+        float2 param_4 = in.frag_uv - float2(px.x, 0.0);
+        float param_5 = dL;
+        float3 dxL = P0 - reconstruct_view_pos(param_4, param_5, v_55);
+        ddx = select(dxL, dxR, bool3(abs(dR - d0) < abs(dL - d0)));
+    }
+    else
+    {
+        if (hasR)
+        {
+            float2 param_6 = in.frag_uv + float2(px.x, 0.0);
+            float param_7 = dR;
+            ddx = reconstruct_view_pos(param_6, param_7, v_55) - P0;
+        }
+        else
+        {
+            if (hasL)
+            {
+                float2 param_8 = in.frag_uv - float2(px.x, 0.0);
+                float param_9 = dL;
+                ddx = P0 - reconstruct_view_pos(param_8, param_9, v_55);
+            }
+        }
+    }
+    float3 ddy = float3(0.0, -1.0, 0.0);
+    bool hasD = dD > 9.9999997473787516355514526367188e-05;
+    bool hasU = dU > 9.9999997473787516355514526367188e-05;
+    if (hasD && hasU)
+    {
+        float2 param_10 = in.frag_uv + float2(0.0, px.y);
+        float param_11 = dD;
+        float3 dyD = reconstruct_view_pos(param_10, param_11, v_55) - P0;
+        float2 param_12 = in.frag_uv - float2(0.0, px.y);
+        float param_13 = dU;
+        float3 dyU = P0 - reconstruct_view_pos(param_12, param_13, v_55);
+        ddy = select(dyU, dyD, bool3(abs(dD - d0) < abs(dU - d0)));
+    }
+    else
+    {
+        if (hasD)
+        {
+            float2 param_14 = in.frag_uv + float2(0.0, px.y);
+            float param_15 = dD;
+            ddy = reconstruct_view_pos(param_14, param_15, v_55) - P0;
+        }
+        else
+        {
+            if (hasU)
+            {
+                float2 param_16 = in.frag_uv - float2(0.0, px.y);
+                float param_17 = dU;
+                ddy = P0 - reconstruct_view_pos(param_16, param_17, v_55);
+            }
+        }
+    }
+    float3 n_raw = cross(ddx, -ddy);
+    float n_len2 = dot(n_raw, n_raw);
+    float3 _722;
+    if (n_len2 > 1.0000000133514319600180897396058e-10)
+    {
+        _722 = n_raw * rsqrt(n_len2);
+    }
+    else
+    {
+        _722 = float3(0.0, 0.0, 1.0);
+    }
+    float3 N_vs = _722;
+    if (N_vs.z < 0.0)
+    {
+        N_vs = -N_vs;
+    }
+    float3 V_vs = normalize(-P0);
+    float3x3 inv_v3 = float3x3(v_55.u_inv_view[0].xyz, v_55.u_inv_view[1].xyz, v_55.u_inv_view[2].xyz);
+    float3 N_ws = normalize(inv_v3 * N_vs);
+    float3 V_ws = normalize(inv_v3 * V_vs);
+    float ndv = fast::max(dot(N_ws, V_ws), 0.001000000047497451305389404296875);
+    float2 refr_off = float2(N_vs.x, -N_vs.y) * fast::clamp(thick * v_55.inv_res_params.z, 0.0040000001899898052215576171875, 0.0419999994337558746337890625);
+    float2 refr_uv = fast::clamp(in.frag_uv + refr_off, float2(0.001000000047497451305389404296875), float2(0.999000012874603271484375));
+    float refr_scene_d01 = u_scene_depth.sample(u_scene_depthSmplr, refr_uv).x;
+    float2 param_18 = refr_uv;
+    float param_19 = refr_scene_d01;
+    float refr_scene_z = linearize_scene_z(param_18, param_19, v_55);
+    if (refr_scene_z < (d0 - 0.119999997317790985107421875))
+    {
+        refr_uv = in.frag_uv;
+    }
+    float3 bg_hdr = u_hdr.sample(u_hdrSmplr, refr_uv).xyz;
+    bool _819 = any(isnan(bg_hdr));
+    bool _826;
+    if (!_819)
+    {
+        _826 = any(isinf(bg_hdr));
+    }
+    else
+    {
+        _826 = _819;
+    }
+    if (_826)
+    {
+        bg_hdr = float3(0.0);
+    }
+    bg_hdr = fast::clamp(bg_hdr, float3(0.0), float3(16.0));
+    float3 absorb_coeff = fast::max(float3(1.0) - fast::clamp(tint, float3(0.0199999995529651641845703125), float3(0.980000019073486328125)), float3(0.039999999105930328369140625));
+    float3 transmit = exp(((-absorb_coeff) * thick) * 2.599999904632568359375);
+    float3 refracted = bg_hdr * transmit;
+    float3 _860;
+    if (length(v_55.sun_dir_amb.xyz) > 9.9999997473787516355514526367188e-05)
+    {
+        _860 = v_55.sun_dir_amb.xyz;
+    }
+    else
+    {
+        _860 = float3(0.449999988079071044921875, 0.800000011920928955078125, 0.3499999940395355224609375);
+    }
+    float3 L_ws = normalize(_860);
+    float3 sun_col = fast::max(v_55.sun_col_gel.xyz, float3(0.0));
+    float amb = fast::max(v_55.sun_dir_amb.w, 0.07999999821186065673828125);
+    float wrap_ndl = fast::clamp((dot(N_ws, L_ws) + 0.449999988079071044921875) / 1.4500000476837158203125, 0.0, 1.0);
+    float back_sss = pow(fast::clamp(dot(V_ws, (-L_ws) + (N_ws * 0.449999988079071044921875)), 0.0, 1.0), 3.0) * exp((-thick) * 0.85000002384185791015625);
+    float3 hemi_sky = mix(float3(0.0599999986588954925537109375, 0.07999999821186065673828125, 0.100000001490116119384765625), fast::max(v_55.sky_top.xyz, float3(0.14000000059604644775390625, 0.180000007152557373046875, 0.23999999463558197021484375)), float3((N_ws.y * 0.5) + 0.5));
+    float3 body_col = tint * ((sun_col * ((wrap_ndl * 0.7799999713897705078125) + (back_sss * 0.4199999868869781494140625))) + (hemi_sky * (0.2800000011920928955078125 + amb)));
+    float gel_opacity = fast::clamp((1.0 - exp((-thick) * fast::max(v_55.sun_col_gel.w, 0.800000011920928955078125))) * 0.920000016689300537109375, 0.0, 0.939999997615814208984375);
+    float3 base_liquid = mix(refracted, body_col, float3(gel_opacity));
+    float fresnel = 0.0350000001490116119384765625 + (0.964999973773956298828125 * pow(fast::clamp(1.0 - ndv, 0.0, 1.0), 5.0));
+    float3 R_ws = reflect(-V_ws, N_ws);
+    float3 param_20 = R_ws;
+    float3 env_refl = eval_env_reflection(param_20, v_55, u_probe_atlas, u_probe_atlasSmplr);
+    float3 hv = L_ws + V_ws;
+    float hv2 = dot(hv, hv);
+    float3 _992;
+    if (hv2 > 9.9999999392252902907785028219223e-09)
+    {
+        _992 = hv * rsqrt(hv2);
+    }
+    else
+    {
+        _992 = N_ws;
+    }
+    float3 H_ws = _992;
+    float ndh = fast::max(dot(N_ws, H_ws), 0.0);
+    float ndl = fast::max(dot(N_ws, L_ws), 0.0);
+    float alpha2 = 1.7850625226856209337711334228516e-05;
+    float denom = ((ndh * ndh) * (alpha2 - 1.0)) + 1.0;
+    float ggx_d = alpha2 / fast::max((3.1415927410125732421875 * denom) * denom, 9.9999997473787516355514526367188e-06);
+    float spec_vis = 0.25 / fast::max((ndv * ndl) + 0.07999999821186065673828125, 0.07999999821186065673828125);
+    float3 sun_spec = sun_col * fast::min(((ggx_d * spec_vis) * ndl) * (0.039999999105930328369140625 + (0.959999978542327880859375 * fresnel)), 8.0);
+    float3 rim_sheen = (mix(float3(0.85000002384185791015625, 0.939999997615814208984375, 1.0), (tint * 1.35000002384185791015625) + float3(0.25), float3(0.449999988079071044921875)) * pow(1.0 - ndv, 3.2000000476837158203125)) * 0.3499999940395355224609375;
+    float3 final_hdr = (mix(base_liquid, env_refl, float3(fast::clamp(fresnel * 0.87999999523162841796875, 0.0, 0.920000016689300537109375))) + sun_spec) + rim_sheen;
+    float cov = smoothstep(0.014999999664723873138427734375, 0.14000000059604644775390625, thick);
+    out.out_fluid = float4(final_hdr * cov, cov);
+    return out;
+}
+

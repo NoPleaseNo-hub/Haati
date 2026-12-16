@@ -62,7 +62,7 @@ GI_Probe_Settings :: struct {
 	predictive_lookahead:       bool                    `decor:tooltip(desc="Bias probe placement ahead along smoothed camera forward and velocity vectors with hysteresis anti-thrash.")`,
 	lookahead_forward_bias:     f32                     `decor:range(0.0, 0.75) decor:tooltip(desc="Fraction of probe grid reach shifted forward along the camera view direction.")`,
 	velocity_lead_sec:          f32                     `decor:range(0.0, 2.5) decor:tooltip(desc="Seconds of camera velocity lead added to the predictive probe anchor.")`,
-	void_mode:                  Void_Environment_Mode   `decor:header("Environment & Void") decor:tooltip(desc="Controls empty void background captured into cubemap probe faces (Void_Black by default).")`,
+	void_mode:                  Void_Environment_Mode   `decor:header("Environment & Void") decor:tooltip(desc="Controls empty void background captured into cubemap probe faces (Auto_From_Sun by default: sunlit exteriors reflect sky, dark sunless rooms stay pitch black).")`,
 	void_solid_color:           [4]f32                  `decor:color() decor:tooltip(desc="Void background color when Void Mode is Solid_Color.")`,
 	skybox_hdri_path:           string                  `decor:tooltip(desc="Asset path reserved for a future HDRI skybox when Void Mode is Skybox_HDRI.")`,
 	spec_intensity:             f32                     `decor:range(0.0, 3.0) decor:tooltip(desc="Specular reflection bounce multiplier sampled by Lit & PBR shaders.")`,
@@ -87,7 +87,7 @@ gi_probe_settings := GI_Probe_Settings{
 	predictive_lookahead       = true,
 	lookahead_forward_bias     = 0.40,
 	velocity_lead_sec          = 0.75,
-	void_mode                  = .Void_Black,
+	void_mode                  = .Auto_From_Sun,
 	void_solid_color           = {0.08, 0.09, 0.11, 1.0},
 	skybox_hdri_path           = "",
 	spec_intensity             = 1.0,
@@ -406,7 +406,8 @@ _probe_submit_eqs_for_cell :: proc(key: [3]i32, center: [3]f32, spacing: f32) ->
 		scorer_count  = 2,
 	}
 	desc.scorers[0] = {kind = .Wall_Clearance_3D, weight = 1.0}
-	desc.scorers[1] = {kind = .Distance_To_Target, weight = 0.2, invert = true}
+	// `invert = false` favors points CLOSER to cell center (`invert = true` favors distant kiting points).
+	desc.scorers[1] = {kind = .Distance_To_Target, weight = 0.2, invert = false}
 
 	qid := eqs_submit_query(desc, _probe_eqs_on_complete, req)
 	if qid == 0 {
@@ -454,17 +455,18 @@ _probe_hash_scene_lights :: proc() -> (hash_val: u64, light_count: int, has_dir_
 		if l.cast_shadows && l.intensity > 1e-4 && l.shadow_strength > 1e-4 {
 			has_shadow_caster = true
 		}
-		if l.kind == .Directional {
-			if l.intensity > 1e-4 {
-				has_dir_sun = true
-			}
-			mix_u32(&h, u32(l.kind))
-			mix_f32(&h, l.direction.x); mix_f32(&h, l.direction.y); mix_f32(&h, l.direction.z)
-			mix_f32(&h, l.color.x); mix_f32(&h, l.color.y); mix_f32(&h, l.color.z)
-			mix_f32(&h, l.intensity)
-			mix_u32(&h, l.cast_shadows ? 1 : 0)
-			mix_f32(&h, l.shadow_strength)
+		if l.kind == .Directional && l.intensity > 1e-4 {
+			has_dir_sun = true
 		}
+		mix_u32(&h, u32(l.kind))
+		mix_f32(&h, l.position.x); mix_f32(&h, l.position.y); mix_f32(&h, l.position.z)
+		mix_f32(&h, l.direction.x); mix_f32(&h, l.direction.y); mix_f32(&h, l.direction.z)
+		mix_f32(&h, l.color.x); mix_f32(&h, l.color.y); mix_f32(&h, l.color.z)
+		mix_f32(&h, l.intensity)
+		mix_f32(&h, l.range)
+		mix_f32(&h, l.inner_cos); mix_f32(&h, l.outer_cos)
+		mix_u32(&h, l.cast_shadows ? 1 : 0)
+		mix_f32(&h, l.shadow_strength)
 	}
 	return h, n, has_dir_sun, has_shadow_caster
 }
@@ -478,6 +480,7 @@ reflection_probes_notify_dynamic_emitter :: proc(pos: [3]f32, radius: f32) {
 		reach := radius + sl.radius
 		if linalg.length2(sl.pos - pos) <= reach * reach {
 			sl.dirty = true
+			sl.captured_mask = 0
 			sl.accum_passes = 0
 		}
 	}
@@ -627,11 +630,9 @@ reflection_probes_mark_all_dirty :: proc() {
 }
 
 reflection_probes_refresh_auto :: proc() {
+	// Bump generation ONLY — do NOT clear `eqs_reqs[i].in_use` here; active background workers still
+	// hold `&eqs_reqs[i]` and `_probe_eqs_on_complete` drops stale generations and releases `in_use` safely.
 	_probe_mgr.generation += 1
-	_probe_mgr.eqs_in_flight = 0
-	for &r in _probe_mgr.eqs_reqs {
-		r.in_use = false
-	}
 	if _probe_mgr.cells != nil {
 		prev_a := context.allocator
 		context.allocator = runtime.default_allocator()
@@ -649,11 +650,8 @@ reflection_probes_refresh_auto :: proc() {
 }
 
 reflection_probes_reset :: proc() {
+	// Bump generation ONLY so in-flight EQS workers retire their own `eqs_reqs[i]` slots without races.
 	_probe_mgr.generation += 1
-	_probe_mgr.eqs_in_flight = 0
-	for &r in _probe_mgr.eqs_reqs {
-		r.in_use = false
-	}
 	if _probe_mgr.cells != nil {
 		prev_a := context.allocator
 		context.allocator = runtime.default_allocator()
@@ -988,6 +986,7 @@ _probe_schedule_slots :: proc(w: ^World, cam_pos, predicted_pos: [3]f32, anchor_
 		sl.radius         = d.radius
 		sl.box_min        = d.box_min
 		sl.box_max        = d.box_max
+		prev_intensity   := sl.intensity
 		sl.box_projection = d.box_projection
 		sl.intensity      = d.intensity
 		sl.diffuse_boost  = d.diffuse_boost
@@ -1003,7 +1002,7 @@ _probe_schedule_slots :: proc(w: ^World, cam_pos, predicted_pos: [3]f32, anchor_
 			sl.valid_fade    = 1.0
 			sl.accum_passes  = 6
 			sl.captured_mask = 0x3F
-		} else if was_new || big_jump {
+		} else if was_new || big_jump || (d.tier == .Manual && prev_intensity <= 1e-4) {
 			sl.valid = false
 			sl.dirty = true
 			sl.accum_passes = 0
@@ -1041,9 +1040,10 @@ _probe_upload_uniforms :: proc(has_lighting: bool) {
 	sky_top_lin := _srgb_to_linear_rgb(gi_probe_settings.sky_top_color)
 	sky_hor_lin := _srgb_to_linear_rgb(gi_probe_settings.sky_horizon_color)
 
+	enable_amb_enclosure := gi_any_sdf_gi_is_active() || graphics_settings.ambient_enclosure_when_gi_off
 	u := gfx.Probe_Uniform_Data{
 		probe_sky_top     = {sky_top_lin.x, sky_top_lin.y, sky_top_lin.z, 1.0 / f32(gfx.PROBE_ATLAS_SIZE)},
-		probe_sky_horizon = {sky_hor_lin.x, sky_hor_lin.y, sky_hor_lin.z, 1.0},
+		probe_sky_horizon = {sky_hor_lin.x, sky_hor_lin.y, sky_hor_lin.z, 1.0 if enable_amb_enclosure else 0.0},
 	}
 
 	if !enabled {
@@ -1109,10 +1109,11 @@ _probe_upload_uniforms :: proc(has_lighting: bool) {
 		}
 	}
 
-	diff_gi := max(gi_probe_settings.diffuse_gi_intensity, 0.0)
-	if gi_any_sdf_gi_is_active() || graphics_settings.gi_solver_mode == .Off {
-		// Mini-Lumen / VXGI (or Off) owns indirect diffuse GI; keep specular probes without double-adding diffuse cubemaps.
-		diff_gi = 0.0
+	// Screen-Probe Lumen / Cascaded SDFGI owns indirect diffuse GI; when GI Solver is Off,
+	// probe diffuse GI stays disabled by default unless explicitly opted in via Graphics Settings.
+	diff_gi: f32 = 0.0
+	if !gi_any_sdf_gi_is_active() && graphics_settings.probe_diffuse_gi_when_gi_off {
+		diff_gi = max(gi_probe_settings.diffuse_gi_intensity, 0.0)
 	}
 	u.probe_info = {
 		f32(out_n),

@@ -91,13 +91,18 @@ _gradient_editor :: proc(g: ^engine.Gradient) {
 		_grad_sel = hover_key
 		_grad_dragging = hover_key >= 0
 	}
-	if _grad_dragging && _grad_sel >= 0 && im.IsItemActive() {
-		k := &g.keys[_grad_sel]
-		t := clamp((mouse.x - p0.x) / BW, 0, 1)
-		if _grad_sel > 0 do t = max(t, g.keys[_grad_sel - 1].t + 0.001)
-		if _grad_sel < len(g.keys) - 1 do t = min(t, g.keys[_grad_sel + 1].t - 0.001)
-		k.t = t
-		changed = true
+	if _grad_dragging && im.IsItemActive() {
+		if _grad_sel >= 0 && _grad_sel < len(g.keys) {
+			k := &g.keys[_grad_sel]
+			t := clamp((mouse.x - p0.x) / BW, 0, 1)
+			if _grad_sel > 0 do t = max(t, g.keys[_grad_sel - 1].t + 0.001)
+			if _grad_sel < len(g.keys) - 1 do t = min(t, g.keys[_grad_sel + 1].t - 0.001)
+			k.t = t
+			changed = true
+		} else {
+			_grad_sel = -1
+			_grad_dragging = false
+		}
 	}
 	if im.IsItemDeactivated() do _grad_dragging = false
 

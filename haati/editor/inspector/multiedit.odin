@@ -217,19 +217,16 @@ multi_probe_field :: proc(field_ptr: rawptr, field_tid: typeid, offset: uintptr)
 
 	elem_size, elem_count := _scalar_array_shape(field_tid)
 
-	self_json := undo.capture_json(field_ptr, field_tid)
+	self_json := undo.capture_json(field_ptr, field_tid, context.temp_allocator)
 	if self_json == nil do return
-	defer delete(self_json)
 
 	for peer in _multi_peers {
 		peer_ptr := _multi_peer_ptr(peer, offset)
 		if peer_ptr == nil do continue
 
-		peer_json := undo.capture_json(peer_ptr, field_tid)
+		peer_json := undo.capture_json(peer_ptr, field_tid, context.temp_allocator)
 		if peer_json == nil do continue
-		equal := slice.equal(self_json, peer_json)
-		delete(peer_json)
-		if equal do continue
+		if slice.equal(self_json, peer_json) do continue
 
 		current_field_mixed = true
 
@@ -329,12 +326,12 @@ multi_edit_group_end :: proc(g: ^undo.Group_Scope) {
 @(private)
 _scalar_array_shape :: proc(tid: typeid) -> (elem_size: int, elem_count: int) {
 	ti := runtime.type_info_base(type_info_of(tid))
-	arr, is_arr := ti.variant.(runtime.Type_Info_Array)
+	arr, is_arr := ti.variant.(^runtime.Type_Info_Array)
 	if !is_arr do return 0, 0
 	if arr.count < 2 || arr.count > 4 do return 0, 0
 	elem := runtime.type_info_base(arr.elem)
 	#partial switch _ in elem.variant {
-	case runtime.Type_Info_Float:
+	case ^runtime.Type_Info_Float:
 		return int(elem.size), arr.count
 	}
 	return 0, 0
@@ -401,8 +398,15 @@ multi_rebase_to_dynamic_array :: proc(
 
 	rebased := make([dynamic]Multi_Peer, 0, len(_multi_peers), allocator)
 	for peer in prev.peers {
-		if peer.base == nil do continue
-		da := (^runtime.Raw_Dynamic_Array)(rawptr(uintptr(peer.base) + array_offset))
+		// Multi_Peer tracks one dynamic-array indirection level; suspend multi-edit
+		// safely for nested dynamic arrays instead of reading OOB via `peer.base + array_offset`.
+		if peer.base == nil || peer.in_dynamic_array {
+			_multi_peers = nil
+			return prev, self_len
+		}
+		da_ptr := _multi_peer_ptr(peer, array_offset)
+		if da_ptr == nil do continue
+		da := (^runtime.Raw_Dynamic_Array)(da_ptr)
 		if da.data == nil || da.len == 0 {
 			common_len = 0
 			continue
@@ -412,12 +416,14 @@ multi_rebase_to_dynamic_array :: proc(
 		// reallocated by an undo restore, so it is re-read at use time. See
 		// Multi_Peer.
 		append(&rebased, Multi_Peer{
-			base = peer.base,
-			handle = peer.handle,
-			scene = peer.scene,
-			in_dynamic_array = true,
+			base              = peer.base,
+			handle            = peer.handle,
+			scene             = peer.scene,
+			nested_host       = peer.nested_host,
+			nested_lid        = peer.nested_lid,
+			in_dynamic_array  = true,
 			array_data_offset = array_offset,
-			array_elem_size = elem_size,
+			array_elem_size   = elem_size,
 		})
 	}
 	_multi_peers = rebased[:]
@@ -434,10 +440,14 @@ multi_rebase_to_fixed_array :: proc(array_offset: uintptr, allocator := context.
 	rebased := make([dynamic]Multi_Peer, 0, len(_multi_peers), allocator)
 	for peer in prev.peers {
 		if peer.base == nil do continue
+		arr_ptr := _multi_peer_ptr(peer, array_offset)
+		if arr_ptr == nil do continue
 		append(&rebased, Multi_Peer{
-			base = rawptr(uintptr(peer.base) + array_offset),
-			handle = peer.handle,
-			scene = peer.scene,
+			base        = arr_ptr,
+			handle      = peer.handle,
+			scene       = peer.scene,
+			nested_host = peer.nested_host,
+			nested_lid  = peer.nested_lid,
 		})
 	}
 	_multi_peers = rebased[:]
@@ -455,7 +465,9 @@ multi_rebase_end :: proc(prev: Multi_Rebase) {
 multi_array_len_mixed :: proc(array_offset: uintptr, self_len: int) -> bool {
 	for peer in _multi_peers {
 		if peer.base == nil do continue
-		da := (^runtime.Raw_Dynamic_Array)(rawptr(uintptr(peer.base) + array_offset))
+		da_ptr := _multi_peer_ptr(peer, array_offset)
+		if da_ptr == nil do continue
+		da := (^runtime.Raw_Dynamic_Array)(da_ptr)
 		if da.len != self_len do return true
 	}
 	return false
@@ -493,19 +505,31 @@ multi_array_structural :: proc(
 	// Every object that will actually be touched joins ONE session, so the
 	// whole add/remove across the selection is a single undo step.
 	targets := make([dynamic]undo.Edit_Target, 0, len(peers) + 1, context.temp_allocator)
-	if o, ok := undo.current_owner(); ok && o.kind == .Pooled {
-		append(&targets, undo.edit_target_whole(o.handle))
+	if o, ok := undo.current_owner(); ok {
+		#partial switch o.kind {
+		case .Pooled:
+			append(&targets, undo.edit_target_whole(o.handle))
+		case .Asset:
+			append(&targets, undo.edit_target_asset(o.asset_guid, o.asset_tid, o.asset_doc))
+		case .Raw:
+			append(&targets, undo.Edit_Target{kind = .Raw, raw_ptr = o.base_ptr, raw_tid = o.raw_tid})
+		}
 	}
 	for peer in peers {
 		if peer.base == nil do continue
-		da := (^runtime.Raw_Dynamic_Array)(rawptr(uintptr(peer.base) + array_offset))
+		da_ptr := _multi_peer_ptr(peer, array_offset)
+		if da_ptr == nil do continue
+		da := (^runtime.Raw_Dynamic_Array)(da_ptr)
 		// A peer shorter than the index has nothing at that position.
 		if op == .Remove && index >= da.len do continue
 		append(&targets, undo.edit_target_whole(peer.handle))
 	}
-	if len(targets) == 0 do return
 
-	sess := undo.edit_session_begin(targets[:], label)
+	has_sess := len(targets) > 0
+	sess: undo.Edit_Session
+	if has_sess {
+		sess = undo.edit_session_begin(targets[:], label)
+	}
 
 	switch op {
 	case .Append:
@@ -516,7 +540,9 @@ multi_array_structural :: proc(
 
 	for peer in peers {
 		if peer.base == nil do continue
-		da := (^runtime.Raw_Dynamic_Array)(rawptr(uintptr(peer.base) + array_offset))
+		da_ptr := _multi_peer_ptr(peer, array_offset)
+		if da_ptr == nil do continue
+		da := (^runtime.Raw_Dynamic_Array)(da_ptr)
 		if op == .Remove && index >= da.len do continue
 		switch op {
 		case .Append:
@@ -526,6 +552,158 @@ multi_array_structural :: proc(
 		}
 	}
 
-	undo.edit_session_end(&sess)
+	if has_sess {
+		undo.edit_session_end(&sess)
+	}
 	mark_inspector_changed()
+}
+
+// ── Scene Selection Multi-Edit Helpers (Layer-clean in `inspector`) ──────────
+
+Multi_Component :: struct {
+	comp_index: int, // index into the ACTIVE transform's components
+	peers:      []Multi_Peer,
+}
+
+nested_identity_for_transform :: proc(tH: engine.Transform_Handle) -> (host: engine.Transform_Handle, lid: engine.Local_ID) {
+	w := engine.ctx_world()
+	if w == nil do return {}, 0
+	t := engine.pool_get(&w.transforms, engine.Handle(tH))
+	if t == nil do return {}, 0
+
+	is_host := engine.scene_find_nested_scene_for_host(t.scene, tH) != nil
+	if !t.nested_owned && !is_host do return {}, 0
+
+	host = tH if is_host else engine.transform_immediate_nested_host(tH)
+	if host == {} do return {}, 0
+
+	lid = t.local_id
+	if tH == host {
+		ht := engine.pool_get(&w.transforms, engine.Handle(host))
+		if ht != nil {
+			if ns := engine.scene_find_nested_scene_for_host(ht.scene, host); ns != nil && ns.source_root_id != 0 {
+				lid = ns.source_root_id
+			}
+		}
+	}
+	return host, lid
+}
+
+@(private = "file")
+_nth_component_of_key :: proc(
+	tH: engine.Transform_Handle,
+	key: engine.TypeKey,
+	ordinal: int,
+) -> (base: rawptr, handle: engine.Handle, ok: bool) {
+	w := engine.ctx_world()
+	if w == nil do return nil, {}, false
+	t := engine.pool_get(&w.transforms, engine.Handle(tH))
+	if t == nil do return nil, {}, false
+
+	n := 0
+	for comp in t.components {
+		if comp.handle.type_key != key do continue
+		if n == ordinal {
+			ptr := engine.world_pool_get(w, comp.handle)
+			if ptr == nil do return nil, {}, false
+			return ptr, comp.handle, true
+		}
+		n += 1
+	}
+	return nil, {}, false
+}
+
+multi_common_components :: proc(
+	active_tH: engine.Transform_Handle,
+	sel: []engine.Transform_Handle,
+	allocator := context.temp_allocator,
+) -> []Multi_Component {
+	w := engine.ctx_world()
+	if w == nil do return nil
+	active := engine.pool_get(&w.transforms, engine.Handle(active_tH))
+	if active == nil do return nil
+
+	others := make([dynamic]engine.Transform_Handle, 0, len(sel), context.temp_allocator)
+	for h in sel {
+		if h == active_tH do continue
+		if engine.pool_get(&w.transforms, engine.Handle(h)) == nil do continue
+		append(&others, h)
+	}
+	if len(others) == 0 do return nil
+
+	out := make([dynamic]Multi_Component, 0, len(active.components), allocator)
+	seen := make(map[engine.TypeKey]int, max(len(active.components), 8), context.temp_allocator)
+
+	for comp, comp_index in active.components {
+		key := comp.handle.type_key
+		if key == engine.INVALID_TYPE_KEY do continue
+		if engine.world_pool_get(w, comp.handle) == nil do continue
+
+		ordinal := seen[key]
+		seen[key] = ordinal + 1
+
+		peers := make([dynamic]Multi_Peer, 0, len(others), allocator)
+		complete := true
+		for other_tH in others {
+			base, handle, ok := _nth_component_of_key(other_tH, key, ordinal)
+			if !ok {
+				complete = false
+				break
+			}
+			ot := engine.pool_get(&w.transforms, engine.Handle(other_tH))
+			p_host, _ := nested_identity_for_transform(other_tH)
+			comp_lid := engine.Local_ID(0)
+			if base != nil do comp_lid = (cast(^engine.CompData)base).local_id
+			append(&peers, Multi_Peer{
+				base = base,
+				handle = handle,
+				scene = ot.scene if ot != nil else nil,
+				nested_host = p_host,
+				nested_lid = comp_lid,
+			})
+		}
+
+		if !complete {
+			delete(peers)
+			continue
+		}
+		append(&out, Multi_Component{comp_index = comp_index, peers = peers[:]})
+	}
+
+	return out[:]
+}
+
+multi_transform_peers :: proc(
+	active_tH: engine.Transform_Handle,
+	sel: []engine.Transform_Handle,
+	allocator := context.temp_allocator,
+) -> []Multi_Peer {
+	w := engine.ctx_world()
+	if w == nil do return nil
+
+	peers := make([dynamic]Multi_Peer, 0, len(sel), allocator)
+	for h in sel {
+		if h == active_tH do continue
+		t := engine.pool_get(&w.transforms, engine.Handle(h))
+		if t == nil do continue
+		p_host, p_lid := nested_identity_for_transform(h)
+		append(&peers, Multi_Peer{
+			base = rawptr(t),
+			handle = engine.Handle(h),
+			scene = t.scene,
+			nested_host = p_host,
+			nested_lid = p_lid,
+		})
+	}
+	return peers[:]
+}
+
+multi_selection_editable :: proc(sel: []engine.Transform_Handle) -> bool {
+	if len(sel) < 2 do return false
+	w := engine.ctx_world()
+	if w == nil do return false
+	for h in sel {
+		if engine.pool_get(&w.transforms, engine.Handle(h)) == nil do return false
+	}
+	return true
 }

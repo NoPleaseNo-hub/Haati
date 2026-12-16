@@ -76,10 +76,45 @@ reset_all_floating_states :: proc() {
 	if _pending_dock_ops != nil {
 		clear(&_pending_dock_ops)
 	}
+	if _pending_close_viewport_ids != nil {
+		clear(&_pending_close_viewport_ids)
+	}
 }
 
 @(private = "file")
 _frame_floating_dock_ids: [dynamic]im.ID
+@(private = "file")
+_prev_frame_floating_dock_ids: [dynamic]im.ID
+
+@(private = "file")
+_pending_close_viewport_ids: [dynamic]im.ID
+
+// Records an OS close request (`WM_CLOSE` / `SDL_EVENT_WINDOW_CLOSE_REQUESTED`) for a
+// secondary multi-viewport OS window (e.g. clicking `X` on its Windows taskbar preview).
+notify_viewport_close_requested :: proc(vp_id: im.ID) {
+	if vp_id == 0 do return
+	for existing in _pending_close_viewport_ids {
+		if existing == vp_id do return
+	}
+	if _pending_close_viewport_ids == nil {
+		_pending_close_viewport_ids = make([dynamic]im.ID, 0, 4, runtime.default_allocator())
+	}
+	append(&_pending_close_viewport_ids, vp_id)
+}
+
+is_viewport_close_requested :: proc(vp_id: im.ID) -> bool {
+	if vp_id == 0 do return false
+	for existing in _pending_close_viewport_ids {
+		if existing == vp_id do return true
+	}
+	return false
+}
+
+clear_pending_viewport_close_requests :: proc() {
+	if _pending_close_viewport_ids != nil {
+		clear(&_pending_close_viewport_ids)
+	}
+}
 
 @(private = "file")
 _Pending_Dock_Node_Op :: struct {
@@ -133,8 +168,9 @@ apply_pending_dock_ops :: proc() {
 
 	// Keep floating DockNodes alive with NoAutoMerge while maximized or settling so ImGui
 	// never auto-merges & destroys their OS window mid-click, while allowing dragging onto dock targets.
-	if _max_states != nil && len(_frame_floating_dock_ids) > 0 {
-		for dock_id in _frame_floating_dock_ids {
+	active_dock_ids := _frame_floating_dock_ids[:] if len(_frame_floating_dock_ids) > 0 else _prev_frame_floating_dock_ids[:]
+	if _max_states != nil && len(active_dock_ids) > 0 {
+		for dock_id in active_dock_ids {
 			node := im.DockBuilderGetNode(dock_id)
 			if node == nil do continue
 			root := node
@@ -152,9 +188,9 @@ apply_pending_dock_ops :: proc() {
 
 	// Detect titlebar drag-out of maximized floating DockNode OS windows and restore `m.restore_size`.
 	g := im.GetCurrentContext()
-	if _max_states != nil && len(_frame_floating_dock_ids) > 0 && g != nil && g.MovingWindow != nil {
+	if _max_states != nil && len(active_dock_ids) > 0 && g != nil && g.MovingWindow != nil {
 		io := im.GetIO()
-		for dock_id in _frame_floating_dock_ids {
+		for dock_id in active_dock_ids {
 			node := im.DockBuilderGetNode(dock_id)
 			if node == nil do continue
 			root := node
@@ -181,12 +217,12 @@ apply_pending_dock_ops :: proc() {
 	}
 
 	// Idle Anti-Narnia rescue for joined floating DockNode OS windows.
-	if len(_frame_floating_dock_ids) > 0 && g != nil && g.MovingWindow == nil && !im.IsMouseDown(.Left) {
+	if len(active_dock_ids) > 0 && g != nil && g.MovingWindow == nil && !im.IsMouseDown(.Left) {
 		mons := _collect_platform_monitors(context.temp_allocator)
 		mvp := im.GetMainViewport()
 		fb_pos  := mvp != nil ? mvp.WorkPos  : im.Vec2{0, 0}
 		fb_size := mvp != nil ? mvp.WorkSize : im.Vec2{1280, 720}
-		for dock_id in _frame_floating_dock_ids {
+		for dock_id in active_dock_ids {
 			node := im.DockBuilderGetNode(dock_id)
 			if node == nil do continue
 			root := node
@@ -231,9 +267,17 @@ viewports_shutdown :: proc() {
 		delete(_frame_floating_dock_ids)
 		_frame_floating_dock_ids = nil
 	}
+	if _prev_frame_floating_dock_ids != nil {
+		delete(_prev_frame_floating_dock_ids)
+		_prev_frame_floating_dock_ids = nil
+	}
 	if _pending_dock_ops != nil {
 		delete(_pending_dock_ops)
 		_pending_dock_ops = nil
+	}
+	if _pending_close_viewport_ids != nil {
+		delete(_pending_close_viewport_ids)
+		_pending_close_viewport_ids = nil
 	}
 }
 
@@ -252,7 +296,15 @@ _record_floating_dock_id :: proc(dock_id: im.ID) {
 // Returns and clears the deduplicated list of floating DockNode IDs active this frame
 // so `dock_tab_menu.odin` can draw right-side action buttons on joined floating windows!
 consume_floating_dock_ids :: proc(allocator := context.temp_allocator) -> []im.ID {
-	if len(_frame_floating_dock_ids) == 0 do return nil
+	if len(_frame_floating_dock_ids) == 0 {
+		if _prev_frame_floating_dock_ids != nil do clear(&_prev_frame_floating_dock_ids)
+		return nil
+	}
+	if _prev_frame_floating_dock_ids == nil {
+		_prev_frame_floating_dock_ids = make([dynamic]im.ID, 0, len(_frame_floating_dock_ids), runtime.default_allocator())
+	}
+	clear(&_prev_frame_floating_dock_ids)
+	append(&_prev_frame_floating_dock_ids, .._frame_floating_dock_ids[:])
 	out := make([]im.ID, len(_frame_floating_dock_ids), allocator)
 	copy(out, _frame_floating_dock_ids[:])
 	clear(&_frame_floating_dock_ids)
@@ -393,9 +445,12 @@ viewport_has_live_platform_window :: proc(vp: ^im.Viewport) -> bool {
 @(private = "file")
 _viewport_sdl_win :: proc(vp: ^im.Viewport) -> ^sdl.Window {
 	if vp == nil || vp.PlatformHandle == nil do return nil
-	if w := sdl.GetWindowFromID(sdl.WindowID(uintptr(vp.PlatformHandle))); w != nil {
+	raw := uintptr(vp.PlatformHandle)
+	if w := sdl.GetWindowFromID(sdl.WindowID(raw)); w != nil {
 		return w
 	}
+	// Never cast a small integer `SDL_WindowID` (e.g. closed window ID `2`) to `^sdl.Window`.
+	if raw < 0x10000 do return nil
 	return (^sdl.Window)(vp.PlatformHandle)
 }
 
@@ -660,17 +715,13 @@ popped_ids :: proc(allocator := context.temp_allocator) -> []string {
 	return out[:]
 }
 
-set_popped_ids :: proc(ids: []string) {
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev
-	if _pops == nil do _pops = make(map[string]_Pop)
+// Re-mark previously popped-out window titles before first frame so NoAutoMerge stays
+// intact across restarts/relaunch while preserving exact saved OS viewport coordinates from imgui.ini.
+restore_popped_ids :: proc(ids: []string) {
 	for id in ids {
-		if p, ok := &_pops[id]; ok {
-			p.popped = true
-		} else {
-			_pops[strings.clone(id)] = _Pop{popped = true}
-		}
+		if id == "" do continue
+		p := _get(strings.clone_to_cstring(id, context.temp_allocator))
+		p.popped = true
 	}
 }
 
@@ -781,6 +832,23 @@ begin :: proc(title: cstring, p_open: ^bool = nil, flags: im.WindowFlags = {}) -
 	if p.docked do p.dock_id = im.GetWindowDockID()
 	vp := im.GetWindowViewport()
 	p.own_viewport = vp != nil && vp.ID_ != im.GetMainViewport().ID_
+	if p.own_viewport && vp != nil && (vp.PlatformRequestClose || is_viewport_close_requested(vp.ID_)) {
+		// Handle OS-level close requests on secondary popped-out OS windows (e.g. clicking `X`
+		// in the Windows taskbar thumbnail preview or pressing Alt+F4). Because floating panels
+		// pass `nil` for ImGui's built-in `#CLOSE` button to avoid overlapping custom chrome,
+		// ImGui itself skips `PlatformRequestClose`; closing here honors both standalone and
+		// joined multi-tab floating OS windows cleanly.
+		p.popped = false
+		if p_open != nil {
+			p_open^ = false
+		}
+		s := string(title)
+		if idx := strings.last_index(s, "###"); idx >= 0 {
+			close(s[idx + 3:])
+		} else {
+			close(s)
+		}
+	}
 	if p.docked && !p.own_viewport && _max_states != nil {
 		if m, ok := &_max_states[k]; ok do m.was_own_viewport = false
 	}
@@ -915,4 +983,71 @@ platform_supports_multi_viewport :: proc() -> bool {
 		}
 	}
 	return true
+}
+
+// Pure frame-pacing target calculator (nanoseconds per frame; 0 = swapchain VSync already paced).
+// - In Play/Simulation (`sim_active == true`), honors the user's exact `foreground_cap_hz` (incl. uncapped = 0).
+// - In Edit Mode (`sim_active == false`), clamps non-VSync pacing to `display_hz` so Mailbox/Immediate
+//   settings cannot drive light 2D/IDE frames at 500–2,000+ FPS and trigger GPU VRM coil whine.
+compute_frame_pace_target_ns :: proc(
+	present_mode:        i32,
+	foreground_cap_hz:   f64,
+	display_hz:          f64,
+	sim_active:          bool,
+	swapped:             bool,
+	has_secondary_vp:    bool,
+	main_mailbox_active: bool,
+	swapchain_waited:    bool,
+) -> u64 {
+	if swapchain_waited do return 0
+	safe_disp := clamp(display_hz > 1.0 ? display_hz : 60.0, 30.0, 500.0)
+	if present_mode == 0 {
+		if !swapped || has_secondary_vp || main_mailbox_active {
+			return u64(1_000_000_000.0 / safe_disp)
+		}
+		return 0
+	}
+	if sim_active {
+		if foreground_cap_hz > 0.0 {
+			return u64(1_000_000_000.0 / clamp(foreground_cap_hz, 30.0, 500.0))
+		}
+		return 0
+	}
+	eff_hz := (foreground_cap_hz > 0.0) ? min(foreground_cap_hz, safe_disp) : safe_disp
+	return u64(1_000_000_000.0 / max(eff_hz, 30.0))
+}
+
+// True when a minimized or unfocused editor frame must sleep via the background throttle.
+// Whenever swapchain acquire did not block on VSync (`!swapchain_waited`) — including
+// single-window VSync where non-blocking acquire returned an already-free image immediately —
+// apply the background throttle so unfocused/minimized frames never spin at full refresh rate.
+should_apply_background_throttle :: proc(
+	swapped:             bool,
+	has_secondary_vp:    bool,
+	main_mailbox_active: bool,
+	swapchain_waited:    bool,
+) -> bool {
+	if swapchain_waited do return false
+	_ = swapped
+	_ = has_secondary_vp
+	_ = main_mailbox_active
+	return true
+}
+
+NO_SAVED_WINDOW_POS :: i32(-32000)
+
+// Pure bounds check factored out so dual-monitor and minimized-window cases can be unit-tested without SDL displays.
+window_rect_visible_in_bounds :: proc(x, y, w, h: i32, usable_bounds: []sdl.Rect) -> bool {
+	if x == NO_SAVED_WINDOW_POS || y == NO_SAVED_WINDOW_POS do return false
+	if w < 100 || h < 100 do return false
+	for bounds in usable_bounds {
+		ix0 := max(x, bounds.x)
+		iy0 := max(y, bounds.y)
+		ix1 := min(x + w, bounds.x + bounds.w)
+		iy1 := min(y + h, bounds.y + bounds.h)
+		if ix1 - ix0 >= 64 && iy1 - iy0 >= 64 {
+			return true
+		}
+	}
+	return false
 }

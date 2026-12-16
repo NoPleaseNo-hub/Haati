@@ -146,7 +146,7 @@ test_wolf_guard_blackbox_ring_and_64_worker_ipc :: proc(t: ^testing.T) {
 	// Verify Overwatch header supports full 64 workers
 	shm_hdr: ow.Overwatch_SHM_Header
 	testing.expect_value(t, len(shm_hdr.worker_jobs), 64)
-	testing.expect(t, !ow.is_process_being_debugged(0) || true, "is_process_being_debugged(0) must return cleanly")
+	testing.expect(t, !ow.is_process_being_debugged(0), "PID 0 must never report as being debugged")
 
 	when ODIN_OS == .Windows || ODIN_OS == .Linux || ODIN_OS == .Darwin {
 		vault_name := fmt.tprintf("Local\\Haati_WD_BBTest_%d", os.get_pid())
@@ -299,7 +299,7 @@ test_unified_guardian_hang_stack_capture_and_blackbox_autopsy :: proc(t: ^testin
 		intrinsics.atomic_store_explicit(&hdr.inflight_phase, u32(ow.Overwatch_Phase.Sim_Tick), .Release)
 		ow.write_fixed_str(hdr.inflight_label[:], "HeavyPhysicsStep")
 		intrinsics.atomic_store_explicit(&hdr.main_thread_id, 0, .Release)
-		intrinsics.atomic_store_explicit(&hdr.heartbeat_ns, time.now()._nsec - i64(2000 * time.Millisecond), .Release)
+		intrinsics.atomic_store_explicit(&hdr.heartbeat_ns, time.tick_now()._nsec - i64(2000 * time.Millisecond), .Release)
 
 		victim, verr := os.process_start({
 			working_dir = repo_root,
@@ -427,7 +427,7 @@ test_unified_guardian_resurrection_preserves_restart_args :: proc(t: ^testing.T)
 		intrinsics.atomic_store_explicit(&hdr.inflight_phase, u32(ow.Overwatch_Phase.Plugin_Windows), .Release)
 		ow.write_fixed_str(hdr.inflight_label[:], "ResurrectProbe")
 		intrinsics.atomic_store_explicit(&hdr.main_thread_id, 0, .Release)
-		intrinsics.atomic_store_explicit(&hdr.heartbeat_ns, time.now()._nsec - i64(2000 * time.Millisecond), .Release)
+		intrinsics.atomic_store_explicit(&hdr.heartbeat_ns, time.tick_now()._nsec - i64(2000 * time.Millisecond), .Release)
 
 		victim, verr := os.process_start({
 			working_dir = repo_root,
@@ -498,5 +498,58 @@ test_unified_guardian_resurrection_preserves_restart_args :: proc(t: ^testing.T)
 		if aerr == nil {
 			testing.expectf(t, strings.contains(string(args_bytes), expected_proj_arg), "resurrected args must preserve %q intact, got:\n%s", expected_proj_arg, string(args_bytes))
 		}
+	}
+}
+
+@(test)
+test_doppelganger_shm_zero_wait_handoff_and_pid_alive :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+
+	// 1. Current process PID must report alive, while PID 0 reports not alive.
+	my_pid := u32(os.get_pid())
+	alive_self, _ := engine.relaunch_pid_is_alive(my_pid)
+	testing.expect(t, alive_self, "relaunch_pid_is_alive must report true for current process PID")
+	alive_zero, _ := engine.relaunch_pid_is_alive(0)
+	testing.expect(t, !alive_zero, "relaunch_pid_is_alive(0) must report false")
+
+	// 2. Doppelganger Pre-Warm-Then-Snap RAM handoff works without bridge pinning while sender stays alive.
+	shm_name := fmt.tprintf("Local\\Haati_DopTest_%d", my_pid)
+	payload := "HTSCN_DOPPELGANGER_PREWARM_SNAP"
+	lids := [2]u64{101, 202}
+	in_snap := engine.Relaunch_SHM_Snapshot{
+		has_scene_bytes = true,
+		scene_dirty     = true,
+		cam_pos         = {1.5, 4.25, -8.0},
+		cam_yaw         = 0.75,
+		cam_pitch       = -0.35,
+		cam_dist        = 9.5,
+		cam_target      = {0.0, 1.0, 0.0},
+		cam_ortho       = false,
+		cam_2d_mode     = false,
+		scene_guid      = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		selected_lids   = lids[:],
+		scene_path      = "assets/scenes/doppelganger_live.scene",
+		scene_bytes     = transmute([]byte)payload,
+	}
+	h, ok := engine.relaunch_shm_create(shm_name, in_snap)
+	testing.expect(t, ok && h != nil, "relaunch_shm_create must succeed")
+	if !ok || h == nil do return
+	defer engine.relaunch_shm_close(h, unlink_if_owner = true)
+
+	// Child reads directly from the live parent's SHM handle with 0 ms bridge wait.
+	out_snap, rok := engine.relaunch_shm_read(shm_name)
+	testing.expect(t, rok, "relaunch_shm_read must consume live parent SHM without bridge wait")
+	if !rok do return
+	defer engine.relaunch_shm_snapshot_destroy(&out_snap)
+
+	testing.expect(t, out_snap.has_scene_bytes && out_snap.scene_dirty, "scene bytes & dirty flag must survive SHM handoff")
+	testing.expect_value(t, out_snap.cam_pos, in_snap.cam_pos)
+	testing.expect_value(t, out_snap.scene_guid, in_snap.scene_guid)
+	testing.expect_value(t, out_snap.scene_path, in_snap.scene_path)
+	testing.expect_value(t, string(out_snap.scene_bytes), payload)
+	testing.expect_value(t, len(out_snap.selected_lids), 2)
+	if len(out_snap.selected_lids) == 2 {
+		testing.expect_value(t, out_snap.selected_lids[0], u64(101))
+		testing.expect_value(t, out_snap.selected_lids[1], u64(202))
 	}
 }

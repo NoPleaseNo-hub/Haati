@@ -1,10 +1,10 @@
 package bp_catalog_gen
 
-// Generates `haati/engine/bp_catalog_generated.odin` from `haati/engine/hot_api`
-// declarations inspected by `gen_db`. Gives Blueprint Studio an instant,
-// zero-latency static baseline of every V2-callable `hot.*` procedure (plus
-// its enum variants and defaults) before the background multi-core catalog
-// finishes indexing stdlib, engine, plugins, and user scripts.
+// Generates `haati/engine/bp_catalog_generated.odin` from the 6 L0 gameplay API
+// packages (`haati/engine/{hot_api,move,phys,csg,vfx,audio}`) inspected by `gen_db`.
+// Gives Blueprint Studio & Code Studio an instant, zero-latency static baseline
+// (with enum variants, defaults, and exact package-aware purity) before the
+// background multi-core catalog finishes indexing stdlib, engine, plugins, and project code.
 
 import "core:fmt"
 import "core:odin/ast"
@@ -36,15 +36,50 @@ _Param_Row :: struct {
 	default_str:   string,
 }
 
+_Domain_Pkg_Spec :: struct {
+	pkg_path:     string,
+	import_path:  string,
+	import_alias: string,
+	package_name: string,
+	category:     string,
+}
+
+_STATIC_DOMAIN_PKGS := [?]_Domain_Pkg_Spec{
+	{pkg_path = "haati/engine/hot_api", import_path = "haati:engine/hot_api", import_alias = "hot",   package_name = "hot_api", category = "Hot API"},
+	{pkg_path = "haati/engine/move",    import_path = "haati:engine/move",    import_alias = "move",  package_name = "move",    category = "Movement"},
+	{pkg_path = "haati/engine/phys",    import_path = "haati:engine/phys",    import_alias = "phys",  package_name = "phys",    category = "Physics"},
+	{pkg_path = "haati/engine/csg",     import_path = "haati:engine/csg",     import_alias = "csg",   package_name = "csg",     category = "CSG & Destruction"},
+	{pkg_path = "haati/engine/vfx",     import_path = "haati:engine/vfx",     import_alias = "vfx",   package_name = "vfx",     category = "GPU VFX"},
+	{pkg_path = "haati/engine/audio",   import_path = "haati:engine/audio",   import_alias = "audio", package_name = "audio",   category = "Audio"},
+	{pkg_path = "haati/engine/scene",   import_path = "haati:engine/scene",   import_alias = "scene", package_name = "scene",   category = "Scene & App"},
+	{pkg_path = "haati/engine/save",    import_path = "haati:engine/save",    import_alias = "save",  package_name = "save",    category = "Save Game"},
+	{pkg_path = "haati/engine/cam",     import_path = "haati:engine/cam",     import_alias = "cam",   package_name = "cam",     category = "Camera"},
+	{pkg_path = "haati/engine/ui",      import_path = "haati:engine/ui",      import_alias = "ui",    package_name = "ui",      category = "UI & HUD"},
+	{pkg_path = "haati/engine/anim",    import_path = "haati:engine/anim",    import_alias = "anim",  package_name = "anim",    category = "Animation"},
+	{pkg_path = "haati/engine/ai",      import_path = "haati:engine/ai",      import_alias = "ai",    package_name = "ai",      category = "AI & Navigation"},
+	{pkg_path = "haati/engine/dbg",     import_path = "haati:engine/dbg",     import_alias = "dbg",   package_name = "dbg",     category = "Debug Draw"},
+}
+
+_find_domain_pkg_spec :: proc(pkg_path: string) -> (_Domain_Pkg_Spec, bool) {
+	for sp in _STATIC_DOMAIN_PKGS {
+		if sp.pkg_path == pkg_path do return sp, true
+	}
+	return {}, false
+}
+
 _Entry_Row :: struct {
-	name:     string,
-	rel_file: string,
-	line:     int,
-	doc:      string,
-	sig:      string,
-	is_pure:  bool,
-	params:   [dynamic]_Param_Row,
-	results:  [dynamic]_Param_Row,
+	name:         string,
+	import_path:  string,
+	import_alias: string,
+	package_name: string,
+	category:     string,
+	rel_file:     string,
+	line:         int,
+	doc:          string,
+	sig:          string,
+	is_pure:      bool,
+	params:       [dynamic]_Param_Row,
+	results:      [dynamic]_Param_Row,
 }
 
 _ast_slice :: proc(src: string, n: ^ast.Node) -> string {
@@ -93,23 +128,62 @@ _should_skip_proc :: proc(name: string) -> bool {
 	if strings.has_suffix(name, "_api") || strings.has_suffix(name, "_ctx") do return true
 	if strings.has_prefix(name, "slot_") do return true
 	switch name {
-	case "make_script_context", "current_api", "get_state_blob":
+	case "make_script_context", "current_api", "get_state_blob",
+	     "build_state_schema", "cast_slot_ptr", "eqs_result_cast_slice",
+	     "var_seq_ptr", "var_seq_sync", "var_f32_seq_ptr", "var_f32_seq_sync",
+	     "validate_raw_ptr", "type_tag_hash", "to_cstr_temp", "copy_cstr_buf":
 		return true
 	}
 	return false
 }
 
-_infer_is_pure :: proc(name: string, params: []_Param_Row, results: []_Param_Row) -> bool {
+_infer_is_pure :: proc(pkg_path: string, name: string, params: []_Param_Row, results: []_Param_Row) -> bool {
 	if len(results) == 0 do return false
 	for p in params {
 		if p.by_ref do return false
 	}
 	ln := strings.to_lower(name, context.temp_allocator)
+
+	// Domain-package-aware purity (avoids misclassifying `move.apply_friction` as impure or `csg.dent` / `vfx.water_add_ripple` as pure!)
+	switch pkg_path {
+	case "haati/engine/csg", "haati/engine/vfx", "haati/engine/dbg":
+		return false
+	case "haati/engine/audio":
+		return ln == "is_voice_playing"
+	case "haati/engine/scene":
+		return ln == "active_name" || ln == "find_by_name"
+	case "haati/engine/save":
+		return strings.has_prefix(ln, "get_") || strings.has_prefix(ln, "has_")
+	case "haati/engine/cam":
+		if strings.has_prefix(ln, "set_") || strings.has_prefix(ln, "add_") do return false
+		return true
+	case "haati/engine/ui":
+		return ln == "is_pointer_over_ui"
+	case "haati/engine/anim":
+		return ln == "is_playing" || ln == "get_time"
+	case "haati/engine/ai":
+		if ln == "find_path_move" || ln == "eqs_run_query" do return false
+		return true
+	case "haati/engine/move":
+		if ln == "collide_and_slide" do return false
+		return true
+	case "haati/engine/phys":
+		if strings.has_prefix(ln, "set_") || strings.has_prefix(ln, "add_") ||
+		   strings.has_prefix(ln, "bind_") || strings.has_prefix(ln, "unbind_") {
+			return false
+		}
+		return true
+	}
+
+	if strings.has_prefix(ln, "async_write") || strings.has_prefix(ln, "async_read") || strings.has_prefix(ln, "async_dispatch") || strings.has_prefix(ln, "async_for") || strings.has_prefix(ln, "rebind_") {
+		return false
+	}
 	impure_prefixes := [?]string{
-		"bind_", "unbind_", "set_", "print", "log_", "spawn_", "destroy_",
+		"bind_", "unbind_", "swap_", "set_", "delay", "print", "log_", "spawn_", "destroy_",
 		"play_", "apply_", "add_", "remove_", "clear_", "write_", "stamp_",
-		"bend_", "slice_", "paint_", "character_move", "character_jump", "eqs_",
+		"bend_", "slice_", "paint_", "eqs_",
 		"register_", "emit_", "broadcast_", "ai_find_path",
+		"destruct_", "csg_", "state",
 	}
 	for pref in impure_prefixes {
 		if strings.has_prefix(ln, pref) do return false
@@ -142,6 +216,9 @@ _map_ast_type :: proc(
 			} else {
 				len_s := _ast_slice(src, at.len)
 				elem_s := _ast_slice(src, at.elem)
+				if elem_s == "u8" && len_s == "3" {
+					return "Vec3", "[3]u8", "[3]u8", "", "Single", by_ref
+				}
 				if elem_s == "f32" {
 					switch len_s {
 					case "2": return "Vec2", _ast_slice(src, texpr), "", "", "Single", by_ref
@@ -152,6 +229,14 @@ _map_ast_type :: proc(
 				container = "Fixed_Array"
 				cur = at.elem
 			}
+		}
+	}
+
+	if cur != nil {
+		if tid_t, is_tid := cur.derived.(^ast.Typeid_Type); is_tid {
+			spec := tid_t.specialization != nil ? fmt.tprintf("typeid/%s", _ast_slice(src, tid_t.specialization)) : "typeid"
+			if by_ref do spec = fmt.tprintf("^%s", spec)
+			return "Raw_Ptr", spec, "", "", container, by_ref
 		}
 	}
 
@@ -254,6 +339,11 @@ _populate_default_value :: proc(pr: ^_Param_Row, def_txt: string) {
 		pr.default_bool = (t == "true")
 	case "Int", "I8", "I16":
 		if iv, ok := strconv.parse_int(t); ok do pr.default_int = i32(iv)
+	case "Int64":
+		if iv, ok := strconv.parse_i64(t); ok {
+			pr.default_u64 = transmute(u64)iv
+			pr.default_int = i32(clamp(iv, i64(min(i32)), i64(max(i32))))
+		}
 	case "U8", "U16", "U32", "U64":
 		if uv, ok := strconv.parse_u64(t); ok {
 			pr.default_u64 = uv
@@ -266,12 +356,22 @@ _populate_default_value :: proc(pr: ^_Param_Row, def_txt: string) {
 	case "Float", "F64":
 		if fv, ok := strconv.parse_f32(t); ok do pr.default_f32 = fv
 	case "Vec3":
-		if v, ok := _parse_vec_default(t, 3); ok do pr.default_vec3 = {v[0], v[1], v[2]}
+		if v, ok := _parse_vec_default(t, 3); ok {
+			if pr.custom_type == "[3]u8" && (v[0] > 1.001 || v[1] > 1.001 || v[2] > 1.001) {
+				pr.default_vec3 = {v[0] / 255.0, v[1] / 255.0, v[2] / 255.0}
+			} else {
+				pr.default_vec3 = {v[0], v[1], v[2]}
+			}
+		}
 	case "Vec4":
 		if v, ok := _parse_vec_default(t, 4); ok do pr.default_vec4 = v
 	case "String", "Asset":
 		if len(t) >= 2 && ((t[0] == '"' && t[len(t)-1] == '"') || (t[0] == '`' && t[len(t)-1] == '`')) {
-			pr.default_str = t[1 : len(t)-1]
+			if unq, _, uerr := strconv.unquote_string(t, context.temp_allocator); uerr == nil {
+				pr.default_str = unq
+			} else {
+				pr.default_str = t[1 : len(t)-1]
+			}
 		}
 	}
 }
@@ -338,9 +438,14 @@ _extract_params_from_field_list :: proc(
 		}
 
 		for nm in f.names {
-			pname := _ast_slice(src, nm)
+			pname := ""
+			if id, is_id := nm.derived.(^ast.Ident); is_id {
+				pname = id.name
+			} else {
+				pname = _ast_slice(src, nm)
+			}
 			if pname == "" || pname == "_" {
-				pname = is_results ? fmt.tprintf("Result_%d", len(out)) : fmt.tprintf("arg_%d", len(out))
+				pname = is_results ? (len(out) == 0 ? "Result" : fmt.tprintf("Result_%d", len(out))) : fmt.tprintf("arg_%d", len(out))
 			}
 			pr := _Param_Row{
 				name          = pname,
@@ -357,6 +462,48 @@ _extract_params_from_field_list :: proc(
 	}
 }
 
+_expr_has_poly :: proc(expr: ^ast.Expr) -> bool {
+	if expr == nil do return false
+	#partial switch e in expr.derived {
+	case ^ast.Poly_Type:
+		return true
+	case ^ast.Pointer_Type:
+		return _expr_has_poly(e.elem)
+	case ^ast.Multi_Pointer_Type:
+		return _expr_has_poly(e.elem)
+	case ^ast.Array_Type:
+		return _expr_has_poly(e.len) || _expr_has_poly(e.elem)
+	case ^ast.Dynamic_Array_Type:
+		return _expr_has_poly(e.elem)
+	case ^ast.Map_Type:
+		return _expr_has_poly(e.key) || _expr_has_poly(e.value)
+	case ^ast.Call_Expr:
+		if _expr_has_poly(e.expr) do return true
+		for a in e.args do if _expr_has_poly(a) do return true
+	case ^ast.Field_Value:
+		return _expr_has_poly(e.field) || _expr_has_poly(e.value)
+	case ^ast.Paren_Expr:
+		return _expr_has_poly(e.expr)
+	}
+	return false
+}
+
+_proc_is_polymorphic :: proc(pt: ^ast.Proc_Type) -> bool {
+	if pt == nil do return false
+	check_list :: proc(fl: ^ast.Field_List) -> bool {
+		if fl == nil do return false
+		for f in fl.list {
+			if f == nil do continue
+			for nm in f.names {
+				if _expr_has_poly(nm) do return true
+			}
+			if _expr_has_poly(f.type) do return true
+		}
+		return false
+	}
+	return check_list(pt.params) || check_list(pt.results)
+}
+
 _first_param_uses_hot_api :: proc(src: string, pl: ^ast.Proc_Lit) -> bool {
 	if pl == nil || pl.type == nil do return false
 	pt, ok := pl.type.derived.(^ast.Proc_Type)
@@ -366,9 +513,9 @@ _first_param_uses_hot_api :: proc(src: string, pl: ^ast.Proc_Lit) -> bool {
 	return strings.contains(_ast_slice(src, f0.type), "Engine_Hot_API")
 }
 
-_format_sig :: proc(name: string, params, results: []_Param_Row) -> string {
+_format_sig :: proc(alias: string, name: string, params, results: []_Param_Row) -> string {
 	sb := strings.builder_make(0, 128, context.temp_allocator)
-	fmt.sbprintf(&sb, "hot.%s(", name)
+	fmt.sbprintf(&sb, "%s.%s(", alias, name)
 	for p, pi in params {
 		if pi > 0 do strings.write_string(&sb, ", ")
 		fmt.sbprintf(&sb, "%s: %s", p.name, p.odin_type)
@@ -393,6 +540,7 @@ generate :: proc(w: ^db.World) -> bool {
 
 	_Decl_Rec :: struct {
 		name:     string,
+		spec:     _Domain_Pkg_Spec,
 		src:      string,
 		rel_file: string,
 		line:     int,
@@ -401,13 +549,19 @@ generate :: proc(w: ^db.World) -> bool {
 		expr:     ^ast.Expr,
 	}
 
-	records := make([dynamic]_Decl_Rec, 0, 128, context.temp_allocator)
-	enum_map := make(map[string]string, 16, context.temp_allocator)
-	proc_lits := make(map[string]_Decl_Rec, 128, context.temp_allocator)
-	ident_aliases := make(map[string]_Decl_Rec, 64, context.temp_allocator)
+	_pkg_key :: #force_inline proc(pkg_path, sym: string) -> string {
+		return fmt.tprintf("%s::%s", pkg_path, sym)
+	}
+
+	records := make([dynamic]_Decl_Rec, 0, 256, context.temp_allocator)
+	enum_map := make(map[string]string, 32, context.temp_allocator)
+	enum_aliases := make([dynamic][2]string, 0, 16, context.temp_allocator)
+	proc_lits := make(map[string]_Decl_Rec, 256, context.temp_allocator)
+	ident_aliases := make(map[string]_Decl_Rec, 96, context.temp_allocator)
 
 	for &d, i in decls.rows[:db.comps_len(decls)] {
-		if d.pkg_path != "haati/engine/hot_api" do continue
+		spec, is_domain := _find_domain_pkg_spec(d.pkg_path)
+		if !is_domain do continue
 		if d.decl == nil || d.file == nil || d.name == "" do continue
 		if len(d.decl.values) == 0 do continue
 
@@ -417,6 +571,7 @@ generate :: proc(w: ^db.World) -> bool {
 		val := d.decl.values[0]
 		rec := _Decl_Rec{
 			name     = d.name,
+			spec     = spec,
 			src      = src,
 			rel_file = gen_facts.decl_rel_path(&d),
 			line     = d.decl.pos.line,
@@ -425,6 +580,7 @@ generate :: proc(w: ^db.World) -> bool {
 			expr     = val,
 		}
 		append(&records, rec)
+		k := _pkg_key(spec.pkg_path, d.name)
 
 		#partial switch v in val.derived {
 		case ^ast.Enum_Type:
@@ -440,19 +596,49 @@ generate :: proc(w: ^db.World) -> bool {
 				strings.write_string(&vb, f_id)
 			}
 			enum_map[d.name] = strings.to_string(vb)
+		case ^ast.Selector_Expr:
+			// Propagate enum type aliases across domain packages (e.g. `Stamp_Shape :: hot.Hot_CSG_Stamp_Shape`)
+			if v.field != nil && v.field.name != "" {
+				append(&enum_aliases, [2]string{d.name, v.field.name})
+			}
 		case ^ast.Proc_Lit:
-			proc_lits[d.name] = rec
+			proc_lits[k] = rec
 		case ^ast.Ident:
-			ident_aliases[d.name] = rec
+			ident_aliases[k] = rec
+			append(&enum_aliases, [2]string{d.name, v.name})
+		}
+	}
+	for al in enum_aliases {
+		if ev, ok := enum_map[al[1]]; ok && !(al[0] in enum_map) {
+			enum_map[al[0]] = ev
 		}
 	}
 
-	entries := make([dynamic]_Entry_Row, 0, 96, context.temp_allocator)
-	seen := make(map[string]bool, 96, context.temp_allocator)
+	// Collect all overload member names belonging to public `proc { ... }` groups
+	// so the catalog exposes ONE clean group entry per package instead of spamming internal `*_self`/`*_u32`/`*_bitset` helpers!
+	group_members := make(map[string]bool, 128, context.temp_allocator)
+	for rec in records {
+		if rec.private || _should_skip_proc(rec.name) do continue
+		if pg, is_pg := rec.expr.derived.(^ast.Proc_Group); is_pg {
+			for arg in pg.args {
+				aname := _ast_slice(rec.src, arg)
+				if aname != "" && aname != rec.name {
+					group_members[_pkg_key(rec.spec.pkg_path, aname)] = true
+				}
+			}
+		}
+	}
+
+	entries := make([dynamic]_Entry_Row, 0, 160, context.temp_allocator)
+	seen := make(map[string]bool, 160, context.temp_allocator)
 
 	for rec in records {
 		if rec.private || _should_skip_proc(rec.name) do continue
-		if seen[rec.name] do continue
+		rk := _pkg_key(rec.spec.pkg_path, rec.name)
+		if seen[rk] do continue
+		if _, is_lit := rec.expr.derived.(^ast.Proc_Lit); is_lit && group_members[rk] {
+			continue
+		}
 
 		target_rec := _Decl_Rec{}
 		target_lit: ^ast.Proc_Lit = nil
@@ -465,23 +651,56 @@ generate :: proc(w: ^db.World) -> bool {
 			if _first_param_uses_hot_api(target_rec.src, target_lit) do continue
 
 		case ^ast.Proc_Group:
-			// Prefer `*_ctx` member, else any member not taking `Engine_Hot_API` directly.
+			// Prefer non-polymorphic `*_ctx` member, else any non-polymorphic member not taking `Engine_Hot_API`,
+			// else any `*_ctx` / non-API member.
 			chosen_name := ""
 			for arg in v.args {
 				aname := _ast_slice(rec.src, arg)
 				if strings.has_suffix(aname, "_ctx") {
-					if m, ok := proc_lits[aname]; ok {
-						chosen_name = aname
-						target_rec = m
-						target_lit, _ = m.expr.derived.(^ast.Proc_Lit)
-						break
+					if m, ok := proc_lits[_pkg_key(rec.spec.pkg_path, aname)]; ok {
+						if mlit, ok_p := m.expr.derived.(^ast.Proc_Lit); ok_p {
+							if mpt, ok_mpt := mlit.type.derived.(^ast.Proc_Type); ok_mpt && !_proc_is_polymorphic(mpt) {
+								chosen_name = aname
+								target_rec = m
+								target_lit = mlit
+								break
+							}
+						}
 					}
 				}
 			}
 			if target_lit == nil {
 				for arg in v.args {
 					aname := _ast_slice(rec.src, arg)
-					if m, ok := proc_lits[aname]; ok {
+					if m, ok := proc_lits[_pkg_key(rec.spec.pkg_path, aname)]; ok {
+						if mlit, ok_p := m.expr.derived.(^ast.Proc_Lit); ok_p && !_first_param_uses_hot_api(m.src, mlit) {
+							if mpt, ok_mpt := mlit.type.derived.(^ast.Proc_Type); ok_mpt && !_proc_is_polymorphic(mpt) {
+								chosen_name = aname
+								target_rec = m
+								target_lit = mlit
+								break
+							}
+						}
+					}
+				}
+			}
+			if target_lit == nil {
+				for arg in v.args {
+					aname := _ast_slice(rec.src, arg)
+					if strings.has_suffix(aname, "_ctx") {
+						if m, ok := proc_lits[_pkg_key(rec.spec.pkg_path, aname)]; ok {
+							chosen_name = aname
+							target_rec = m
+							target_lit, _ = m.expr.derived.(^ast.Proc_Lit)
+							break
+						}
+					}
+				}
+			}
+			if target_lit == nil {
+				for arg in v.args {
+					aname := _ast_slice(rec.src, arg)
+					if m, ok := proc_lits[_pkg_key(rec.spec.pkg_path, aname)]; ok {
 						if mlit, ok_p := m.expr.derived.(^ast.Proc_Lit); ok_p && !_first_param_uses_hot_api(m.src, mlit) {
 							chosen_name = aname
 							target_rec = m
@@ -497,14 +716,15 @@ generate :: proc(w: ^db.World) -> bool {
 		case ^ast.Ident:
 			cur_name := v.name
 			for _ in 0 ..< 4 {
-				if m, ok := proc_lits[cur_name]; ok {
+				ck := _pkg_key(rec.spec.pkg_path, cur_name)
+				if m, ok := proc_lits[ck]; ok {
 					if mlit, ok_p := m.expr.derived.(^ast.Proc_Lit); ok_p {
 						target_rec = m
 						target_lit = mlit
 					}
 					break
 				}
-				if nxt, ok_a := ident_aliases[cur_name]; ok_a {
+				if nxt, ok_a := ident_aliases[ck]; ok_a {
 					if nxt_id, ok_i := nxt.expr.derived.(^ast.Ident); ok_i {
 						cur_name = nxt_id.name
 						continue
@@ -527,26 +747,31 @@ generate :: proc(w: ^db.World) -> bool {
 		_extract_params_from_field_list(target_rec.src, pt.params, &enum_map, false, &params)
 		_extract_params_from_field_list(target_rec.src, pt.results, &enum_map, true, &results)
 
-		seen[rec.name] = true
+		seen[rk] = true
 		append(&entries, _Entry_Row{
-			name     = rec.name,
-			rel_file = rec.rel_file,
-			line     = rec.line,
-			doc      = doc,
-			sig      = _format_sig(rec.name, params[:], results[:]),
-			is_pure  = _infer_is_pure(rec.name, params[:], results[:]),
-			params   = params,
-			results  = results,
+			name         = rec.name,
+			import_path  = rec.spec.import_path,
+			import_alias = rec.spec.import_alias,
+			package_name = rec.spec.package_name,
+			category     = rec.spec.category,
+			rel_file     = rec.rel_file,
+			line         = rec.line,
+			doc          = doc,
+			sig          = _format_sig(rec.spec.import_alias, rec.name, params[:], results[:]),
+			is_pure      = _infer_is_pure(rec.spec.pkg_path, rec.name, params[:], results[:]),
+			params       = params,
+			results      = results,
 		})
 	}
 
 	slice.sort_by(entries[:], proc(a, b: _Entry_Row) -> bool {
+		if a.import_path != b.import_path do return a.import_path < b.import_path
 		return a.name < b.name
 	})
 
-	b := strings.builder_make(0, 16 * 1024, context.temp_allocator)
+	b := strings.builder_make(0, 24 * 1024, context.temp_allocator)
 	strings.write_string(&b, "// GENERATED FILE - DO NOT EDIT.\n")
-	strings.write_string(&b, "// Built by `prebuild/bp_catalog_gen` from `haati/engine/hot_api`.\n\n")
+	strings.write_string(&b, "// Built by `prebuild/bp_catalog_gen` from `haati/engine/{hot_api,move,phys,csg,vfx,audio}`.\n\n")
 	strings.write_string(&b, "package engine\n\n")
 	strings.write_string(&b, "import hot \"haati:engine/hot_api\"\n\n")
 	strings.write_string(&b, `BP_Catalog_Static_Param :: struct {
@@ -568,6 +793,10 @@ generate :: proc(w: ^db.World) -> bool {
 
 BP_Catalog_Static_Entry :: struct {
 	name:         string,
+	import_path:  string,
+	import_alias: string,
+	package_name: string,
+	category:     string,
 	rel_file:     string,
 	line:         int,
 	doc:          string,
@@ -625,8 +854,9 @@ BP_Catalog_Static_Entry :: struct {
 			sp := spans[ei]
 			fmt.sbprintf(
 				&b,
-				"\t{{name = %q, rel_file = %q, line = %d, doc = %q, sig = %q, is_pure = %v, param_start = %d, param_count = %d, result_start = %d, result_count = %d}},\n",
-				ent.name, ent.rel_file, ent.line, ent.doc, ent.sig, ent.is_pure,
+				"\t{{name = %q, import_path = %q, import_alias = %q, package_name = %q, category = %q, rel_file = %q, line = %d, doc = %q, sig = %q, is_pure = %v, param_start = %d, param_count = %d, result_start = %d, result_count = %d}},\n",
+				ent.name, ent.import_path, ent.import_alias, ent.package_name, ent.category,
+				ent.rel_file, ent.line, ent.doc, ent.sig, ent.is_pure,
 				sp.p_start, sp.p_count, sp.r_start, sp.r_count,
 			)
 		}

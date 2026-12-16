@@ -44,7 +44,7 @@ DIALOG_TEXT_WIDTH :: f32(380)
 DIALOG_BUTTON_MIN_WIDTH :: f32(90)
 
 @(private = "file")
-_DIALOG_ID :: "###moonhug_dialog"
+_DIALOG_ID :: "###haati_dialog"
 
 @(private = "file")
 _dialog: Dialog // owned clones of the open dialog's strings and buttons
@@ -145,7 +145,12 @@ dialog_draw :: proc() {
 	p_open: ^bool = &keep_open if cancel >= 0 else nil
 	if !im.BeginPopupModal(title, p_open, {.AlwaysAutoResize, .NoSavedSettings}) {
 		// Closed by imgui (the close button): same as pressing cancel.
-		if _dialog_is_open && !keep_open && cancel >= 0 do dialog_choose(cancel)
+		if _dialog_is_open && !keep_open && cancel >= 0 {
+			dialog_choose(cancel)
+		} else if _dialog_is_open && !im.IsPopupOpen("", im.PopupFlags_AnyPopupId) {
+			// Re-open cleanly if another modal temporarily evicted our popup so `_dialog_is_open` never wedges.
+			_dialog_wants_popup = true
+		}
 		return
 	}
 	defer im.EndPopup()

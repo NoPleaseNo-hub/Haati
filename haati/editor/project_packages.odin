@@ -10,13 +10,14 @@ package editor
 import "core:fmt"
 import "core:strings"
 import "../engine"
+import file_exp "haati:editor/file_explorer"
 import "haati:editor/inspector"
 
 project_packages_path :: proc(allocator := context.temp_allocator) -> string {
-	dir := engine.engine_packages_dir(allocator)
-	if dir == "" do return "packages"
-	norm, _ := strings.replace_all(dir, "\\", "/", allocator)
-	return norm
+	dir := engine.engine_packages_dir(context.temp_allocator)
+	if dir == "" do return strings.clone("packages", allocator)
+	norm, _ := strings.replace_all(dir, "\\", "/", context.temp_allocator)
+	return strings.clone(norm, allocator)
 }
 
 Project_Package :: struct {
@@ -25,111 +26,73 @@ Project_Package :: struct {
 	is_link:     bool,   // packages/<name> is a symlink (a plugin link or a linked sample)
 }
 
-// Installed packages via the dir cache (500ms TTL — same freshness as the
-// rest of the project view). Temp-allocated.
-project_packages_list :: proc() -> []Project_Package {
-	pkgs_root := project_packages_path()
-	entries, ok := project_dir_listing(pkgs_root)
-	if !ok do return nil
-	out := make([dynamic]Project_Package, context.temp_allocator)
-	for entry in entries {
-		if !entry.is_dir do continue
-		if strings.has_prefix(entry.name, ".") do continue
-		append(&out, Project_Package{
-			name        = strings.clone(entry.name, context.temp_allocator),
-			assets_path = fmt.tprintf("%s/%s/assets", pkgs_root, entry.name),
-			is_link     = entry.is_link,
-		})
-	}
-	return out[:]
-}
-
 // "<packages>/<name>/assets" with exactly one segment for <name>.
 project_path_is_package_root :: proc(path: string) -> bool {
-	for prefix in ([?]string{fmt.tprintf("%s/", project_packages_path()), "packages/", "haati/packages/"}) {
-		if !strings.has_prefix(path, prefix) do continue
-		rest := path[len(prefix):]
+	norm, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+	norm = strings.trim_right(norm, "/")
+	for prefix in ([?]string{fmt.tprintf("%s/", strings.trim_right(project_packages_path(), "/")), "packages/", "haati/packages/"}) {
+		matched := false
+		when ODIN_OS == .Windows {
+			matched = len(norm) > len(prefix) && strings.equal_fold(norm[:len(prefix)], prefix)
+		} else {
+			matched = strings.has_prefix(norm, prefix)
+		}
+		if !matched do continue
+		rest := norm[len(prefix):]
 		i := strings.index(rest, "/")
-		if i > 0 && rest[i + 1:] == "assets" do return true
+		if i > 0 {
+			tail := rest[i + 1:]
+			when ODIN_OS == .Windows {
+				if strings.equal_fold(tail, "assets") do return true
+			} else {
+				if tail == "assets" do return true
+			}
+		}
 	}
 	return false
 }
 
 // "<packages>/<name>/assets" -> "<name>".
 project_package_root_name :: proc(path: string) -> string {
-	for prefix in ([?]string{fmt.tprintf("%s/", project_packages_path()), "packages/", "haati/packages/"}) {
-		if strings.has_prefix(path, prefix) {
-			rest := path[len(prefix):]
-			return rest[:strings.index(rest, "/")]
+	norm, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+	norm = strings.trim_right(norm, "/")
+	for prefix in ([?]string{fmt.tprintf("%s/", strings.trim_right(project_packages_path(), "/")), "packages/", "haati/packages/"}) {
+		matched := false
+		when ODIN_OS == .Windows {
+			matched = len(norm) > len(prefix) && strings.equal_fold(norm[:len(prefix)], prefix)
+		} else {
+			matched = strings.has_prefix(norm, prefix)
+		}
+		if matched {
+			rest := norm[len(prefix):]
+			idx := strings.index(rest, "/")
+			return idx < 0 ? rest : rest[:idx]
 		}
 	}
 	return path
 }
 
-// Roots (Assets, Packages, each package) are structural: no rename, no file
-// ops on the row itself. Mirrors the existing Assets-root guard.
+// Roots (Assets, Packages, ProjectSettings, haati.project, each package) are
+// structural: no rename, duplicate, move, or delete on the row itself.
 project_path_is_protected :: proc(path: string) -> bool {
-	return path == projectViewData.rootPath ||
-	       path == project_packages_path() ||
-	       path == "packages" ||
-	       path == "haati/packages" ||
-	       project_path_is_package_root(path)
-}
-
-// Parent for "go up" navigation, aware of the package roots: a package root's
-// parent is the Packages node (never the raw package folder, which would
-// expose code to the file list), and the Packages node is a top.
-_project_parent_dir :: proc(path: string) -> (parent: string, ok: bool) {
-	pkgs_root := project_packages_path()
-	if path == projectViewData.rootPath || path == pkgs_root || path == "packages" || path == "haati/packages" do return "", false
-	if project_path_is_package_root(path) do return pkgs_root, true
-	if i := strings.last_index(path, "/"); i > 0 {
-		return path[:i], true
-	}
-	return projectViewData.rootPath, true
-}
-
-// One segment of the project view's path bar: the label to show and the path
-// to go to. ("Path bar", not breadcrumb — engine's breadcrumb_* is the
-// nested-scene host anchor and unrelated.)
-Project_Path_Segment :: struct {
-	label: string, // temp
-	path:  string, // temp; "" for a segment that is not navigable
-}
-
-// The current path as path-bar segments, root first. Built by walking parents
-// with _project_parent_dir, so it inherits the package-root rules: a
-// package's assets folder shows as the package name under a Packages segment,
-// and the path inside a package continues from there. Temp-allocated.
-project_path_segments :: proc(path: string) -> []Project_Path_Segment {
-	// Walk up, then reverse: each step knows only its own parent.
-	rev := make([dynamic]Project_Path_Segment, context.temp_allocator)
-	cur := path
-	for {
-		append(&rev, Project_Path_Segment{label = _project_segment_label(cur), path = cur})
-		parent, ok := _project_parent_dir(cur)
-		if !ok do break
-		cur = parent
-	}
-	out := make([]Project_Path_Segment, len(rev), context.temp_allocator)
-	for c, i in rev do out[len(rev) - 1 - i] = c
-	return out
-}
-
-// A path's own name: the package name for a package root (its assets folder),
-// the last segment otherwise.
-@(private = "file")
-_project_segment_label :: proc(path: string) -> string {
-	if project_path_is_package_root(path) do return project_package_root_name(path)
-	if i := strings.last_index(path, "/"); i >= 0 do return path[i + 1:]
-	return path
+	if file_exp.fe_is_protected_project_path(path) do return true
+	if projectViewData.rootPath != "" && engine.paths_equal(path, projectViewData.rootPath) do return true
+	if engine.paths_equal(path, project_packages_path()) do return true
+	return project_path_is_package_root(path)
 }
 
 _project_package_asset_count :: proc(assets_path: string) -> int {
-	prefix := fmt.tprintf("%s/", assets_path)
+	norm_ap, _ := strings.replace_all(assets_path, "\\", "/", context.temp_allocator)
+	norm_ap = strings.trim_right(norm_ap, "/")
+	prefix := fmt.tprintf("%s/", norm_ap)
 	count := 0
 	for path in engine.asset_db.path_to_guid {
-		if strings.has_prefix(path, prefix) do count += 1
+		np, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+		when ODIN_OS == .Windows {
+			if len(np) >= len(prefix) && strings.equal_fold(np[:len(prefix)], prefix) do count += 1
+		} else {
+			if strings.has_prefix(np, prefix) do count += 1
+		}
 	}
 	return count
 }

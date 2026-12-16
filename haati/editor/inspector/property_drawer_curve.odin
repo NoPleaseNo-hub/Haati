@@ -99,15 +99,20 @@ _curve_editor :: proc(c: ^engine.Curve) {
 		_curve_sel = hover_key
 		_curve_dragging = hover_key >= 0
 	}
-	if _curve_dragging && _curve_sel >= 0 && im.IsItemActive() {
-		k := &c.keys[_curve_sel]
-		t := clamp((mouse.x - p0.x) / (p1.x - p0.x), 0, 1)
-		// Stay sorted: a key never crosses its neighbors.
-		if _curve_sel > 0 do t = max(t, c.keys[_curve_sel - 1].t + 0.001)
-		if _curve_sel < len(c.keys) - 1 do t = min(t, c.keys[_curve_sel + 1].t - 0.001)
-		k.t = t
-		k.value = lo + (1 - clamp((mouse.y - p0.y) / (p1.y - p0.y), 0, 1)) * span
-		changed = true
+	if _curve_dragging && im.IsItemActive() {
+		if _curve_sel >= 0 && _curve_sel < len(c.keys) {
+			k := &c.keys[_curve_sel]
+			t := clamp((mouse.x - p0.x) / (p1.x - p0.x), 0, 1)
+			// Stay sorted: a key never crosses its neighbors.
+			if _curve_sel > 0 do t = max(t, c.keys[_curve_sel - 1].t + 0.001)
+			if _curve_sel < len(c.keys) - 1 do t = min(t, c.keys[_curve_sel + 1].t - 0.001)
+			k.t = t
+			k.value = lo + (1 - clamp((mouse.y - p0.y) / (p1.y - p0.y), 0, 1)) * span
+			changed = true
+		} else {
+			_curve_sel = -1
+			_curve_dragging = false
+		}
 	}
 	if im.IsItemDeactivated() do _curve_dragging = false
 

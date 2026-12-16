@@ -73,8 +73,9 @@ Recorder_Session :: struct {
 	min_mem_mb:        f32,
 	max_mem_mb:        f32,
 
-	// Histogram / sample reservoir for p50 / p95 / p99
+	// Histogram / rolling sample reservoir for p50 / p95 / p99
 	dt_samples:        [dynamic]f32,
+	dt_samples_head:   int,
 	top_spikes:        [dynamic]ow.Overwatch_Frame_Sample,
 	spike_samples:     [dynamic]ow.Overwatch_Frame_Sample,
 	events_log:        [dynamic]ow.Overwatch_Event,
@@ -399,13 +400,16 @@ main :: proc() {
 		for {
 			session_poll_and_drain(&g_session)
 			if g_session.health == .Stopped || g_session.health == .Crashed {
+				free_all(context.temp_allocator)
 				break
 			}
 			if max_ms > 0 && time.duration_milliseconds(time.tick_since(start_t)) >= f64(max_ms) {
 				session_request_stop(&g_session)
 				session_poll_and_drain(&g_session)
+				free_all(context.temp_allocator)
 				break
 			}
+			free_all(context.temp_allocator)
 			time.sleep(8 * time.Millisecond)
 		}
 		session_finalize(&g_session)
@@ -508,9 +512,20 @@ session_poll_and_drain :: proc(s: ^Recorder_Session) {
 		next_seq := s.frame_read_seq + 1
 		slot := &blk.frames[next_seq & ow.OW_FRAME_RING_MASK]
 		slot_seq := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+		if slot_seq < next_seq {
+			// Writer has not finished publishing this slot yet — retry on next poll without dropping it.
+			break
+		}
 		if slot_seq == next_seq {
 			sample := slot^
-			_ingest_frame(s, sample)
+			// Acquire fence prevents ARM64/weakly-ordered CPUs from hoisting the second seq check above `slot^`.
+			intrinsics.atomic_thread_fence(.Acquire)
+			verify_seq := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+			if verify_seq == next_seq {
+				_ingest_frame(s, sample)
+			} else if verify_seq < next_seq {
+				break
+			}
 		}
 		s.frame_read_seq = next_seq
 	}
@@ -524,12 +539,21 @@ session_poll_and_drain :: proc(s: ^Recorder_Session) {
 		next_seq := s.event_read_seq + 1
 		slot := &blk.events[next_seq & ow.OW_EVENT_RING_MASK]
 		slot_seq := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+		if slot_seq < next_seq {
+			break
+		}
 		if slot_seq == next_seq {
 			ev := slot^
-			if len(s.events_log) >= RECENT_EVENTS_CAP {
-				ordered_remove(&s.events_log, 0)
+			intrinsics.atomic_thread_fence(.Acquire)
+			verify_seq := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+			if verify_seq == next_seq {
+				if len(s.events_log) >= RECENT_EVENTS_CAP {
+					ordered_remove(&s.events_log, 0)
+				}
+				append(&s.events_log, ev)
+			} else if verify_seq < next_seq {
+				break
 			}
-			append(&s.events_log, ev)
 		}
 		s.event_read_seq = next_seq
 	}
@@ -550,7 +574,14 @@ session_poll_and_drain :: proc(s: ^Recorder_Session) {
 		alive, exit_code := ow.is_pid_alive(s.engine_pid)
 		if !alive {
 			s.engine_exit_code = exit_code
-			s.health = (exit_code == 0) ? .Stopped : .Crashed
+			// On POSIX `is_pid_alive` cannot observe a non-child process's exit code
+			// (always returns 0), so dying with `hooks_extended && !stop_requested`
+			// is an unexpected crash. On Windows `GetExitCodeProcess` provides the real code.
+			when ODIN_OS == .Windows {
+				s.health = (exit_code == 0) ? .Stopped : .Crashed
+			} else {
+				s.health = .Crashed
+			}
 			if s.health == .Crashed {
 				// Give `crash_journal` a brief moment to finish flushing `logs/crash_<pid>.log`
 				time.sleep(80 * time.Millisecond)
@@ -572,7 +603,7 @@ session_poll_and_drain :: proc(s: ^Recorder_Session) {
 		} else {
 			hb_ns := intrinsics.atomic_load_explicit(&blk.header.engine_heartbeat_ns, .Acquire)
 			if hb_ns > 0 {
-				stall_ms := f64(time.now()._nsec - hb_ns) / 1_000_000.0
+				stall_ms := f64(time.tick_now()._nsec - hb_ns) / 1_000_000.0
 				if stall_ms >= 2500.0 {
 					was_frozen := s.health == .Frozen
 					s.health = .Frozen
@@ -626,8 +657,12 @@ _ingest_frame :: proc(s: ^Recorder_Session, sample: ow.Overwatch_Frame_Sample) {
 	s.sparkline_head = (s.sparkline_head + 1) % SPARKLINE_CAP
 	if s.sparkline_count < SPARKLINE_CAP do s.sparkline_count += 1
 
-	if len(s.dt_samples) < 36_000 {
+	DT_SAMPLES_CAP :: 36_000
+	if len(s.dt_samples) < DT_SAMPLES_CAP {
 		append(&s.dt_samples, sample.dt_ms)
+	} else {
+		s.dt_samples[s.dt_samples_head] = sample.dt_ms
+		s.dt_samples_head = (s.dt_samples_head + 1) % DT_SAMPLES_CAP
 	}
 
 	if s.csv_file != nil {
@@ -672,10 +707,9 @@ _record_top_spike :: proc(s: ^Recorder_Session, sample: ow.Overwatch_Frame_Sampl
 
 @(private = "file")
 _try_attach_crash_log :: proc(s: ^Recorder_Session) {
-	candidates := [3]string{
-		fmt.tprintf("%s/logs/crash_%d.log", s.repo_root, s.engine_pid),
+	candidates := [2]string{
 		fmt.tprintf("%s/haati/logs/crash_%d.log", s.repo_root, s.engine_pid),
-		fmt.tprintf("%s/moonhug/logs/crash_%d.log", s.repo_root, s.engine_pid),
+		fmt.tprintf("%s/logs/crash_%d.log", s.repo_root, s.engine_pid),
 	}
 	for p in candidates {
 		if raw, err := os.read_entire_file(p, context.temp_allocator); err == nil && len(raw) > 0 {
@@ -705,11 +739,11 @@ _write_markdown_report :: proc(s: ^Recorder_Session) {
 	fmt.sbprintfln(&b, "- **Engine PID:** `%d` | **Recorder PID:** `%d`", s.engine_pid, os.get_pid())
 	fmt.sbprintfln(&b, "- **Last In-Flight Engine Phase:** `%s` (`%s`)", ow.phase_name(s.last_phase), s.last_context)
 	fmt.sbprintfln(&b, "- **Active Scene:** `%s` | **Selected Object:** `%s` | **Pawn/GAS State:** `%s`",
-		s.last_scene != "" ? s.last_scene : "(none)",
+		s.last_scene != "" ? ow.redact_report_path(s.last_scene, s.repo_root, "", context.temp_allocator) : "(none)",
 		s.last_selected != "" ? s.last_selected : "(none)",
 		s.last_pawn_state != "" ? s.last_pawn_state : "Idle",
 	)
-	fmt.sbprintfln(&b, "- **CSV Raw Stream:** `%s`", s.csv_path)
+	fmt.sbprintfln(&b, "- **CSV Raw Stream:** `%s`", ow.redact_report_path(s.csv_path, s.repo_root, "", context.temp_allocator))
 	fmt.sbprintln(&b)
 
 	// Percentile calculation
@@ -822,7 +856,7 @@ _write_markdown_report :: proc(s: ^Recorder_Session) {
 		fmt.sbprintln(&b, "| ---: | ---: | :--- | :--- | :--- |")
 		for &ev in s.events_log {
 			cat := ow.read_fixed_str(ev.category[:])
-			det := ow.read_fixed_str(ev.detail[:])
+			det := ow.redact_report_text(ow.read_fixed_str(ev.detail[:]), s.repo_root, "", context.temp_allocator)
 			fmt.sbprintfln(&b, "| `%.2fs` | `#%d` | `%s` | %s | %s |",
 				ev.elapsed_ms / 1000.0,
 				ev.frame_number,
@@ -838,7 +872,7 @@ _write_markdown_report :: proc(s: ^Recorder_Session) {
 		fmt.sbprintln(&b, "## 4. Attached Engine Crash Journal (`crash_<pid>.log`)")
 		fmt.sbprintln(&b)
 		fmt.sbprintln(&b, "```text")
-		fmt.sbprintln(&b, s.crash_log_excerpt)
+		fmt.sbprintln(&b, ow.redact_report_text(s.crash_log_excerpt, s.repo_root, "", context.temp_allocator))
 		fmt.sbprintln(&b, "```")
 	}
 

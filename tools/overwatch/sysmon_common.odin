@@ -8,11 +8,15 @@ package overwatch_app
 // `Haati_Overwatch.exe` on a dedicated 2 Hz background thread, guaranteeing
 // `0.00 ns` overhead inside `Haati.exe`.
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:thread"
+import "core:time"
 
 SYSMON_HIST_CAP :: 96
 
@@ -288,4 +292,122 @@ parse_proc_status_rss_mb :: proc(text: string) -> (rss_mb: f32, ok: bool) {
 		}
 	}
 	return 0, false
+}
+
+// =============================================================================
+// Shared Out-of-Process Sysmon Worker Control & Publishing (All OS Backends)
+// =============================================================================
+
+@(private = "package")
+_Sysmon_Worker :: struct {
+	mu:              sync.Mutex,
+	started:         bool,
+	stop_req:        bool,
+	thr:             ^thread.Thread,
+	target_pid:      u32,
+	target_main_tid: u32,
+	target_wcount:   u32,
+	target_wtids:    [64]u32,
+	want_cpu:        bool,
+	want_threads:    bool,
+	want_gpu:        bool,
+	want_mem:        bool,
+	pub:             Sysmon_Snapshot,
+}
+
+@(private = "package")
+_sm: _Sysmon_Worker
+
+@(private = "package")
+_sysmon_publish_and_sleep :: proc(local: ^Sysmon_Snapshot) {
+	local.hist_engine_cpu[local.hist_head]  = local.engine_cpu_pct
+	local.hist_sys_cpu[local.hist_head]     = local.sys_cpu_pct
+	local.hist_main_thread[local.hist_head] = local.main_thread_pct
+	local.hist_engine_gpu[local.hist_head]  = local.engine_gpu_pct
+	local.hist_sys_gpu[local.hist_head]     = local.sys_gpu_pct
+	local.hist_head = (local.hist_head + 1) % SYSMON_HIST_CAP
+	if local.hist_count < SYSMON_HIST_CAP do local.hist_count += 1
+	local.sample_seq += 1
+	local.valid = true
+
+	sync.mutex_lock(&_sm.mu)
+	_sm.pub = local^
+	sync.mutex_unlock(&_sm.mu)
+
+	free_all(context.temp_allocator)
+	for _ in 0 ..< 10 {
+		sync.mutex_lock(&_sm.mu)
+		s_now := _sm.stop_req
+		sync.mutex_unlock(&_sm.mu)
+		if s_now do break
+		time.sleep(50 * time.Millisecond)
+	}
+}
+
+sysmon_start :: proc(engine_pid: u32) {
+	sync.mutex_lock(&_sm.mu)
+	defer sync.mutex_unlock(&_sm.mu)
+	_sm.target_pid   = engine_pid
+	_sm.want_cpu     = true
+	_sm.want_threads = true
+	_sm.want_gpu     = true
+	_sm.want_mem     = true
+	if _sm.started do return
+	_sm.stop_req = false
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_a
+	t := thread.create(_sysmon_thread_proc)
+	if t != nil {
+		_sm.started = true
+		_sm.thr     = t
+		thread.start(t)
+	} else {
+		_sm.started = false
+	}
+}
+
+sysmon_stop :: proc() {
+	sync.mutex_lock(&_sm.mu)
+	if !_sm.started {
+		sync.mutex_unlock(&_sm.mu)
+		return
+	}
+	_sm.stop_req = true
+	th := _sm.thr
+	_sm.thr = nil
+	_sm.started = false
+	sync.mutex_unlock(&_sm.mu)
+	if th != nil {
+		thread.join(th)
+		thread.destroy(th)
+	}
+}
+
+sysmon_update_targets :: proc(
+	engine_pid:   u32,
+	main_tid:     u32,
+	worker_count: u32,
+	worker_tids:  [64]u32,
+	want_cpu:     bool,
+	want_threads: bool,
+	want_gpu:     bool,
+	want_mem:     bool,
+) {
+	sync.mutex_lock(&_sm.mu)
+	_sm.target_pid      = engine_pid
+	_sm.target_main_tid = main_tid
+	_sm.target_wcount   = worker_count
+	_sm.target_wtids    = worker_tids
+	_sm.want_cpu        = want_cpu
+	_sm.want_threads    = want_threads
+	_sm.want_gpu        = want_gpu
+	_sm.want_mem        = want_mem
+	sync.mutex_unlock(&_sm.mu)
+}
+
+sysmon_read_snapshot :: proc() -> Sysmon_Snapshot {
+	sync.mutex_lock(&_sm.mu)
+	defer sync.mutex_unlock(&_sm.mu)
+	return _sm.pub
 }

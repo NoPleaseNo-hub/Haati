@@ -25,8 +25,7 @@ import "haati:editor/handles"
 import "haati:engine/gizmos"
 import "../engine"
 import "undo"
-import control_rig_editor "haati:packages/control_rig/editor"
-import cad_csg_editor "haati:packages/cad_csg/editor"
+import hooks "haati:editor/plugin_hooks"
 
 // The scene view's tool (handles.Tool): Q selection only, W E R the
 // transform gizmo, T the selection's own handles in place of the gizmo.
@@ -118,14 +117,14 @@ _gizmo_edit: undo.Edit_Session
 // scene view then neither picks nor starts a box select, so grabs never
 // select through.
 scene_tools_consume_mouse :: proc() -> bool {
-	if cad_csg_editor.is_cad_tool_active() {
+	if hooks.cad_is_tool_active() {
 		return true
 	}
 	// CAD Mesh Editor: pointer over a vertex / edge / face of the edited mesh (or mid sub-object drag)
-	if cad_csg_editor.mesh_editor_wants_mouse() {
+	if hooks.cad_mesh_editor_wants_mouse() {
 		return true
 	}
-	if control_rig_editor.is_brush_painting() || control_rig_editor.hand_pose_slider_dragging() {
+	if hooks.rig_is_brush_or_slider_dragging() {
 		return true
 	}
 	return handles.consumes_mouse()
@@ -133,7 +132,7 @@ scene_tools_consume_mouse :: proc() -> bool {
 
 // True while a transform gizmo or handle drag is in progress.
 scene_tools_dragging :: proc() -> bool {
-	if control_rig_editor.is_brush_painting() || control_rig_editor.hand_pose_slider_dragging() {
+	if hooks.rig_is_brush_or_slider_dragging() {
 		return true
 	}
 	return handles.dragging()
@@ -143,60 +142,48 @@ scene_tools_dragging :: proc() -> bool {
 // Clicking empty viewport space (or pressing Escape) in this mode clears rig-control
 // selection first instead of raycasting floor/background meshes behind the character.
 scene_rig_controls_mode_active :: proc() -> bool {
-	return control_rig_editor.scene_viewport_mode == .Control_Rig &&
-	       control_rig_editor.character_edit_mode == .Rig_Controls &&
-	       control_rig_editor.show_rig_controls
+	return hooks.rig.rig_controls_mode_active != nil && hooks.rig.rig_controls_mode_active()
 }
 
 scene_rig_controls_clear_if_any :: proc() -> bool {
-	if card(control_rig_editor.selected_rig_controls) > 0 {
-		control_rig_editor.clear_rig_selection()
-		return true
-	}
-	return false
+	return hooks.rig.clear_rig_selection_if_any != nil && hooks.rig.clear_rig_selection_if_any()
 }
 
 // The transform tool's frame, from the gizmo pass after the handle hooks: the
 // gizmo on the active object in W E R, and the end of a drag whose gizmo went
 // away (Q or T pressed mid-drag, the selection emptied).
 gizmo_tool_frame :: proc(suppress_trs: bool = false) {
-	if req_tool, has_req := control_rig_editor.consume_requested_gizmo_tool(); has_req {
-		gizmo_mode = req_tool
-	}
-	control_rig_editor.current_gizmo_tool = gizmo_mode
-
-	if suppress_trs || scene_2d_ruler_active || cad_csg_editor.is_cad_tool_active() || cad_csg_editor.is_editing_csg_brush() || cad_csg_editor.mesh_editor_owns_viewport() {
+	if suppress_trs || scene_2d_ruler_active || hooks.cad_is_tool_active() || hooks.cad_is_editing_brush() || hooks.cad_mesh_editor_owns_viewport() {
 		gizmo_end_drag_if_any()
 		return
 	}
 	sel := sel_scene_active()
-	if control_rig_editor.scene_viewport_mode == .Control_Rig {
+	if hooks.rig_get_viewport_mode() == .Control_Rig {
 		// In Collider Mode (`character_edit_mode == .Colliders`), the 3D Move/Rotate/Scale gizmo
 		// exclusively edits the selected bone's Collider (`center`, `rotation`, `size`/`radius`/`height`)
 		// and NEVER moves, rotates, or scales the bone Transform itself!
-		if control_rig_editor.character_edit_mode == .Colliders {
+		if hooks.rig_get_char_edit_mode() == .Colliders {
 			gizmo_end_drag_if_any()
 			if gizmo_mode != .Handles && sel != _HANDLE_NONE && !engine.node_is_locked_in_hierarchy(sel) {
-				control_rig_editor.draw_collider_mode_transform_gizmo(sel, gizmo_mode)
-			} else {
-				control_rig_editor.end_collider_mode_gizmo_drag()
+				if hooks.rig.draw_collider_transform_gizmo != nil {
+					hooks.rig.draw_collider_transform_gizmo(sel, gizmo_mode)
+				}
+			} else if hooks.rig.end_collider_gizmo_drag != nil {
+				hooks.rig.end_collider_gizmo_drag()
 			}
 			return
-		} else {
-			control_rig_editor.end_collider_mode_gizmo_drag()
+		} else if hooks.rig.end_collider_gizmo_drag != nil {
+			hooks.rig.end_collider_gizmo_drag()
 		}
 		// In Rig_Controls mode, suppress the active character's root actor TRS gizmo (which sits
 		// right between L_Foot and R_Foot and steals clicks / drags the whole actor off the ground).
 		// Rig controls draw their own dedicated 3D manipulator in control_rig_gizmos.
-		active_char := control_rig_editor.get_active_character_owner()
-		if control_rig_editor.character_edit_mode == .Rig_Controls &&
-		   control_rig_editor.show_rig_controls &&
-		   (sel == _HANDLE_NONE || sel == active_char || sel == control_rig_editor.selected_rig_owner) {
+		if hooks.rig.should_suppress_root_trs != nil && hooks.rig.should_suppress_root_trs(sel) {
 			gizmo_end_drag_if_any()
 			return
 		}
-	} else {
-		control_rig_editor.end_collider_mode_gizmo_drag()
+	} else if hooks.rig.end_collider_gizmo_drag != nil {
+		hooks.rig.end_collider_gizmo_drag()
 	}
 	if gizmo_mode != .Handles && sel != _HANDLE_NONE && !engine.node_is_locked_in_hierarchy(sel) {
 		gizmo_draw_and_handle(sel)
@@ -402,6 +389,8 @@ gizmo_end_drag_if_any :: proc() {
 }
 
 gizmo_shutdown :: proc() {
+	undo.edit_session_abort(&_gizmo_edit)
+	_gizmo_dragging = false
 	delete(_gizmo_targets)
 	_gizmo_targets = nil
 }

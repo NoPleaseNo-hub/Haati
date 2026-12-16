@@ -99,12 +99,12 @@ provide :: proc(w: ^db.World) -> bool {
 			if args.key != "mcp_tool" do continue
 			if !strings.has_prefix(decl.name, _PROC_PREFIX) {
 				fmt.eprintf("mcp_tool: %s.%s must be named %s<tool_name>\n", decl.pkg.name, decl.name, _PROC_PREFIX)
-				continue
+				return false
 			}
 			description := args.fields["description"]
 			if description == "" {
 				fmt.eprintf("mcp_tool: %s.%s needs description=\"...\" (the agent reads it)\n", decl.pkg.name, decl.name)
-				continue
+				return false
 			}
 
 			params: [dynamic]ToolParam
@@ -116,7 +116,7 @@ provide :: proc(w: ^db.World) -> bool {
 				if !ok {
 					fmt.eprintf("mcp_tool: %s.%s param %q needs \"<string|integer|number|boolean|object[]>[!]:<description>\"\n",
 						decl.pkg.name, decl.name, pname)
-					continue
+					return false
 				}
 				append(&params, ToolParam{
 					name = pname, type_name = type_name,
@@ -148,6 +148,28 @@ provide :: proc(w: ^db.World) -> bool {
 	return true
 }
 
+@(private = "file")
+_write_json_escaped :: proc(b: ^strings.Builder, s: string) {
+	strings.write_byte(b, '"')
+	for i in 0 ..< len(s) {
+		c := s[i]
+		switch c {
+		case '"':  strings.write_string(b, `\"`)
+		case '\\': strings.write_string(b, `\\`)
+		case '\n': strings.write_string(b, `\n`)
+		case '\r': strings.write_string(b, `\r`)
+		case '\t': strings.write_string(b, `\t`)
+		case:
+			if c < 0x20 {
+				fmt.sbprintf(b, `\u%04x`, c)
+			} else {
+				strings.write_byte(b, c)
+			}
+		}
+	}
+	strings.write_byte(b, '"')
+}
+
 // JSON Schema for one tool, as an Odin string literal body (already escaped
 // for embedding with %q at emit time).
 _schema_json :: proc(e: ToolEntry) -> string {
@@ -155,13 +177,21 @@ _schema_json :: proc(e: ToolEntry) -> string {
 	strings.write_string(&b, `{"type":"object","properties":{`)
 	for p, i in e.params {
 		if i > 0 do strings.write_string(&b, ",")
+		_write_json_escaped(&b, p.name)
 		if strings.has_suffix(p.type_name, "[]") {
 			elem := p.type_name[:len(p.type_name) - 2]
-			fmt.sbprintf(&b, `"%s":{{"type":"array","items":{{"type":"%s"}},"description":"%s"}}`,
-				p.name, elem, p.description)
+			strings.write_string(&b, `:{"type":"array","items":{"type":`)
+			_write_json_escaped(&b, elem)
+			strings.write_string(&b, `},"description":`)
+			_write_json_escaped(&b, p.description)
+			strings.write_string(&b, "}")
 			continue
 		}
-		fmt.sbprintf(&b, `"%s":{{"type":"%s","description":"%s"}}`, p.name, p.type_name, p.description)
+		strings.write_string(&b, `:{"type":`)
+		_write_json_escaped(&b, p.type_name)
+		strings.write_string(&b, `,"description":`)
+		_write_json_escaped(&b, p.description)
+		strings.write_string(&b, "}")
 	}
 	strings.write_string(&b, "}")
 	required_count := 0
@@ -174,7 +204,7 @@ _schema_json :: proc(e: ToolEntry) -> string {
 		for p in e.params {
 			if !p.required do continue
 			if written > 0 do strings.write_string(&b, ",")
-			fmt.sbprintf(&b, `"%s"`, p.name)
+			_write_json_escaped(&b, p.name)
 			written += 1
 		}
 		strings.write_string(&b, "]")

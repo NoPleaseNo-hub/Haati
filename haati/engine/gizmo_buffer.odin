@@ -1,6 +1,7 @@
 package engine
 
 import "base:runtime"
+import "core:math"
 import "core:time"
 
 // The recording buffer behind engine/gizmos (docs/Gizmos.md). Gizmo calls
@@ -129,7 +130,7 @@ gizmo_buffer_frame_boundary :: proc(buf: ^Gizmo_Buffer) {
 	buf.gen += 1
 	for i := len(buf.groups) - 1; i >= 0; i -= 1 {
 		g := buf.groups[i]
-		if g.key == 0 && gizmo_clock_now(g.clock) >= g.expires do _gizmo_group_remove(buf, i)
+		if g.key == 0 && !(gizmo_clock_now(g.clock) < g.expires) do _gizmo_group_remove(buf, i)
 	}
 }
 
@@ -151,7 +152,8 @@ gizmo_clock_now :: proc(clock: Gizmo_Clock) -> f64 {
 // A new timed group, expiring `seconds` from now on `clock`.
 gizmo_buffer_timed_group :: proc(buf: ^Gizmo_Buffer, seconds: f32, clock: Gizmo_Clock) -> ^Gizmo_Group {
 	g := new(Gizmo_Group, runtime.default_allocator())
-	g.expires = gizmo_clock_now(clock) + f64(seconds)
+	safe_sec := seconds if (!math.is_nan(seconds) && !math.is_inf(seconds) && seconds > 0) else 0
+	g.expires = gizmo_clock_now(clock) + f64(safe_sec)
 	g.clock = clock
 	_gizmo_group_add(buf, g)
 	return g

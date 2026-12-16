@@ -3,7 +3,6 @@ package stress_tests
 import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/endian"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:hash"
@@ -20,6 +19,7 @@ import "core:unicode/utf8"
 import cs "haati:editor/code_studio"
 import vs "haati:editor/visual_script"
 import engine "haati:engine"
+import hot "haati:engine/hot_api"
 import cad_csg "haati:packages/cad_csg"
 import physics3d "haati:packages/physics3d"
 import common "haati:tests/common"
@@ -33,7 +33,7 @@ vec3_finite :: proc(v: [3]f32) -> bool {
 
 // 1. High-churn SDF physics + CSG soak test:
 //    8 waves x 30 fixed steps (240 ticks) destroying/spawning mixed dynamic colliders
-//    (Box/Sphere/Capsule), Hinge PhysicsJoint3D pendulums, CharacterController3D movers,
+//    (Box/Sphere/Capsule), Hinge PhysicsJoint3D pendulums, composable movement walkers,
 //    masked raycasts, glass shattering, CSG blast carving, and crater resets.
 @(test)
 stress_physics_csg_and_entity_churn_soak :: proc(t: ^testing.T) {
@@ -58,13 +58,6 @@ stress_physics_csg_and_entity_churn_soak :: proc(t: ^testing.T) {
 	cad_csg.csg_volume_add_brush(vol, "Window_Cut", .Subtract, .Box, {0, 2.0, 0.0}, {2.6, 1.8, 1.6}, 0, {90, 90, 90, 255}, destructible = true, anchored = false)
 	cad_csg.csg_volume_add_brush(vol, "Backstop_Wall", .Add, .Box, {0, 2.0, -5.0}, {14.0, 4.0, 0.8}, 0, {175, 180, 190, 255}, destructible = true, anchored = false)
 
-	added_pillars := cad_csg.csg_volume_add_detail_wall_array(
-		vol, "Stress_Pillar", .Gothic_Pillar,
-		{0, 1.8, 0.42}, {0, 0, 1}, {1, 0, 0},
-		6, 2.0,
-	)
-	testing.expect(t, added_pillars == 6, "expected 6 stamped pillars along stress CSG wall")
-
 	cad_csg.csg_volume_rebuild(vol)
 
 	dt :: f32(1.0 / 60.0)
@@ -81,10 +74,6 @@ stress_physics_csg_and_entity_churn_soak :: proc(t: ^testing.T) {
 
 		if (wave % 2) == 1 {
 			cad_csg.csg_volume_reset_craters(vol)
-		}
-		if len(vol.glass_panes) == 0 {
-			_ = cad_csg.csg_volume_add_glass_pane(vol, "Stress_Glass", {0, 2.0, 0.0}, {2.6, 1.8}, {0, 0, 1}, 5, 4)
-			cad_csg.csg_volume_rebuild(vol)
 		}
 
 		// Spawn 20 mixed dynamic Rigidbodies across Box, Sphere, and Capsule colliders
@@ -162,26 +151,30 @@ stress_physics_csg_and_entity_churn_soak :: proc(t: ^testing.T) {
 			append(&live_handles, anchor_h, pend_h)
 		}
 
-		// Spawn 2 CharacterController3D walkers
+		// Spawn 2 composable swept-capsule walkers (exercising physics_move_collide_and_slide!)
+		walker_handles: [2]engine.Transform_Handle
 		for c in 0 ..< 2 {
-			ch_h := engine.transform_new(fmt.tprintf("Churn_Char_%d_%d", wave, c), root_h)
+			ch_h := engine.transform_new(fmt.tprintf("Churn_Walker_%d_%d", wave, c), root_h)
 			engine.transform_set_world_position(ch_h, {-3.5 + f32(c) * 7.0, 1.2, 3.0})
-			_, cc_ptr := engine.transform_add_comp(ch_h, .CharacterController3D)
-			cc := cast(^physics3d.CharacterController3D)cc_ptr
-			cc.enabled = true
-			cc.desired_velocity = {f32(c == 0 ? 1.5 : -1.5), 0, -1.0}
+			walker_handles[c] = ch_h
 			append(&live_handles, ch_h)
 		}
 
 		for tick in 0 ..< 30 {
 			cad_csg.csg_fixed_step(dt)
 			physics3d.physics_step(dt)
+			for c in 0 ..< 2 {
+				wp := engine.transform_world_position(walker_handles[c])
+				wv := [3]f32{f32(c == 0 ? 1.5 : -1.5), -1.0, -1.0}
+				wsh := hot.Move_Shape{kind = .Capsule, radius = 0.35, half_height = 0.55, up_axis = {0, 1, 0}, skin_width = 0.02}
+				sres := physics3d.physics_move_collide_and_slide(walker_handles[c], wp, wv, wsh, {max_bounces = 4, max_slope_deg = 45.0}, dt)
+				engine.transform_set_world_position(walker_handles[c], sres.new_pos)
+			}
 			total_ticks += 1
 
 			if tick == 8 {
 				_, _ = physics3d.raycast_masked({0, 2.0, 3.0}, {0, 0, -1}, 20.0, physics3d.MASK_WEAPON_TRACE)
 				_, _ = physics3d.raycast_masked({0, 2.0, 3.0}, {0, 0, -1}, 20.0, physics3d.MASK_VISION_LOS)
-				_ = cad_csg.csg_damage_glass_at_point({0, 2.0, 0.0}, 1.25, 10.0)
 			}
 			if tick == 16 {
 				bx := -3.0 + f32(wave % 3) * 3.0
@@ -231,13 +224,10 @@ stress_fuzz_htscn001_binary_scene_and_odin_ast_parsers :: proc(t: ^testing.T) {
 	append(&tr.components, engine.Owned{local_id = 30})
 	append(&sf.transforms, tr)
 
-	comp_obj := make(json.Object)
-	comp_obj[strings.clone("__type")] = json.String(strings.clone("9f36ee91-34b6-4636-a360-ee872af0436b"))
-	comp_base := make(json.Object)
-	comp_base[strings.clone("local_id")] = json.Integer(30)
-	comp_obj[strings.clone("base")] = comp_base
-	comp_obj[strings.clone("power")] = json.Float(7.5)
-	append(&sf.components, comp_obj)
+	comp_tlv, _ := engine.tlv_from_json_bytes(
+		transmute([]u8)string(`{"__type":"9f36ee91-34b6-4636-a360-ee872af0436b","base":{"local_id":30},"power":7.5}`),
+	)
+	append(&sf.components, comp_tlv)
 
 	ns := engine.NestedScene{
 		local_id           = 50,
@@ -249,7 +239,7 @@ stress_fuzz_htscn001_binary_scene_and_odin_ast_parsers :: proc(t: ^testing.T) {
 	append(&ns.overrides, engine.Override{
 		target        = engine.PPtr{guid = prefab_guid, local_id = 99},
 		property_path = strings.clone("hp"),
-		value         = json.Integer(250),
+		value         = engine.tlv_make_int(250),
 	})
 	append(&sf.nested_scenes, ns)
 	append(&sf.breadcrumbs, engine.Breadcrumb{

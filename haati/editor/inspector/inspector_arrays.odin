@@ -26,6 +26,12 @@ REORDER_LINE_COLOR :: im.Vec4{1, 0.8, 0, 1} // hierarchy's drop indicator
 // Applies the pending move when the mouse is released. Runs at the top of the
 // array's draw, so the slot shown by last frame's line is what lands.
 _reorder_apply_if_released :: proc(array_ptr: rawptr, data: rawptr, elem_size: int, count: int) {
+	if _reorder_array == nil do return
+	if !im.IsMouseDown(.Left) && _reorder_array != array_ptr {
+		_reorder_array = nil
+		_reorder_index = -1
+		return
+	}
 	if _reorder_array != array_ptr || im.IsMouseDown(.Left) do return
 	from := _reorder_index
 	slot := _reorder_target
@@ -106,10 +112,10 @@ draw_inspector_array :: proc(field_ptr: rawptr, field_tid: typeid, label: cstrin
 draw_inspector_array_multi :: proc(field_ptr: rawptr, field_tid: typeid, label: cstring, array_offset: uintptr) {
 	ti := runtime.type_info_base(type_info_of(field_tid))
 
-	if info, ok := ti.variant.(runtime.Type_Info_Dynamic_Array); ok {
+	if info, ok := ti.variant.(^runtime.Type_Info_Dynamic_Array); ok {
 		da := (^runtime.Raw_Dynamic_Array)(field_ptr)
 		draw_dynamic_array(da, info.elem, field_ptr, field_tid, label, array_offset)
-	} else if info, ok := ti.variant.(runtime.Type_Info_Array); ok {
+	} else if info, ok := ti.variant.(^runtime.Type_Info_Array); ok {
 		draw_fixed_array(field_ptr, info.count, info.elem, field_tid, label, array_offset)
 	} else {
 		im.TextColored(im.Vec4{1, 0, 0, 1}, "Not an array type")
@@ -119,15 +125,21 @@ draw_inspector_array_multi :: proc(field_ptr: rawptr, field_tid: typeid, label: 
 // is_array_type returns true if the typeid is a dynamic or fixed array.
 is_array_type :: proc(tid: typeid) -> bool {
 	ti := runtime.type_info_base(type_info_of(tid))
-	_, is_dyn := ti.variant.(runtime.Type_Info_Dynamic_Array)
-	_, is_fixed := ti.variant.(runtime.Type_Info_Array)
+	_, is_dyn := ti.variant.(^runtime.Type_Info_Dynamic_Array)
+	_, is_fixed := ti.variant.(^runtime.Type_Info_Array)
 	return is_dyn || is_fixed
 }
 
 draw_fixed_array :: proc(ptr: rawptr, count: int, elem_ti: ^runtime.Type_Info, field_tid: typeid, label: cstring, array_offset: uintptr = 0) {
 	tree_open := im.TreeNode(label)
 	draw_field_context_menu(ptr, field_tid)
-	if !tree_open do return
+	if !tree_open {
+		if _reorder_array == ptr && !im.IsMouseDown(.Left) {
+			_reorder_array = nil
+			_reorder_index = -1
+		}
+		return
+	}
 	defer im.TreePop()
 	widgets.text_disabledf("Fixed size: %d", count)
 
@@ -174,7 +186,13 @@ ARRAY_REMOVE_BTN_W :: f32(24)
 draw_dynamic_array :: proc(da: ^runtime.Raw_Dynamic_Array, elem_ti: ^runtime.Type_Info, field_ptr: rawptr, field_tid: typeid, label: cstring, array_offset: uintptr = 0) {
 	tree_open := im.TreeNode(label)
 	draw_field_context_menu(field_ptr, field_tid)
-	if !tree_open do return
+	if !tree_open {
+		if _reorder_array == field_ptr && !im.IsMouseDown(.Left) {
+			_reorder_array = nil
+			_reorder_index = -1
+		}
+		return
+	}
 	defer im.TreePop()
 
 	// Rows are drawn up to the SHORTEST length across the selection: past that
@@ -213,14 +231,35 @@ draw_dynamic_array :: proc(da: ^runtime.Raw_Dynamic_Array, elem_ti: ^runtime.Typ
 	to_remove := -1
 	for i in 0 ..< draw_count {
 		im.PushIDInt(c.int(i))
+		elem_ptr := rawptr(uintptr(da.data) + uintptr(i * elem_ti.size))
+		expands := current_field_expand && elem_ti.id == typeid_of(engine.Asset_GUID)
+		if expands && _ext_is_material_filter() {
+			if !reorder_readonly do _draw_reorder_grip(field_ptr, i, da.len)
+			prev_changed := inspector_changed
+			inspector_changed = false
+			elem_off := uintptr(i * elem_ti.size)
+			multi_probe_field(elem_ptr, elem_ti.id, elem_off)
+			_mat_card_allow_remove = !readonly
+			_mat_card_last_expanded = false
+			_mat_card_last_remove = false
+			slot_lbl := strings.clone_to_cstring(fmt.tprintf("Slot %d", i), context.temp_allocator)
+			field_edit_row(elem_ptr, elem_ti.id, elem_off, "Material", _draw_material_card_property, slot_lbl)
+			_mat_card_allow_remove = false
+			if prev_changed || inspector_changed do inspector_changed = true
+			draw_field_context_menu(elem_ptr, elem_ti.id)
+			if _mat_card_last_remove do to_remove = i
+			if _mat_card_last_expanded {
+				draw_expanded_asset((^engine.Asset_GUID)(elem_ptr)^)
+			}
+			im.PopID()
+			continue
+		}
 		if !reorder_readonly do _draw_reorder_grip(field_ptr, i, da.len)
 		im.AlignTextToFramePadding()
 		widgets.textf("%d:", i)
 		im.SameLine()
-		elem_ptr := rawptr(uintptr(da.data) + uintptr(i * elem_ti.size))
 		// The remove button and, with `expand` on the array field, the arrow
 		// take their width from the element, not from the row.
-		expands := current_field_expand && elem_ti.id == typeid_of(engine.Asset_GUID)
 		trailing := ARRAY_REMOVE_BTN_W + (expands ? EXPAND_BTN_W : 0)
 		current_field_trailing_w = trailing
 		im.SetNextItemWidth(im.GetContentRegionAvail().x - trailing)
@@ -321,7 +360,8 @@ append_dynamic_array_element :: proc(da: ^runtime.Raw_Dynamic_Array, elem_ti: ^r
 	new_len := da.len + 1
 	if new_len > da.cap {
 		new_cap := max(da.cap * 2, 1)
-		new_data, err := mem.alloc(new_cap * elem_size, mem.DEFAULT_ALIGNMENT, da.allocator)
+		align := max(elem_ti.align, mem.DEFAULT_ALIGNMENT)
+		new_data, err := mem.alloc(new_cap * elem_size, align, da.allocator)
 		if err != .None do return false
 		if da.len > 0 do mem.copy(new_data, da.data, da.len * elem_size)
 		old_data := da.data
@@ -333,6 +373,12 @@ append_dynamic_array_element :: proc(da: ^runtime.Raw_Dynamic_Array, elem_ti: ^r
 
 	slot := rawptr(uintptr(da.data) + uintptr(da.len * elem_size))
 	mem.zero(slot, elem_size)
+	if key, ok_k := engine.get_type_key_by_typeid(elem_ti.id); ok_k && engine.type_has_reset(key) {
+		prev_a := context.allocator
+		context.allocator = da.allocator
+		engine.type_reset(key, slot)
+		context.allocator = prev_a
+	}
 	da.len = new_len
 	return true
 }
@@ -359,8 +405,18 @@ move_array_element :: proc(data: rawptr, elem_size: int, from, to: int) {
 remove_dynamic_array_element :: proc(da: ^runtime.Raw_Dynamic_Array, elem_ti: ^runtime.Type_Info, index: int) {
 	if index < 0 || index >= da.len do return
 	elem_size := elem_ti.size
-	src := rawptr(uintptr(da.data) + uintptr((index + 1) * elem_size))
 	dst := rawptr(uintptr(da.data) + uintptr(index * elem_size))
+	// Deep-free any owned strings/slices/dynamic arrays/maps inside the removed element before overwriting it.
+	elem_alloc := da.allocator.procedure != nil ? da.allocator : context.allocator
+	if key, ok_k := engine.get_type_key_by_typeid(elem_ti.id); ok_k && key != .Transform && engine.type_has_cleanup(key) {
+		prev_a := context.allocator
+		context.allocator = elem_alloc
+		engine.type_cleanup(key, dst)
+		context.allocator = prev_a
+	} else {
+		engine.binary_snapshot_cleanup_value(dst, elem_ti.id, false, elem_alloc)
+	}
+	src := rawptr(uintptr(da.data) + uintptr((index + 1) * elem_size))
 	n_bytes := (da.len - 1 - index) * elem_size
 	if n_bytes > 0 {
 		mem.copy(dst, src, n_bytes)

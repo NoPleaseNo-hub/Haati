@@ -3,24 +3,26 @@ package engine
 // The engine's live halves of the asset catalog (format + export live in
 // moonhug:engine/catalog, a leaf package run configs can import):
 //
-// - the editor maintains library/catalog.json AUTOMATICALLY: with
+// - the editor maintains library/catalog.bin AUTOMATICALLY: with
 //   asset_catalog_auto set (editor init), every import pass and refresh
 //   rewrites it. Nothing user-facing — it is a byproduct like
-//   artifact_db.json. Run configs stage build data from it
+//   artifact_db.bin. Run configs stage build data from it
 //   (catalog.export_from) without a live AssetDB.
 // - the catalog pipeline (the app run with --catalog=<path>) loads a catalog
 //   INSTEAD of scanning assets/: the guid<->path maps, the artifact index
 //   and baked import settings come from the file, refresh no-ops, runtime
 //   imports are refused, and the exported boot scene is the default scene.
 
-import "core:encoding/json"
+import "base:runtime"
 import "core:encoding/uuid"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "catalog"
 import "log"
 
-ASSET_CATALOG_PATH :: "library/catalog.json"
+ASSET_CATALOG_PATH        :: "library/catalog.bin"
+CATALOG_SETTINGS_BIN_MAGIC :: "HTSET001"
 
 // Set by the editor: import passes and refreshes rewrite the in-place
 // catalog so it is always current. The app never sets it (a lazily-imported
@@ -50,8 +52,8 @@ asset_catalog_flush_deferred :: proc() {
 }
 
 // Snapshot the live AssetDB + artifact index into `path`: per asset its
-// source path, artifact key, and import settings baked as JSON text (typed
-// instance marshaled — an exported data dir ships no .meta files).
+// source path, artifact key, and import settings baked as `HTSET001` binary TLV
+// (typed instance reflected directly — an exported data dir ships no .meta files).
 asset_catalog_write :: proc(path: string = ASSET_CATALOG_PATH) -> bool {
 	cf := catalog.File{version = catalog.VERSION}
 	if asset_db.boot_scene != {} {
@@ -61,6 +63,7 @@ asset_catalog_write :: proc(path: string = ASSET_CATALOG_PATH) -> bool {
 			cf.boot_scene = uuid.to_string(g, context.temp_allocator)
 		}
 	}
+	sync.rw_mutex_shared_lock(&_asset_db_mu)
 	cf.assets = make(map[string]catalog.Entry, len(asset_db.guid_to_path), context.temp_allocator)
 	for guid, asset_path in asset_db.guid_to_path {
 		entry := catalog.Entry{path = asset_path}
@@ -82,26 +85,20 @@ asset_catalog_write :: proc(path: string = ASSET_CATALOG_PATH) -> bool {
 		may_have_import_settings := !is_dir_entry && (entry.artifact != "" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".dds" || ext == ".glb" || ext == ".gltf" || ext == ".glsl")
 		if may_have_import_settings {
 			if settings, sok := asset_pipeline_get_settings(asset_path, context.temp_allocator); sok {
-				// Tagged with the type guid — that is how the reader materializes
-				// the typed instance (_settings_from_value), registry-free.
-				if blob, merr := json.marshal(settings, {spec = .JSON}, context.temp_allocator); merr == nil {
-					prev := context.allocator
-					context.allocator = context.temp_allocator
-					v, perr := json.parse(blob, .JSON, true)
-					context.allocator = prev
-					if perr == nil {
-						if obj, is_obj := v.(json.Object); is_obj {
-							obj["__type_guid"] = json.String(uuid.to_string(get_guid_by_typeid(settings.id), context.temp_allocator))
-							if tagged, terr := json.marshal(json.Value(obj), {spec = .JSON}, context.temp_allocator); terr == nil {
-								entry.settings = string(tagged)
-							}
-						}
-					}
+				// Direct binary TLV reflection (`HTSET001` + `"__type_guid"`-tagged TLV) —
+				// zero JSON marshal/parse round-trip on catalog write or game boot.
+				guid_str := uuid.to_string(get_guid_by_typeid(settings.id), context.temp_allocator)
+				if tlv, tok := tlv_encode_any(settings.data, settings.id, context.temp_allocator, "__type_guid", guid_str); tok {
+					buf := make([]u8, len(CATALOG_SETTINGS_BIN_MAGIC) + len(tlv), context.temp_allocator)
+					copy(buf[:len(CATALOG_SETTINGS_BIN_MAGIC)], CATALOG_SETTINGS_BIN_MAGIC)
+					copy(buf[len(CATALOG_SETTINGS_BIN_MAGIC):], tlv)
+					entry.settings = string(buf)
 				}
 			}
 		}
 		cf.assets[uuid.to_string(guid, context.temp_allocator)] = entry
 	}
+	sync.rw_mutex_shared_unlock(&_asset_db_mu)
 	if !catalog.save(&cf, path) do return false
 	log.infof("[Catalog] wrote %s (%d assets)", path, len(cf.assets))
 	return true
@@ -127,6 +124,12 @@ asset_db_init_from_catalog :: proc(catalog_path: string = ASSET_CATALOG_PATH) ->
 		return false
 	}
 
+	asset_db_shutdown()
+
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+
 	asset_db.pipeline = .Catalog
 	asset_db.guid_to_path = make(map[uuid.Identifier]string)
 	asset_db.path_to_guid = make(map[string]uuid.Identifier)
@@ -134,16 +137,15 @@ asset_db_init_from_catalog :: proc(catalog_path: string = ASSET_CATALOG_PATH) ->
 	asset_db.root_info = make(map[Asset_GUID]Asset_Root_Info)
 	asset_db.assets_by_type = make(map[TypeKey][dynamic]PPtr)
 	asset_db.file_state = make(map[string]Asset_File_Stamp)
+	asset_db.missing_guids = make(map[uuid.Identifier]bool)
 
 	// A relocatable catalog (an export) resolves everything relative to its
 	// own directory: entry paths get the prefix, artifacts come from its
 	// artifacts/ fan-out instead of the working tree's library.
 	base := ""
 	if cf.relocatable {
-		{
-			context.allocator = context.temp_allocator
-			base = filepath.dir(catalog_path)
-		}
+		raw_base, _ := strings.replace_all(filepath.dir(catalog_path), "\\", "/", context.temp_allocator)
+		base = strings.trim_right(raw_base, "/")
 		if base == "." do base = ""
 		_artifact_dir_set(base == "" ? "artifacts" : strings.concatenate({base, "/artifacts"}, context.temp_allocator))
 	}
@@ -161,7 +163,12 @@ asset_db_init_from_catalog :: proc(catalog_path: string = ASSET_CATALOG_PATH) ->
 			log.errorf("[Catalog] bad guid %q — skipped", guid_str)
 			continue
 		}
-		p := base == "" ? strings.clone(entry.path) : strings.concatenate({base, "/", entry.path})
+		ep, _ := strings.replace_all(entry.path, "\\", "/", context.temp_allocator)
+		p := base == "" ? strings.clone(ep) : strings.concatenate({base, "/", ep})
+		if old_p, existed := asset_db.guid_to_path[guid]; existed {
+			delete_key(&asset_db.path_to_guid, old_p)
+			delete(old_p)
+		}
 		asset_db.guid_to_path[guid] = p
 		asset_db.path_to_guid[p] = guid
 		if len(entry.artifact) >= 2 {
@@ -177,7 +184,8 @@ asset_db_init_from_catalog :: proc(catalog_path: string = ASSET_CATALOG_PATH) ->
 		if entry.sub == 0 do continue
 		guid, perr := uuid.read(guid_str)
 		if perr != nil do continue
-		p := base == "" ? entry.path : strings.concatenate({base, "/", entry.path}, context.temp_allocator)
+		ep, _ := strings.replace_all(entry.path, "\\", "/", context.temp_allocator)
+		p := base == "" ? ep : strings.concatenate({base, "/", ep}, context.temp_allocator)
 		owner, has := asset_db.path_to_guid[p]
 		if !has {
 			log.errorf("[Catalog] sub-asset %s names owner %q, which is not in the catalog — skipped", guid_str, entry.path)

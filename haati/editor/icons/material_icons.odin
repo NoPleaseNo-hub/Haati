@@ -271,7 +271,5 @@ TITLE_GAME              :: ICON_MD_SPORTS_ESPORTS + " Game###Game"
 TITLE_CONSOLE           :: ICON_MD_LIST_ALT + " Console###Console"
 TITLE_OUTPUT            :: ICON_MD_RECEIPT_LONG + " Output###Output"
 TITLE_HISTORY           :: ICON_MD_HISTORY + " History###History"
-TITLE_ANIMATION         :: ICON_MD_ANIMATION + " Animation###Animation"
-TITLE_PLAYABLE_GRAPH    :: ICON_MD_HUB + " Playable Graph###Playable Graph"
 TITLE_INPUT_DEBUG       :: ICON_MD_KEYBOARD + " Input Debug###Input Debug"
 

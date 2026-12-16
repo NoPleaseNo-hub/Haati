@@ -14,12 +14,10 @@ package engine
 // component (they need the concrete type at compile time).
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
-import "core:strings"
 import "log"
 
 Component_Desc :: struct {
@@ -83,7 +81,9 @@ component_register :: proc(desc: Component_Desc) {
 		// The registry is process-global: it must never borrow the caller's
 		// allocator (the test runner hands every test a scoped tracking allocator
 		// that is torn down afterwards — a registry allocated there would dangle).
+		prev_alloc := context.allocator
 		context.allocator = runtime.default_allocator()
+		defer context.allocator = prev_alloc
 		desc := desc
 		// `ref_tags` arrives as a compound literal from the generated
 		// registration proc, and a slice literal is backed by THAT proc's
@@ -105,6 +105,32 @@ component_register :: proc(desc: Component_Desc) {
 	if c := ctx_get(); c != nil && c.world != nil {
 		_world_ensure_ext_pool(c.world, desc)
 	}
+}
+
+// Generic helper replacing repeated per-component pool/lifecycle closure boilerplate in codegen.
+component_register_typed :: proc(
+	$T: typeid,
+	$KEY: TypeKey,
+	type_guid: uuid.Identifier,
+	$N: int,
+	on_destroy: proc(comp: rawptr) = nil,
+	ref_tags: []string = nil,
+) {
+	component_register(Component_Desc{
+		type_key     = KEY,
+		type_guid    = type_guid,
+		tid          = typeid_of(T),
+		ptr_tid      = typeid_of(^T),
+		pool_create  = proc() -> rawptr { p := new(Pool(T, N)); pool_init(p); return p },
+		pool_destroy = proc(pool: rawptr) { p := cast(^Pool(T, N))pool; pool_free(p); free(p) },
+		make_entry   = proc(pool: rawptr) -> Pool_Entry { return pool_make_entry(cast(^Pool(T, N))pool) },
+		each_alive   = proc(pool: rawptr, fn: proc(key: TypeKey, comp: rawptr)) {
+			it := pool_iterator(cast(^Pool(T, N))pool)
+			for data, _ in pool_next(&it) do fn(KEY, data)
+		},
+		on_destroy   = on_destroy,
+		ref_tags     = ref_tags,
+	})
 }
 
 // Instantiate the desc's pool in this world (idempotent). Registration order
@@ -140,164 +166,54 @@ _world_destroy_ext :: proc(w: ^World) {
 	}
 }
 
-_ext_desc_for_value :: proc(v: json.Value) -> (Component_Desc, bool) {
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return {}, false
-	tv, has_type := obj[EXT_TYPE_KEY]
-	if !has_type do return {}, false
-	guid_str, is_str := tv.(json.String)
-	if !is_str do return {}, false
-	guid, gerr := uuid.read(string(guid_str))
-	if gerr != nil do return {}, false
+_ext_desc_for_tlv :: proc(tlv: Scene_TLV) -> (Component_Desc, bool) {
+	guid, gstr, ok := tlv_obj_get_type_guid(tlv)
+	if !ok do return {}, false
 	key, has := _component_registry_by_guid[guid]
 	if !has {
-		fmt.printfln("[Scene] unknown external component type %s (not registered) — skipped", string(guid_str))
+		fmt.printfln("[Scene] unknown external component type %s (not registered) — skipped", gstr)
 		return {}, false
 	}
 	return component_registry[key], true
 }
 
-// json.Value -> typed component memory (ptr must point at a zeroed T of
-// desc.tid). Zero → reset_T → JSON → on_validate_T: absent keys keep the
-// type's reset default while the Serialization setting is on, and on_validate
-// makes the result consistent (docs/Components.md, "Missing fields and reset
-// defaults").
-_ext_value_into :: proc(desc: Component_Desc, v: json.Value, ptr: rawptr) -> bool {
-	if unmarshal_value_over_reset(v, ptr, desc.tid) != nil do return false
+// Scene_TLV -> typed component memory (ptr must point at a zeroed T of
+// desc.tid). Zero -> reset_T -> binary TLV -> on_validate_T: absent keys keep
+// the type's reset default while the Serialization setting is on, and
+// on_validate makes the result consistent. Zero JSON DOM allocation.
+_ext_tlv_into :: proc(desc: Component_Desc, tlv: Scene_TLV, ptr: rawptr) -> bool {
+	if !tlv_decode_over_reset(tlv, ptr, desc.tid) do return false
 	type_on_validate(desc.type_key, ptr)
 	return true
 }
 
-@(private = "file")
-_scrub_non_finite_json_tokens :: proc(raw: []byte, allocator := context.temp_allocator) -> string {
-	is_tok_char :: #force_inline proc(c: byte) -> bool {
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+// typed component memory -> fresh "__type"-tagged Scene_TLV (zero JSON).
+_ext_tlv_from :: proc(desc: Component_Desc, ptr: rawptr, allocator := context.allocator) -> (Scene_TLV, bool) {
+	tlv, ok := tlv_encode_component(desc, ptr, allocator)
+	if !ok {
+		log.errorf("[Scene] Failed to serialize component %v to binary TLV", desc.tid)
+		return nil, false
 	}
-	b := strings.builder_make(0, len(raw), allocator)
-	in_str := false
-	escaped := false
-	i := 0
-	for i < len(raw) {
-		c := raw[i]
-		if in_str {
-			strings.write_byte(&b, c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				in_str = false
-			}
-			i += 1
-			continue
-		}
-		if c == '"' {
-			in_str = true
-			strings.write_byte(&b, c)
-			i += 1
-			continue
-		}
-		prev_ok := i == 0 || !is_tok_char(raw[i - 1])
-		if prev_ok {
-			rem := string(raw[i:])
-			tok_len := 0
-			if strings.has_prefix(rem, "NaN") && (len(rem) == 3 || !is_tok_char(rem[3])) {
-				tok_len = 3
-			} else if (strings.has_prefix(rem, "+Inf") || strings.has_prefix(rem, "-Inf")) && (len(rem) == 4 || !is_tok_char(rem[4])) {
-				tok_len = 4
-			} else if strings.has_prefix(rem, "Inf") && (len(rem) == 3 || !is_tok_char(rem[3])) {
-				tok_len = 3
-			}
-			if tok_len > 0 {
-				strings.write_string(&b, "0.0")
-				i += tok_len
-				continue
-			}
-		}
-		strings.write_byte(&b, c)
-		i += 1
-	}
-	return strings.to_string(b)
+	return tlv, true
 }
 
-// Recursively removes runtime-local (`_`-prefixed) JSON object keys while preserving metadata keys like `__type`.
-@(private = "file")
-_json_strip_runtime_local_keys :: proc(v: ^json.Value) {
-	if v == nil do return
-	#partial switch &tv in v^ {
-	case json.Object:
-		to_del := make([dynamic]string, 0, 4, context.temp_allocator)
-		for k, &sub in tv {
-			if len(k) > 0 && k[0] == '_' && !strings.has_prefix(k, "__") {
-				append(&to_del, k)
-			} else {
-				_json_strip_runtime_local_keys(&sub)
-			}
-		}
-		for k in to_del {
-			if sub, exists := tv[k]; exists {
-				json.destroy_value(sub)
-			}
-			delete_key(&tv, k)
-			delete(k)
-		}
-	case json.Array:
-		for &elem in tv {
-			_json_strip_runtime_local_keys(&elem)
-		}
-	}
-}
-
-// typed component memory -> fresh json.Value.
-_ext_value_from :: proc(desc: Component_Desc, ptr: rawptr) -> (json.Value, bool) {
-	bytes, merr := json.marshal(any{ptr, desc.tid}, {spec = .JSON}, context.temp_allocator)
-	if merr != nil do return nil, false
-	v, perr := json.parse(bytes, .JSON, true)
-	if perr != nil {
-		scrubbed := _scrub_non_finite_json_tokens(bytes, context.temp_allocator)
-		v2, perr2 := json.parse(transmute([]byte)scrubbed, .JSON, true)
-		if perr2 != nil {
-			log.errorf("[Scene] Failed to serialize component %s: %v", desc.tid, perr)
-			return nil, false
-		}
-		log.warningf("[Wolf Guard] Sanitized NaN/Inf float in component %s before save", desc.tid)
-		_json_strip_runtime_local_keys(&v2)
-		return v2, true
-	}
-	_json_strip_runtime_local_keys(&v)
-	return v, true
-}
-
-// Save path: world_pool_collect serializes registered components into sf.components.
+// Save path: world_pool_collect serializes registered components directly into sf.components as binary TLV.
 _ext_collect_component :: proc(desc: Component_Desc, comp: rawptr, sf: ^SceneFile) {
-	v, ok := _ext_value_from(desc, comp)
+	tlv, ok := _ext_tlv_from(desc, comp)
 	if !ok do return
-	_ext_value_stamp_type(&v, desc)
-	append(&sf.components, v)
+	append(&sf.components, tlv)
 }
 
-// Add EXT_TYPE_KEY to a freshly parsed component object. Key and value are
-// allocated so json.destroy_value can free them like any parsed member.
-_ext_value_stamp_type :: proc(v: ^json.Value, desc: Component_Desc) {
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return
-	key := strings.clone(EXT_TYPE_KEY)
-	obj[key] = json.String(uuid.to_string(desc.type_guid))
-	v^ = obj
-}
-
-// Load path: create pool instances for every component record. Returns
+// Load path: create pool instances for every component TLV record. Returns
 // local_id -> handle (temp allocator). Records whose guid has no registered
-// desc are STASHED on `s` (when given) instead of dropped — they re-emit on
-// save so a binary without that package can't destroy the data
-// (Unity's missing-script behavior). Nested-prefab
-// loads pass s == nil here: their records live in the prefab FILE, which host
-// saves never rewrite.
+// desc are STASHED verbatim on `s` (when given) instead of dropped — they
+// re-emit byte-identically on save so a binary without that package can't
+// destroy the data (Unity's missing-script behavior).
 _scene_load_ext_components :: proc(sf: ^SceneFile, s: ^Scene = nil) -> map[Local_ID]Handle {
 	w := ctx_world()
 	out := make(map[Local_ID]Handle, context.temp_allocator)
-	for &v in sf.components {
-		desc, ok := _ext_desc_for_value(v)
+	for v in sf.components {
+		desc, ok := _ext_desc_for_tlv(v)
 		if !ok {
 			_stash_unknown_component(sf, s, v)
 			continue
@@ -305,14 +221,12 @@ _scene_load_ext_components :: proc(sf: ^SceneFile, s: ^Scene = nil) -> map[Local
 		_world_ensure_ext_pool(w, desc)
 		handle, ptr := world_pool_create(w, desc.type_key)
 		if ptr == nil do continue
-		if !_ext_value_into(desc, v, ptr) {
+		if !_ext_tlv_into(desc, v, ptr) {
 			// The type IS registered but the record won't parse into it
 			// (corrupt/incompatible field). Dropping it silently loses data on
 			// the next save — preserve it verbatim exactly like an unknown type.
-			guid_str := "?"
-			if tv, has := v.(json.Object); has {
-				if gs, ok := tv[EXT_TYPE_KEY].(json.String); ok do guid_str = string(gs)
-			}
+			_, guid_str, _ := tlv_obj_get_type_guid(v)
+			if guid_str == "" do guid_str = "?"
 			log.errorf("[Scene] Component %s failed to parse into its registered type — preserved verbatim, not loaded", guid_str)
 			world_pool_destroy(w, handle)
 			_stash_unknown_component(sf, s, v)
@@ -324,27 +238,22 @@ _scene_load_ext_components :: proc(sf: ^SceneFile, s: ^Scene = nil) -> map[Local
 	return out
 }
 
-// Preserve an unresolvable record: clone it plus the lid of the transform
-// whose components list references it. Records with no owner in the file are
-// orphans and stay dropped.
-_stash_unknown_component :: proc(sf: ^SceneFile, s: ^Scene, v: json.Value) {
-	if s == nil do return
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return
-	lid, lid_ok := _json_local_id_of(obj)
+// Preserve an unresolvable record verbatim: clone its binary TLV bytes plus the
+// lid of the transform whose components list references it.
+_stash_unknown_component :: proc(sf: ^SceneFile, s: ^Scene, tlv: Scene_TLV) {
+	if s == nil || len(tlv) == 0 do return
+	lid, lid_ok := tlv_obj_get_lid(tlv)
 	if !lid_ok || lid == 0 do return
 	for &tr in sf.transforms {
 		for c in tr.components {
 			if c.local_id != lid do continue
-			guid_str := "?"
-			if tv, has := obj[EXT_TYPE_KEY]; has {
-				if gs, is_str := tv.(json.String); is_str do guid_str = string(gs)
-			}
+			guid_str, has_g := tlv_obj_get_string(tlv, EXT_TYPE_KEY)
+			if !has_g do guid_str = "?"
 			log.warningf("[Scene] Unknown component type %s (lid %d) — preserved, not loaded (package missing?)", guid_str, lid)
 			append(&s.unknown_components, Unknown_Component{
 				owner_lid = tr.local_id,
 				local_id  = lid,
-				value     = json.clone_value(v),
+				tlv       = tlv_clone(tlv),
 			})
 			return
 		}
@@ -364,27 +273,45 @@ _ext_resolve_refs :: proc(w: ^World, h: Handle, s: ^Scene, file_local: ^map[Loca
 	if ptr != nil do _resolve_refs_in_value(ptr, type_info_of(desc.tid), s, file_local)
 }
 
-// Remap support for scene paste/instantiate. Records are round-tripped through
-// a typed temp instance so local_ids AND Ref_Local/Ref fields inside the blob
-// go through the exact machinery typed components use. Two phases because the
-// generated remap assigns new ids for all objects first (transform component
-// lists need them) and rewrites refs last, when the remap table is complete.
+// Remap support for scene paste/instantiate. Records round-trip directly through
+// binary TLV -> typed temp instance -> ref remap -> binary TLV (zero JSON).
 _Ext_Remap_Temp :: struct {
-	desc: Component_Desc,
-	ptr:  rawptr,
-	val:  ^json.Value,
+	desc:       Component_Desc,
+	ptr:        rawptr,
+	val:        ^Scene_TLV,
+	is_raw_tlv: bool,
+	new_lid:    Local_ID,
 }
 
 _scene_file_remap_ext_begin :: proc(sf: ^SceneFile, s: ^Scene, remap: ^map[Local_ID]Local_ID, mapper: proc(user: rawptr, old: Local_ID) -> Local_ID = nil, user: rawptr = nil) -> [dynamic]_Ext_Remap_Temp {
+	_remap_raw_unknown_tlv :: proc(temps: ^[dynamic]_Ext_Remap_Temp, v: ^Scene_TLV, s: ^Scene, remap: ^map[Local_ID]Local_ID, mapper: proc(user: rawptr, old: Local_ID) -> Local_ID, user: rawptr) {
+		new_id: Local_ID = 0
+		old_lid, has_lid := tlv_obj_get_lid(v^)
+		if has_lid && old_lid != 0 {
+			new_id = _remap_new_id(s, mapper, user, old_lid)
+			remap[old_lid] = new_id
+		}
+		// Defer patching own `local_id` until AFTER `tlv_remap_lids` in `_scene_file_remap_ext_finish`
+		// so a newly minted `new_id` that collides with another old LID is never double-remapped.
+		append(temps, _Ext_Remap_Temp{val = v, is_raw_tlv = true, new_lid = new_id})
+	}
 	temps := make([dynamic]_Ext_Remap_Temp, context.temp_allocator)
 	for &v in sf.components {
-		desc, ok := _ext_desc_for_value(v)
-		if !ok do continue
+		desc, ok := _ext_desc_for_tlv(v)
+		if !ok {
+			_remap_raw_unknown_tlv(&temps, &v, s, remap, mapper, user)
+			continue
+		}
 		ti := type_info_of(desc.tid)
 		ptr, aerr := mem.alloc(ti.size, ti.align) // zero-initialized
-		if aerr != nil do continue
-		if !_ext_value_into(desc, v, ptr) {
+		if aerr != nil {
+			_remap_raw_unknown_tlv(&temps, &v, s, remap, mapper, user)
+			continue
+		}
+		if !_ext_tlv_into(desc, v, ptr) {
+			_tlv_cleanup_partial(ptr, desc.tid, context.allocator)
 			mem.free(ptr)
+			_remap_raw_unknown_tlv(&temps, &v, s, remap, mapper, user)
 			continue
 		}
 		base := cast(^CompData)ptr
@@ -398,79 +325,64 @@ _scene_file_remap_ext_begin :: proc(sf: ^SceneFile, s: ^Scene, remap: ^map[Local
 
 _scene_file_remap_ext_finish :: proc(temps: [dynamic]_Ext_Remap_Temp, remap: ^map[Local_ID]Local_ID) {
 	for &t in temps {
-		_remap_refs_in_value(t.ptr, type_info_of(t.desc.tid), remap)
-		if v, ok := _ext_value_from(t.desc, t.ptr); ok {
-			_ext_value_stamp_type(&v, t.desc)
-			json.destroy_value(t.val^)
-			t.val^ = v
+		if t.is_raw_tlv {
+			if remapped, rok := tlv_remap_lids(t.val^, remap, context.allocator); rok {
+				delete(t.val^)
+				t.val^ = remapped
+			}
+			if t.new_lid != 0 {
+				_, has_top := tlv_obj_get_field(t.val^, "local_id")
+				lid_path := has_top ? "local_id" : "base.local_id"
+				if patched, pok := tlv_obj_set_path(t.val^, lid_path, tlv_make_int(i64(t.new_lid), context.temp_allocator), context.allocator); pok {
+					delete(t.val^)
+					t.val^ = patched
+				}
+			}
+			continue
 		}
-		type_cleanup(t.desc.type_key, t.ptr)
+		_remap_refs_in_value(t.ptr, type_info_of(t.desc.tid), remap)
+		if tlv, ok := _ext_tlv_from(t.desc, t.ptr); ok {
+			delete(t.val^)
+			t.val^ = tlv
+		}
+		_tlv_cleanup_partial(t.ptr, t.desc.tid, context.allocator)
 		mem.free(t.ptr)
 	}
+	delete(temps)
 }
 
 // Called from generated scene_file_destroy.
 _scene_file_destroy_ext :: proc(sf: ^SceneFile) {
-	for &v in sf.components {
-		json.destroy_value(v)
+	for c in sf.components {
+		delete(c)
 	}
 	delete(sf.components)
 }
 
-// Rewrite each component record through its registered type: parse into the
-// typed struct (missing keys default to zero), then re-marshal. The result has
-// the SAME field set the LIVE struct produces on save, so an override diff of
-// (normalized prefab base) vs (live content) never fires on fields the prefab
-// file simply omitted (a field added to a component after the prefab was
-// authored). Records whose type isn't registered pass through untouched.
-// Returns fresh bytes on the temp allocator; nil bytes leaves the input unusable.
+// Rewrite each component TLV record through its registered type: decode into a
+// zeroed temp struct (honoring reset defaults), then re-encode directly to TLV.
+// The result has the SAME field set the LIVE struct produces on save, so an
+// override diff of (normalized prefab base) vs (live content) never fires on
+// fields the prefab file simply omitted. Zero JSON DOM allocation.
 _normalize_component_records :: proc(raw: []byte, allocator := context.temp_allocator) -> ([]byte, bool) {
-	// Everything below allocates on temp: the parsed tree and every rewritten
-	// record are transient, freed together by the frame's free_all — no manual
-	// destroy_value (mixing temp/default frees is what triggers bad-free).
 	prev := context.allocator
 	context.allocator = context.temp_allocator
 	defer context.allocator = prev
 
-	json_raw := raw
-	if scene_bytes_is_binary(raw) {
-		conv, cok := scene_bytes_to_json_if_binary(raw, context.temp_allocator)
-		if !cok do return nil, false
-		json_raw = conv
-	}
+	sf: SceneFile
+	if scene_file_unmarshal(raw, &sf) != nil do return nil, false
 
-	root, perr := json.parse(json_raw, .JSON, true)
-	if perr != nil do return nil, false
-	obj, is_obj := root.(json.Object)
-	if !is_obj do return nil, false
-	comps_val, has := obj["components"]
-	if !has {
-		out, merr := json.marshal(root, {spec = .JSON}, allocator)
-		return out, merr == nil
-	}
-	arr, is_arr := comps_val.(json.Array)
-	if !is_arr {
-		out, merr := json.marshal(root, {spec = .JSON}, allocator)
-		return out, merr == nil
-	}
-
-	for &rec, i in arr {
-		desc, ok := _ext_desc_for_value(rec)
+	for &rec in sf.components {
+		desc, ok := _ext_desc_for_tlv(rec)
 		if !ok do continue // unknown type: leave verbatim
 		ti := type_info_of(desc.tid)
 		ptr, aerr := mem.alloc(ti.size, ti.align) // zero, temp-allocated
 		if aerr != nil do continue
-		// Match the LOAD path exactly (world_pool_create yields a zeroed slot,
-		// then _ext_value_into overwrites only present keys) — no reset, so a
-		// field absent from BOTH file and live struct compares equal (zero).
-		if !_ext_value_into(desc, rec, ptr) do continue // corrupt: leave verbatim
-		nv, nok := _ext_value_from(desc, ptr)
+		if !_ext_tlv_into(desc, rec, ptr) do continue // corrupt: leave verbatim
+		nv, nok := _ext_tlv_from(desc, ptr, context.temp_allocator)
 		if !nok do continue
-		_ext_value_stamp_type(&nv, desc)
-		arr[i] = nv // old rec is temp too; freed with the tree
+		rec = nv
 	}
-	obj["components"] = arr
 
-	out, merr := json.marshal(json.Value(obj), {spec = .JSON}, allocator)
-	return out, merr == nil
+	return scene_binary_encode(&sf, allocator)
 }

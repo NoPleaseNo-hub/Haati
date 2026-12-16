@@ -91,14 +91,14 @@ _Par_Slot :: struct {
 	owner:          i32,
 	active:         i32,
 	gen:            u64,
-	count:          i32,
-	batch:          i32,
+	count:          i64,
+	batch:          i64,
 	lane:           Job_Lane,
 	fn:             Parallel_For_Proc,
 	user_data:      rawptr,
 	ctx_ptr:        rawptr,
 	_pad0:          [64]u8,
-	cursor:         i32,
+	cursor:         i64,
 	_pad1:          [64]u8,
 	active_workers: i32,
 	_pad2:          [64]u8,
@@ -120,6 +120,9 @@ _Job_System_State :: struct {
 	frame_q:                  _MPMC_Queue(MPMC_FRAME_CAP),
 	bg_q:                     _MPMC_Queue(MPMC_BG_CAP),
 	commit_q:                 _MPMC_Queue(MPMC_COMMIT_CAP),
+	commit_in_flight:         i32,
+	commit_overflow_mu:       sync.Mutex,
+	commit_overflow:          [dynamic]Job_Desc,
 
 	par_slots:                [PAR_SLOTS]_Par_Slot,
 	par_active_mask:          u32,
@@ -169,7 +172,7 @@ job_system_telemetry :: proc() -> Job_Telemetry_Snapshot {
 	snap.par_slot_fallbacks = intrinsics.atomic_load_explicit(&_jobs.par_slot_fallbacks, .Relaxed)
 	for i in 0 ..< MAX_WORKER_THREADS {
 		snap.worker_jobs[i] = intrinsics.atomic_load_explicit(&_jobs.slot_jobs[i + 1], .Relaxed)
-		snap.worker_tids[i] = intrinsics.atomic_load_explicit(&_jobs.worker_os_tids[i], .Relaxed)
+		snap.worker_tids[i] = intrinsics.atomic_load_explicit(&_jobs.worker_os_tids[i], .Acquire)
 	}
 	return snap
 }
@@ -340,7 +343,8 @@ _scratch_assist_alloc_proc :: proc(
 
 @(private = "file")
 _begin_main_assist_scratch :: proc(slot_idx: int, prev_temp: runtime.Allocator) -> (alloc: runtime.Allocator, snap: runtime.Arena_Temp, active: bool) {
-	if slot_idx == 0 && _jobs.main_assist_scratch_ready && u32(sync.current_thread_id()) == _jobs.main_os_tid {
+	main_tid := intrinsics.atomic_load_explicit(&_jobs.main_os_tid, .Acquire)
+	if slot_idx == 0 && _jobs.main_assist_scratch_ready && main_tid != 0 && u32(sync.current_thread_id()) == main_tid {
 		return runtime.Allocator{
 			procedure = _scratch_assist_alloc_proc,
 			data      = &_jobs.main_assist_scratch.arena,
@@ -382,8 +386,20 @@ _try_acquire_bg_slot :: proc() -> bool {
 }
 
 @(private = "file")
-_release_bg_slot :: #force_inline proc() {
-	intrinsics.atomic_sub_explicit(&_jobs.bg_active_workers, 1, .Release)
+_release_bg_slot :: proc() {
+	intrinsics.atomic_sub_explicit(&_jobs.bg_active_workers, 1, .Seq_Cst)
+	// Wake a parked worker if background work was throttled while all BG slots were busy.
+	if _mpmc_has_items(&_jobs.bg_q) {
+		_wake_workers(1)
+		return
+	}
+	act := intrinsics.atomic_load_explicit(&_jobs.par_active_mask, .Seq_Cst)
+	if act != 0 {
+		fmask := intrinsics.atomic_load_explicit(&_jobs.par_frame_mask, .Seq_Cst)
+		if (act & ~fmask) != 0 {
+			_wake_workers(1)
+		}
+	}
 }
 
 @(private = "file")
@@ -401,18 +417,33 @@ _fence_unlock :: #force_inline proc(f: ^Job_Fence) {
 @(private = "file")
 _fence_complete_one :: proc(f: ^Job_Fence) {
 	if f == nil do return
-	prev := intrinsics.atomic_sub_explicit(&f.remaining, 1, .Seq_Cst)
-	if prev != 1 do return
+	for {
+		cur := intrinsics.atomic_load_explicit(&f.remaining, .Acquire)
+		if cur > 1 {
+			if _, ok := intrinsics.atomic_compare_exchange_weak_explicit(&f.remaining, cur, cur - 1, .Acq_Rel, .Acquire); ok {
+				return
+			}
+			continue
+		}
+		if cur <= 0 do return
+		// Hold `_fence_lock` across the final `1 -> 0` transition so waiters on stack-allocated
+		// fences (`job_wait` / `job_fence_is_done`) cannot return and reuse the stack frame
+		// until `_fence_unlock` completes (our final touch of `f`).
+		_fence_lock(f)
+		if _, ok := intrinsics.atomic_compare_exchange_strong_explicit(&f.remaining, 1, 0, .Seq_Cst, .Seq_Cst); !ok {
+			_fence_unlock(f)
+			continue
+		}
+		n := f.cont_count
+		conts := f.conts
+		lanes := f.cont_lanes
+		f.cont_count = 0
+		_fence_unlock(f)
 
-	_fence_lock(f)
-	n := f.cont_count
-	conts := f.conts
-	lanes := f.cont_lanes
-	f.cont_count = 0
-	_fence_unlock(f)
-
-	for i in 0 ..< int(n) {
-		_enqueue_job_desc(conts[i], lanes[i], pre_counted = true)
+		for i in 0 ..< int(n) {
+			_enqueue_job_desc(conts[i], lanes[i], pre_counted = true)
+		}
+		return
 	}
 }
 
@@ -526,10 +557,10 @@ _try_run_par_slot :: proc(slot_idx: int, k: int, last_gen: ^u64, want_bg: bool) 
 
 	ran := false
 	for {
-		idx := int(intrinsics.atomic_add_explicit(&s.cursor, bsz, .Relaxed))
-		if idx >= int(cnt) do break
-		e := min(idx + int(bsz), int(cnt))
-		fn(idx, e, ud)
+		idx := intrinsics.atomic_add_explicit(&s.cursor, bsz, .Relaxed)
+		if idx < 0 || idx >= cnt do break
+		e := min(idx + bsz, cnt)
+		fn(int(idx), int(e), ud)
 		ran = true
 	}
 	if ran {
@@ -762,7 +793,7 @@ job_system_init :: proc(requested_workers: int = 0) {
 	intrinsics.atomic_store_explicit(&_jobs.par_active_mask, 0, .Relaxed)
 	intrinsics.atomic_store_explicit(&_jobs.par_frame_mask, 0, .Relaxed)
 	intrinsics.atomic_store_explicit(cast(^u32)&_jobs.wake_epoch, 0, .Relaxed)
-	_jobs.main_os_tid = u32(sync.current_thread_id())
+	intrinsics.atomic_store_explicit(&_jobs.main_os_tid, u32(sync.current_thread_id()), .Release)
 
 	_mpmc_init(&_jobs.frame_q)
 	_mpmc_init(&_jobs.bg_q)
@@ -823,21 +854,33 @@ job_system_shutdown :: proc() {
 		}
 	}
 
-	// Drain any straggler commits/jobs cleanly before freeing scratch
+	// Stop accepting new commits BEFORE draining so late external threads (e.g. OS dialogs)
+	// can never push into `commit_q` or reallocate `commit_overflow` after teardown drain.
+	sync.mutex_lock(&_jobs.commit_overflow_mu)
+	intrinsics.atomic_store_explicit(&_jobs.initialized, false, .Seq_Cst)
+	sync.mutex_unlock(&_jobs.commit_overflow_mu)
+	for intrinsics.atomic_load_explicit(&_jobs.commit_in_flight, .Acquire) > 0 {
+		sync.cpu_relax()
+	}
+
+	// Drain any straggler commits (ring + overflow) cleanly before freeing scratch
 	for {
-		if job, ok := _mpmc_pop(&_jobs.commit_q); ok {
+		if job, ok := _pop_commit_job(); ok {
 			if job.fn != nil do _execute_job_desc(job, 0, false)
 			continue
 		}
 		break
 	}
+	sync.mutex_lock(&_jobs.commit_overflow_mu)
+	delete(_jobs.commit_overflow)
+	_jobs.commit_overflow = nil
+	sync.mutex_unlock(&_jobs.commit_overflow_mu)
 
 	if _jobs.main_assist_scratch_ready {
 		runtime.default_temp_allocator_destroy(&_jobs.main_assist_scratch)
 		_jobs.main_assist_scratch_ready = false
 	}
 
-	intrinsics.atomic_store_explicit(&_jobs.initialized, false, .Release)
 	_jobs.num_workers = 0
 	_jobs.max_bg_workers = 0
 	intrinsics.atomic_store_explicit(&_jobs.sleeping_workers, 0, .Relaxed)
@@ -895,15 +938,25 @@ _enqueue_job_desc :: proc(job: Job_Desc, lane: Job_Lane, pre_counted: bool = fal
 	_execute_job_desc(job, _tls_worker_slot, lane == .Background)
 }
 
-job_dispatch :: proc(fn: Job_Proc, user_data: rawptr = nil, fence: ^Job_Fence = nil, lane: Job_Lane = .Frame) {
-	if fn == nil do return
+job_dispatch :: proc(fn: Job_Proc, user_data: rawptr = nil, fence: ^Job_Fence = nil, lane: Job_Lane = .Frame, pre_counted: bool = false) {
+	if fn == nil {
+		if pre_counted && fence != nil {
+			_fence_complete_one(fence)
+		}
+		return
+	}
 	desc := Job_Desc{
 		fn           = fn,
 		user_data    = user_data,
 		fence        = fence,
 		ctx_user_ptr = context.user_ptr,
 	}
-	_enqueue_job_desc(desc, lane, pre_counted = false, wake = true)
+	_enqueue_job_desc(desc, lane, pre_counted = pre_counted, wake = true)
+}
+
+job_system_is_running :: proc() -> bool {
+	return intrinsics.atomic_load_explicit(&_jobs.initialized, .Acquire) &&
+	       !intrinsics.atomic_load_explicit(&_jobs.stopping, .Acquire)
 }
 
 job_dispatch_after :: proc(
@@ -954,7 +1007,8 @@ job_dispatch_after :: proc(
 
 job_fence_is_done :: proc(fence: ^Job_Fence) -> bool {
 	if fence == nil do return true
-	return intrinsics.atomic_load_explicit(&fence.remaining, .Acquire) <= 0
+	return intrinsics.atomic_load_explicit(&fence.remaining, .Acquire) <= 0 &&
+	       intrinsics.atomic_load_explicit(&fence.cont_lock, .Acquire) == 0
 }
 
 @(private = "file")
@@ -1008,6 +1062,11 @@ job_wait :: proc(fence: ^Job_Fence, assist_bg: bool = false) {
 			spin = 0
 			thread.yield()
 		}
+	}
+	// Ensure the completing worker has released `cont_lock` before returning so
+	// stack-allocated fences are never torn down while `_fence_complete_one` unlocks.
+	for intrinsics.atomic_load_explicit(&fence.cont_lock, .Acquire) != 0 {
+		intrinsics.cpu_relax()
 	}
 }
 
@@ -1096,8 +1155,8 @@ job_parallel_for :: proc(
 		ps.fn = fn
 		ps.user_data = user_data
 		ps.ctx_ptr = context.user_ptr
-		ps.count = i32(count)
-		ps.batch = i32(bsz)
+		ps.count = i64(count)
+		ps.batch = i64(bsz)
 		ps.lane = lane
 		intrinsics.atomic_store_explicit(&ps.cursor, 0, .Relaxed)
 		intrinsics.atomic_add_explicit(&ps.gen, 1, .Seq_Cst)
@@ -1114,10 +1173,10 @@ job_parallel_for :: proc(
 		_wake_workers(num_chunks - 1)
 
 		for {
-			s := int(intrinsics.atomic_add_explicit(&ps.cursor, i32(bsz), .Relaxed))
-			if s >= count do break
-			e := min(s + bsz, count)
-			fn(s, e, user_data)
+			s := intrinsics.atomic_add_explicit(&ps.cursor, i64(bsz), .Relaxed)
+			if s < 0 || s >= i64(count) do break
+			e := min(s + i64(bsz), i64(count))
+			fn(int(s), int(e), user_data)
 		}
 
 		intrinsics.atomic_add_explicit(&_jobs.total_jobs_executed, 1, .Relaxed)
@@ -1201,6 +1260,21 @@ job_parallel_for :: proc(
 // Main-Thread Commit Ring (Safe Lock-Free Worker -> Main ECS/GPU Handoff)
 // -----------------------------------------------------------------------------
 
+@(private = "file")
+_pop_commit_job :: proc() -> (job: Job_Desc, ok: bool) {
+	if j, qok := _mpmc_pop(&_jobs.commit_q); qok {
+		return j, true
+	}
+	sync.mutex_lock(&_jobs.commit_overflow_mu)
+	if len(_jobs.commit_overflow) > 0 {
+		job = _jobs.commit_overflow[0]
+		ordered_remove(&_jobs.commit_overflow, 0)
+		ok = true
+	}
+	sync.mutex_unlock(&_jobs.commit_overflow_mu)
+	return
+}
+
 job_commit_main :: proc(fn: Job_Proc, user_data: rawptr = nil) {
 	if fn == nil do return
 	desc := Job_Desc{
@@ -1209,35 +1283,45 @@ job_commit_main :: proc(fn: Job_Proc, user_data: rawptr = nil) {
 		fence        = nil,
 		ctx_user_ptr = context.user_ptr,
 	}
-	if !intrinsics.atomic_load_explicit(&_jobs.initialized, .Acquire) {
+	intrinsics.atomic_add_explicit(&_jobs.commit_in_flight, 1, .Seq_Cst)
+	if !intrinsics.atomic_load_explicit(&_jobs.initialized, .Seq_Cst) {
+		intrinsics.atomic_sub_explicit(&_jobs.commit_in_flight, 1, .Release)
 		_execute_job_desc(desc, 0, false)
 		return
 	}
-	for retries in 0 ..< 1024 {
-		if _mpmc_push(&_jobs.commit_q, desc) do return
-		if retries < 32 {
-			intrinsics.cpu_relax()
-		} else {
-			thread.yield()
-		}
+	// Fast path: lock-free MPMC ring.
+	if _mpmc_push(&_jobs.commit_q, desc) {
+		intrinsics.atomic_sub_explicit(&_jobs.commit_in_flight, 1, .Release)
+		return
 	}
-	// If commit ring stays completely saturated and caller is main thread, run inline
-	if u32(sync.current_thread_id()) == _jobs.main_os_tid {
+	intrinsics.atomic_sub_explicit(&_jobs.commit_in_flight, 1, .Release)
+	// If main thread saturated the ring, run inline immediately.
+	if u32(sync.current_thread_id()) == intrinsics.atomic_load_explicit(&_jobs.main_os_tid, .Acquire) {
 		_execute_job_desc(desc, 0, false)
-	} else {
-		for !_mpmc_push(&_jobs.commit_q, desc) {
-			if intrinsics.atomic_load_explicit(&_jobs.stopping, .Acquire) do return
-			time.sleep(50 * time.Microsecond)
-		}
+		return
 	}
+	// Spill into mutex-backed overflow queue instead of spinning forever or dropping `user_data`.
+	sync.mutex_lock(&_jobs.commit_overflow_mu)
+	if !intrinsics.atomic_load_explicit(&_jobs.initialized, .Acquire) {
+		sync.mutex_unlock(&_jobs.commit_overflow_mu)
+		_execute_job_desc(desc, 0, false)
+		return
+	}
+	if _jobs.commit_overflow == nil {
+		_jobs.commit_overflow = make([dynamic]Job_Desc, 0, 64, runtime.default_allocator())
+	}
+	append(&_jobs.commit_overflow, desc)
+	sync.mutex_unlock(&_jobs.commit_overflow_mu)
 }
 
 job_drain_commits :: proc(max_ms: f64 = 2.0) -> int {
 	if !intrinsics.atomic_load_explicit(&_jobs.initialized, .Acquire) do return 0
+	// `job_drain_commits` is strictly main-thread; refresh `main_os_tid` in case a worker lazily triggered init.
+	intrinsics.atomic_store_explicit(&_jobs.main_os_tid, u32(sync.current_thread_id()), .Release)
 	t0 := time.tick_now()
 	executed := 0
 	for {
-		job, ok := _mpmc_pop(&_jobs.commit_q)
+		job, ok := _pop_commit_job()
 		if !ok do break
 
 		prev_alloc := context.allocator

@@ -197,7 +197,9 @@ _destroy_node :: proc(node: ^MenuNode) {
 }
 
 draw_menu_subtree :: proc(path: string) {
-	_draw_menu_children(_get_or_create_path(_menu_root, path))
+	if node := tree_find(_menu_root, path); node != nil {
+		_draw_menu_children(node)
+	}
 }
 
 // Draws every item under `root`. A view's menu is a whole tree rather than a
@@ -212,7 +214,7 @@ tree_draw :: proc(root: ^MenuNode) -> (drew: bool) {
 // menu shows the Window subtree without its Theme and Reset Layout entries,
 // which are editor-wide rather than per-tab.
 draw_menu_subtree_except :: proc(path: string, skip: []string) {
-	node := _get_or_create_path(_menu_root, path)
+	node := tree_find(_menu_root, path)
 	if node == nil do return
 	for child in node.children {
 		skipped := false
@@ -247,7 +249,8 @@ section :: proc(path: string, min_order := min(int), max_order := max(int)) -> M
 draw_menu_sections :: proc(sections: []Menu_Section) {
 	prev_drawn := false
 	for s in sections {
-		node := _get_or_create_path(_menu_root, s.path)
+		node := tree_find(_menu_root, s.path)
+		if node == nil do continue
 		has_items := false
 		for child in node.children {
 			if child.kind != .Separator && child.order >= s.min_order && child.order <= s.max_order {
@@ -275,7 +278,7 @@ draw_menu_sections_filtered :: proc(
 ) -> (invoked: bool) {
 	if len(terms) == 0 do return false
 	for s in sections {
-		node := _get_or_create_path(_menu_root, s.path)
+		node := tree_find(_menu_root, s.path)
 		if node == nil do continue
 		for child in node.children {
 			if child.kind == .Separator || child.kind == .Dynamic do continue
@@ -313,6 +316,9 @@ tree_add_item :: proc(root: ^MenuNode, path: string, shortcut: string, action: p
 	node := _get_or_create_path(root, path)
 	node.kind = .Action
 	node.order = order
+	if node.shortcut != "" {
+		delete(node.shortcut)
+	}
 	if node.shortcut_cstr != nil {
 		mem.delete_cstring(node.shortcut_cstr)
 	}
@@ -338,6 +344,9 @@ tree_add_toggle :: proc(root: ^MenuNode, path: string, value: ^bool, order: int 
 	node := _get_or_create_path(root, path)
 	node.kind = .Toggle
 	node.order = order
+	if node.shortcut != "" {
+		delete(node.shortcut)
+	}
 	if node.shortcut_cstr != nil {
 		mem.delete_cstring(node.shortcut_cstr)
 	}
@@ -450,9 +459,9 @@ tree_collect :: proc(root: ^MenuNode, prefix := "", allocator := context.temp_al
 	out := make([dynamic]string, allocator)
 	walk :: proc(node: ^MenuNode, prefix: string, out: ^[dynamic]string, allocator: mem.Allocator) {
 		for child in node.children {
-			path := prefix == "" ? child.name : strings.concatenate({prefix, "/", child.name}, allocator)
+			path := prefix == "" ? child.name : strings.concatenate({prefix, "/", child.name}, context.temp_allocator)
 			if _node_invokable(child) {
-				append(out, path)
+				append(out, strings.clone(path, allocator))
 			}
 			walk(child, path, out, allocator)
 		}

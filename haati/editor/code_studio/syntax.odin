@@ -15,20 +15,17 @@ import "core:mem"
 import "core:odin/ast"
 import "core:odin/parser"
 import "core:odin/tokenizer"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "haati:engine"
+import "haati:engine/core"
+import cc "haati:editor/code_canvas"
 import thm "haati:editor/theme"
 import im "haati:external/odin-imgui"
 
-Syntax_Role :: thm.Studio_Syntax_Role
-
-Syntax_Span :: struct {
-	line:      int, // 1-based line number
-	col_start: int, // 0-based byte offset within line
-	col_end:   int, // 0-based exclusive byte offset within line
-	role:      Syntax_Role,
-}
+Syntax_Role :: cc.Syntax_Role
+Syntax_Span :: cc.Syntax_Span
 
 role_color :: proc(role: Syntax_Role, p: ^thm.Theme_Palette) -> im.Vec4 {
 	return thm.studio_syntax_color(role, p)
@@ -135,7 +132,7 @@ tokenize_odin_lines :: proc(src: string, line_starts: []int, allocator := contex
 						role      = role,
 					})
 				}
-				if t_end <= ln_e + 2 do break
+				if t_end <= ln_e do break
 			}
 		}
 
@@ -210,7 +207,7 @@ slice_odin_procedure :: proc(full_src: string, proc_name: string, allocator := c
 	mem.dynamic_arena_init(&arena)
 	defer mem.dynamic_arena_destroy(&arena)
 
-	f, parsed_ok, _ := parse_odin_in_arena(full_src, "slice.odin", false, &arena)
+	f, parsed_ok, used_src := parse_odin_in_arena(full_src, "slice.odin", false, &arena)
 	if !parsed_ok && len(f.decls) == 0 {
 		return {}, false
 	}
@@ -228,24 +225,29 @@ slice_odin_procedure :: proc(full_src: string, proc_name: string, allocator := c
 
 		open_off  := blk.open.offset + 1
 		close_off := blk.close.offset
-		if open_off < 0 || close_off < open_off || close_off > len(full_src) do return {}, false
+		if open_off < 0 || close_off < open_off || close_off > len(used_src) do return {}, false
 
 		sig_start := vd.pos.offset
 		sig_end   := blk.open.offset
-		sig_raw   := sig_start >= 0 && sig_end > sig_start ? strings.trim_space(full_src[sig_start:sig_end]) : proc_name
+		sig_raw   := sig_start >= 0 && sig_end > sig_start ? strings.trim_space(used_src[sig_start:sig_end]) : proc_name
 
-		raw_inner := full_src[open_off:close_off]
+		raw_inner := used_src[open_off:close_off]
 		raw_inner  = strings.trim_prefix(raw_inner, "\r\n")
 		raw_inner  = strings.trim_prefix(raw_inner, "\n")
 		raw_inner  = strings.trim_right(raw_inner, " \t\r\n")
 
-		// Dedent 1 leading tab per line so the popup feels clean and spacious
+		// Dedent 1 leading tab per line (skipping lines inside multiline raw backtick strings!)
 		sb := strings.builder_make(allocator)
 		lines := strings.split_lines(raw_inner, context.temp_allocator)
+		in_raw_bt := false
 		for ln, li in lines {
-			clean := strings.has_prefix(ln, "\t") ? ln[1:] : (strings.has_prefix(ln, "    ") ? ln[4:] : ln)
+			clean := ln
+			if !in_raw_bt {
+				clean = strings.has_prefix(ln, "\t") ? ln[1:] : (strings.has_prefix(ln, "    ") ? ln[4:] : ln)
+			}
 			strings.write_string(&sb, clean)
 			if li + 1 < len(lines) do strings.write_byte(&sb, '\n')
+			in_raw_bt = core.odin_advance_backtick_state(ln, in_raw_bt)
 		}
 
 		return Proc_Slice_Result{
@@ -259,7 +261,8 @@ slice_odin_procedure :: proc(full_src: string, proc_name: string, allocator := c
 	return {}, false
 }
 
-// Re-splices an edited scoped procedure body cleanly back into `full_src` with 1-tab indentation!
+// Re-splices an edited scoped procedure body cleanly back into `full_src` with 1-tab indentation
+// without corrupting lines inside multiline raw backtick strings!
 splice_odin_procedure_body :: proc(full_src: string, proc_name: string, new_body: string, allocator := context.allocator) -> (updated_src: string, ok: bool) {
 	sliced, found := slice_odin_procedure(full_src, proc_name, context.temp_allocator)
 	if !found do return "", false
@@ -270,12 +273,17 @@ splice_odin_procedure_body :: proc(full_src: string, proc_name: string, new_body
 
 	trimmed := strings.trim_right(new_body, "\r\n")
 	if len(trimmed) > 0 {
-		for ln in strings.split_lines(trimmed, context.temp_allocator) {
-			if len(strings.trim_space(ln)) > 0 {
+		in_raw_bt := false
+		for raw_ln in strings.split_lines(trimmed, context.temp_allocator) {
+			ln := strings.trim_suffix(raw_ln, "\r")
+			if in_raw_bt {
+				strings.write_string(&sb, ln)
+			} else if len(strings.trim_space(ln)) > 0 {
 				strings.write_byte(&sb, '\t')
-				strings.write_string(&sb, strings.trim_suffix(ln, "\r"))
+				strings.write_string(&sb, ln)
 			}
 			strings.write_byte(&sb, '\n')
+			in_raw_bt = core.odin_advance_backtick_state(ln, in_raw_bt)
 		}
 	}
 	strings.write_string(&sb, full_src[sliced.close_brace_off:])
@@ -292,97 +300,17 @@ Unused_Import_Info :: struct {
 	import_path: string,
 }
 
-@(private = "file")
-_derive_import_alias :: proc(import_path: string) -> string {
-	p := strings.trim(import_path, "\"`")
-	if idx := strings.last_index_byte(p, '/'); idx >= 0 {
-		p = p[idx + 1:]
-	}
-	if idx := strings.last_index_byte(p, ':'); idx >= 0 {
-		p = p[idx + 1:]
-	}
-	return p
-}
-
-// Scans Odin source with `core:odin/tokenizer` and returns every non-blank `import`
-// whose package alias never appears as an identifier elsewhere in the file.
+// Scans Odin source using the Phase 3 comment/raw-string/`@(require)`/`using`-safe
+// top-level import analyzer and returns every genuinely unused import.
 detect_unused_odin_imports :: proc(src: string, allocator := context.temp_allocator) -> [dynamic]Unused_Import_Info {
 	unused := make([dynamic]Unused_Import_Info, 0, 8, allocator)
 	if len(src) == 0 || !strings.contains(src, "import") do return unused
-
-	_Import_Decl :: struct {
-		line:        int,
-		alias:       string,
-		import_path: string,
+	found := find_unused_imports_in_odin_source(src, allocator)
+	for u in found {
+		append(&unused, u)
 	}
-	decls := make([dynamic]_Import_Decl, 0, 16, context.temp_allocator)
-	used_idents := make(map[string]bool, 64, context.temp_allocator)
-
-	tok: tokenizer.Tokenizer
-	tokenizer.init(&tok, src, "buffer.odin", _silent_tok_err)
-	tok.flags = {}
-
-	prev_kind := tokenizer.Token_Kind.Invalid
-	cur := tokenizer.scan(&tok)
-	for cur.kind != .EOF {
-		if cur.kind == .Comment {
-			cur = tokenizer.scan(&tok)
-			continue
-		}
-		if cur.kind == .Import && prev_kind != .Foreign {
-			t1 := tokenizer.scan(&tok)
-			for t1.kind == .Comment {
-				t1 = tokenizer.scan(&tok)
-			}
-			if t1.kind == .Ident {
-				t2 := tokenizer.scan(&tok)
-				for t2.kind == .Comment {
-					t2 = tokenizer.scan(&tok)
-				}
-				if t2.kind == .String {
-					if t1.text != "_" {
-						append(&decls, _Import_Decl{
-							line        = cur.pos.line,
-							alias       = t1.text,
-							import_path = strings.trim(t2.text, "\"`"),
-						})
-					}
-					prev_kind = t2.kind
-					cur = tokenizer.scan(&tok)
-					continue
-				}
-				prev_kind = cur.kind
-				cur = t1
-				continue
-			} else if t1.kind == .String {
-				alias := _derive_import_alias(t1.text)
-				if alias != "" && alias != "_" {
-					append(&decls, _Import_Decl{
-						line        = cur.pos.line,
-						alias       = alias,
-						import_path = strings.trim(t1.text, "\"`"),
-					})
-				}
-				prev_kind = t1.kind
-				cur = tokenizer.scan(&tok)
-				continue
-			}
-		} else if cur.kind == .Ident && prev_kind != .Period {
-			used_idents[cur.text] = true
-		}
-
-		prev_kind = cur.kind
-		cur = tokenizer.scan(&tok)
-	}
-
-	for d in decls {
-		if !(d.alias in used_idents) {
-			append(&unused, Unused_Import_Info{
-				line        = d.line,
-				alias       = d.alias,
-				import_path = d.import_path,
-			})
-		}
+	if len(found) > 0 {
+		delete(found, allocator)
 	}
 	return unused
 }
@@ -428,51 +356,153 @@ comment_out_unused_odin_imports :: proc(src: string, allocator := context.temp_a
 }
 
 // =============================================================================
-// READ-ONLY ENGINE BLACKLIST, FULL-DECL PROC SLICER, CALL-SITE AST & SCRATCHPAD
+// ENGINE SCRIPT CLASSIFICATION (0 SYSCALLS), FULL-DECL PROC SLICER & SCRATCHPAD
 // =============================================================================
 
-// Returns true for protected Haati Engine / editor / built-in runtime scripts that can be inspected
-// and copied as text in Blueprint/Code Studio, but must NEVER be mutated in place by visual users.
-is_protected_readonly_script_path :: proc(abs_or_rel_path: string) -> bool {
+// Returns true if `abs_or_rel_path` lies inside the bundled Odin compiler standard library
+// (`tools/odin/base/`, `tools/odin/core/`, `tools/odin/vendor/`). Pure lexical check (0 OS syscalls).
+is_odin_stdlib_path :: proc(abs_or_rel_path: string) -> bool {
 	if abs_or_rel_path == "" do return false
-	norm, _ := strings.replace_all(abs_or_rel_path, "\\", "/", context.temp_allocator)
-	norm = strings.trim_right(norm, "/")
-	lo := strings.to_lower(norm, context.temp_allocator)
-
-	// User project scripts (outside any nested engine dir) are always editable.
-	if proj := engine.active_project_root(); proj != "" {
-		p_norm, _ := strings.replace_all(proj, "\\", "/", context.temp_allocator)
-		p_lo := strings.to_lower(strings.trim_right(p_norm, "/"), context.temp_allocator)
-		if p_lo != "" && strings.has_prefix(lo, p_lo) && !strings.contains(lo, "/engine/") {
-			return false
+	raw := strings.trim_space(abs_or_rel_path)
+	if strings.has_prefix(raw, "\\\\?\\") || strings.has_prefix(raw, "\\\\.\\") ||
+	   strings.has_prefix(raw, "//?/") || strings.has_prefix(raw, "//./") {
+		raw = raw[4:]
+	}
+	norm, _ := strings.replace_all(raw, "\\", "/", context.temp_allocator)
+	lo := strings.to_lower(strings.trim_right(norm, "/"), context.temp_allocator)
+	for sub in ([?]string{"tools/odin/base/", "tools/odin/core/", "tools/odin/vendor/"}) {
+		if strings.has_prefix(lo, sub) || strings.contains(lo, strings.concatenate({"/", sub}, context.temp_allocator)) {
+			return true
 		}
-	}
-
-	if strings.contains(lo, "builtin_hot_scripts.odin") do return true
-	if strings.has_suffix(lo, ".bodin") || strings.has_suffix(lo, "_mhgraph_generated.odin") {
-		if !strings.contains(lo, "/haati/engine") && !strings.has_prefix(lo, "haati/engine") &&
-		   !strings.contains(lo, "/haati/editor") && !strings.has_prefix(lo, "haati/editor") {
-			return false
-		}
-	}
-	if strings.contains(lo, "/assets/scripts/") || strings.has_prefix(lo, "assets/scripts/") {
-		return false
-	}
-
-	protected_prefixes := [?]string{
-		"haati/engine",
-		"haati/editor",
-		"haati/packages/",
-		"plugins/",
-		"tools/",
-	}
-	for pref in protected_prefixes {
-		slash_pref := strings.concatenate({"/", pref}, context.temp_allocator)
-		if strings.has_prefix(lo, pref) || strings.contains(lo, slash_pref) {
+		trimmed := strings.trim_right(sub, "/")
+		if lo == trimmed || strings.has_suffix(lo, strings.concatenate({"/", trimmed}, context.temp_allocator)) {
 			return true
 		}
 	}
 	return false
+}
+
+// Returns true if `src` carries a top-of-file `#+build ignore` directive (e.g. Odin
+// compiler-intrinsic documentation stubs such as `base/intrinsics/intrinsics.odin`).
+odin_source_has_build_ignore :: proc(src: string) -> bool {
+	if len(src) == 0 do return false
+	rest := src
+	checked_lines := 0
+	for len(rest) > 0 && checked_lines < 64 {
+		nl := strings.index_byte(rest, '\n')
+		line := nl >= 0 ? rest[:nl] : rest
+		rest = nl >= 0 ? rest[nl + 1:] : ""
+		checked_lines += 1
+		trimmed := strings.trim_space(line)
+		if len(trimmed) == 0 do continue
+		if strings.has_prefix(trimmed, "package ") || strings.has_prefix(trimmed, "package\t") {
+			break
+		}
+		if strings.has_prefix(trimmed, "#+build") {
+			after := strings.trim_space(trimmed[len("#+build"):])
+			if after == "ignore" || strings.has_prefix(after, "ignore ") || strings.has_prefix(after, "ignore\t") || strings.has_prefix(after, "ignore,") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Returns true if `abs_or_rel_path` belongs to the Haati Engine / Core Components / Plugins
+// (excluding bundled Odin stdlib `tools/odin/{base,core,vendor}/` which is handled separately).
+is_engine_script_path :: proc(abs_or_rel_path: string) -> bool {
+	if abs_or_rel_path == "" do return false
+	if is_odin_stdlib_path(abs_or_rel_path) do return false
+	raw := strings.trim_space(abs_or_rel_path)
+	if strings.has_prefix(raw, "\\\\?\\") || strings.has_prefix(raw, "\\\\.\\") ||
+	   strings.has_prefix(raw, "//?/") || strings.has_prefix(raw, "//./") {
+		raw = raw[4:]
+	}
+	engine_prefixes := [?]string{
+		"haati/engine/",
+		"haati/editor/",
+		"haati/packages/",
+		"haati/hot_scripts/",
+		"packages/",
+		"core_components/",
+		"plugins/",
+		"tools/",
+	}
+
+	if !filepath.is_abs(raw) {
+		raw_clean, rcerr := filepath.clean(raw, context.temp_allocator)
+		raw_norm, _ := strings.replace_all((rcerr == nil && raw_clean != "") ? raw_clean : raw, "\\", "/", context.temp_allocator)
+		raw_norm = strings.trim_right(raw_norm, "/")
+		for strings.has_prefix(raw_norm, "./") do raw_norm = raw_norm[2:]
+		raw_lo := strings.to_lower(raw_norm, context.temp_allocator)
+		if strings.contains(raw_lo, "builtin_hot_scripts.odin") || strings.contains(raw_lo, "builtin_hot_scripts.bodin") {
+			return true
+		}
+		for pref in engine_prefixes {
+			if strings.has_prefix(raw_lo, pref) || raw_lo == strings.trim_right(pref, "/") {
+				return true
+			}
+		}
+	}
+
+	lex_p := engine.os_resolve_lexical_path(raw, context.temp_allocator)
+	lo := strings.to_lower(strings.trim_right(lex_p != "" ? lex_p : raw, "/"), context.temp_allocator)
+	if strings.contains(lo, "builtin_hot_scripts.odin") || strings.contains(lo, "builtin_hot_scripts.bodin") do return true
+
+	if eng := engine.engine_root(context.temp_allocator); eng != "" {
+		e_lex := engine.os_resolve_lexical_path(eng, context.temp_allocator)
+		e_lo := strings.to_lower(strings.trim_right(e_lex != "" ? e_lex : eng, "/"), context.temp_allocator)
+		if e_lo != "" && (lo == e_lo || (len(lo) > len(e_lo) && strings.has_prefix(lo, e_lo) && lo[len(e_lo)] == '/')) {
+			rel_lo := len(lo) > len(e_lo) ? lo[len(e_lo) + 1:] : ""
+			if strings.has_prefix(rel_lo, "assets/") || strings.has_prefix(rel_lo, "haati/assets/") {
+				return false
+			}
+			return true
+		}
+	}
+	if proj := engine.active_project_root(); proj != "" {
+		p_lex := engine.os_resolve_lexical_path(proj, context.temp_allocator)
+		p_lo := strings.to_lower(strings.trim_right(p_lex != "" ? p_lex : proj, "/"), context.temp_allocator)
+		if p_lo != "" && (lo == p_lo || (len(lo) > len(p_lo) && strings.has_prefix(lo, p_lo) && lo[len(p_lo)] == '/')) {
+			return false
+		}
+	}
+	for pref in engine_prefixes {
+		slash_pref := strings.concatenate({"/", pref}, context.temp_allocator)
+		if strings.contains(lo, slash_pref) do return true
+	}
+	return false
+}
+
+// Returns true for bundled Odin Stdlib files (`tools/odin/{base,core,vendor}/`) and
+// files outside BOTH the active Project root and Haati Engine root. Pure lexical check (0 OS syscalls).
+is_protected_readonly_script_path :: proc(abs_or_rel_path: string) -> bool {
+	if abs_or_rel_path == "" do return false
+	if is_odin_stdlib_path(abs_or_rel_path) do return true
+	raw := strings.trim_space(abs_or_rel_path)
+	if strings.has_prefix(raw, "\\\\?\\") || strings.has_prefix(raw, "\\\\.\\") ||
+	   strings.has_prefix(raw, "//?/") || strings.has_prefix(raw, "//./") {
+		raw = raw[4:]
+	}
+	lex_p := engine.os_resolve_lexical_path(raw, context.temp_allocator)
+	if lex_p == "" do return true
+	lo := strings.to_lower(strings.trim_right(lex_p, "/"), context.temp_allocator)
+
+	if proj := engine.active_project_root(); proj != "" {
+		p_lex := engine.os_resolve_lexical_path(proj, context.temp_allocator)
+		p_lo := strings.to_lower(strings.trim_right(p_lex, "/"), context.temp_allocator)
+		if p_lo != "" && len(lo) > len(p_lo) && strings.has_prefix(lo, p_lo) && lo[len(p_lo)] == '/' {
+			return false
+		}
+	}
+	if eng := engine.engine_root(context.temp_allocator); eng != "" {
+		e_lex := engine.os_resolve_lexical_path(eng, context.temp_allocator)
+		e_lo := strings.to_lower(strings.trim_right(e_lex, "/"), context.temp_allocator)
+		if e_lo != "" && len(lo) > len(e_lo) && strings.has_prefix(lo, e_lo) && lo[len(e_lo)] == '/' {
+			return false
+		}
+	}
+	return true
 }
 
 Parsed_Proc_Param :: struct {
@@ -493,15 +523,20 @@ Proc_Full_Decl_Slice :: struct {
 }
 
 Proc_Call_Site :: struct {
-	file:           string,
-	line:           int,
-	col:            int,
-	end_col:        int,
-	call_start_off: int,
-	call_end_off:   int,
-	arg_count:      int,
-	call_text:      string,
-	line_text:      string,
+	file:             string,
+	line:             int,
+	col:              int,
+	end_col:          int,
+	call_start_off:   int,
+	call_end_off:     int,
+	callee_start_off: int,
+	callee_end_off:   int,
+	open_off:         int,
+	close_off:        int,
+	last_arg_end_off: int,
+	arg_count:        int,
+	call_text:        string,
+	line_text:        string,
 }
 
 Scratch_Decl_Kind :: enum {
@@ -581,11 +616,16 @@ _dedent_odin_block_inner :: proc(raw_inner: string, allocator := context.allocat
 	cleaned = strings.trim_right(cleaned, " \t\r\n")
 	sb := strings.builder_make(0, len(cleaned), allocator)
 	lines := strings.split_lines(cleaned, context.temp_allocator)
+	in_raw_bt := false
 	for ln, li in lines {
 		ln_no_cr := strings.trim_suffix(ln, "\r")
-		ded := strings.has_prefix(ln_no_cr, "\t") ? ln_no_cr[1:] : (strings.has_prefix(ln_no_cr, "    ") ? ln_no_cr[4:] : ln_no_cr)
+		ded := ln_no_cr
+		if !in_raw_bt {
+			ded = strings.has_prefix(ln_no_cr, "\t") ? ln_no_cr[1:] : (strings.has_prefix(ln_no_cr, "    ") ? ln_no_cr[4:] : ln_no_cr)
+		}
 		strings.write_string(&sb, ded)
 		if li + 1 < len(lines) do strings.write_byte(&sb, '\n')
+		in_raw_bt = core.odin_advance_backtick_state(ln_no_cr, in_raw_bt)
 	}
 	return strings.to_string(sb)
 }
@@ -614,6 +654,18 @@ extract_full_odin_procedure_decl :: proc(full_src: string, proc_name: string, al
 		if !is_blk do continue
 
 		start_ln_idx := clamp(vd.pos.line - 1, 0, max(len(line_starts) - 1, 0))
+		min_ast_off  := max(vd.pos.offset, 0)
+		// Include all AST-attached attributes (single-line, inline, AND multiline `@(\n\tprivate = "file",\n)`)!
+		for attr in vd.attributes {
+			if attr == nil do continue
+			if attr.pos.line > 0 {
+				a_ln := clamp(attr.pos.line - 1, 0, max(len(line_starts) - 1, 0))
+				if a_ln < start_ln_idx do start_ln_idx = a_ln
+			}
+			if attr.pos.offset >= 0 && attr.pos.offset < min_ast_off {
+				min_ast_off = attr.pos.offset
+			}
+		}
 		for start_ln_idx > 0 {
 			p_start := line_starts[start_ln_idx - 1]
 			p_end := line_starts[start_ln_idx] - 1
@@ -626,7 +678,7 @@ extract_full_odin_procedure_decl :: proc(full_src: string, proc_name: string, al
 			}
 		}
 
-		decl_start := len(line_starts) > 0 ? min(line_starts[start_ln_idx], vd.pos.offset) : max(vd.pos.offset, 0)
+		decl_start := len(line_starts) > 0 ? min(line_starts[start_ln_idx], min_ast_off) : min_ast_off
 		if decl_start < 0 do decl_start = 0
 		decl_end := min(blk.close.offset + 1, len(used_src))
 		if decl_end <= decl_start do return {}, false
@@ -648,33 +700,45 @@ extract_full_odin_procedure_decl :: proc(full_src: string, proc_name: string, al
 }
 
 // Returns true when Odin source starts with a `package <ident>` declaration
-// (skipping leading whitespace, `//` comments, `#+` file build tags, and `/* ... */` comments).
+// (skipping leading whitespace, `//` comments, `#+` file build tags, and nested `/* ... */` comments).
 odin_source_has_package_decl :: proc(src: string) -> bool {
 	if !strings.contains(src, "package") do return false
-	in_block_comment := false
-	for raw_ln in strings.split_lines(src, context.temp_allocator) {
-		ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
-		if in_block_comment {
-			if idx := strings.index(ln, "*/"); idx >= 0 {
-				in_block_comment = false
-				ln = strings.trim_space(ln[idx + 2:])
-			} else {
-				continue
-			}
+	block_depth := 0
+	i := 0
+	n := len(src)
+	for i < n {
+		// Skip whitespace
+		for i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') {
+			i += 1
 		}
-		for strings.has_prefix(ln, "/*") {
-			if idx := strings.index(ln[2:], "*/"); idx >= 0 {
-				ln = strings.trim_space(ln[2 + idx + 2:])
+		if i >= n do return false
+
+		if block_depth > 0 {
+			if src[i] == '/' && i + 1 < n && src[i + 1] == '*' {
+				block_depth += 1
+				i += 2
+			} else if src[i] == '*' && i + 1 < n && src[i + 1] == '/' {
+				block_depth -= 1
+				i += 2
 			} else {
-				in_block_comment = true
-				ln = ""
-				break
+				i += 1
 			}
-		}
-		if ln == "" || strings.has_prefix(ln, "//") || strings.has_prefix(ln, "#+") {
 			continue
 		}
-		return strings.has_prefix(ln, "package ") || strings.has_prefix(ln, "package\t")
+
+		// Line comment or `#+` file build tag
+		if (src[i] == '/' && i + 1 < n && src[i + 1] == '/') || (src[i] == '#' && i + 1 < n && src[i + 1] == '+') {
+			for i < n && src[i] != '\n' do i += 1
+			continue
+		}
+		// Nested block comment start `/*`
+		if src[i] == '/' && i + 1 < n && src[i + 1] == '*' {
+			block_depth += 1
+			i += 2
+			continue
+		}
+		rest := src[i:]
+		return strings.has_prefix(rest, "package ") || strings.has_prefix(rest, "package\t")
 	}
 	return false
 }
@@ -785,14 +849,23 @@ find_odin_proc_call_sites :: proc(src: string, file_label: string, proc_name: st
 			c := (^_Walk_Ctx)(v.data)
 			if ce, is_ce := node.derived.(^ast.Call_Expr); is_ce && ce.expr != nil {
 				callee_ok := false
+				callee_s, callee_e := -1, -1
 				if id, is_id := ce.expr.derived.(^ast.Ident); is_id {
 					callee_ok = id.name == c.proc_name
+					callee_s, callee_e = id.pos.offset, id.end.offset
 				} else if se, is_se := ce.expr.derived.(^ast.Selector_Expr); is_se && se.field != nil {
 					callee_ok = se.field.name == c.proc_name
+					callee_s, callee_e = se.field.pos.offset, se.field.end.offset
 				}
 				if callee_ok {
 					cs := clamp(ce.pos.offset, 0, len(c.src))
 					c_end := ce.close.offset >= cs ? min(ce.close.offset + 1, len(c.src)) : min(ce.end.offset, len(c.src))
+					open_o := clamp(ce.open.offset, cs, len(c.src))
+					close_o := clamp(ce.close.offset, open_o, len(c.src))
+					last_arg_e := open_o + 1
+					if len(ce.args) > 0 && ce.args[len(ce.args) - 1] != nil {
+						last_arg_e = clamp(ce.args[len(ce.args) - 1].end.offset, open_o + 1, close_o)
+					}
 					ln := max(ce.pos.line, 1)
 					ln_text := ""
 					if ln - 1 < len(c.line_starts) {
@@ -802,15 +875,20 @@ find_odin_proc_call_sites :: proc(src: string, file_label: string, proc_name: st
 						if le >= ls do ln_text = c.src[ls:le]
 					}
 					append(c.out, Proc_Call_Site{
-						file           = strings.clone(c.file_label, c.alloc),
-						line           = ln,
-						col            = max(ce.pos.column, 1),
-						end_col        = max(ce.close.column + 1, max(ce.pos.column + len(c.proc_name), 1)),
-						call_start_off = cs,
-						call_end_off   = c_end,
-						arg_count      = len(ce.args),
-						call_text      = c_end > cs ? strings.clone(c.src[cs:c_end], c.alloc) : "",
-						line_text      = strings.clone(ln_text, c.alloc),
+						file             = strings.clone(c.file_label, c.alloc),
+						line             = ln,
+						col              = max(ce.pos.column, 1),
+						end_col          = max(ce.close.column + 1, max(ce.pos.column + len(c.proc_name), 1)),
+						call_start_off   = cs,
+						call_end_off     = c_end,
+						callee_start_off = clamp(callee_s, 0, len(c.src)),
+						callee_end_off   = clamp(callee_e, 0, len(c.src)),
+						open_off         = open_o,
+						close_off        = close_o,
+						last_arg_end_off = last_arg_e,
+						arg_count        = len(ce.args),
+						call_text        = c_end > cs ? strings.clone(c.src[cs:c_end], c.alloc) : "",
+						line_text        = strings.clone(ln_text, c.alloc),
 					})
 				}
 			}
@@ -956,9 +1034,10 @@ _close_char_for_open :: proc(k: tokenizer.Token_Kind) -> (open_ch, close_ch: str
 }
 
 // Checks balanced `{}`/`()`/`[]` pairs using Odin's tokenizer (`flags = {}`), ignoring comments & strings.
+// Skips `#+build ignore` documentation stubs (e.g. `base/intrinsics/intrinsics.odin`).
 check_odin_delimiter_balance :: proc(src: string, allocator := context.temp_allocator) -> []Delimiter_Mismatch {
 	out := make([dynamic]Delimiter_Mismatch, 0, 4, allocator)
-	if len(src) == 0 do return out[:]
+	if len(src) == 0 || odin_source_has_build_ignore(src) do return out[:]
 
 	_Open_Delim :: struct {
 		kind: tokenizer.Token_Kind,

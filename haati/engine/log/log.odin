@@ -47,6 +47,7 @@ _next_id: u64
 // from another thread.
 _pending: [dynamic]Entry
 _pending_mutex: sync.Mutex
+_main_tid: u32
 
 info :: proc(msg: string, loc := #caller_location) {
 	_log(.Info, msg, loc)
@@ -94,6 +95,8 @@ _emit_stdout :: proc(level: Level, msg: string, loc: runtime.Source_Code_Locatio
 }
 
 clear :: proc() {
+	sync.mutex_lock(&_pending_mutex)
+	defer sync.mutex_unlock(&_pending_mutex)
 	for entry in entries {
 		_entry_destroy(entry)
 	}
@@ -102,15 +105,21 @@ clear :: proc() {
 
 shutdown :: proc() {
 	sync.mutex_lock(&_pending_mutex)
+	defer sync.mutex_unlock(&_pending_mutex)
 	for e in _pending {
 		_entry_destroy(e)
 	}
 	builtin.clear(&_pending)
-	sync.mutex_unlock(&_pending_mutex)
-
-	clear()
+	for entry in entries {
+		_entry_destroy(entry)
+	}
+	builtin.clear(&entries)
 	delete(entries)
 	delete(_pending)
+	entries = nil
+	_pending = nil
+	_inited = false
+	_main_tid = 0
 }
 
 // All long-lived log data (entries, their strings, the arrays themselves) is
@@ -123,30 +132,50 @@ _log_alloc :: proc() -> runtime.Allocator {
 }
 
 _inited: bool
-_ensure_init :: proc() {
+_ensure_init_locked :: proc() {
 	if _inited do return
 	_inited = true
+	if _main_tid == 0 {
+		_main_tid = u32(sync.current_thread_id())
+	}
 	entries = make([dynamic]Entry, 0, 16, _log_alloc())
 	_pending = make([dynamic]Entry, 0, 8, _log_alloc())
 }
 
 // `stack` (if given) must be allocated with _log_alloc(); the entry owns it.
-// nil = capture here.
+// nil = capture here. Safe to call from any thread: non-main threads enqueue
+// into `_pending` so the UI thread never races while reading `entries`.
 append_entry :: proc(level: Level, msg: string, loc := #caller_location, stack: []string = nil) {
-	_ensure_init()
-	_make_room()
-	_next_id += 1
 	a := _log_alloc()
 	s := stack
 	if s == nil {
 		s = _capture_stack(a)
 	}
+	cloned_msg := strings.clone(msg, a)
+	now := time.now()
+	cur_tid := u32(sync.current_thread_id())
+
+	sync.mutex_lock(&_pending_mutex)
+	defer sync.mutex_unlock(&_pending_mutex)
+	_ensure_init_locked()
+	if _main_tid != 0 && cur_tid != _main_tid {
+		append(&_pending, Entry{
+			level   = level,
+			message = cloned_msg,
+			loc     = loc,
+			time    = now,
+			stack   = s,
+		})
+		return
+	}
+	_make_room()
+	_next_id += 1
 	append(&entries, Entry{
 		id      = _next_id,
 		level   = level,
-		message = strings.clone(msg, a),
+		message = cloned_msg,
 		loc     = loc,
-		time    = time.now(),
+		time    = now,
 		stack   = s,
 	})
 }
@@ -175,15 +204,17 @@ intake_remote :: proc(level: Level, t: time.Time, file_path: string, line: int, 
 		e.stack = frames
 	}
 	sync.mutex_lock(&_pending_mutex)
-	_ensure_init()
+	_ensure_init_locked()
 	append(&_pending, e)
 	sync.mutex_unlock(&_pending_mutex)
 }
 
-// Move remote entries into `entries`. Call once per frame from the UI thread.
+// Move remote/worker entries into `entries`. Call once per frame from the UI thread.
 drain :: proc() {
 	sync.mutex_lock(&_pending_mutex)
 	defer sync.mutex_unlock(&_pending_mutex)
+	_main_tid = u32(sync.current_thread_id())
+	_ensure_init_locked()
 	for e in _pending {
 		_make_room()
 		_next_id += 1

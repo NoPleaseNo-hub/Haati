@@ -1,0 +1,4 @@
+name = motion
+guid = 7c94b2e1-5f83-4a12-9d04-8b2f1c6e3a70
+description = Native Zero-JSON Haati Motion runtime (HTMOT001 single-slab clips, Control Rig Sequences, Pose_SOA and parallel MotionPlayer)
+dependencies = 

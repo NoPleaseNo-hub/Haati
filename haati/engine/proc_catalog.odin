@@ -1,31 +1,14 @@
 package engine
 
-// Asynchronous multi-core Procedure Catalog & Search (`Proc_Catalog`).
-//
-// Exposes EVERY callable Odin & Haati procedure in Blueprint Studio via the
-// single universal `.Call_Proc` node without per-procedure wrapper boilerplate:
-//   - Instant startup seed from prebuilt `BP_STATIC_HOT_API_CATALOG` (`haati:engine/hot_api`)
-//   - Async multi-core background indexer (`core.job_parallel_for`) over:
-//       * `haati:engine/*` (engine packages)
-//       * `haati:packages/*` & `plugins/*` (plugins & modules)
-//       * Bundled Odin stdlib (`core:math`, `core:math/linalg`, `core:math/ease`,
-//         `core:math/rand`, `core:math/noise`, `core:math/bits`, `core:strings`,
-//         `core:strconv`, `core:slice`, `core:sort`, `core:fmt`, `core:time`, `core:mem`)
-//       * Active project `.odin` scripts (`active_project_root()`)
-//   - Non-blocking async fuzzy search (`proc_catalog_search_request`) with atomic
-//     sequence cancellation and `can_narrow_search_query` incremental narrowing.
+// Core Odin Proc Catalog types, state banks, static hot_api seeding, lifecycle, project manifest/pinning & Blueprint node helpers.
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
-import "core:odin/ast"
-import "core:odin/parser"
-import "core:odin/tokenizer"
 import "core:os"
 import "core:path/filepath"
-import "core:slice"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "haati:engine/core"
@@ -39,6 +22,23 @@ Proc_Catalog_Source :: enum u8 {
 	Project = 4,
 }
 
+Proc_Catalog_Bucket :: enum u8 {
+	Haati   = 0, // Hot_API + Engine + Plugin
+	Odin    = 1, // Stdlib (base / core / vendor)
+	Project = 2, // Active user project scripts
+}
+
+PROC_CATALOG_BUCKET_COUNT :: 3
+
+proc_catalog_source_bucket :: #force_inline proc(src: Proc_Catalog_Source) -> Proc_Catalog_Bucket {
+	switch src {
+	case .Hot_API, .Engine, .Plugin: return .Haati
+	case .Stdlib:                    return .Odin
+	case .Project:                   return .Project
+	}
+	return .Haati
+}
+
 Proc_Catalog_Entry_Kind :: enum u8 {
 	Procedure  = 0,
 	Proc_Group = 1,
@@ -48,11 +48,58 @@ Proc_Catalog_Entry_Kind :: enum u8 {
 	Type_Alias = 5,
 }
 
+// Visual-graph node compatibility classification (NEVER hides procedures — even
+// polymorphic/varargs procs stay indexed and searchable for Text IDE & Inline Odin Nodes!).
+Proc_Catalog_Graph_Compat :: enum u8 {
+	Full_Node           = 0, // Directly callable as typed `.Call_Proc` node
+	Default_Args_Folded = 1, // Callable as `.Call_Proc` with allocator/loc defaults folded
+	Text_Inline_Only    = 2, // Polymorphic `$T`, proc-pointer param, or `..any` varargs -> inline Odin node / Text IDE
+}
+
 Proc_Catalog_Package_Info :: struct {
-	import_path: string,
-	alias:       string,
-	dir_path:    string,
-	source:      Proc_Catalog_Source,
+	import_path:      string,
+	package_name:     string, // True AST-parsed `package <name>` inside the directory
+	alias:            string, // Canonical default import alias
+	dir_path:         string,
+	concept_tags:     string, // Plain-English discovery concepts (e.g. "memory zero copy alloc")
+	source:           Proc_Catalog_Source,
+	is_pinned:        bool,
+	is_library:       bool,
+	is_deprioritized: bool,
+}
+
+// Per-project import & library manifest persisted in `<Project>/ProjectSettings/imports.json`.
+// Controls default priority ranking and reusable procedure library roots while NEVER hiding any package.
+Project_Import_Manifest :: struct {
+	library_roots:          [dynamic]string `json:"library_roots"`,
+	pinned_packages:        [dynamic]string `json:"pinned_packages"`,
+	deprioritized_packages: [dynamic]string `json:"deprioritized_packages"`,
+}
+
+Proc_Catalog_Package_Group :: struct {
+	import_path:      string,
+	package_name:     string,
+	alias:            string,
+	dir_path:         string,
+	concept_tags:     string,
+	source:           Proc_Catalog_Source,
+	bucket:           Proc_Catalog_Bucket,
+	is_pinned:        bool,
+	is_library:       bool,
+	is_deprioritized: bool,
+	total_in_pkg:     int,
+	hits:             []Proc_Catalog_View_Hit,
+}
+
+Proc_Catalog_Grouped_View :: struct {
+	buckets:        [PROC_CATALOG_BUCKET_COUNT][]Proc_Catalog_Package_Group,
+	total_matches:  int,
+	total_packages: int,
+	query:          string,
+	indexing:       bool,
+	searching:      bool,
+	catalog_gen:    u64,
+	grouped_seq:    u64,
 }
 
 Proc_Catalog_Param :: struct {
@@ -82,10 +129,11 @@ Proc_Catalog_Entry :: struct {
 	source:       Proc_Catalog_Source,
 	rel_file:     string,
 	line:         int,
-	doc:          string,
-	sig:          string,
-	search_hay:   string,
-	is_pure:      bool,
+	doc:           string,
+	sig:           string,
+	overload_sigs: []string,
+	is_pure:       bool,
+	graph_compat: Proc_Catalog_Graph_Compat,
 	params:       []Proc_Catalog_Param,
 	results:      []Proc_Catalog_Param,
 }
@@ -107,61 +155,113 @@ Proc_Catalog_View_Hit :: struct {
 }
 
 Proc_Catalog_Snapshot_View :: struct {
-	hits:          []Proc_Catalog_View_Hit,
-	query:         string,
-	search_seq:    u64,
-	searching:     bool,
-	indexing:      bool,
-	total_entries: int,
-	catalog_gen:   u64,
+	hits:                 []Proc_Catalog_View_Hit,
+	bucket_hits:          [PROC_CATALOG_BUCKET_COUNT][]Proc_Catalog_View_Hit,
+	bucket_total_matches: [PROC_CATALOG_BUCKET_COUNT]int,
+	query:                string,
+	search_seq:           u64,
+	searching:            bool,
+	indexing:             bool,
+	total_entries:        int,
+	catalog_gen:          u64,
 }
 
-@(private = "file")
+@(private = "package")
 _Catalog_Bank :: struct {
-	arena:          mem.Dynamic_Arena,
-	entries:        []Proc_Catalog_Entry,
-	packages:       []Proc_Catalog_Package_Info,
-	odin_root_used: string,
-	gen:            u64,
+	arena:             mem.Dynamic_Arena,
+	entries:           []Proc_Catalog_Entry,
+	eng_entry_count:   int, // Prefix count of non-.Project entries (enables O(1) project-strip on switch)
+	bucket_indices:    [PROC_CATALOG_BUCKET_COUNT][]int,
+	pkg_entry_indices: map[string][]int, // O(1) `import_path -> entry indices` lookup (allocated in `arena`)
+	packages:          []Proc_Catalog_Package_Info,
+	odin_root_used:    string,
+	project_root:      string,
+	gen:               u64,
 }
 
-@(private = "file")
+@(private = "package")
 _Published_Search :: struct {
-	query:       string,
-	filter:      Proc_Catalog_Search_Filter,
-	filter_ct:   string,
-	catalog_gen: u64,
-	search_seq:  u64,
-	max_results: int,
-	hits:        []Proc_Catalog_View_Hit,
-	all_matches: []int, // sorted candidate indices when `can_narrow_search_query` applies
+	query:                string,
+	filter:               Proc_Catalog_Search_Filter,
+	filter_ct:            string,
+	catalog_gen:          u64,
+	search_seq:           u64,
+	max_results:          int,
+	hits:                 []Proc_Catalog_View_Hit,
+	bucket_hits:          [PROC_CATALOG_BUCKET_COUNT][]Proc_Catalog_View_Hit,
+	bucket_total_matches: [PROC_CATALOG_BUCKET_COUNT]int,
+	bucket_all_matches:   [PROC_CATALOG_BUCKET_COUNT][]int, // per-bucket sorted candidate indices for incremental narrowing
 }
 
-@(private = "file")
+@(private = "package")
+_Published_Grouped :: struct {
+	query:          string,
+	filter:         Proc_Catalog_Search_Filter,
+	filter_ct:      string,
+	max_per_pkg:    int,
+	catalog_gen:    u64,
+	grouped_seq:    u64,
+	project_epoch:  u64,
+	total_matches:  int,
+	total_packages: int,
+	buckets:        [PROC_CATALOG_BUCKET_COUNT][]Proc_Catalog_Package_Group,
+}
+
+// Per-widget independent async double-buffered grouped search channel.
+// Eliminates cross-panel ping-pong thrashing when Blueprint Studio and Code Studio
+// are open simultaneously with different search queries or filters.
+// Zero-initialized value is ready to use; call `proc_catalog_grouped_channel_destroy` on teardown.
+Proc_Catalog_Grouped_Channel :: struct {
+	mu:        sync.Mutex,
+	fence:     core.Job_Fence,
+	seq:       u64,
+	active:    i32,
+	published: _Published_Grouped,
+}
+
+@(private = "package")
 _Proc_Catalog_State :: struct {
 	mu:              sync.RW_Mutex,
 	initialized:     bool,
 	shutting_down:   bool,
 	bank:            ^_Catalog_Bank,
 	gen_counter:     u64,
+	project_epoch:   u64,
+
+	// Per-project import manifest (`ProjectSettings/imports.json`), loaded with active project
+	manifest_op_mu:    sync.Mutex, // Serializes read-modify-write pin toggles cleanly
+	manifest:          Project_Import_Manifest,
+	manifest_proj:     string,
+	manifest_loaded:   bool,
+	manifest_rev:      u64,
 
 	// Indexing coordination
-	index_fence:     core.Job_Fence,
-	indexing:        bool,
+	index_fence:      core.Job_Fence,
+	indexing:         bool,
+	active_refreshes: i32,
+	refresh_seq:      u64,
 	project_override: string,
 
-	// Async search coordination
+	// Async flat search coordination
 	search_mu:       sync.Mutex,
 	search_fence:    core.Job_Fence,
 	search_seq:      u64,
 	active_searches: i32,
 	published:       _Published_Search,
+
+	// Default global async grouped package-tree channel
+	// (Per-widget grouped channels own their own Proc_Catalog_Grouped_Channel state.)
+
+	// MRU recency boost (persisted asynchronously via async_io_write_file)
+	mru_mu:          sync.Mutex,
+	mru_loaded:      bool,
+	mru_keys:        [dynamic]string,
 }
 
-@(private = "file")
+@(private = "package")
 _cat: _Proc_Catalog_State
 
-@(private = "file")
+@(private = "package")
 _clone_cat_str :: proc(s: string, alloc: runtime.Allocator) -> string {
 	if s == "" do return ""
 	return strings.clone(s, alloc)
@@ -178,7 +278,7 @@ _clone_cat_param :: proc(p: Proc_Catalog_Param, alloc: runtime.Allocator) -> Pro
 	return out
 }
 
-@(private = "file")
+@(private = "package")
 _clone_cat_entry :: proc(e: Proc_Catalog_Entry, alloc: runtime.Allocator) -> Proc_Catalog_Entry {
 	out := e
 	out.name         = _clone_cat_str(e.name, alloc)
@@ -189,7 +289,12 @@ _clone_cat_entry :: proc(e: Proc_Catalog_Entry, alloc: runtime.Allocator) -> Pro
 	out.rel_file     = _clone_cat_str(e.rel_file, alloc)
 	out.doc          = _clone_cat_str(e.doc, alloc)
 	out.sig          = _clone_cat_str(e.sig, alloc)
-	out.search_hay   = _clone_cat_str(e.search_hay, alloc)
+	if len(e.overload_sigs) > 0 {
+		out.overload_sigs = make([]string, len(e.overload_sigs), alloc)
+		for osig, oi in e.overload_sigs do out.overload_sigs[oi] = _clone_cat_str(osig, alloc)
+	} else {
+		out.overload_sigs = nil
+	}
 	if len(e.params) > 0 {
 		out.params = make([]Proc_Catalog_Param, len(e.params), alloc)
 		for p, i in e.params do out.params[i] = _clone_cat_param(p, alloc)
@@ -203,6 +308,11 @@ _clone_cat_entry :: proc(e: Proc_Catalog_Entry, alloc: runtime.Allocator) -> Pro
 		out.results = nil
 	}
 	return out
+}
+
+// Public deep-clone helper for `Proc_Catalog_Entry` (O(1) without acquiring catalog locks).
+proc_catalog_clone_entry :: proc(e: Proc_Catalog_Entry, allocator := context.temp_allocator) -> Proc_Catalog_Entry {
+	return _clone_cat_entry(e, allocator)
 }
 
 @(private = "file")
@@ -224,7 +334,10 @@ proc_catalog_destroy_entry :: proc(e: ^Proc_Catalog_Entry, allocator := context.
 	if e.rel_file != ""     do delete(e.rel_file, allocator)
 	if e.doc != ""          do delete(e.doc, allocator)
 	if e.sig != ""          do delete(e.sig, allocator)
-	if e.search_hay != ""   do delete(e.search_hay, allocator)
+	if e.overload_sigs != nil {
+		for osig in e.overload_sigs do if osig != "" do delete(osig, allocator)
+		delete(e.overload_sigs, allocator)
+	}
 	for &p in e.params  do _destroy_cat_param(&p, allocator)
 	for &r in e.results do _destroy_cat_param(&r, allocator)
 	if e.params != nil  do delete(e.params, allocator)
@@ -235,30 +348,283 @@ proc_catalog_destroy_entry :: proc(e: ^Proc_Catalog_Entry, allocator := context.
 proc_catalog_destroy_snapshot_view :: proc(view: ^Proc_Catalog_Snapshot_View, allocator := context.allocator) {
 	if view == nil do return
 	for &h in view.hits do proc_catalog_destroy_entry(&h.entry, allocator)
-	if view.hits != nil  do delete(view.hits, allocator)
-	if view.query != ""  do delete(view.query, allocator)
+	if view.hits != nil do delete(view.hits, allocator)
+	for b in 0 ..< PROC_CATALOG_BUCKET_COUNT {
+		for &h in view.bucket_hits[b] do proc_catalog_destroy_entry(&h.entry, allocator)
+		if view.bucket_hits[b] != nil do delete(view.bucket_hits[b], allocator)
+	}
+	if view.query != "" do delete(view.query, allocator)
 	view^ = {}
 }
 
+proc_catalog_destroy_manifest :: proc(m: ^Project_Import_Manifest, allocator := context.allocator) {
+	if m == nil do return
+	for s in m.library_roots          do if s != "" do delete(s, allocator)
+	for s in m.pinned_packages        do if s != "" do delete(s, allocator)
+	for s in m.deprioritized_packages do if s != "" do delete(s, allocator)
+	if m.library_roots != nil          do delete(m.library_roots)
+	if m.pinned_packages != nil        do delete(m.pinned_packages)
+	if m.deprioritized_packages != nil do delete(m.deprioritized_packages)
+	m^ = {}
+}
+
+proc_catalog_destroy_grouped_view :: proc(view: ^Proc_Catalog_Grouped_View, allocator := context.allocator) {
+	if view == nil do return
+	for b in 0 ..< PROC_CATALOG_BUCKET_COUNT {
+		for &g in view.buckets[b] {
+			if g.import_path != ""  do delete(g.import_path, allocator)
+			if g.package_name != "" do delete(g.package_name, allocator)
+			if g.alias != ""        do delete(g.alias, allocator)
+			if g.dir_path != ""     do delete(g.dir_path, allocator)
+			if g.concept_tags != "" do delete(g.concept_tags, allocator)
+			for &h in g.hits do proc_catalog_destroy_entry(&h.entry, allocator)
+			if g.hits != nil do delete(g.hits, allocator)
+		}
+		if view.buckets[b] != nil do delete(view.buckets[b], allocator)
+	}
+	if view.query != "" do delete(view.query, allocator)
+	view^ = {}
+}
+
+// Plain-English concept tags per well-known package so beginners searching by intent
+// ("int to string", "memory zero", "random", "vector distance") find the right package immediately.
+proc_catalog_package_concept_tags :: proc(import_path: string) -> string {
+	switch import_path {
+	case "haati:engine/hot_api":
+		return "print log debug text screen input key bind action poll rebind delegate event tag spawn destroy component field rtti time spring damp timer delay async file"
+	case "haati:engine/move":
+		return "move movement character controller walk run jump coyote buffer friction accel slide slope stair step hover wheel kinematics"
+	case "haati:engine/phys":
+		return "physics raycast line trace sphere cast capsule cast overlap sdf gravity impulse force torque velocity rigidbody freeze lock axis restraint hit collision trigger"
+	case "haati:engine/csg":
+		return "csg destruct destruction carve slice stamp mesh impact crater bend dent metal wall fracture damage"
+	case "haati:engine/vfx":
+		return "vfx particle particles emitter burst fire spark smoke flame fluid water ripple wind attractor surface"
+	case "haati:engine/audio":
+		return "audio sound sfx cue 2d 3d spatial voice handle play pause stop music bus reverb lowpass"
+	case "haati:engine/scene":
+		return "scene level map load unload reload additive find entity parent active quit exit fullscreen window resolution"
+	case "haati:engine/save":
+		return "save load slot checkpoint persist progress binary hsvg profile"
+	case "haati:engine/cam":
+		return "camera cam fov zoom shake trauma screen world ray unproject project cursor mouse lock unlock"
+	case "haati:engine/ui":
+		return "ui hud text label color fill bar health progress visible show hide button click pointer focus select"
+	case "haati:engine/anim":
+		return "animation anim clip state crossfade blend speed ik target foot hand sequencer timeline cutscene"
+	case "haati:engine/ai":
+		return "ai navmesh path pathfind agent arrival velocity eqs environment query tactical cover"
+	case "haati:engine/dbg":
+		return "debug draw gizmo wireframe line ray sphere box capsule visualize"
+	case "haati:engine":
+		return "engine scene transform entity world component asset prefab camera render raycast navmesh savegame"
+	case "haati:engine/core":
+		return "pool handle job parallel thread bimap guid type lifecycle math srgb"
+	case "core:math":
+		return "math sin cos tan sqrt abs min max clamp lerp floor ceil round pow exp log pi tau trig angle degree radian"
+	case "core:math/linalg":
+		return "vector vec2 vec3 vec4 dot cross normalize length distance reflect matrix mat4 quat quaternion slerp transform rotate"
+	case "core:math/rand":
+		return "random rand rng chance dice shuffle roll seed probability"
+	case "core:math/ease":
+		return "ease easing tween smoothstep elastic bounce cubic quad sine interpolate"
+	case "core:math/noise":
+		return "noise perlin simplex fbm procedural terrain"
+	case "core:mem":
+		return "memory alloc allocate free zero copy set ptr pointer byte buffer arena pool align allocator"
+	case "core:strings":
+		return "string text split join trim contains replace prefix suffix lower upper builder clone concat"
+	case "core:strconv":
+		return "convert parse int float bool to_string itoa atoi ftoa parse_int parse_f32 string_to_int int_to_string"
+	case "core:fmt":
+		return "format print printf sprintf tprintf aprintf println string convert log"
+	case "core:slice":
+		return "slice array sort reverse find contains filter map copy swap clone binary_search"
+	case "core:time":
+		return "time timer clock duration tick stopwatch sleep date now elapsed milliseconds seconds"
+	case "core:os":
+		return "file disk path read write dir directory exists env process"
+	case "core:path/filepath":
+		return "path filepath join dir base ext extension clean split"
+	case "core:encoding/json":
+		return "json marshal unmarshal serialize deserialize parse save load config"
+	case "core:sync":
+		return "mutex lock rwlock atomic semaphore thread sync concurrency"
+	}
+	if strings.has_prefix(import_path, "project:") {
+		return "project library user custom script helper"
+	}
+	return ""
+}
+
 @(private = "file")
+_default_project_import_manifest :: proc(alloc: runtime.Allocator) -> Project_Import_Manifest {
+	m: Project_Import_Manifest
+	m.library_roots = make([dynamic]string, 0, 4, alloc)
+	append(&m.library_roots, strings.clone("lib", alloc))
+
+	m.pinned_packages = make([dynamic]string, 0, 12, alloc)
+	default_pins := [?]string{
+		"haati:engine/hot_api",
+		"haati:engine/move",
+		"haati:engine/phys",
+		"haati:engine/csg",
+		"haati:engine/vfx",
+		"haati:engine/audio",
+		"core:math",
+		"core:math/linalg",
+		"core:fmt",
+		"core:strings",
+		"core:slice",
+	}
+	for dp in default_pins {
+		append(&m.pinned_packages, strings.clone(dp, alloc))
+	}
+	m.deprioritized_packages = make([dynamic]string, 0, 2, alloc)
+	return m
+}
+
+@(private = "file")
+_clone_manifest :: proc(src: Project_Import_Manifest, alloc: runtime.Allocator) -> Project_Import_Manifest {
+	out: Project_Import_Manifest
+	out.library_roots          = make([dynamic]string, len(src.library_roots), alloc)
+	out.pinned_packages        = make([dynamic]string, len(src.pinned_packages), alloc)
+	out.deprioritized_packages = make([dynamic]string, len(src.deprioritized_packages), alloc)
+	for s, i in src.library_roots          do out.library_roots[i]          = _clone_cat_str(s, alloc)
+	for s, i in src.pinned_packages        do out.pinned_packages[i]        = _clone_cat_str(s, alloc)
+	for s, i in src.deprioritized_packages do out.deprioritized_packages[i] = _clone_cat_str(s, alloc)
+	return out
+}
+
+@(private = "file")
+_manifest_file_path :: proc(proj_root: string, alloc: runtime.Allocator) -> string {
+	if proj_root == "" do return ""
+	p, _ := filepath.join({proj_root, PROJECT_SETTINGS_DIR, "imports.json"}, alloc)
+	return p
+}
+
+// Loads `<proj_root>/ProjectSettings/imports.json` (or clean defaults if absent).
+proc_catalog_load_project_manifest :: proc(proj_root: string, allocator := context.temp_allocator) -> Project_Import_Manifest {
+	path := _manifest_file_path(proj_root, context.temp_allocator)
+	if path != "" && os.exists(path) {
+		if raw, rerr := os.read_entire_file(path, context.temp_allocator); rerr == nil && len(raw) > 0 {
+			parsed: Project_Import_Manifest
+			if json.unmarshal(raw, &parsed, allocator = context.temp_allocator) == nil {
+				out := _clone_manifest(parsed, allocator)
+				if len(out.library_roots) == 0 {
+					append(&out.library_roots, strings.clone("lib", allocator))
+				}
+				return out
+			}
+		}
+	}
+	return _default_project_import_manifest(allocator)
+}
+
+@(private = "package")
+_manifest_is_project_library :: proc(m: ^Project_Import_Manifest, import_path: string) -> bool {
+	if !strings.has_prefix(import_path, "project:") do return false
+	sub := import_path[len("project:"):]
+	if sub == "" || sub == "." do return false
+	if m == nil || len(m.library_roots) == 0 {
+		return sub == "lib" || strings.has_prefix(sub, "lib/")
+	}
+	for lr in m.library_roots {
+		norm_lr, _ := strings.replace_all(lr, "\\", "/", context.temp_allocator)
+		clean_lr := strings.trim(norm_lr, "/ ")
+		if clean_lr == "" do continue
+		if sub == clean_lr || strings.has_prefix(sub, fmt.tprintf("%s/", clean_lr)) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "package")
+_manifest_is_pinned :: proc(m: ^Project_Import_Manifest, import_path: string) -> bool {
+	if import_path == "" do return false
+	if _manifest_is_project_library(m, import_path) do return true
+	if m == nil do return import_path == "haati:engine/hot_api"
+	for pp in m.pinned_packages {
+		if pp == import_path do return true
+	}
+	return false
+}
+
+@(private = "package")
+_manifest_is_deprioritized :: proc(m: ^Project_Import_Manifest, import_path: string) -> bool {
+	if import_path == "" || m == nil do return false
+	for dp in m.deprioritized_packages {
+		if dp == import_path do return true
+	}
+	return false
+}
+
+@(private = "package")
 _destroy_bank :: proc(bank: ^_Catalog_Bank) {
 	if bank == nil do return
 	mem.dynamic_arena_destroy(&bank.arena)
 	free(bank, runtime.default_allocator())
 }
 
-@(private = "file")
+@(private = "package")
 _destroy_published_search :: proc(ps: ^_Published_Search) {
 	def_alloc := runtime.default_allocator()
 	if ps.query != ""     do delete(ps.query, def_alloc)
 	if ps.filter_ct != "" do delete(ps.filter_ct, def_alloc)
 	for &h in ps.hits do proc_catalog_destroy_entry(&h.entry, def_alloc)
-	if ps.hits != nil        do delete(ps.hits, def_alloc)
-	if ps.all_matches != nil do delete(ps.all_matches, def_alloc)
+	if ps.hits != nil do delete(ps.hits, def_alloc)
+	for b in 0 ..< PROC_CATALOG_BUCKET_COUNT {
+		for &h in ps.bucket_hits[b] do proc_catalog_destroy_entry(&h.entry, def_alloc)
+		if ps.bucket_hits[b] != nil        do delete(ps.bucket_hits[b], def_alloc)
+		if ps.bucket_all_matches[b] != nil do delete(ps.bucket_all_matches[b], def_alloc)
+	}
 	ps^ = {}
 }
 
-@(private = "file")
+@(private = "package")
+_build_bank_bucket_indices :: proc(bank: ^_Catalog_Bank) {
+	if bank == nil do return
+	a := mem.dynamic_arena_allocator(&bank.arena)
+	counts: [PROC_CATALOG_BUCKET_COUNT]int
+	pkg_counts := make(map[string]int, max(len(bank.packages), 16), context.temp_allocator)
+	for e in bank.entries {
+		counts[int(proc_catalog_source_bucket(e.source))] += 1
+		if e.import_path != "" {
+			pkg_counts[e.import_path] = pkg_counts[e.import_path] + 1
+		}
+	}
+	cursors: [PROC_CATALOG_BUCKET_COUNT]int
+	for b in 0 ..< PROC_CATALOG_BUCKET_COUNT {
+		if counts[b] > 0 {
+			bank.bucket_indices[b] = make([]int, counts[b], a)
+		} else {
+			bank.bucket_indices[b] = nil
+		}
+	}
+	bank.pkg_entry_indices = make(map[string][]int, max(len(pkg_counts), 16), a)
+	pkg_cursors := make(map[string]int, max(len(pkg_counts), 16), context.temp_allocator)
+	for imp_p, cnt in pkg_counts {
+		bank.pkg_entry_indices[imp_p] = make([]int, cnt, a)
+		pkg_cursors[imp_p] = 0
+	}
+	for e, idx in bank.entries {
+		bi := int(proc_catalog_source_bucket(e.source))
+		bank.bucket_indices[bi][cursors[bi]] = idx
+		cursors[bi] += 1
+		if e.import_path != "" {
+			if sl, ok := bank.pkg_entry_indices[e.import_path]; ok {
+				c := pkg_cursors[e.import_path]
+				if c < len(sl) {
+					sl[c] = idx
+					pkg_cursors[e.import_path] = c + 1
+				}
+			}
+		}
+	}
+}
+
+@(private = "package")
 _make_bank_from_static :: proc(gen: u64) -> ^_Catalog_Bank {
 	def_alloc := runtime.default_allocator()
 	bank := new(_Catalog_Bank, def_alloc)
@@ -266,8 +632,94 @@ _make_bank_from_static :: proc(gen: u64) -> ^_Catalog_Bank {
 	a := mem.dynamic_arena_allocator(&bank.arena)
 	bank.gen = gen
 
+	_seed_static_overloads :: proc(name: string, a: runtime.Allocator) -> (sig_override: string, overloads: []string) {
+		_mk :: proc(items: []string, a: runtime.Allocator) -> []string {
+			out := make([]string, len(items), a)
+			for s, i in items do out[i] = _clone_cat_str(s, a)
+			return out
+		}
+		switch name {
+		case "bind_input":
+			ovs := [?]string{
+				"hot.bind_input(self: Hot_Entity, action_name: string, target_proc: string, edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(action_name: string, target_proc: string, edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action_name: string, target_proc: string, mask: bit_set[$E; u32], edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action_name: string, target_proc: string, flag: $E, edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action_id: u8, target_proc: string, edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action_id: u8, target_proc: string, mask: bit_set[$E; u32], edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action: $A, target_proc: string, edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action: $A, target_proc: string, mask: bit_set[$E; u32], edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_input(self: Hot_Entity, action: $A, target_proc: string, flag: $E, edge: Hot_Trigger_Edge = .Pressed, priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "bind_inputs":
+			ovs := [?]string{
+				"hot.bind_inputs(self: Hot_Entity, descs: []Hot_Input_Desc) -> i32",
+				"hot.bind_inputs(descs: []Hot_Input_Desc) -> i32",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "bind_move":
+			ovs := [?]string{
+				"hot.bind_move(self: Hot_Entity, target_proc: string, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_move(self: Hot_Entity, target_proc: string, mask: bit_set[$E; u32], priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_move(target_proc: string, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "bind_look":
+			ovs := [?]string{
+				"hot.bind_look(self: Hot_Entity, target_proc: string, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_look(self: Hot_Entity, target_proc: string, mask: bit_set[$E; u32], priority: u8 = 1, passthrough: bool = false) -> Hot_Input_Handle",
+				"hot.bind_look(target_proc: string, priority: u8 = 1, mask: u32 = 0, passthrough: bool = false) -> Hot_Input_Handle",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "print":
+			ovs := [?]string{
+				"hot.print(msg: string, to_screen: bool = true, to_log: bool = true, duration: f32 = 3.0, color: [3]u8 = {51, 219, 255}, key_id: u64 = 0)",
+				"hot.print(api: ^Engine_Hot_API, msg: cstring, to_screen: bool = true, to_log: bool = true, duration: f32 = 3.0, color: [3]u8 = {51, 219, 255}, key_id: u64 = 0)",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "printf":
+			ovs := [?]string{
+				"hot.printf(fmt_str: string, args: ..any)",
+				"hot.printf(api: ^Engine_Hot_API, fmt_str: string, args: ..any)",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "print_3d":
+			ovs := [?]string{
+				"hot.print_3d(msg: string, world_pos: [3]f32, to_screen: bool = true, to_log: bool = true, duration: f32 = 3.0, color: [3]u8 = {255, 235, 89}, font_scale: f32 = 1.0, key_id: u64 = 0)",
+				"hot.print_3d(api: ^Engine_Hot_API, msg: cstring, world_pos: [3]f32, to_screen: bool = true, to_log: bool = true, duration: f32 = 3.0, color: [3]u8 = {255, 235, 89}, font_scale: f32 = 1.0, key_id: u64 = 0)",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "bind_action":
+			ovs := [?]string{
+				"hot.bind_action(self: Hot_Entity, action_name: string, target_proc: string, trigger: Hot_Trigger_Edge = .Pressed, priority: i32 = 10, consume: bool = false) -> u32",
+				"hot.bind_action(action_name: string, target_proc: string, trigger: Hot_Trigger_Edge = .Pressed, priority: i32 = 10, consume: bool = false) -> u32",
+				"hot.bind_action(api: ^Engine_Hot_API, self: Hot_Entity, action_name: cstring, target_proc: cstring, trigger: Hot_Trigger_Edge = .Pressed, priority: i32 = 10, consume: bool = false) -> u32",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		case "bind_delegate":
+			ovs := [?]string{
+				"hot.bind_delegate(self: Hot_Entity, delegate_name: string, target_proc: string)",
+				"hot.bind_delegate(delegate_name: string, target_proc: string)",
+				"hot.bind_delegate(api: ^Engine_Hot_API, self: Hot_Entity, delegate_name: cstring, target_proc: cstring)",
+			}
+			return _clone_cat_str(ovs[0], a), _mk(ovs[:], a)
+		}
+		return "", nil
+	}
+
+	_FMT_SEED :: struct { name, sig, doc: string }
+	fmt_seeds := [?]_FMT_SEED{
+		{"print",    "fmt.print(args: ..any, sep: string = \" \", flush: bool = true) -> int", "Formats arguments and writes to stdout (core:fmt)"},
+		{"println",  "fmt.println(args: ..any, sep: string = \" \", flush: bool = true) -> int", "Formats arguments with trailing newline and writes to stdout (core:fmt)"},
+		{"printf",   "fmt.printf(format: string, args: ..any, flush: bool = true) -> int", "Formats according to format string and writes to stdout (core:fmt)"},
+		{"printfln", "fmt.printfln(format: string, args: ..any, flush: bool = true) -> int", "Formats according to format string with trailing newline (core:fmt)"},
+		{"tprintf",  "fmt.tprintf(format: string, args: ..any) -> string", "Formats string into context.temp_allocator (core:fmt)"},
+		{"aprintf",  "fmt.aprintf(format: string, args: ..any, allocator := context.allocator) -> string", "Formats string into allocator (core:fmt)"},
+	}
+
 	n := len(BP_STATIC_HOT_API_CATALOG)
-	entries := make([]Proc_Catalog_Entry, n, a)
+	entries := make([]Proc_Catalog_Entry, n + len(fmt_seeds), a)
 	for st, i in BP_STATIC_HOT_API_CATALOG {
 		params: []Proc_Catalog_Param
 		if st.param_count > 0 {
@@ -308,29 +760,85 @@ _make_bank_from_static :: proc(gen: u64) -> ^_Catalog_Bank {
 				}
 			}
 		}
+		sig_ov: string
+		ov_sigs: []string
+		if st.import_path == "haati:engine/hot_api" {
+			sig_ov, ov_sigs = _seed_static_overloads(st.name, a)
+		}
+		eff_sig := sig_ov != "" ? sig_ov : _clone_cat_str(st.sig, a)
+		eff_imp := st.import_path  != "" ? st.import_path  : "haati:engine/hot_api"
+		eff_al  := st.import_alias != "" ? st.import_alias : "hot"
+		eff_pkg := st.package_name != "" ? st.package_name : "hot_api"
+		eff_cat := st.category     != "" ? st.category     : "Hot API"
 		entries[i] = Proc_Catalog_Entry{
-			name         = _clone_cat_str(st.name, a),
-			import_alias = _clone_cat_str("hot", a),
-			import_path  = _clone_cat_str("haati:engine/hot_api", a),
-			package_name = _clone_cat_str("hot_api", a),
-			category     = _clone_cat_str("Hot API", a),
-			source       = .Hot_API,
-			rel_file     = _clone_cat_str(st.rel_file, a),
-			line         = st.line,
-			doc          = _clone_cat_str(st.doc, a),
-			sig          = _clone_cat_str(st.sig, a),
-			search_hay   = fmt.aprintf("hot %s Hot API %s %s", st.name, st.sig, st.doc, allocator = a),
-			is_pure      = st.is_pure,
-			params       = params,
-			results      = results,
+			name          = _clone_cat_str(st.name, a),
+			import_alias  = _clone_cat_str(eff_al, a),
+			import_path   = _clone_cat_str(eff_imp, a),
+			package_name  = _clone_cat_str(eff_pkg, a),
+			category      = _clone_cat_str(eff_cat, a),
+			kind          = len(ov_sigs) > 1 ? .Proc_Group : .Procedure,
+			source        = .Hot_API,
+			rel_file      = _clone_cat_str(st.rel_file, a),
+			line          = st.line,
+			doc           = _clone_cat_str(st.doc, a),
+			sig           = eff_sig,
+			overload_sigs = ov_sigs,
+			is_pure       = st.is_pure,
+			params        = params,
+			results       = results,
+		}
+	}
+	for fs, fi in fmt_seeds {
+		entries[n + fi] = Proc_Catalog_Entry{
+			name         = _clone_cat_str(fs.name, a),
+			import_alias = _clone_cat_str("fmt", a),
+			import_path  = _clone_cat_str("core:fmt", a),
+			package_name = _clone_cat_str("fmt", a),
+			category     = _clone_cat_str("Odin Core", a),
+			kind         = .Procedure,
+			source       = .Stdlib,
+			doc          = _clone_cat_str(fs.doc, a),
+			sig          = _clone_cat_str(fs.sig, a),
+			graph_compat = .Text_Inline_Only,
 		}
 	}
 	bank.entries = entries
-	pkgs := make([]Proc_Catalog_Package_Info, 1, a)
-	pkgs[0] = Proc_Catalog_Package_Info{
-		import_path = _clone_cat_str("haati:engine/hot_api", a),
-		alias       = _clone_cat_str("hot", a),
-		source      = .Hot_API,
+	bank.eng_entry_count = len(entries)
+	_build_bank_bucket_indices(bank)
+	_Static_Seed_Pkg :: struct { imp, pkg, alias: string, pin: bool }
+	static_pkgs := [?]_Static_Seed_Pkg{
+		{"haati:engine/hot_api", "hot_api", "hot",   true},
+		{"haati:engine/move",    "move",    "move",  true},
+		{"haati:engine/phys",    "phys",    "phys",  true},
+		{"haati:engine/csg",     "csg",     "csg",   true},
+		{"haati:engine/vfx",     "vfx",     "vfx",   true},
+		{"haati:engine/audio",   "audio",   "audio", true},
+		{"haati:engine/scene",   "scene",   "scene", false},
+		{"haati:engine/save",    "save",    "save",  false},
+		{"haati:engine/cam",     "cam",     "cam",   false},
+		{"haati:engine/ui",      "ui",      "ui",    false},
+		{"haati:engine/anim",    "anim",    "anim",  false},
+		{"haati:engine/ai",      "ai",      "ai",    false},
+		{"haati:engine/dbg",     "dbg",     "dbg",   false},
+	}
+	pkgs := make([]Proc_Catalog_Package_Info, len(static_pkgs) + 1, a)
+	for sp, pi in static_pkgs {
+		pkgs[pi] = Proc_Catalog_Package_Info{
+			import_path  = _clone_cat_str(sp.imp, a),
+			package_name = _clone_cat_str(sp.pkg, a),
+			alias        = _clone_cat_str(sp.alias, a),
+			concept_tags = _clone_cat_str(proc_catalog_package_concept_tags(sp.imp), a),
+			source       = .Hot_API,
+			is_pinned    = sp.pin,
+		}
+	}
+	pkgs[len(static_pkgs)] = Proc_Catalog_Package_Info{
+		import_path  = _clone_cat_str("core:fmt", a),
+		package_name = _clone_cat_str("fmt", a),
+		alias        = _clone_cat_str("fmt", a),
+		concept_tags = _clone_cat_str(proc_catalog_package_concept_tags("core:fmt"), a),
+		source       = .Stdlib,
+		is_pinned    = false,
 	}
 	bank.packages = pkgs
 	return bank
@@ -362,6 +870,26 @@ proc_catalog_init :: proc(project_root_override: string = "") {
 	proc_catalog_refresh_async(project_root_override)
 }
 
+@(private = "package")
+_destroy_published_grouped :: proc(pg: ^_Published_Grouped) {
+	def_alloc := runtime.default_allocator()
+	if pg.query != ""     do delete(pg.query, def_alloc)
+	if pg.filter_ct != "" do delete(pg.filter_ct, def_alloc)
+	for b in 0 ..< PROC_CATALOG_BUCKET_COUNT {
+		for &g in pg.buckets[b] {
+			if g.import_path != ""  do delete(g.import_path, def_alloc)
+			if g.package_name != "" do delete(g.package_name, def_alloc)
+			if g.alias != ""        do delete(g.alias, def_alloc)
+			if g.dir_path != ""     do delete(g.dir_path, def_alloc)
+			if g.concept_tags != "" do delete(g.concept_tags, def_alloc)
+			for &h in g.hits do proc_catalog_destroy_entry(&h.entry, def_alloc)
+			if g.hits != nil do delete(g.hits, def_alloc)
+		}
+		if pg.buckets[b] != nil do delete(pg.buckets[b], def_alloc)
+	}
+	pg^ = {}
+}
+
 proc_catalog_wait_idle :: proc() {
 	core.job_wait(&_cat.index_fence, assist_bg = true)
 	core.job_wait(&_cat.search_fence, assist_bg = false)
@@ -369,6 +897,7 @@ proc_catalog_wait_idle :: proc() {
 
 proc_catalog_shutdown :: proc() {
 	intrinsics.atomic_store_explicit(&_cat.shutting_down, true, .Release)
+	intrinsics.atomic_add_explicit(&_cat.refresh_seq, 1, .Acq_Rel)
 	intrinsics.atomic_add_explicit(&_cat.search_seq, 1, .Acq_Rel)
 	proc_catalog_wait_idle()
 
@@ -381,6 +910,12 @@ proc_catalog_shutdown :: proc() {
 		delete(_cat.project_override, runtime.default_allocator())
 		_cat.project_override = ""
 	}
+	proc_catalog_destroy_manifest(&_cat.manifest, runtime.default_allocator())
+	if _cat.manifest_proj != "" {
+		delete(_cat.manifest_proj, runtime.default_allocator())
+		_cat.manifest_proj = ""
+	}
+	_cat.manifest_loaded = false
 	_cat.indexing = false
 	_cat.initialized = false
 	sync.rw_mutex_unlock(&_cat.mu)
@@ -388,1586 +923,47 @@ proc_catalog_shutdown :: proc() {
 	sync.mutex_lock(&_cat.search_mu)
 	_destroy_published_search(&_cat.published)
 	sync.mutex_unlock(&_cat.search_mu)
+
+	sync.mutex_lock(&_cat.mru_mu)
+	for s in _cat.mru_keys {
+		if s != "" do delete(s, runtime.default_allocator())
+	}
+	if _cat.mru_keys != nil {
+		delete(_cat.mru_keys)
+		_cat.mru_keys = nil
+	}
+	_cat.mru_loaded = false
+	sync.mutex_unlock(&_cat.mru_mu)
+
+	// Allow clean re-initialization / refresh after shutdown (important for tests & lifecycle restarts)
+	intrinsics.atomic_store_explicit(&_cat.shutting_down, false, .Release)
 }
-
-@(private = "file")
-_Scan_Package_Task :: struct {
-	dir_path:     string,
-	import_alias: string,
-	import_path:  string,
-	category:     string,
-	source:       Proc_Catalog_Source,
-	file_rel_base: string,
-}
-
-@(private = "file")
-_is_catalog_skipped_odin_file :: proc(name: string) -> bool {
-	if !strings.has_suffix(name, ".odin") do return true
-	lo := strings.to_lower(name, context.temp_allocator)
-	if strings.has_suffix(lo, "_generated.odin") ||
-	   strings.has_suffix(lo, "_abi_gen.odin") ||
-	   strings.has_suffix(lo, "_test.odin") ||
-	   strings.has_suffix(lo, "_tests.odin") {
-		return true
-	}
-	non_win := [?]string{
-		"_linux.odin", "_darwin.odin", "_freebsd.odin", "_openbsd.odin",
-		"_netbsd.odin", "_unix.odin", "_posix.odin", "_js.odin",
-		"_wasm.odin", "_haiku.odin", "_orca.odin", "_essence.odin",
-		"_wasi.odin", "_sysv.odin", "_nolibc.odin", "_freestanding.odin",
-		"_android.odin",
-	}
-	for suf in non_win {
-		if strings.has_suffix(lo, suf) do return true
-	}
-	return false
-}
-
-@(private = "file")
-_should_skip_dir_name :: proc(base: string, source: Proc_Catalog_Source = .Engine) -> bool {
-	if base == "" do return true
-	if base[0] == '.' do return true
-	lo := strings.to_lower(base, context.temp_allocator)
-	switch lo {
-	case "builds", "library", "tests", "test", "examples", "example",
-	     "benchmarks", "benchmark", "docs", "doc", "demos", "_internal", "obj", "tmp":
-		return true
-	}
-	if source != .Stdlib {
-		switch lo {
-		case "registration", "hot_api", "tools", "external", "vendor":
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-_collect_odin_packages_recursive :: proc(
-	root_dir: string,
-	imp_prefix: string,
-	cat_prefix: string,
-	rel_prefix: string,
-	source: Proc_Catalog_Source,
-	max_depth: int,
-	out: ^[dynamic]_Scan_Package_Task,
-	seen_dirs: ^map[string]bool,
-	alloc: runtime.Allocator,
-) {
-	if root_dir == "" || !os.exists(root_dir) do return
-
-	_Walk_Item :: struct {
-		dir:      string,
-		rel_sub:  string,
-		depth:    int,
-	}
-	stack := make([dynamic]_Walk_Item, 0, 32, context.temp_allocator)
-	append(&stack, _Walk_Item{dir = root_dir, rel_sub = "", depth = 0})
-
-	for len(stack) > 0 {
-		cur := pop(&stack)
-		dh, oerr := os.open(cur.dir)
-		if oerr != nil do continue
-		infos, rerr := os.read_dir(dh, -1, context.temp_allocator)
-		os.close(dh)
-		if rerr != nil {
-			continue
-		}
-		defer os.file_info_slice_delete(infos, context.temp_allocator)
-
-		has_odin := false
-		for fi in infos {
-			is_d := fi.type == .Directory || (fi.type == .Symlink && os.is_dir(fi.fullpath))
-			if is_d {
-				if cur.depth < max_depth && !_should_skip_dir_name(fi.name, source) {
-					sub_rel := cur.rel_sub != "" ? fmt.tprintf("%s/%s", cur.rel_sub, fi.name) : fi.name
-					append(&stack, _Walk_Item{dir = fi.fullpath, rel_sub = sub_rel, depth = cur.depth + 1})
-				}
-			} else if !_is_catalog_skipped_odin_file(fi.name) {
-				has_odin = true
-			}
-		}
-
-		if has_odin {
-			norm_dir, _ := strings.replace_all(cur.dir, "\\", "/", context.temp_allocator)
-			low_dir := strings.to_lower(norm_dir, context.temp_allocator)
-			if seen_dirs[low_dir] do continue
-			seen_dirs[strings.clone(low_dir, context.temp_allocator)] = true
-
-			base := filepath.base(cur.dir)
-			imp := ""
-			alias := ""
-			if imp_prefix != "" {
-				if cur.rel_sub != "" {
-					if strings.has_suffix(imp_prefix, ":") {
-						imp = fmt.tprintf("%s%s", imp_prefix, cur.rel_sub)
-					} else {
-						imp = fmt.tprintf("%s/%s", imp_prefix, cur.rel_sub)
-					}
-				} else {
-					imp = imp_prefix
-				}
-				alias = sanitize_odin_package_ident(base, context.temp_allocator, preserve_case = true)
-			}
-			cat := cur.rel_sub != "" ? fmt.tprintf("%s / %s", cat_prefix, cur.rel_sub) : cat_prefix
-			rel_b := cur.rel_sub != "" ? fmt.tprintf("%s/%s", rel_prefix, cur.rel_sub) : rel_prefix
-			append(out, _Scan_Package_Task{
-				dir_path      = strings.clone(cur.dir, alloc),
-				import_alias  = strings.clone(alias, alloc),
-				import_path   = strings.clone(imp, alloc),
-				category      = strings.clone(cat, alloc),
-				source        = source,
-				file_rel_base = strings.clone(rel_b, alloc),
-			})
-		}
+@(private = "package")
+_apply_manifest_to_packages :: proc(pkgs: []Proc_Catalog_Package_Info, m: ^Project_Import_Manifest) {
+	for &pk in pkgs {
+		pk.is_library       = _manifest_is_project_library(m, pk.import_path)
+		pk.is_pinned        = _manifest_is_pinned(m, pk.import_path)
+		pk.is_deprioritized = _manifest_is_deprioritized(m, pk.import_path)
 	}
 }
 
-@(private = "file")
-_cat_ast_slice :: proc(src: string, n: ^ast.Node) -> string {
-	if n == nil || src == "" do return ""
-	s := n.pos.offset
-	e := n.end.offset
-	if s < 0 || e < s || e > len(src) do return ""
-	return strings.trim_space(src[s:e])
-}
-
-@(private = "file")
-_cat_extract_doc :: proc(d: ^ast.Value_Decl) -> string {
-	if d == nil || d.docs == nil do return ""
-	sb := strings.builder_make(0, 128, context.temp_allocator)
-	for c in d.docs.list {
-		t := strings.trim_space(c.text)
-		t = strings.trim_prefix(t, "//")
-		t = strings.trim_space(t)
-		if t == "" do continue
-		if strings.builder_len(sb) > 0 do strings.write_byte(&sb, '\n')
-		strings.write_string(&sb, t)
-	}
-	return strings.to_string(sb)
-}
-
-@(private = "file")
-_cat_has_private_attr :: proc(d: ^ast.Value_Decl) -> bool {
-	if d == nil || d.attributes == nil do return false
-	for a in d.attributes {
-		if a == nil do continue
-		for el in a.elems {
-			if el == nil do continue
-			if id, ok := el.derived.(^ast.Ident); ok && id.name == "private" do return true
-			if fv, ok2 := el.derived.(^ast.Field_Value); ok2 {
-				if fid, ok3 := fv.field.derived.(^ast.Ident); ok3 && fid.name == "private" do return true
-			}
-		}
-	}
-	return false
-}
-
-@(private = "file")
-_cat_map_ast_type :: proc(
-	src: string,
-	texpr: ^ast.Expr,
-	enum_map: ^map[string]string,
-) -> (pin_type: hot.Hot_Pin_Type, odin_type, custom_type, enum_vars: string, container: VG_Container_Kind, pass_mode: hot.Hot_Pass_Mode, has_unbounded_poly: bool) {
-	container = .Single
-	pass_mode = .Copy_Value
-	if texpr == nil do return .Raw_Ptr, "rawptr", "", "", .Single, .Copy_Value, false
-
-	cur := texpr
-	if ptr, ok := cur.derived.(^ast.Pointer_Type); ok {
-		pass_mode = .By_Reference
-		cur = ptr.elem
-	}
-	if cur != nil {
-		#partial switch at in cur.derived {
-		case ^ast.Dynamic_Array_Type:
-			container = .Dynamic_Array
-			cur = at.elem
-		case ^ast.Array_Type:
-			if at.len == nil {
-				container = .Slice
-				cur = at.elem
-			} else {
-				len_s := _cat_ast_slice(src, at.len)
-				elem_s := _cat_ast_slice(src, at.elem)
-				if elem_s == "f32" || elem_s == "f64" || strings.has_prefix(elem_s, "$") {
-					switch len_s {
-					case "2": return .Vec2, _cat_ast_slice(src, texpr), "", "", .Single, pass_mode, false
-					case "3": return .Vec3, _cat_ast_slice(src, texpr), "", "", .Single, pass_mode, false
-					case "4": return .Vec4, _cat_ast_slice(src, texpr), "", "", .Single, pass_mode, false
-					}
-				}
-				container = .Fixed_Array
-				cur = at.elem
-			}
-		}
-	}
-
-	raw_full := _cat_ast_slice(src, texpr)
-	if cur != nil {
-		if _, is_poly := cur.derived.(^ast.Poly_Type); is_poly {
-			poly_raw := _cat_ast_slice(src, cur)
-			if strings.contains(poly_raw, "[3]") do return .Vec3, raw_full, "", "", container, pass_mode, false
-			if strings.contains(poly_raw, "[2]") do return .Vec2, raw_full, "", "", container, pass_mode, false
-			if strings.contains(poly_raw, "[4]") do return .Vec4, raw_full, "", "", container, pass_mode, false
-			if strings.contains(poly_raw, "Quaternion") do return .Quat, raw_full, "", "", container, pass_mode, false
-			return .Float, raw_full, "", "", container, pass_mode, false
-		}
-	}
-
-	leaf := cur != nil ? _cat_ast_slice(src, cur) : raw_full
-	if strings.contains(leaf, "[3]") do return .Vec3, raw_full, "", "", container, pass_mode, false
-	if strings.contains(leaf, "[2]") do return .Vec2, raw_full, "", "", container, pass_mode, false
-	if strings.contains(leaf, "[4]") do return .Vec4, raw_full, "", "", container, pass_mode, false
-	base := leaf
-	if dot := strings.last_index_byte(leaf, '.'); dot >= 0 && dot + 1 < len(leaf) {
-		base = leaf[dot + 1:]
-	}
-	// Instantiated matrix/vector aliases like `[3]$T` or `linalg.Vector3f32`
-	if strings.has_prefix(base, "$") {
-		return .Float, raw_full, "", "", container, pass_mode, false
-	}
-	if strings.contains(base, "Vector3") do return .Vec3, raw_full, "", "", container, pass_mode, false
-	if strings.contains(base, "Vector2") do return .Vec2, raw_full, "", "", container, pass_mode, false
-	if strings.contains(base, "Vector4") do return .Vec4, raw_full, "", "", container, pass_mode, false
-	if strings.contains(base, "Quaternion") do return .Quat, raw_full, base, "", container, pass_mode, false
-
-	if ev, has_ev := enum_map[base]; has_ev {
-		return .Enum_U8, raw_full, base, ev, container, pass_mode, false
-	}
-
-	switch base {
-	case "bool", "b8", "b16", "b32", "b64":
-		return .Bool, raw_full, "", "", container, pass_mode, false
-	case "u8", "byte":
-		return .U8, raw_full, "", "", container, pass_mode, false
-	case "i8":
-		return .I8, raw_full, "", "", container, pass_mode, false
-	case "u16":
-		return .U16, raw_full, "", "", container, pass_mode, false
-	case "i16":
-		return .I16, raw_full, "", "", container, pass_mode, false
-	case "u32":
-		return .U32, raw_full, "", "", container, pass_mode, false
-	case "u64", "uint", "uintptr":
-		return .U64, raw_full, "", "", container, pass_mode, false
-	case "i64":
-		return .Int64, raw_full, "", "", container, pass_mode, false
-	case "int", "i32", "rune":
-		return .Int, raw_full, "", "", container, pass_mode, false
-	case "f32", "f16":
-		return .Float, raw_full, "", "", container, pass_mode, false
-	case "f64":
-		return .F64, raw_full, "", "", container, pass_mode, false
-	case "string", "cstring":
-		return .String, raw_full, "", "", container, pass_mode, false
-	case "rawptr":
-		return .Raw_Ptr, raw_full, "", "", container, .Copy_Value, false
-	case "Hot_Entity", "Entity", "Transform_Handle", "Handle":
-		return .Entity, raw_full, base, "", container, pass_mode, false
-	case "Hot_Delegate":
-		return .Delegate, raw_full, base, "", container, pass_mode, false
-	case "Hot_Gameplay_Tag", "Gameplay_Tag":
-		return .Gameplay_Tag, raw_full, base, "", container, pass_mode, false
-	case "quaternion128", "Quat":
-		return .Quat, raw_full, base, "", container, pass_mode, false
-	case "Vec2":
-		return .Vec2, raw_full, "", "", container, pass_mode, false
-	case "Vec3":
-		return .Vec3, raw_full, "", "", container, pass_mode, false
-	case "Vec4", "Color":
-		return .Vec4, raw_full, "", "", container, pass_mode, false
-	}
-
-	return .Struct_Val, raw_full, base, "", container, pass_mode, false
-}
-
-@(private = "file")
-_cat_populate_default :: proc(pr: ^Proc_Catalog_Param, def_txt: string, alloc: runtime.Allocator) {
-	if def_txt == "" do return
-	t := strings.trim_space(def_txt)
-	#partial switch pr.pin_type {
-	case .Bool:
-		pr.default_bool = (t == "true")
-	case .Int, .I8, .I16:
-		if iv, ok := strconv.parse_int(t); ok do pr.default_int = i32(iv)
-	case .U8, .U16, .U32, .U64:
-		if uv, ok := strconv.parse_u64(t); ok {
-			pr.default_u64 = uv
-			pr.default_int = i32(min(uv, u64(max(i32))))
-		}
-	case .Enum_U8:
-		if pr.enum_variants != "" {
-			clean := strings.trim_prefix(t, ".")
-			if dot := strings.last_index_byte(clean, '.'); dot >= 0 && dot + 1 < len(clean) {
-				clean = clean[dot + 1:]
-			}
-			idx := 0
-			rem := pr.enum_variants
-			for len(rem) > 0 {
-				sep := strings.index_byte(rem, ',')
-				it := sep >= 0 ? rem[:sep] : rem
-				if it == clean {
-					pr.default_u64 = u64(idx)
-					pr.default_int = i32(idx)
-					break
-				}
-				idx += 1
-				if sep < 0 do break
-				rem = rem[sep + 1:]
-			}
-		}
-	case .Float, .F64:
-		if fv, ok := strconv.parse_f32(t); ok do pr.default_f32 = fv
-	case .String, .Asset:
-		if len(t) >= 2 && ((t[0] == '"' && t[len(t)-1] == '"') || (t[0] == '`' && t[len(t)-1] == '`')) {
-			pr.default_str = strings.clone(t[1 : len(t)-1], alloc)
-		}
-	}
-}
-
-@(private = "file")
-_cat_infer_is_pure :: proc(source: Proc_Catalog_Source, name: string, params: []Proc_Catalog_Param, results: []Proc_Catalog_Param) -> bool {
-	if len(results) == 0 do return false
-	for p in params {
-		if p.pass_mode == .By_Reference do return false
-	}
-	if source == .Stdlib {
-		// Most pure stdlib functions in math/strings/slice have no pointer inputs, except writers/printers/rand-seed.
-		ln := strings.to_lower(name, context.temp_allocator)
-		if strings.has_prefix(ln, "print") || strings.has_prefix(ln, "write_") || strings.has_prefix(ln, "reset") ||
-		   strings.has_prefix(ln, "free") || strings.has_prefix(ln, "delete") || strings.has_prefix(ln, "init") ||
-		   strings.has_prefix(ln, "destroy") || strings.has_prefix(ln, "set_") || strings.has_prefix(ln, "sleep") {
-			return false
-		}
-		return true
-	}
-	ln := strings.to_lower(name, context.temp_allocator)
-	impure := [?]string{
-		"bind_", "unbind_", "set_", "print", "log_", "spawn_", "destroy_",
-		"play_", "apply_", "add_", "remove_", "clear_", "write_", "stamp_",
-		"bend_", "slice_", "paint_", "character_move", "character_jump", "eqs_",
-		"register_", "emit_", "broadcast_", "ai_find_path", "init", "shutdown",
-		"update", "draw", "render", "save", "load", "delete",
-	}
-	for pref in impure {
-		if strings.has_prefix(ln, pref) do return false
-	}
-	return true
-}
-
-@(private = "file")
-_cat_silent_err :: proc(pos: tokenizer.Pos, msg: string, args: ..any) {}
-
-@(private = "file")
-_cat_extract_fields :: proc(
-	src: string,
-	fl: ^ast.Field_List,
-	enum_map: ^map[string]string,
-	is_results: bool,
-	out: ^[dynamic]Proc_Catalog_Param,
-	alloc: runtime.Allocator,
-) -> (valid: bool) {
-	if fl == nil do return true
-	for f, fi in fl.list {
-		if f == nil do continue
-		if f.type != nil {
-			if _, is_ell := f.type.derived.(^ast.Ellipsis); is_ell do continue
-		}
-		type_str := f.type != nil ? _cat_ast_slice(src, f.type) : ""
-		def_str  := f.default_value != nil ? _cat_ast_slice(src, f.default_value) : ""
-		if strings.contains(def_str, "#caller_location") || strings.contains(type_str, "Source_Code_Location") do continue
-
-		skip := false
-		if !is_results {
-			for nm in f.names {
-				ns := _cat_ast_slice(src, nm)
-				if strings.has_prefix(ns, "$") do return false // compile-time type/value specialization
-				if f.default_value != nil && (ns == "allocator" || ns == "loc") {
-					skip = true
-					break
-				}
-			}
-		}
-		if skip do continue
-
-		pt, ot, ct, ev, ck, pm, _ := _cat_map_ast_type(src, f.type, enum_map)
-		if f.type == nil && f.default_value != nil {
-			if def_str == "true" || def_str == "false" {
-				pt = .Bool; ot = "bool"
-			} else if strings.has_prefix(def_str, "\"") {
-				pt = .String; ot = "string"
-			} else if strings.contains_rune(def_str, '.') {
-				pt = .Float; ot = "f32"
-			} else {
-				pt = .Int; ot = "int"
-			}
-		}
-
-		if len(f.names) == 0 {
-			pname := is_results ? (fi == 0 ? "Result" : fmt.tprintf("Result_%d", fi)) : fmt.tprintf("arg_%d", fi)
-			pr := Proc_Catalog_Param{
-				name          = strings.clone(pname, alloc),
-				pin_type      = pt,
-				odin_type     = strings.clone(ot, alloc),
-				custom_type   = _clone_cat_str(ct, alloc),
-				enum_variants = _clone_cat_str(ev, alloc),
-				pass_mode     = pm,
-				container     = ck,
-			}
-			_cat_populate_default(&pr, def_str, alloc)
-			append(out, pr)
-			continue
-		}
-
-		for nm in f.names {
-			pname := _cat_ast_slice(src, nm)
-			if strings.has_prefix(pname, "$") do return false
-			if pname == "" || pname == "_" {
-				pname = is_results ? fmt.tprintf("Result_%d", len(out)) : fmt.tprintf("arg_%d", len(out))
-			}
-			pr := Proc_Catalog_Param{
-				name          = strings.clone(pname, alloc),
-				pin_type      = pt,
-				odin_type     = strings.clone(ot, alloc),
-				custom_type   = _clone_cat_str(ct, alloc),
-				enum_variants = _clone_cat_str(ev, alloc),
-				pass_mode     = pm,
-				container     = ck,
-			}
-			_cat_populate_default(&pr, def_str, alloc)
-			append(out, pr)
-		}
-	}
-	return true
-}
-
-@(private = "file")
-_cat_scan_package_task :: proc(task: _Scan_Package_Task, out_entries: ^[dynamic]Proc_Catalog_Entry, alloc: runtime.Allocator) {
-	dh, oerr := os.open(task.dir_path)
-	if oerr != nil do return
-	infos, rerr := os.read_dir(dh, -1, context.temp_allocator)
-	os.close(dh)
-	if rerr != nil do return
-	defer os.file_info_slice_delete(infos, context.temp_allocator)
-
-	_Raw_Decl :: struct {
-		name:     string,
-		src:      string,
-		rel_file: string,
-		line:     int,
-		doc:      string,
-		expr:     ^ast.Expr,
-	}
-
-	pkg_arena: mem.Dynamic_Arena
-	mem.dynamic_arena_init(&pkg_arena, runtime.default_allocator(), runtime.default_allocator())
-	defer mem.dynamic_arena_destroy(&pkg_arena)
-	palloc := mem.dynamic_arena_allocator(&pkg_arena)
-
-	raw_decls   := make([dynamic]_Raw_Decl, 0, 64, palloc)
-	enum_map    := make(map[string]string, 16, palloc)
-	proc_lits   := make(map[string]_Raw_Decl, 64, palloc)
-	ident_alias := make(map[string]_Raw_Decl, 32, palloc)
-	pkg_name    := ""
-
-	for fi in infos {
-		if fi.type == .Directory || _is_catalog_skipped_odin_file(fi.name) do continue
-		if task.source == .Stdlib && fi.size > 1024 * 1024 do continue
-		raw_bytes, rd_err := os.read_entire_file(fi.fullpath, palloc)
-		if rd_err != nil do continue
-
-		raw_src := string(raw_bytes)
-		safe_src := raw_src
-		if task.source == .Project {
-			s2, depth_ok := odin_prepare_src_for_safe_parse(raw_src, fi.fullpath, palloc, _cat_silent_err)
-			if !depth_ok do continue
-			safe_src = s2
-		}
-
-		f := ast.File{src = safe_src, fullpath = fi.fullpath}
-		p := parser.Parser{err = _cat_silent_err, warn = _cat_silent_err, flags = {.Optional_Semicolons}}
-		prev_a := context.allocator
-		context.allocator = palloc
-		_ = parser.parse_file(&p, &f)
-		context.allocator = prev_a
-
-		if pkg_name == "" && f.pkg_name != "" {
-			pkg_name = strings.clone(f.pkg_name, alloc)
-		}
-		if f.pkg_name == "main" && task.source != .Project do continue
-
-		rel_file := fmt.aprintf("%s/%s", task.file_rel_base, fi.name, allocator = palloc)
-
-		for decl_s in f.decls {
-			vd, is_vd := decl_s.derived_stmt.(^ast.Value_Decl)
-			if !is_vd || vd.is_mutable || len(vd.names) == 0 || len(vd.values) == 0 do continue
-			if _cat_has_private_attr(vd) do continue
-
-			dname := _cat_ast_slice(safe_src, vd.names[0])
-			if dname == "" || strings.has_prefix(dname, "_") do continue
-			if len(vd.attributes) > 0 {
-				// Quick check for @(test) / @(fini) / @(init) lifecycle hooks
-				skip_hook := false
-				for a in vd.attributes {
-					if a == nil do continue
-					for el in a.elems {
-						anm := _cat_ast_slice(safe_src, el)
-						if anm == "test" || anm == "init" || anm == "fini" {
-							skip_hook = true
-							break
-						}
-					}
-				}
-				if skip_hook do continue
-			}
-
-			val := vd.values[0]
-			rec := _Raw_Decl{
-				name     = strings.clone(dname, palloc),
-				src      = safe_src,
-				rel_file = rel_file,
-				line     = vd.pos.line,
-				doc      = strings.clone(_cat_extract_doc(vd), palloc),
-				expr     = val,
-			}
-			append(&raw_decls, rec)
-
-			#partial switch v in val.derived {
-			case ^ast.Enum_Type:
-				vb := strings.builder_make(0, 64, palloc)
-				for ef in v.fields {
-					f_id := _cat_ast_slice(safe_src, ef)
-					if eq := strings.index_byte(f_id, '='); eq >= 0 {
-						f_id = strings.trim_space(f_id[:eq])
-					}
-					if f_id == "" do continue
-					if strings.builder_len(vb) > 0 do strings.write_byte(&vb, ',')
-					strings.write_string(&vb, f_id)
-				}
-				enum_map[rec.name] = strings.to_string(vb)
-			case ^ast.Proc_Lit:
-				proc_lits[rec.name] = rec
-			case ^ast.Ident:
-				ident_alias[rec.name] = rec
-			}
-		}
-	}
-
-	seen_names := make(map[string]bool, 64, context.temp_allocator)
-	for rec in raw_decls {
-		if seen_names[rec.name] do continue
-
-		target := _Raw_Decl{}
-		lit: ^ast.Proc_Lit = nil
-		entry_kind := Proc_Catalog_Entry_Kind.Procedure
-		doc := rec.doc
-
-		#partial switch v in rec.expr.derived {
-		case ^ast.Struct_Type:
-			st_fields := make([dynamic]Proc_Catalog_Param, 0, 8, alloc)
-			if v.fields != nil {
-				for fl in v.fields.list {
-					if fl == nil do continue
-					f_pt, f_ot, f_ct, f_ev, f_ck, f_pm, _ := _cat_map_ast_type(rec.src, fl.type, &enum_map)
-					if len(fl.names) == 0 && fl.type != nil {
-						append(&st_fields, Proc_Catalog_Param{
-							name          = strings.clone("using", alloc),
-							pin_type      = f_pt,
-							odin_type     = strings.clone(f_ot, alloc),
-							custom_type   = _clone_cat_str(f_ct, alloc),
-							enum_variants = _clone_cat_str(f_ev, alloc),
-							pass_mode     = f_pm,
-							container     = f_ck,
-						})
-					} else {
-						for nm in fl.names {
-							fnm := _cat_ast_slice(rec.src, nm)
-							if fnm == "" || strings.has_prefix(fnm, "_") do continue
-							append(&st_fields, Proc_Catalog_Param{
-								name          = strings.clone(fnm, alloc),
-								pin_type      = f_pt,
-								odin_type     = strings.clone(f_ot, alloc),
-								custom_type   = _clone_cat_str(f_ct, alloc),
-								enum_variants = _clone_cat_str(f_ev, alloc),
-								pass_mode     = f_pm,
-								container     = f_ck,
-							})
-						}
-					}
-				}
-			}
-			sig_s := fmt.aprintf("struct (%d field(s))", len(st_fields), allocator = alloc)
-			hay_s := fmt.aprintf("%s %s struct %s %s", task.import_alias, rec.name, task.category, doc, allocator = alloc)
-			seen_names[rec.name] = true
-			append(out_entries, Proc_Catalog_Entry{
-				name         = strings.clone(rec.name, alloc),
-				import_alias = _clone_cat_str(task.import_alias, alloc),
-				import_path  = _clone_cat_str(task.import_path, alloc),
-				package_name = pkg_name,
-				category     = _clone_cat_str(task.category, alloc),
-				kind         = .Struct,
-				source       = task.source,
-				rel_file     = strings.clone(rec.rel_file, alloc),
-				line         = rec.line,
-				doc          = _clone_cat_str(doc, alloc),
-				sig          = sig_s,
-				search_hay   = hay_s,
-				params       = st_fields[:],
-			})
-			continue
-
-		case ^ast.Enum_Type:
-			ev_fields := make([dynamic]Proc_Catalog_Param, 0, len(v.fields), alloc)
-			for ef in v.fields {
-				f_id := _cat_ast_slice(rec.src, ef)
-				if eq := strings.index_byte(f_id, '='); eq >= 0 {
-					f_id = strings.trim_space(f_id[:eq])
-				}
-				if f_id == "" do continue
-				append(&ev_fields, Proc_Catalog_Param{
-					name      = strings.clone(f_id, alloc),
-					pin_type  = .Enum_U8,
-					odin_type = strings.clone(rec.name, alloc),
-				})
-			}
-			sig_s := fmt.aprintf("enum (%d variants)", len(ev_fields), allocator = alloc)
-			hay_s := fmt.aprintf("%s %s enum %s %s", task.import_alias, rec.name, task.category, doc, allocator = alloc)
-			seen_names[rec.name] = true
-			append(out_entries, Proc_Catalog_Entry{
-				name         = strings.clone(rec.name, alloc),
-				import_alias = _clone_cat_str(task.import_alias, alloc),
-				import_path  = _clone_cat_str(task.import_path, alloc),
-				package_name = pkg_name,
-				category     = _clone_cat_str(task.category, alloc),
-				kind         = .Enum,
-				source       = task.source,
-				rel_file     = strings.clone(rec.rel_file, alloc),
-				line         = rec.line,
-				doc          = _clone_cat_str(doc, alloc),
-				sig          = sig_s,
-				search_hay   = hay_s,
-				params       = ev_fields[:],
-			})
-			continue
-
-		case ^ast.Basic_Lit:
-			val_s := _cat_ast_slice(rec.src, rec.expr)
-			if len(val_s) > 48 do val_s = fmt.tprintf("%s...", val_s[:48])
-			sig_s := fmt.aprintf("const = %s", val_s, allocator = alloc)
-			hay_s := fmt.aprintf("%s %s const %s", task.import_alias, rec.name, sig_s, allocator = alloc)
-			seen_names[rec.name] = true
-			append(out_entries, Proc_Catalog_Entry{
-				name         = strings.clone(rec.name, alloc),
-				import_alias = _clone_cat_str(task.import_alias, alloc),
-				import_path  = _clone_cat_str(task.import_path, alloc),
-				package_name = pkg_name,
-				category     = _clone_cat_str(task.category, alloc),
-				kind         = .Const,
-				source       = task.source,
-				rel_file     = strings.clone(rec.rel_file, alloc),
-				line         = rec.line,
-				doc          = _clone_cat_str(doc, alloc),
-				sig          = sig_s,
-				search_hay   = hay_s,
-			})
-			continue
-
-		case ^ast.Distinct_Type:
-			rhs_s := _cat_ast_slice(rec.src, v.type)
-			if len(rhs_s) > 64 do rhs_s = fmt.tprintf("%s...", rhs_s[:64])
-			sig_s := fmt.aprintf("distinct %s", rhs_s, allocator = alloc)
-			hay_s := fmt.aprintf("%s %s distinct %s %s", task.import_alias, rec.name, sig_s, doc, allocator = alloc)
-			seen_names[rec.name] = true
-			append(out_entries, Proc_Catalog_Entry{
-				name         = strings.clone(rec.name, alloc),
-				import_alias = _clone_cat_str(task.import_alias, alloc),
-				import_path  = _clone_cat_str(task.import_path, alloc),
-				package_name = pkg_name,
-				category     = _clone_cat_str(task.category, alloc),
-				kind         = .Type_Alias,
-				source       = task.source,
-				rel_file     = strings.clone(rec.rel_file, alloc),
-				line         = rec.line,
-				doc          = _clone_cat_str(doc, alloc),
-				sig          = sig_s,
-				search_hay   = hay_s,
-			})
-			continue
-
-		case ^ast.Proc_Lit:
-			target = rec
-			lit = v
-			entry_kind = .Procedure
-		case ^ast.Proc_Group:
-			entry_kind = .Proc_Group
-			// Pick the best f32 / Vec3 / non-64-bit overload cleanly.
-			best_score := -1
-			for arg in v.args {
-				aname := _cat_ast_slice(rec.src, arg)
-				if m, ok := proc_lits[aname]; ok {
-					sc := 10
-					la := strings.to_lower(aname, context.temp_allocator)
-					if strings.has_suffix(la, "_ctx") do sc = 100
-					else if strings.has_suffix(la, "_f32") || strings.contains(la, "vector3f32") || strings.contains(la, "cross3") do sc = 90
-					else if mlit, ok_ml := m.expr.derived.(^ast.Proc_Lit); ok_ml && mlit.type != nil {
-						pt_raw := _cat_ast_slice(m.src, mlit.type)
-						if strings.contains(pt_raw, "[3]") do sc = 80
-						else if strings.contains(pt_raw, "f32") do sc = 70
-					}
-					if sc == 10 {
-						if strings.contains(la, "string") do sc = 50
-						else if strings.contains(la, "scalar_") || strings.has_suffix(la, "_f16") || strings.has_suffix(la, "_f64") do sc = 2
-					}
-					if sc > best_score {
-						best_score = sc
-						target = m
-						lit, _ = m.expr.derived.(^ast.Proc_Lit)
-					}
-				}
-			}
-			if lit == nil do continue
-			if doc == "" do doc = target.doc
-		case ^ast.Ident:
-			cur := v.name
-			for _ in 0 ..< 4 {
-				if m, ok := proc_lits[cur]; ok {
-					target = m
-					lit, _ = m.expr.derived.(^ast.Proc_Lit)
-					break
-				}
-				if nxt, ok2 := ident_alias[cur]; ok2 {
-					if ni, ok3 := nxt.expr.derived.(^ast.Ident); ok3 {
-						cur = ni.name
-						continue
-					}
-				}
-				break
-			}
-			if lit == nil do continue
-			if doc == "" do doc = target.doc
-		case:
-			continue
-		}
-
-		if lit == nil || lit.type == nil do continue
-		pt, ok_pt := lit.type.derived.(^ast.Proc_Type)
-		if !ok_pt do continue
-
-		// Skip host runtime / compiler intrinsics unless project/hot_api
-		if task.source != .Project && strings.contains(target.src[max(lit.type.pos.offset, 0):min(lit.type.end.offset, len(target.src))], "#type") {
-			continue
-		}
-
-		params_buf  := make([dynamic]Proc_Catalog_Param, 0, 6, alloc)
-		results_buf := make([dynamic]Proc_Catalog_Param, 0, 2, alloc)
-		if !_cat_extract_fields(target.src, pt.params, &enum_map, false, &params_buf, alloc) do continue
-		if !_cat_extract_fields(target.src, pt.results, &enum_map, true, &results_buf, alloc) do continue
-		// Inherit resolved type for polymorphic back-reference results like `-> (c: T)` when first param is `$T/...`
-		if len(params_buf) > 0 {
-			for &rr in results_buf {
-				if rr.pin_type == .Struct_Val && (rr.custom_type == "T" || rr.custom_type == "V" || rr.custom_type == "E" || rr.custom_type == "Q") {
-					rr.pin_type = params_buf[0].pin_type
-					rr.custom_type = _clone_cat_str(params_buf[0].custom_type, alloc)
-				}
-			}
-		}
-
-		sb_sig := strings.builder_make(0, 96, context.temp_allocator)
-		if task.import_alias != "" {
-			fmt.sbprintf(&sb_sig, "%s.%s(", task.import_alias, rec.name)
+@(private = "package")
+_find_pkg_info_sorted :: proc(pkgs: []Proc_Catalog_Package_Info, import_path: string) -> ^Proc_Catalog_Package_Info {
+	if import_path == "" || len(pkgs) == 0 do return nil
+	lo, hi := 0, len(pkgs) - 1
+	for lo <= hi {
+		mid := lo + (hi - lo) / 2
+		p := pkgs[mid].import_path
+		if p == import_path do return &pkgs[mid]
+		if p < import_path {
+			lo = mid + 1
 		} else {
-			fmt.sbprintf(&sb_sig, "%s(", rec.name)
+			hi = mid - 1
 		}
-		for pr, pi in params_buf {
-			if pi > 0 do strings.write_string(&sb_sig, ", ")
-			fmt.sbprintf(&sb_sig, "%s: %s", pr.name, pr.odin_type)
-		}
-		strings.write_byte(&sb_sig, ')')
-		if len(results_buf) == 1 {
-			fmt.sbprintf(&sb_sig, " -> %s", results_buf[0].odin_type)
-		} else if len(results_buf) > 1 {
-			strings.write_string(&sb_sig, " -> (")
-			for rr, ri in results_buf {
-				if ri > 0 do strings.write_string(&sb_sig, ", ")
-				fmt.sbprintf(&sb_sig, "%s: %s", rr.name, rr.odin_type)
-			}
-			strings.write_byte(&sb_sig, ')')
-		}
-
-		sig_str := strings.clone(strings.to_string(sb_sig), alloc)
-		hay := fmt.aprintf("%s %s %s %s %s", task.import_alias, rec.name, task.category, sig_str, doc, allocator = alloc)
-
-		seen_names[rec.name] = true
-		append(out_entries, Proc_Catalog_Entry{
-			name         = strings.clone(rec.name, alloc),
-			import_alias = _clone_cat_str(task.import_alias, alloc),
-			import_path  = _clone_cat_str(task.import_path, alloc),
-			package_name = pkg_name,
-			category     = _clone_cat_str(task.category, alloc),
-			kind         = entry_kind,
-			source       = task.source,
-			rel_file     = strings.clone(rec.rel_file, alloc),
-			line         = rec.line,
-			doc          = _clone_cat_str(doc, alloc),
-			sig          = sig_str,
-			search_hay   = hay,
-			is_pure      = _cat_infer_is_pure(task.source, rec.name, params_buf[:], results_buf[:]),
-			params       = params_buf[:],
-			results      = results_buf[:],
-		})
 	}
+	return nil
 }
-
-@(private = "file")
-_Refresh_Job_Args :: struct {
-	project_root: string,
-}
-
-@(private = "file")
-_Index_Chunk_Ctx :: struct {
-	tasks:   []_Scan_Package_Task,
-	buckets: [][dynamic]Proc_Catalog_Entry,
-	arenas:  []mem.Dynamic_Arena,
-}
-
-@(private = "file")
-_index_worker_range :: proc(start_idx, end_idx: int, user_data: rawptr) {
-	ctx := (^_Index_Chunk_Ctx)(user_data)
-	if ctx == nil || intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do return
-	for i in start_idx ..< end_idx {
-		if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do break
-		a := mem.dynamic_arena_allocator(&ctx.arenas[i])
-		_cat_scan_package_task(ctx.tasks[i], &ctx.buckets[i], a)
-	}
-}
-
-@(private = "file")
-_PROC_CATALOG_BIN_MAGIC :: "HTPCAT01"
-_PROC_CATALOG_BIN_VER   :: u32(2)
-
-@(private = "file")
-_fnv1a_mix_u64 :: #force_inline proc(h, v: u64) -> u64 {
-	return (h ~ v) * 1099511628211
-}
-
-@(private = "file")
-_fnv1a_mix_str :: proc(h: u64, s: string) -> u64 {
-	cur := h
-	for i in 0 ..< len(s) {
-		cur = (cur ~ u64(s[i])) * 1099511628211
-	}
-	return (cur ~ u64(len(s))) * 1099511628211
-}
-
-proc_catalog_compute_tasks_fingerprint :: proc(tasks: []_Scan_Package_Task, eng_r, proj_r: string, odin_root := "") -> u64 {
-	per_task := make([]u64, len(tasks), context.temp_allocator)
-	if len(tasks) > 0 {
-		_FP_Ctx :: struct {
-			tasks:  []_Scan_Package_Task,
-			hashes: []u64,
-		}
-		ctx := _FP_Ctx{tasks = tasks, hashes = per_task}
-		core.job_parallel_for(len(tasks), 2, proc(start_idx, end_idx: int, ud: rawptr) {
-			c := (^_FP_Ctx)(ud)
-			def_alloc := runtime.default_allocator()
-			for i in start_idx ..< end_idx {
-				t := c.tasks[i]
-				h: u64 = 14695981039346656037
-				h = _fnv1a_mix_str(h, t.dir_path)
-				h = _fnv1a_mix_str(h, t.import_path)
-				if hd, herr := os.open(t.dir_path); herr == nil {
-					if infos, rerr := os.read_dir(hd, -1, def_alloc); rerr == nil {
-						for fi in infos {
-							if fi.type == .Directory || _is_catalog_skipped_odin_file(fi.name) do continue
-							h = _fnv1a_mix_str(h, fi.name)
-							h = _fnv1a_mix_u64(h, u64(fi.modification_time._nsec))
-							h = _fnv1a_mix_u64(h, u64(fi.size))
-						}
-						os.file_info_slice_delete(infos, def_alloc)
-					}
-					os.close(hd)
-				}
-				c.hashes[i] = h
-			}
-		}, &ctx, lane = .Background)
-	}
-	total: u64 = 14695981039346656037
-	total = _fnv1a_mix_str(total, eng_r)
-	total = _fnv1a_mix_str(total, proj_r)
-	total = _fnv1a_mix_str(total, odin_root)
-	total = _fnv1a_mix_u64(total, u64(len(BP_STATIC_HOT_API_CATALOG)))
-	for hv in per_task {
-		total = _fnv1a_mix_u64(total, hv)
-	}
-	return total
-}
-
-@(private = "file")
-_cat_bw_param :: proc(w: ^_Bin_Writer, p: Proc_Catalog_Param) {
-	_bw_str(w, p.name)
-	_bw_u8(w, u8(p.pin_type))
-	_bw_str(w, p.odin_type)
-	_bw_str(w, p.custom_type)
-	_bw_str(w, p.enum_variants)
-	_bw_u8(w, u8(p.pass_mode))
-	_bw_u8(w, u8(p.container))
-	_bw_u8(w, p.default_bool ? 1 : 0)
-	_bw_u32(w, transmute(u32)p.default_int)
-	_bw_u64(w, p.default_u64)
-	_bw_u32(w, transmute(u32)p.default_f32)
-	for c in 0 ..< 3 do _bw_u32(w, transmute(u32)p.default_vec3[c])
-	for c in 0 ..< 4 do _bw_u32(w, transmute(u32)p.default_vec4[c])
-	_bw_str(w, p.default_str)
-}
-
-@(private = "file")
-_cat_br_param :: proc(r: ^_Bin_Reader, a: runtime.Allocator) -> (Proc_Catalog_Param, bool) {
-	p: Proc_Catalog_Param
-	ok: bool
-	if p.name, ok = _br_str(r, a); !ok do return {}, false
-	pt_u8, ok_pt := _br_u8(r)
-	if !ok_pt do return {}, false
-	p.pin_type = hot.Hot_Pin_Type(pt_u8)
-	if p.odin_type, ok = _br_str(r, a); !ok do return {}, false
-	if p.custom_type, ok = _br_str(r, a); !ok do return {}, false
-	if p.enum_variants, ok = _br_str(r, a); !ok do return {}, false
-	pm_u8, ok_pm := _br_u8(r)
-	ck_u8, ok_ck := _br_u8(r)
-	db_u8, ok_db := _br_u8(r)
-	di_u32, ok_di := _br_u32(r)
-	du_u64, ok_du := _br_u64(r)
-	df_u32, ok_df := _br_u32(r)
-	if !ok_pm || !ok_ck || !ok_db || !ok_di || !ok_du || !ok_df do return {}, false
-	p.pass_mode = hot.Hot_Pass_Mode(pm_u8)
-	p.container = VG_Container_Kind(ck_u8)
-	p.default_bool = db_u8 != 0
-	p.default_int = transmute(i32)di_u32
-	p.default_u64 = du_u64
-	p.default_f32 = transmute(f32)df_u32
-	for c in 0 ..< 3 {
-		v, ok_v := _br_u32(r)
-		if !ok_v do return {}, false
-		p.default_vec3[c] = transmute(f32)v
-	}
-	for c in 0 ..< 4 {
-		v, ok_v := _br_u32(r)
-		if !ok_v do return {}, false
-		p.default_vec4[c] = transmute(f32)v
-	}
-	if p.default_str, ok = _br_str(r, a); !ok do return {}, false
-	return p, true
-}
-
-proc_catalog_save_binary_cache :: proc(
-	cache_path:  string,
-	fingerprint: u64,
-	entries:     []Proc_Catalog_Entry,
-	packages:    []Proc_Catalog_Package_Info = nil,
-) -> bool {
-	if cache_path == "" do return false
-	if dir := filepath.dir(cache_path); dir != "" && dir != "." {
-		_ = os.make_directory_all(dir)
-	}
-	w := _Bin_Writer{buf = make([dynamic]u8, 0, max(4096, len(entries) * 160), context.temp_allocator)}
-	append(&w.buf, ..transmute([]u8)string(_PROC_CATALOG_BIN_MAGIC))
-	_bw_u32(&w, _PROC_CATALOG_BIN_VER)
-	_bw_u64(&w, fingerprint)
-	_bw_u32(&w, u32(len(packages)))
-	for pk in packages {
-		_bw_str(&w, pk.import_path)
-		_bw_str(&w, pk.alias)
-		_bw_str(&w, pk.dir_path)
-		_bw_u8(&w, u8(pk.source))
-	}
-	_bw_u32(&w, u32(len(entries)))
-	for e in entries {
-		_bw_str(&w, e.name)
-		_bw_str(&w, e.import_alias)
-		_bw_str(&w, e.import_path)
-		_bw_str(&w, e.package_name)
-		_bw_str(&w, e.category)
-		_bw_u8(&w, u8(e.kind))
-		_bw_u8(&w, u8(e.source))
-		_bw_str(&w, e.rel_file)
-		_bw_u32(&w, transmute(u32)i32(e.line))
-		_bw_str(&w, e.doc)
-		_bw_str(&w, e.sig)
-		_bw_str(&w, e.search_hay)
-		_bw_u8(&w, e.is_pure ? 1 : 0)
-		_bw_u32(&w, u32(len(e.params)))
-		for p in e.params do _cat_bw_param(&w, p)
-		_bw_u32(&w, u32(len(e.results)))
-		for rs in e.results do _cat_bw_param(&w, rs)
-	}
-	return os.write_entire_file(cache_path, w.buf[:]) == nil
-}
-
-proc_catalog_load_binary_cache :: proc(
-	cache_path:           string,
-	expected_fingerprint: u64,
-	ba:                   runtime.Allocator,
-) -> (entries: []Proc_Catalog_Entry, packages: []Proc_Catalog_Package_Info, ok: bool) {
-	if cache_path == "" do return nil, nil, false
-	data, rerr := os.read_entire_file(cache_path, context.temp_allocator)
-	if rerr != nil || len(data) < 28 || string(data[:8]) != _PROC_CATALOG_BIN_MAGIC do return nil, nil, false
-
-	r := _Bin_Reader{buf = data, pos = 8}
-	ver, ok_v := _br_u32(&r)
-	fp, ok_fp := _br_u64(&r)
-	pk_cnt, ok_pk := _br_u32(&r)
-	if !ok_v || !ok_fp || !ok_pk || ver != _PROC_CATALOG_BIN_VER || fp != expected_fingerprint {
-		return nil, nil, false
-	}
-
-	pkgs := make([]Proc_Catalog_Package_Info, int(pk_cnt), ba)
-	for pi in 0 ..< int(pk_cnt) {
-		ok_s: bool
-		if pkgs[pi].import_path, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if pkgs[pi].alias, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if pkgs[pi].dir_path, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		ps_u8, ok_ps := _br_u8(&r)
-		if !ok_ps do return nil, nil, false
-		pkgs[pi].source = Proc_Catalog_Source(ps_u8)
-	}
-
-	cnt, ok_c := _br_u32(&r)
-	if !ok_c do return nil, nil, false
-
-	out := make([dynamic]Proc_Catalog_Entry, 0, int(cnt), ba)
-	for _ in 0 ..< cnt {
-		e: Proc_Catalog_Entry
-		ok_s: bool
-		if e.name, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if e.import_alias, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if e.import_path, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if e.package_name, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if e.category, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		k_u8, ok_k := _br_u8(&r)
-		if !ok_k do return nil, nil, false
-		e.kind = Proc_Catalog_Entry_Kind(k_u8)
-		src_u8, ok_src := _br_u8(&r)
-		if !ok_src do return nil, nil, false
-		e.source = Proc_Catalog_Source(src_u8)
-		if e.rel_file, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		line_u32, ok_ln := _br_u32(&r)
-		if !ok_ln do return nil, nil, false
-		e.line = int(transmute(i32)line_u32)
-		if e.doc, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if e.sig, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		if e.search_hay, ok_s = _br_str(&r, ba); !ok_s do return nil, nil, false
-		pure_u8, ok_p := _br_u8(&r)
-		if !ok_p do return nil, nil, false
-		e.is_pure = pure_u8 != 0
-
-		np, ok_np := _br_u32(&r)
-		if !ok_np do return nil, nil, false
-		e.params = make([]Proc_Catalog_Param, int(np), ba)
-		for pi in 0 ..< int(np) {
-			pv, ok_pv := _cat_br_param(&r, ba)
-			if !ok_pv do return nil, nil, false
-			e.params[pi] = pv
-		}
-
-		nr, ok_nr := _br_u32(&r)
-		if !ok_nr do return nil, nil, false
-		e.results = make([]Proc_Catalog_Param, int(nr), ba)
-		for ri in 0 ..< int(nr) {
-			rv, ok_rv := _cat_br_param(&r, ba)
-			if !ok_rv do return nil, nil, false
-			e.results[ri] = rv
-		}
-		append(&out, e)
-	}
-	return out[:], pkgs, true
-}
-
-@(private = "file")
-_run_refresh_job :: proc(user_data: rawptr) {
-	args := (^_Refresh_Job_Args)(user_data)
-	def_alloc := runtime.default_allocator()
-	defer {
-		if args != nil {
-			if args.project_root != "" do delete(args.project_root, def_alloc)
-			free(args, def_alloc)
-		}
-		sync.rw_mutex_lock(&_cat.mu)
-		_cat.indexing = false
-		sync.rw_mutex_unlock(&_cat.mu)
-	}
-	if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do return
-
-	eng_r := engine_root(context.temp_allocator)
-	proj_r := args != nil && args.project_root != "" ? args.project_root : active_project_root()
-	odin_r, has_odin_r := resolve_odin_root(context.temp_allocator)
-
-	tasks := make([dynamic]_Scan_Package_Task, 0, 256, context.temp_allocator)
-	seen_dirs := make(map[string]bool, 256, context.temp_allocator)
-
-	// 1. Dynamic Full Odin Stdlib & Vendor scan ({odin_root}/{base,core,vendor}) — ZERO hardcoded whitelist!
-	if has_odin_r && odin_r != "" {
-		base_dir, _ := filepath.join({odin_r, "base"}, context.temp_allocator)
-		_collect_odin_packages_recursive(base_dir, "base:", "Base Runtime", "base", .Stdlib, 4, &tasks, &seen_dirs, context.temp_allocator)
-
-		core_dir, _ := filepath.join({odin_r, "core"}, context.temp_allocator)
-		_collect_odin_packages_recursive(core_dir, "core:", "Core Stdlib", "core", .Stdlib, 5, &tasks, &seen_dirs, context.temp_allocator)
-
-		vendor_dir, _ := filepath.join({odin_r, "vendor"}, context.temp_allocator)
-		_collect_odin_packages_recursive(vendor_dir, "vendor:", "Vendor", "vendor", .Stdlib, 4, &tasks, &seen_dirs, context.temp_allocator)
-	}
-
-	// 2. Engine (`haati/engine/*`, skipping `hot_api`, `tests`, `registration`)
-	eng_dir, _ := filepath.join({eng_r, "haati", "engine"}, context.temp_allocator)
-	_collect_odin_packages_recursive(eng_dir, "haati:engine", "Engine", "haati/engine", .Engine, 3, &tasks, &seen_dirs, context.temp_allocator)
-
-	// 3. Plugins (`haati/packages/*` + `plugins/*`)
-	pkgs_dir, _ := filepath.join({eng_r, "haati", "packages"}, context.temp_allocator)
-	_collect_odin_packages_recursive(pkgs_dir, "haati:packages", "Plugins", "haati/packages", .Plugin, 3, &tasks, &seen_dirs, context.temp_allocator)
-	plug_dir, _ := filepath.join({eng_r, "plugins"}, context.temp_allocator)
-	_collect_odin_packages_recursive(plug_dir, "plugins", "Plugins", "plugins", .Plugin, 3, &tasks, &seen_dirs, context.temp_allocator)
-
-	// 4. Active user project `.odin` scripts
-	if proj_r != "" {
-		scripts_dir, _ := filepath.join({proj_r, "assets"}, context.temp_allocator)
-		_collect_odin_packages_recursive(scripts_dir, "", "Project", "assets", .Project, 4, &tasks, &seen_dirs, context.temp_allocator)
-	}
-
-	fp := proc_catalog_compute_tasks_fingerprint(tasks[:], eng_r, proj_r, odin_r)
-	cache_path, _ := filepath.join({eng_r, "builds", "proc_catalog.bin"}, context.temp_allocator)
-
-	new_bank := new(_Catalog_Bank, def_alloc)
-	mem.dynamic_arena_init(&new_bank.arena, def_alloc, def_alloc)
-	ba := mem.dynamic_arena_allocator(&new_bank.arena)
-	new_bank.odin_root_used = _clone_cat_str(odin_r, ba)
-
-	if cached_entries, cached_pkgs, hit := proc_catalog_load_binary_cache(cache_path, fp, ba); hit {
-		new_bank.entries = cached_entries
-		new_bank.packages = cached_pkgs
-	} else {
-		arenas  := make([]mem.Dynamic_Arena, len(tasks), def_alloc)
-		buckets := make([][dynamic]Proc_Catalog_Entry, len(tasks), def_alloc)
-		for i in 0 ..< len(tasks) {
-			mem.dynamic_arena_init(&arenas[i], def_alloc, def_alloc)
-			buckets[i] = make([dynamic]Proc_Catalog_Entry, 0, 16, mem.dynamic_arena_allocator(&arenas[i]))
-		}
-		defer {
-			for i in 0 ..< len(tasks) {
-				mem.dynamic_arena_destroy(&arenas[i])
-			}
-			delete(arenas, def_alloc)
-			delete(buckets, def_alloc)
-		}
-
-		if len(tasks) > 0 && !intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) {
-			ctx := _Index_Chunk_Ctx{
-				tasks   = tasks[:],
-				buckets = buckets,
-				arenas  = arenas,
-			}
-			core.job_parallel_for(len(tasks), 1, _index_worker_range, &ctx, lane = .Background)
-		}
-		if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) {
-			_destroy_bank(new_bank)
-			return
-		}
-
-		total_cap := len(BP_STATIC_HOT_API_CATALOG)
-		for b in buckets do total_cap += len(b)
-
-		merged := make([dynamic]Proc_Catalog_Entry, 0, total_cap, ba)
-		seen_keys := make(map[string]bool, total_cap, context.temp_allocator)
-
-		// Static `hot_api` first (authoritative signatures + enum defaults)
-		static_tmp := _make_bank_from_static(0)
-		defer _destroy_bank(static_tmp)
-		for st_e in static_tmp.entries {
-			key := fmt.tprintf("%s.%s", st_e.import_path, st_e.name)
-			seen_keys[key] = true
-			append(&merged, _clone_cat_entry(st_e, ba))
-		}
-
-		for b in buckets {
-			for e in b {
-				key := fmt.tprintf("%s.%s", e.import_path, e.name)
-				if seen_keys[key] do continue
-				seen_keys[key] = true
-				append(&merged, _clone_cat_entry(e, ba))
-			}
-		}
-
-		// Build deduplicated package registry
-		pkgs := make([dynamic]Proc_Catalog_Package_Info, 0, len(tasks) + 2, ba)
-		seen_pkgs := make(map[string]bool, len(tasks) + 2, context.temp_allocator)
-		append(&pkgs, Proc_Catalog_Package_Info{
-			import_path = _clone_cat_str("haati:engine/hot_api", ba),
-			alias       = _clone_cat_str("hot", ba),
-			source      = .Hot_API,
-		})
-		seen_pkgs["haati:engine/hot_api"] = true
-		for t in tasks {
-			if t.import_path == "" || seen_pkgs[t.import_path] do continue
-			seen_pkgs[t.import_path] = true
-			append(&pkgs, Proc_Catalog_Package_Info{
-				import_path = _clone_cat_str(t.import_path, ba),
-				alias       = _clone_cat_str(t.import_alias, ba),
-				dir_path    = _clone_cat_str(t.dir_path, ba),
-				source      = t.source,
-			})
-		}
-		slice.sort_by(pkgs[:], proc(a, b: Proc_Catalog_Package_Info) -> bool {
-			return a.import_path < b.import_path
-		})
-
-		slice.sort_by(merged[:], proc(a, b: Proc_Catalog_Entry) -> bool {
-			if a.source != b.source do return u8(a.source) < u8(b.source)
-			if a.import_alias != b.import_alias do return a.import_alias < b.import_alias
-			return a.name < b.name
-		})
-		new_bank.entries = merged[:]
-		new_bank.packages = pkgs[:]
-		_ = proc_catalog_save_binary_cache(cache_path, fp, new_bank.entries, new_bank.packages)
-	}
-
-	if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) {
-		_destroy_bank(new_bank)
-		return
-	}
-
-	sync.rw_mutex_lock(&_cat.mu)
-	old_bank := _cat.bank
-	_cat.gen_counter += 1
-	new_bank.gen = _cat.gen_counter
-	_cat.bank = new_bank
-	sync.rw_mutex_unlock(&_cat.mu)
-
-	if old_bank != nil do _destroy_bank(old_bank)
-
-	// Trigger re-evaluation if a query is already open in Blueprint Studio
-	sync.mutex_lock(&_cat.search_mu)
-	last_q := strings.clone(_cat.published.query, context.temp_allocator)
-	last_f := _cat.published.filter
-	last_f.custom_type = strings.clone(_cat.published.filter_ct, context.temp_allocator)
-	last_max := _cat.published.max_results
-	sync.mutex_unlock(&_cat.search_mu)
-	if last_q != "" || last_f.has_pin_filter || last_f.source_mask != {} {
-		_ = proc_catalog_search_request(last_q, last_f, last_max > 0 ? last_max : 64)
-	}
-}
-
-proc_catalog_refresh_async :: proc(project_root_override: string = "") {
-	if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do return
-	sync.rw_mutex_lock(&_cat.mu)
-	if !_cat.initialized {
-		_cat.initialized = true
-		_cat.gen_counter += 1
-		_cat.bank = _make_bank_from_static(_cat.gen_counter)
-	}
-	if project_root_override != "" {
-		if _cat.project_override != "" do delete(_cat.project_override, runtime.default_allocator())
-		_cat.project_override = strings.clone(project_root_override, runtime.default_allocator())
-	}
-	eff_proj := _cat.project_override
-	_cat.indexing = true
-	sync.rw_mutex_unlock(&_cat.mu)
-
-	args := new(_Refresh_Job_Args, runtime.default_allocator())
-	args.project_root = eff_proj != "" ? strings.clone(eff_proj, runtime.default_allocator()) : ""
-	core.job_dispatch(_run_refresh_job, args, &_cat.index_fence, lane = .Background)
-}
-
-@(private = "file")
-_cat_entry_compat_pin :: proc(e: ^Proc_Catalog_Entry, f: Proc_Catalog_Search_Filter) -> int {
-	if !f.has_pin_filter do return -1
-	if f.pin_type == .Exec {
-		if e.is_pure do return -1
-		return 0
-	}
-	drag_pin := VG_Pin_Def{
-		pin_type         = f.pin_type,
-		is_array         = f.is_array,
-		custom_type_name = f.custom_type,
-	}
-	if f.drag_from_out {
-		base_in := e.is_pure ? 0 : 1
-		for p, pi in e.params {
-			cand_p := VG_Pin_Def{
-				pin_type         = p.pin_type,
-				is_array         = p.container != .Single,
-				container_kind   = p.container,
-				pass_mode        = p.pass_mode,
-				custom_type_name = p.custom_type,
-			}
-			if ok, _ := vg_can_connect_pins(drag_pin, cand_p); ok || vg_are_types_autocastable(drag_pin, cand_p) {
-				return base_in + pi
-			}
-		}
-	} else {
-		base_out := e.is_pure ? 0 : 1
-		for r, ri in e.results {
-			cand_p := VG_Pin_Def{
-				pin_type         = r.pin_type,
-				is_array         = r.container != .Single,
-				container_kind   = r.container,
-				pass_mode        = r.pass_mode,
-				custom_type_name = r.custom_type,
-			}
-			if ok, _ := vg_can_connect_pins(cand_p, drag_pin); ok || vg_are_types_autocastable(cand_p, drag_pin) {
-				return base_out + ri
-			}
-		}
-	}
-	return -1
-}
-
-@(private = "file")
-_filters_match :: proc(a: Proc_Catalog_Search_Filter, act: string, b: Proc_Catalog_Search_Filter) -> bool {
-	return a.source_mask == b.source_mask &&
-	       a.has_pin_filter == b.has_pin_filter &&
-	       a.drag_from_out == b.drag_from_out &&
-	       a.pin_type == b.pin_type &&
-	       a.is_array == b.is_array &&
-	       a.include_types_and_consts == b.include_types_and_consts &&
-	       act == b.custom_type
-}
-
-@(private = "file")
-_Search_Job_Args :: struct {
-	seq:         u64,
-	query:       string,
-	filter:      Proc_Catalog_Search_Filter,
-	filter_ct:   string,
-	max_results: int,
-}
-
-@(private = "file")
-_run_search_job :: proc(user_data: rawptr) {
-	args := (^_Search_Job_Args)(user_data)
-	def_alloc := runtime.default_allocator()
-	defer {
-		if args != nil {
-			if args.query != ""     do delete(args.query, def_alloc)
-			if args.filter_ct != "" do delete(args.filter_ct, def_alloc)
-			free(args, def_alloc)
-		}
-		intrinsics.atomic_add_explicit(&_cat.active_searches, -1, .Acq_Rel)
-	}
-	if args == nil || intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do return
-
-	// Bail immediately if user already typed a newer query
-	if intrinsics.atomic_load_explicit(&_cat.search_seq, .Acquire) != args.seq do return
-
-	f := args.filter
-	f.custom_type = args.filter_ct
-	pq := prepare_search_query(args.query, context.temp_allocator)
-	max_out := clamp(args.max_results > 0 ? args.max_results : 64, 1, 512)
-
-	// Read active bank under shared lock and score entries
-	sync.rw_mutex_shared_lock(&_cat.mu)
-	bank := _cat.bank
-	if bank == nil {
-		sync.rw_mutex_shared_unlock(&_cat.mu)
-		return
-	}
-
-	// Check if we can incrementally narrow the previously published candidate list
-	narrow_idx: []int = nil
-	sync.mutex_lock(&_cat.search_mu)
-	can_narrow := _cat.published.catalog_gen == bank.gen &&
-	              len(_cat.published.all_matches) > 0 &&
-	              _filters_match(_cat.published.filter, _cat.published.filter_ct, f) &&
-	              can_narrow_search_query(_cat.published.query, args.query)
-	if can_narrow {
-		narrow_idx = make([]int, len(_cat.published.all_matches), context.temp_allocator)
-		copy(narrow_idx, _cat.published.all_matches)
-	}
-	sync.mutex_unlock(&_cat.search_mu)
-
-	_Cand :: struct {
-		idx:    int,
-		score:  int,
-		compat: int,
-	}
-	cands := make([dynamic]_Cand, 0, min(len(bank.entries), 256), context.temp_allocator)
-	aborted := false
-
-	eval_entry :: proc(bank: ^_Catalog_Bank, i: int, f: Proc_Catalog_Search_Filter, pq: ^Prepared_Search_Query, cands: ^[dynamic]_Cand) {
-		e := &bank.entries[i]
-		if !f.include_types_and_consts && e.kind != .Procedure && e.kind != .Proc_Group do return
-		if f.source_mask != {} && !(e.source in f.source_mask) do return
-		compat := -1
-		if f.has_pin_filter {
-			compat = _cat_entry_compat_pin(e, f)
-			if compat < 0 do return
-		}
-		sc := 100
-		if pq.term_count > 0 {
-			sc = search_rank_fields(pq, false, e.name, e.import_alias, e.category, e.sig, e.doc)
-			if sc == 0 do return
-		}
-		// Boost Hot API slightly on equal score so `hot.*` surfaces first
-		if e.source == .Hot_API do sc += 5
-		else if e.source == .Project do sc += 8
-		append(cands, _Cand{idx = i, score = sc, compat = compat})
-	}
-
-	if narrow_idx != nil {
-		for ci, step in narrow_idx {
-			if (step & 63) == 63 && intrinsics.atomic_load_explicit(&_cat.search_seq, .Acquire) != args.seq {
-				aborted = true
-				break
-			}
-			if ci >= 0 && ci < len(bank.entries) {
-				eval_entry(bank, ci, f, &pq, &cands)
-			}
-		}
-	} else {
-		for i in 0 ..< len(bank.entries) {
-			if (i & 63) == 63 && intrinsics.atomic_load_explicit(&_cat.search_seq, .Acquire) != args.seq {
-				aborted = true
-				break
-			}
-			eval_entry(bank, i, f, &pq, &cands)
-		}
-	}
-
-	if aborted || intrinsics.atomic_load_explicit(&_cat.search_seq, .Acquire) != args.seq {
-		sync.rw_mutex_shared_unlock(&_cat.mu)
-		return
-	}
-
-	slice.sort_by(cands[:], proc(a, b: _Cand) -> bool {
-		if a.score != b.score do return a.score > b.score
-		return a.idx < b.idx
-	})
-
-	keep_n := min(len(cands), max_out)
-	hits_buf := make([]Proc_Catalog_View_Hit, keep_n, def_alloc)
-	for hi in 0 ..< keep_n {
-		c := cands[hi]
-		hits_buf[hi] = Proc_Catalog_View_Hit{
-			entry      = _clone_cat_entry(bank.entries[c.idx], def_alloc),
-			score      = c.score,
-			compat_pin = c.compat,
-		}
-	}
-	all_idx_buf: []int = nil
-	if len(cands) <= 1024 {
-		all_idx_buf = make([]int, len(cands), def_alloc)
-		for c, ci in cands do all_idx_buf[ci] = c.idx
-	}
-	bank_gen := bank.gen
-	sync.rw_mutex_shared_unlock(&_cat.mu)
-
-	// Publish only if this job is still the latest requested sequence
-	sync.mutex_lock(&_cat.search_mu)
-	if intrinsics.atomic_load_explicit(&_cat.search_seq, .Acquire) == args.seq && !intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) {
-		_destroy_published_search(&_cat.published)
-		_cat.published = _Published_Search{
-			query       = _clone_cat_str(args.query, def_alloc),
-			filter      = args.filter,
-			filter_ct   = _clone_cat_str(args.filter_ct, def_alloc),
-			catalog_gen = bank_gen,
-			search_seq  = args.seq,
-			max_results = max_out,
-			hits        = hits_buf,
-			all_matches = all_idx_buf,
-		}
-		sync.mutex_unlock(&_cat.search_mu)
-		return
-	}
-	sync.mutex_unlock(&_cat.search_mu)
-
-	for &h in hits_buf do proc_catalog_destroy_entry(&h.entry, def_alloc)
-	if hits_buf != nil    do delete(hits_buf, def_alloc)
-	if all_idx_buf != nil do delete(all_idx_buf, def_alloc)
-}
-
-// Non-blocking async search trigger. Safe to call every keystroke from UI.
-proc_catalog_search_request :: proc(
-	query:       string,
-	filter:      Proc_Catalog_Search_Filter = {},
-	max_results: int = 64,
-) -> u64 {
-	if !intrinsics.atomic_load_explicit(&_cat.initialized, .Relaxed) {
-		proc_catalog_init()
-	}
-	if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do return 0
-
-	def_alloc := runtime.default_allocator()
-	seq := intrinsics.atomic_add_explicit(&_cat.search_seq, 1, .Acq_Rel) + 1
-	intrinsics.atomic_add_explicit(&_cat.active_searches, 1, .Acq_Rel)
-
-	args := new(_Search_Job_Args, def_alloc)
-	args.seq         = seq
-	args.query       = _clone_cat_str(query, def_alloc)
-	args.filter      = filter
-	args.filter.custom_type = ""
-	args.filter_ct   = _clone_cat_str(filter.custom_type, def_alloc)
-	args.max_results = max_results > 0 ? max_results : 64
-	core.job_dispatch(_run_search_job, args, &_cat.search_fence, lane = .Frame)
-	return seq
-}
-
-// Non-blocking snapshot of the latest published async search results.
-proc_catalog_search_snapshot :: proc(allocator := context.temp_allocator) -> Proc_Catalog_Snapshot_View {
-	view: Proc_Catalog_Snapshot_View
-	sync.rw_mutex_shared_lock(&_cat.mu)
-	view.indexing      = _cat.indexing
-	view.total_entries = _cat.bank != nil ? len(_cat.bank.entries) : 0
-	view.catalog_gen   = _cat.bank != nil ? _cat.bank.gen : 0
-	sync.rw_mutex_shared_unlock(&_cat.mu)
-
-	sync.mutex_lock(&_cat.search_mu)
-	view.query      = _clone_cat_str(_cat.published.query, allocator)
-	view.search_seq = _cat.published.search_seq
-	view.searching  = intrinsics.atomic_load_explicit(&_cat.active_searches, .Acquire) > 0
-	if len(_cat.published.hits) > 0 {
-		view.hits = make([]Proc_Catalog_View_Hit, len(_cat.published.hits), allocator)
-		for h, i in _cat.published.hits {
-			view.hits[i] = Proc_Catalog_View_Hit{
-				entry      = _clone_cat_entry(h.entry, allocator),
-				score      = h.score,
-				compat_pin = h.compat_pin,
-			}
-		}
-	}
-	sync.mutex_unlock(&_cat.search_mu)
-	return view
-}
-
-// Deterministic synchronous search helper (used by unit/adversarial tests or direct lookups).
-proc_catalog_search_sync :: proc(
-	query:       string,
-	filter:      Proc_Catalog_Search_Filter = {},
-	max_results: int = 64,
-	allocator := context.temp_allocator,
-) -> Proc_Catalog_Snapshot_View {
-	_ = proc_catalog_search_request(query, filter, max_results)
-	core.job_wait(&_cat.search_fence, assist_bg = false)
-	return proc_catalog_search_snapshot(allocator)
-}
-
-proc_catalog_find_entry :: proc(
-	import_path: string,
-	proc_name:   string,
-	allocator := context.temp_allocator,
-) -> (entry: Proc_Catalog_Entry, ok: bool) {
-	if !intrinsics.atomic_load_explicit(&_cat.initialized, .Relaxed) {
-		proc_catalog_init()
-	}
-	sync.rw_mutex_shared_lock(&_cat.mu)
-	defer sync.rw_mutex_shared_unlock(&_cat.mu)
-	if _cat.bank == nil do return {}, false
-	// Pass 1: exact import_path or import_alias match (prefer callable entries)
-	for e in _cat.bank.entries {
-		if e.name == proc_name && (import_path == "" || e.import_path == import_path || e.import_alias == import_path) {
-			return _clone_cat_entry(e, allocator), true
-		}
-	}
-	return {}, false
-}
-
-// Returns snapshot of all dynamically discovered Odin/Engine/Plugin packages.
+// Returns snapshot of all dynamically discovered Odin/Engine/Plugin/Project packages.
 proc_catalog_list_packages :: proc(allocator := context.temp_allocator) -> []Proc_Catalog_Package_Info {
 	if !intrinsics.atomic_load_explicit(&_cat.initialized, .Relaxed) {
 		proc_catalog_init_deferred()
@@ -1978,13 +974,362 @@ proc_catalog_list_packages :: proc(allocator := context.temp_allocator) -> []Pro
 	out := make([]Proc_Catalog_Package_Info, len(_cat.bank.packages), allocator)
 	for pk, i in _cat.bank.packages {
 		out[i] = Proc_Catalog_Package_Info{
-			import_path = _clone_cat_str(pk.import_path, allocator),
-			alias       = _clone_cat_str(pk.alias, allocator),
-			dir_path    = _clone_cat_str(pk.dir_path, allocator),
-			source      = pk.source,
+			import_path      = _clone_cat_str(pk.import_path, allocator),
+			package_name     = _clone_cat_str(pk.package_name, allocator),
+			alias            = _clone_cat_str(pk.alias, allocator),
+			dir_path         = _clone_cat_str(pk.dir_path, allocator),
+			concept_tags     = _clone_cat_str(pk.concept_tags, allocator),
+			source           = pk.source,
+			is_pinned        = pk.is_pinned,
+			is_library       = pk.is_library,
+			is_deprioritized = pk.is_deprioritized,
 		}
 	}
 	return out
+}
+
+// Returns a copy of the active project's import & library manifest (`ProjectSettings/imports.json`).
+proc_catalog_get_project_manifest :: proc(allocator := context.temp_allocator) -> Project_Import_Manifest {
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	if _cat.manifest_loaded {
+		out := _clone_manifest(_cat.manifest, allocator)
+		sync.rw_mutex_shared_unlock(&_cat.mu)
+		return out
+	}
+	proj_r := _cat.project_override != "" ? _cat.project_override : active_project_root()
+	proj_copy := strings.clone(proj_r, context.temp_allocator)
+	sync.rw_mutex_shared_unlock(&_cat.mu)
+	return proc_catalog_load_project_manifest(proj_copy, allocator)
+}
+
+// Persists `m` to `<Project>/ProjectSettings/imports.json` (non-blocking via `async_io_write_file`
+// by default, or atomic synchronous write when `persist_sync = true`) and updates live catalog flags immediately.
+proc_catalog_save_project_manifest :: proc(m: Project_Import_Manifest, proj_root_override := "", persist_sync := false) -> bool {
+	def_alloc := runtime.default_allocator()
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	active_eff := _cat.project_override != "" ? _cat.project_override : active_project_root()
+	eff_proj := proj_root_override != "" ? proj_root_override : active_eff
+	proj_copy := strings.clone(eff_proj, context.temp_allocator)
+	active_copy := strings.clone(active_eff, context.temp_allocator)
+	sync.rw_mutex_shared_unlock(&_cat.mu)
+
+	ok := true
+	if proj_copy != "" {
+		path := _manifest_file_path(proj_copy, context.temp_allocator)
+		if payload, merr := json.marshal(m, {pretty = true}, context.temp_allocator); merr == nil {
+			if persist_sync {
+				if dir := filepath.dir(path); dir != "" && dir != "." {
+					_ = os.make_directory_all(dir)
+				}
+				ok = os.write_entire_file(path, payload) == nil
+			} else {
+				ok = async_io_write_file(path, payload, ensure_dir = true, atomic = true)
+			}
+		} else {
+			ok = false
+		}
+	}
+
+	is_active_target := proj_root_override == "" || paths_equal(proj_copy, active_copy)
+	if is_active_target {
+		cloned := _clone_manifest(m, def_alloc)
+		sync.rw_mutex_lock(&_cat.mu)
+		proc_catalog_destroy_manifest(&_cat.manifest, def_alloc)
+		if _cat.manifest_proj != "" do delete(_cat.manifest_proj, def_alloc)
+		_cat.manifest        = cloned
+		_cat.manifest_proj   = _clone_cat_str(proj_copy, def_alloc)
+		_cat.manifest_loaded = true
+		intrinsics.atomic_add_explicit(&_cat.manifest_rev, 1, .Acq_Rel)
+		if _cat.bank != nil {
+			_apply_manifest_to_packages(_cat.bank.packages, &_cat.manifest)
+			_cat.gen_counter += 1
+			_cat.bank.gen = _cat.gen_counter
+		}
+		sync.rw_mutex_unlock(&_cat.mu)
+	}
+	return ok
+}
+
+// Pins or unpins an import path in the active project's manifest (`ProjectSettings/imports.json`).
+// Never hides packages — pinning only elevates rank & group order for this project.
+proc_catalog_toggle_pin_package :: proc(import_path: string, pinned: bool, proj_root_override := "", persist_sync := false) -> bool {
+	if import_path == "" do return false
+	sync.mutex_lock(&_cat.manifest_op_mu)
+	defer sync.mutex_unlock(&_cat.manifest_op_mu)
+
+	m: Project_Import_Manifest
+	read_from_mem := false
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	if _cat.manifest_loaded {
+		if proj_root_override == "" || paths_equal(proj_root_override, _cat.manifest_proj) {
+			m = _clone_manifest(_cat.manifest, context.temp_allocator)
+			read_from_mem = true
+		}
+	}
+	sync.rw_mutex_shared_unlock(&_cat.mu)
+
+	if !read_from_mem {
+		if proj_root_override != "" {
+			async_io_flush()
+			m = proc_catalog_load_project_manifest(proj_root_override, context.temp_allocator)
+		} else {
+			m = proc_catalog_get_project_manifest(context.temp_allocator)
+		}
+	}
+	if pinned {
+		found := false
+		for pp in m.pinned_packages {
+			if pp == import_path {
+				found = true
+				break
+			}
+		}
+		if !found {
+			append(&m.pinned_packages, strings.clone(import_path, context.temp_allocator))
+		}
+		for dp, idx in m.deprioritized_packages {
+			if dp == import_path {
+				ordered_remove(&m.deprioritized_packages, idx)
+				break
+			}
+		}
+	} else {
+		for pp, idx in m.pinned_packages {
+			if pp == import_path {
+				ordered_remove(&m.pinned_packages, idx)
+				break
+			}
+		}
+	}
+	return proc_catalog_save_project_manifest(m, proj_root_override, persist_sync)
+}
+
+proc_catalog_is_package_pinned :: proc(import_path: string) -> bool {
+	if import_path == "" do return false
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	defer sync.rw_mutex_shared_unlock(&_cat.mu)
+	if _cat.bank != nil {
+		if pk := _find_pkg_info_sorted(_cat.bank.packages, import_path); pk != nil {
+			return pk.is_pinned
+		}
+	}
+	if _cat.manifest_loaded {
+		return _manifest_is_pinned(&_cat.manifest, import_path)
+	}
+	return import_path == "haati:engine/hot_api"
+}
+
+proc_catalog_is_project_library :: proc(import_path: string) -> bool {
+	if import_path == "" do return false
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	defer sync.rw_mutex_shared_unlock(&_cat.mu)
+	if _cat.bank != nil {
+		if pk := _find_pkg_info_sorted(_cat.bank.packages, import_path); pk != nil {
+			return pk.is_library
+		}
+	}
+	if _cat.manifest_loaded {
+		return _manifest_is_project_library(&_cat.manifest, import_path)
+	}
+	return _manifest_is_project_library(nil, import_path)
+}
+
+// Atomically switches the catalog's active project root, flushes stale per-project search
+// snapshots (both flat and grouped) and manifest state so zero symbols leak across projects, and refreshes.
+proc_catalog_set_active_project_and_refresh :: proc(proj_root: string, wait_idle := false) {
+	if intrinsics.atomic_load_explicit(&_cat.shutting_down, .Acquire) do return
+	// Cancel any in-flight searches across ALL channels immediately via project_epoch + seq bump
+	intrinsics.atomic_add_explicit(&_cat.project_epoch, 1, .Acq_Rel)
+	intrinsics.atomic_add_explicit(&_cat.search_seq, 1, .Acq_Rel)
+	core.job_wait(&_cat.index_fence, assist_bg = true)
+	core.job_wait(&_cat.search_fence, assist_bg = false)
+
+	def_alloc := runtime.default_allocator()
+	sync.rw_mutex_lock(&_cat.mu)
+	if !_cat.initialized {
+		_cat.initialized = true
+		_cat.gen_counter += 1
+		_cat.bank = _make_bank_from_static(_cat.gen_counter)
+	}
+	if _cat.project_override != "" {
+		delete(_cat.project_override, def_alloc)
+		_cat.project_override = ""
+	}
+	if proj_root != "" {
+		_cat.project_override = strings.clone(proj_root, def_alloc)
+	}
+	proc_catalog_destroy_manifest(&_cat.manifest, def_alloc)
+	if _cat.manifest_proj != "" {
+		delete(_cat.manifest_proj, def_alloc)
+		_cat.manifest_proj = ""
+	}
+	_cat.manifest_loaded = false
+	// Immediately strip outgoing project's entries, packages, and pins from live `_cat.bank`
+	// in O(1) so fast `.Frame` grouped jobs or `list_packages()` during an async switch NEVER
+	// observe or stamp outgoing Project A symbols under incoming Project B's epoch!
+	if _cat.bank != nil {
+		keep_e := min(_cat.bank.eng_entry_count, len(_cat.bank.entries))
+		_cat.bank.entries = _cat.bank.entries[:keep_e]
+		_cat.bank.bucket_indices[int(Proc_Catalog_Bucket.Project)] = nil
+		w_pk := 0
+		for pk in _cat.bank.packages {
+			if pk.source != .Project {
+				_cat.bank.packages[w_pk] = pk
+				w_pk += 1
+			} else if pk.import_path != "" {
+				delete_key(&_cat.bank.pkg_entry_indices, pk.import_path)
+			}
+		}
+		_cat.bank.packages = _cat.bank.packages[:w_pk]
+		_cat.bank.project_root = ""
+		def_m := _default_project_import_manifest(context.temp_allocator)
+		_apply_manifest_to_packages(_cat.bank.packages, &def_m)
+		_cat.gen_counter += 1
+		_cat.bank.gen = _cat.gen_counter
+	}
+	eff_proj := _cat.project_override
+	_cat.indexing = true
+	sync.rw_mutex_unlock(&_cat.mu)
+
+	// Flush stale published flat hits so previous project's procs never flash in UI
+	sync.mutex_lock(&_cat.search_mu)
+	_destroy_published_search(&_cat.published)
+	sync.mutex_unlock(&_cat.search_mu)
+
+	seq := intrinsics.atomic_add_explicit(&_cat.refresh_seq, 1, .Acq_Rel) + 1
+	intrinsics.atomic_add_explicit(&_cat.active_refreshes, 1, .Acq_Rel)
+	args := new(_Refresh_Job_Args, def_alloc)
+	args.seq          = seq
+	args.project_root = eff_proj != "" ? strings.clone(eff_proj, def_alloc) : ""
+	core.job_dispatch(_run_refresh_job, args, &_cat.index_fence, lane = .Background)
+	if wait_idle {
+		proc_catalog_wait_idle()
+	}
+}
+@(private = "file")
+_is_reserved_odin_package_keyword :: proc(ident: string) -> bool {
+	switch ident {
+	case "package", "import", "foreign", "when", "if", "else", "for", "switch", "in", "not_in",
+	     "do", "case", "break", "continue", "fallthrough", "defer", "return", "proc", "struct",
+	     "union", "enum", "bit_set", "bit_field", "map", "dynamic", "auto_cast", "cast",
+	     "transmute", "distinct", "opaque", "using", "inline", "no_inline", "size_of", "align_of",
+	     "offset_of", "type_of", "typeid", "context", "nil", "true", "false", "any", "rawptr",
+	     "string", "cstring", "rune", "bool", "b8", "b16", "b32", "b64", "int", "uint", "uintptr",
+	     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64", "main":
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+_dir_contains_any_odin_file :: proc(dir: string) -> bool {
+	if dir == "" || !os.is_dir(dir) do return false
+	dh, oerr := os.open(dir)
+	if oerr != nil do return false
+	defer os.close(dh)
+	infos, rerr := os.read_dir(dh, -1, context.temp_allocator)
+	if rerr != nil do return false
+	defer os.file_info_slice_delete(infos, context.temp_allocator)
+	for fi in infos {
+		if fi.type != .Directory && strings.has_suffix(strings.to_lower(fi.name, context.temp_allocator), ".odin") {
+			return true
+		}
+	}
+	return false
+}
+
+// Scaffolds a clean reusable project library package under `<Project>/<lib_root>/<pkg>/<pkg>.odin`,
+// validates against path traversal & Odin keywords, refuses to overwrite or mix with existing packages,
+// and kicks off an async Proc_Catalog refresh so both Blueprint Studio and Code Studio see it immediately.
+proc_catalog_scaffold_library_package :: proc(
+	raw_name:           string,
+	proj_root_override: string = "",
+	allocator := context.temp_allocator,
+) -> (abs_file_path: string, import_path: string, pkg_name: string, err_msg: string, ok: bool) {
+	trimmed := strings.trim_space(raw_name)
+	if trimmed == "" {
+		return "", "", "", strings.clone("Library name cannot be empty.", allocator), false
+	}
+	if strings.contains_any(trimmed, "/\\:") || strings.contains(trimmed, "..") {
+		return "", "", "", strings.clone("Library name cannot contain path separators or '..'.", allocator), false
+	}
+	// Reject Odin keywords BEFORE `sanitize_odin_package_ident` could silently prefix them (`pkg_import`)!
+	trimmed_lo := strings.to_lower(trimmed, context.temp_allocator)
+	if _is_reserved_odin_package_keyword(trimmed_lo) {
+		return "", "", "", fmt.aprintf("'%s' is a reserved Odin keyword and cannot be used as a library name.", trimmed, allocator = allocator), false
+	}
+
+	sanitized := sanitize_odin_package_ident(trimmed, context.temp_allocator, preserve_case = false)
+	if sanitized == "" || _is_reserved_odin_package_keyword(sanitized) {
+		return "", "", "", fmt.aprintf("'%s' is not a valid Odin library package name.", trimmed, allocator = allocator), false
+	}
+
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	eff_proj := proj_root_override != "" ? proj_root_override : (_cat.project_override != "" ? _cat.project_override : active_project_root())
+	proj_copy := strings.clone(eff_proj, context.temp_allocator)
+	sync.rw_mutex_shared_unlock(&_cat.mu)
+
+	if proj_copy == "" || !os.is_dir(proj_copy) {
+		return "", "", "", strings.clone("No active Haati project open.", allocator), false
+	}
+
+	manifest := proj_root_override != "" \
+		? proc_catalog_load_project_manifest(proj_copy, context.temp_allocator) \
+		: proc_catalog_get_project_manifest(context.temp_allocator)
+	lib_root := "lib"
+	if len(manifest.library_roots) > 0 {
+		norm_root, _ := strings.replace_all(manifest.library_roots[0], "\\", "/", context.temp_allocator)
+		cand := strings.trim(norm_root, "/ ")
+		if cand != "" && !strings.contains(cand, "..") {
+			lib_root = cand
+		}
+	}
+
+	pkg_dir, _  := filepath.join({proj_copy, lib_root, sanitized}, context.temp_allocator)
+	file_abs, _ := filepath.join({pkg_dir, fmt.tprintf("%s.odin", sanitized)}, context.temp_allocator)
+	real_proj := os_resolve_real_path(proj_copy, context.temp_allocator)
+	real_pkg  := os_resolve_real_path(pkg_dir, context.temp_allocator)
+	real_file := os_resolve_real_path(file_abs, context.temp_allocator)
+	if real_proj == "" || real_pkg == "" || real_file == "" ||
+	   !os_path_within_dir(real_pkg, real_proj) || !os_path_within_dir(real_file, real_proj) ||
+	   path_is_readonly_engine_asset(pkg_dir) || path_is_readonly_engine_asset(file_abs) ||
+	   (proj_root_override == "" && (!path_is_writable_in_active_project(pkg_dir) || !path_is_writable_in_active_project(file_abs))) {
+		return "", "", "", fmt.aprintf("Refusing to create library outside writable project folder: '%s'.", pkg_dir, allocator = allocator), false
+	}
+	if os.exists(file_abs) || _dir_contains_any_odin_file(pkg_dir) {
+		return "", "", "", fmt.aprintf("Library folder '%s/%s' already contains an Odin package.", lib_root, sanitized, allocator = allocator), false
+	}
+
+	if err := os.make_directory_all(pkg_dir); err != nil {
+		return "", "", "", fmt.aprintf("Could not create library folder '%s'.", pkg_dir, allocator = allocator), false
+	}
+
+	imp_str := fmt.tprintf("project:%s/%s", lib_root, sanitized)
+	src := fmt.tprintf(
+`package %s
+
+// Reusable project procedure library (%q).
+// Public procedures declared here automatically appear in Blueprint Studio
+// and Odin Code Studio autocomplete across your entire project.
+
+// Example pure helper — replace or expand with your own game helpers.
+scale_value :: proc(value, factor: f32) -> f32 {{
+	return value * factor
+}}
+`, sanitized, imp_str)
+
+	if os.write_entire_file(file_abs, transmute([]u8)src) != nil {
+		return "", "", "", fmt.aprintf("Failed to write '%s'.", file_abs, allocator = allocator), false
+	}
+
+	// Trigger immediate async refresh so both studios discover the new library package
+	proc_catalog_refresh_async(proj_root_override)
+
+	norm_abs, was_alloc := strings.replace_all(file_abs, "\\", "/", allocator)
+	if !was_alloc {
+		norm_abs = strings.clone(norm_abs, allocator)
+	}
+	return norm_abs, strings.clone(imp_str, allocator), strings.clone(sanitized, allocator), "", true
 }
 
 // Returns all indexed symbols belonging to `import_path_or_alias` (`"core:os"`, `"os"`, `"haati:engine/hot_api"`, `"hot"`, etc.).
@@ -2002,13 +1347,90 @@ proc_catalog_entries_for_package :: proc(
 
 	out := make([dynamic]Proc_Catalog_Entry, 0, 32, allocator)
 	is_imp_spec := strings.contains_rune(import_path_or_alias, ':')
+	if is_imp_spec {
+		if idxs, found := _cat.bank.pkg_entry_indices[import_path_or_alias]; found {
+			for ci in idxs {
+				if ci >= 0 && ci < len(_cat.bank.entries) {
+					append(&out, _clone_cat_entry(_cat.bank.entries[ci], allocator))
+				}
+			}
+		}
+		return out[:]
+	}
 	for e in _cat.bank.entries {
-		match := is_imp_spec ? (e.import_path == import_path_or_alias) : (e.import_alias == import_path_or_alias || e.package_name == import_path_or_alias)
-		if match {
+		if e.import_alias == import_path_or_alias || e.package_name == import_path_or_alias {
 			append(&out, _clone_cat_entry(e, allocator))
 		}
 	}
 	return out[:]
+}
+
+// Looks up the full catalog entry (`.Struct` or `.Enum`, including `import_path`, `import_alias`,
+// and `params` fields/variants) for a qualified (`"input_manager.Action_Binding"`) or bare (`"Hot_Raycast_Hit"`) type name.
+proc_catalog_find_type_info :: proc(
+	type_name:           string,
+	pkg_import_or_alias: string = "",
+	allocator := context.temp_allocator,
+) -> (entry: Proc_Catalog_Entry, ok: bool) {
+	if type_name == "" do return {}, false
+	if !intrinsics.atomic_load_explicit(&_cat.initialized, .Relaxed) {
+		proc_catalog_init_deferred()
+	}
+
+	// Normalize Odin pointer / slice / dynamic-array wrappers and optional `pkg.Type` qualifier.
+	clean := strings.trim_space(type_name)
+	for {
+		if strings.has_prefix(clean, "^") {
+			clean = clean[1:]
+		} else if strings.has_prefix(clean, "[dynamic]") {
+			clean = clean[len("[dynamic]"):]
+		} else if strings.has_prefix(clean, "[]") {
+			clean = clean[2:]
+		} else if strings.has_prefix(clean, "[^]") {
+			clean = clean[3:]
+		} else {
+			break
+		}
+	}
+	pkg_hint := pkg_import_or_alias
+	bare := clean
+	if dot := strings.last_index_byte(clean, '.'); dot > 0 && dot + 1 < len(clean) {
+		if pkg_hint == "" {
+			pkg_hint = clean[:dot]
+		}
+		bare = clean[dot + 1:]
+	}
+	if bare == "" do return {}, false
+
+	sync.rw_mutex_shared_lock(&_cat.mu)
+	defer sync.rw_mutex_shared_unlock(&_cat.mu)
+	if _cat.bank == nil do return {}, false
+
+	best_idx := -1
+	best_pri := -1
+	for e, idx in _cat.bank.entries {
+		if e.name != bare do continue
+		if e.kind != .Struct && e.kind != .Enum && e.kind != .Type_Alias do continue
+		if pkg_hint != "" && e.import_path != pkg_hint && e.import_alias != pkg_hint && e.package_name != pkg_hint {
+			continue
+		}
+		pri := e.kind == .Type_Alias ? 1 : 11
+		switch e.source {
+		case .Project: pri += 5
+		case .Hot_API: pri += 4
+		case .Plugin:  pri += 3
+		case .Engine:  pri += 2
+		case .Stdlib:  pri += 1
+		}
+		if pri > best_pri {
+			best_pri = pri
+			best_idx = idx
+		}
+	}
+	if best_idx >= 0 {
+		return _clone_cat_entry(_cat.bank.entries[best_idx], allocator), true
+	}
+	return {}, false
 }
 
 // Looks up fields/variants of an indexed Struct or Enum type across stdlib/engine/plugin/project symbols.
@@ -2017,27 +1439,13 @@ proc_catalog_find_type_fields :: proc(
 	pkg_import_or_alias: string = "",
 	allocator := context.temp_allocator,
 ) -> []Proc_Catalog_Param {
-	if type_name == "" do return nil
-	if !intrinsics.atomic_load_explicit(&_cat.initialized, .Relaxed) {
-		proc_catalog_init_deferred()
+	ent, ok := proc_catalog_find_type_info(type_name, pkg_import_or_alias, context.temp_allocator)
+	if !ok || len(ent.params) == 0 do return nil
+	out := make([]Proc_Catalog_Param, len(ent.params), allocator)
+	for p, i in ent.params {
+		out[i] = _clone_cat_param(p, allocator)
 	}
-	sync.rw_mutex_shared_lock(&_cat.mu)
-	defer sync.rw_mutex_shared_unlock(&_cat.mu)
-	if _cat.bank == nil do return nil
-
-	for e in _cat.bank.entries {
-		if e.name != type_name do continue
-		if e.kind != .Struct && e.kind != .Enum do continue
-		if pkg_import_or_alias != "" && e.import_path != pkg_import_or_alias && e.import_alias != pkg_import_or_alias {
-			continue
-		}
-		out := make([]Proc_Catalog_Param, len(e.params), allocator)
-		for p, i in e.params {
-			out[i] = _clone_cat_param(p, allocator)
-		}
-		return out
-	}
-	return nil
+	return out
 }
 
 proc_catalog_stats :: proc() -> (total_entries: int, total_packages: int, indexing: bool, gen: u64) {
@@ -2052,11 +1460,175 @@ proc_catalog_stats :: proc() -> (total_entries: int, total_packages: int, indexi
 	return
 }
 
-// Spawns a configured universal `.Call_Proc` node from a catalog entry.
+// Formats a rich zero-hardcoding hover tooltip for ANY indexed Odin type (`@(component)` struct,
+// POD struct, enum, or type alias) straight from `Proc_Catalog` — returning its real source doc
+// comment, `file:line`, and up to 6 key fields (empty string if type is not yet indexed).
+proc_catalog_format_type_doc :: proc(type_name: string, allocator := context.temp_allocator) -> string {
+	tr := strings.trim_space(type_name)
+	if tr == "" do return ""
+	ent, ok := proc_catalog_find_type_info(tr, "", context.temp_allocator)
+	if !ok do return ""
+
+	sb := strings.builder_make(0, 192, allocator)
+	if ent.sig != "" {
+		strings.write_string(&sb, ent.sig)
+	} else {
+		strings.write_string(&sb, ent.name)
+	}
+	if ent.rel_file != "" {
+		fmt.sbprintf(&sb, "\n[%s:%d]", ent.rel_file, ent.line)
+	}
+	if ent.doc != "" {
+		fmt.sbprintf(&sb, "\n\n%s", ent.doc)
+	}
+	if len(ent.params) > 0 {
+		max_f := min(len(ent.params), 6)
+		strings.write_string(&sb, "\n\nFields:")
+		for fi in 0 ..< max_f {
+			fp := ent.params[fi]
+			if fp.odin_type != "" {
+				fmt.sbprintf(&sb, "\n  %s: %s", fp.name, fp.odin_type)
+			} else {
+				fmt.sbprintf(&sb, "\n  %s", fp.name)
+			}
+		}
+		if len(ent.params) > max_f {
+			fmt.sbprintf(&sb, "\n  ... (+%d more)", len(ent.params) - max_f)
+		}
+	}
+	return strings.to_string(sb)
+}
+
+// Hides superseded legacy `hot_api` input wrappers (`bind_action`, `bind_vector`,
+// `unbind_action`, `unbind_vector`, `unbind_all`) from Blueprint Studio's Add Node picker
+// so users see ONLY the unified V15 hot-input API (`hot.bind_input`, `hot.bind_inputs`,
+// `hot.bind_move`, `hot.bind_look`, `hot.swap_input`, `hot.set_input_active`, `hot.unbind_input`,
+// `hot.set_input_enabled`, `hot.set_mask`, `hot.set_flag`, `hot.clear_flag`, `hot.get_mask`)
+// — while still surfacing a legacy name if the user explicitly types it.
+proc_catalog_is_legacy_bp_hidden :: proc(import_path, proc_name, query: string) -> bool {
+	if import_path != "haati:engine/hot_api" do return false
+	switch proc_name {
+	case "bind_action", "bind_vector", "unbind_action", "unbind_vector", "unbind_all":
+		lq := strings.to_lower(strings.trim_space(query), context.temp_allocator)
+		lq = strings.trim_prefix(lq, "hot.")
+		if lq != "" && strings.contains(proc_name, lq) && (strings.contains(lq, "action") || strings.contains(lq, "vector") || strings.contains(lq, "unbind_all")) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// Returns true for low-level native engine/plugin procedures (such as `input_manager.claim_action`,
+// `release_*`, or internal `haati:engine` functions taking `rawptr` / compiled callback pointers)
+// that are hidden from the Blueprint Node Picker unless "Show Engine Internals" is enabled.
+proc_catalog_is_engine_internal_bp :: proc(entry: Proc_Catalog_Entry) -> bool {
+	if entry.import_path == "haati:engine/hot_api" || entry.source == .Hot_API || entry.source == .Project {
+		return false
+	}
+	if entry.import_path == "haati:packages/input_manager" || entry.import_alias == "input_manager" {
+		if strings.has_prefix(entry.name, "claim_") ||
+		   strings.has_prefix(entry.name, "release_") ||
+		   strings.has_prefix(entry.name, "rebind_") ||
+		   strings.has_prefix(entry.name, "set_ui_overlay_") ||
+		   strings.has_prefix(entry.name, "clear_binding_") {
+			return true
+		}
+		for pr in entry.params {
+			if pr.pin_type == .Raw_Ptr || strings.contains(pr.custom_type, "Callback") || strings.contains(pr.custom_type, "rawptr") {
+				return true
+			}
+		}
+		return false
+	}
+	if entry.source == .Engine {
+		for pr in entry.params {
+			if pr.pin_type == .Raw_Ptr || strings.contains(pr.custom_type, "rawptr") {
+				return true
+			}
+		}
+		if strings.has_prefix(entry.name, "hot_input_") ||
+		   strings.has_prefix(entry.name, "input_actions_") ||
+		   strings.has_prefix(entry.name, "visual_script_") ||
+		   strings.has_prefix(entry.name, "vg_") ||
+		   strings.has_prefix(entry.name, "proc_catalog_") ||
+		   strings.has_prefix(entry.name, "wolf_guard_") ||
+		   strings.has_prefix(entry.name, "world_sdf_") ||
+		   strings.has_prefix(entry.name, "world_brickmap_") {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns a clear contextual tooltip note explaining the relationship between `hot.*`
+// hot-reloadable gameplay input APIs and `input_manager.*` native compiled engine APIs.
+proc_catalog_input_api_tooltip_note :: proc(entry: Proc_Catalog_Entry) -> string {
+	if entry.import_path == "haati:engine/hot_api" || entry.import_alias == "hot" {
+		switch entry.name {
+		case "bind_input", "bind_inputs", "bind_move", "bind_look", "swap_input", "set_input_active", "unbind_input", "set_input_enabled", "set_mask", "set_flag", "clear_flag", "get_mask", "action_id":
+			return "\n[Hot Input API — Recommended for gameplay & Blueprints: hot-reloadable, backed by core 16-byte Hot_Input_Table & shared 0..63 priority ladder]"
+		}
+	}
+	if entry.import_path == "haati:packages/input_manager" || entry.import_alias == "input_manager" {
+		return "\n[Engine Native Input Facade — Compiled Odin plugin API (no hot-reload; uses raw proc callbacks & rawptr owner). Shares the exact same core 16-byte Hot_Input_Table as hot.bind_input — prefer hot.bind_input for hot-reloadable gameplay scripts]"
+	}
+	return ""
+}
+
+// Spawns a configured universal `.Call_Proc` node from a catalog entry — or for
+// `.Text_Inline_Only` procedures (polymorphic `$T`, proc pointers, `..any` varargs),
+// spawns a pre-wired `.Odin_Function_Node` with the package import & signature starter
+// so NOTHING in Odin is ever hidden or broken in Blueprint Studio!
 vg_add_call_proc_node :: proc(g: ^Visual_Graph, entry: Proc_Catalog_Entry, pos: [2]f32) -> int {
 	if g == nil do return 0
+	// Route `hot.bind_inputs` to the first-class Tier-1-executable `.Bind_Input_Batch` node
+	// so Blueprint Studio has ONE unified entry in `hot_api` with Make_Array pin-drop & Tier-1 VM support!
+	if entry.import_path == "haati:engine/hot_api" && entry.name == "bind_inputs" {
+		return vg_add_node(g, .Bind_Input_Batch, pos)
+	}
 	g.next_uid += 1
 	uid := g.next_uid
+
+	if entry.graph_compat == .Text_Inline_Only {
+		base_fn := sanitize_odin_package_ident(fmt.tprintf("inline_%s", entry.name), context.temp_allocator, preserve_case = false)
+		if base_fn == "" do base_fn = fmt.tprintf("inline_call_%d", uid)
+		safe_fn := base_fn
+		for suffix := 2; suffix < 1000; suffix += 1 {
+			clash := false
+			for existing in g.nodes {
+				if existing.title == safe_fn {
+					clash = true
+					break
+				}
+			}
+			if !clash do break
+			safe_fn = fmt.tprintf("%s_%d", base_fn, suffix)
+		}
+		call_lhs := entry.import_alias != "" ? fmt.tprintf("%s.%s", entry.import_alias, entry.name) : entry.name
+		starter_body := fmt.tprintf("// %s\n// Polymorphic / varargs Odin call — uncomment and fill in concrete args:\n// %s()\n", entry.sig, call_lhs)
+
+		n := VG_Node{
+			uid               = uid,
+			kind              = .Odin_Function_Node,
+			pos               = pos,
+			enabled           = true,
+			is_pure           = false,
+			title             = strings.clone(safe_fn),
+			hot_proc_target   = strings.clone(entry.name),
+			call_import_alias = entry.import_alias != "" ? strings.clone(entry.import_alias) : "",
+			call_import_path  = entry.import_path != "" ? strings.clone(entry.import_path) : "",
+			odin_body         = strings.clone(starter_body),
+			doc_comment       = entry.doc != "" ? strings.clone(entry.doc) : strings.clone(entry.sig),
+			input_priority    = 10,
+			debug_key_code    = i32(10),
+		}
+		append(&n.inputs,  VG_Pin_Def{name = strings.clone("Exec"), pin_type = .Exec})
+		append(&n.outputs, VG_Pin_Def{name = strings.clone("Exec"), pin_type = .Exec})
+		append(&g.nodes, n)
+		return uid
+	}
+
 	display_title := entry.import_alias != "" \
 		? fmt.tprintf("%s.%s", entry.import_alias, entry.name) \
 		: entry.name
@@ -2071,6 +1643,7 @@ vg_add_call_proc_node :: proc(g: ^Visual_Graph, entry: Proc_Catalog_Entry, pos: 
 		hot_proc_target   = strings.clone(entry.name),
 		call_import_alias = entry.import_alias != "" ? strings.clone(entry.import_alias) : "",
 		call_import_path  = entry.import_path != "" ? strings.clone(entry.import_path) : "",
+		doc_comment       = entry.doc != "" ? strings.clone(entry.doc) : (entry.sig != "" ? strings.clone(entry.sig) : ""),
 		input_priority    = 10,
 		debug_key_code    = i32(10),
 	}

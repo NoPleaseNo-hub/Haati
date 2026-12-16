@@ -17,6 +17,7 @@ import "base:runtime"
 import "core:strings"
 import im "haati:external/odin-imgui"
 import "../engine"
+import "haati:engine/gizmos"
 import "haati:editor/handles"
 import "haati:editor/widgets"
 
@@ -37,6 +38,65 @@ _hidden: map[string]bit_set[Gizmo_Part]
 // What the settings show of a component type's gizmo hook.
 gizmo_type_shown :: proc(type_name: string) -> bit_set[Gizmo_Part] {
 	return ~_hidden[type_name]
+}
+
+// Shared generic dispatchers used by draw_gizmos_generated.odin to avoid repeating per-component loops.
+_gizmo_dispatch_engine :: proc(
+	pool: ^engine.Pool($T, $N),
+	name: string,
+	$IS_DRAW: bool,
+	$SELECTED_ONLY: bool,
+	fn: proc(^T, handles.Gizmo_Context),
+) {
+	when IS_DRAW {
+		shown := gizmo_type_shown(name)
+		gizmos.with_shapes(.Gizmo in shown)
+		gizmos.with_icons(.Icon in shown)
+		if shown == {} do return
+	} else {
+		_ = name
+	}
+	it := engine.pool_iterator(pool)
+	for c, _ in engine.pool_next(&it) {
+		if !c.enabled do continue
+		ctx := gizmo_context(engine.Transform_Handle(c.owner))
+		when SELECTED_ONLY {
+			if .Selected not_in ctx.state do continue
+		}
+		fn(c, ctx)
+	}
+}
+
+_gizmo_dispatch_ext :: proc(
+	w: ^engine.World,
+	$T: typeid,
+	key: engine.TypeKey,
+	name: string,
+	$IS_DRAW: bool,
+	$SELECTED_ONLY: bool,
+	$FN: proc(^T, handles.Gizmo_Context),
+) {
+	when IS_DRAW {
+		shown := gizmo_type_shown(name)
+		gizmos.with_shapes(.Gizmo in shown)
+		gizmos.with_icons(.Icon in shown)
+		if shown == {} do return
+	} else {
+		_ = name
+	}
+	pool := w.ext_pools[key]
+	if pool == nil do return
+	desc := engine.component_registry[key]
+	if desc.each_alive == nil do return
+	desc.each_alive(pool, proc(_: engine.TypeKey, ptr: rawptr) {
+		c := cast(^T)ptr
+		if !c.enabled do return
+		ctx := gizmo_context(engine.Transform_Handle(c.owner))
+		when SELECTED_ONLY {
+			if .Selected not_in ctx.state do return
+		}
+		FN(c, ctx)
+	})
 }
 
 gizmo_type_set :: proc(type_name: string, part: Gizmo_Part, shown: bool) {

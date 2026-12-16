@@ -7,19 +7,6 @@
 
 using namespace metal;
 
-struct GpuParticle
-{
-    float4 pos_age;
-    float4 vel_life;
-    float4 col;
-    float4 aux;
-};
-
-struct ParticlesBuf
-{
-    GpuParticle particles[1];
-};
-
 struct GpuVfxCounters
 {
     uint alive_count;
@@ -37,16 +24,33 @@ struct GpuVfxCounters
     uint telemetry_p2p_pairs;
     uint telemetry_hash_overflows;
     uint telemetry_hash_inserts;
-    uint pad0;
+    uint draw_liquid;
     uint ribbon_add_list[1024];
     uint ribbon_alpha_list[1024];
     uint ribbon_head[1024];
     uint ribbon_len[1024];
+    uint ribbon_owner[1024];
 };
 
 struct CountersBuf
 {
     GpuVfxCounters ctr;
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float size;
+    uint rot_slot;
+    float heat;
+    uint meta;
+};
+
+struct ParticlesOutBuf
+{
+    GpuParticle particles_out[1];
 };
 
 struct SimUBO
@@ -74,7 +78,15 @@ struct GpuParticle_1
     float4 pos_age;
     float4 vel_life;
     float4 col;
-    float4 aux;
+    float size;
+    uint rot_slot;
+    float heat;
+    uint meta;
+};
+
+struct ParticlesInBuf
+{
+    GpuParticle particles_in[1];
 };
 
 struct GpuVfxEmitter
@@ -131,7 +143,8 @@ struct HashSlotsBuf
 struct GpuVfxContact
 {
     float4 pos_speed;
-    float4 normal_meta;
+    packed_float3 normal;
+    uint emitter_idx;
 };
 
 struct ContactsBuf
@@ -142,7 +155,8 @@ struct ContactsBuf
 struct GpuVfxSpawnReq
 {
     float4 pos_speed;
-    float4 dir_count;
+    packed_float3 dir;
+    uint count;
     float4 col_override;
     uint4 meta;
 };
@@ -182,24 +196,47 @@ struct DrawListsBuf
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(128u, 1u, 1u);
 
 static inline __attribute__((always_inline))
-void kill_particle(thread const uint& p_idx, device ParticlesBuf& v_523, device CountersBuf& v_537, constant SimUBO& v_552, device DeadStackBuf& v_563)
+uint vfx_meta_render_mode(thread const uint& m)
 {
-    ((device float*)&v_523.particles[p_idx].pos_age)[3u] = -1.0;
-    int _542 = atomic_fetch_add_explicit((device atomic_int*)&v_537.ctr.dead_count, 1, memory_order_relaxed);
-    int top = _542;
-    bool _544 = top >= 0;
-    bool _557;
-    if (_544)
+    return (m >> 10u) & 7u;
+}
+
+static inline __attribute__((always_inline))
+void kill_particle(thread const uint& p_idx, thread const uint& meta, thread const uint& rot_slot, device CountersBuf& v_578, device ParticlesOutBuf& v_598, constant SimUBO& v_617, device DeadStackBuf& v_628)
+{
+    uint param = meta;
+    if (vfx_meta_render_mode(param) == 2u)
     {
-        _557 = uint(top) < uint(v_552.dt_time.w);
+        uint r_slot = rot_slot;
+        if (r_slot < 1024u)
+        {
+            uint _586;
+            do
+            {
+                _586 = p_idx;
+            } while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)&v_578.ctr.ribbon_owner[r_slot], &_586, 4294967295u, memory_order_relaxed, memory_order_relaxed) && _586 == p_idx);
+            if (_586 == p_idx)
+            {
+                v_578.ctr.ribbon_len[r_slot] = 0u;
+            }
+        }
+    }
+    ((device float*)&v_598.particles_out[p_idx].pos_age)[3u] = -1.0;
+    int _607 = atomic_fetch_add_explicit((device atomic_int*)&v_578.ctr.dead_count, 1, memory_order_relaxed);
+    int top = _607;
+    bool _609 = top >= 0;
+    bool _622;
+    if (_609)
+    {
+        _622 = uint(top) < uint(v_617.dt_time.w);
     }
     else
     {
-        _557 = _544;
+        _622 = _609;
     }
-    if (_557)
+    if (_622)
     {
-        v_563.dead_stack[uint(top)] = p_idx;
+        v_628.dead_stack[uint(top)] = p_idx;
     }
 }
 
@@ -213,14 +250,22 @@ static inline __attribute__((always_inline))
 float3 vfx_curl_noise(thread const float3& p, thread const float& t)
 {
     float3 q = p + float3(t * 0.37000000476837158203125, (-t) * 0.23000000417232513427734375, t * 0.189999997615814208984375);
-    float sx = sin((q.y * 1.7000000476837158203125) + cos((q.z * 1.2999999523162841796875) + (t * 0.5))) - cos((q.z * 1.89999997615814208984375) + sin(q.x * 1.10000002384185791015625));
-    float sy = sin((q.z * 1.5) + cos((q.x * 1.60000002384185791015625) - (t * 0.4000000059604644775390625))) - cos((q.x * 1.39999997615814208984375) + sin(q.y * 1.7999999523162841796875));
-    float sz = sin((q.x * 1.7999999523162841796875) + cos((q.y * 1.2000000476837158203125) + (t * 0.60000002384185791015625))) - cos((q.y * 1.7000000476837158203125) + sin(q.z * 1.5));
+    float dPsiz_dy = ((-1.2000000476837158203125) * sin((1.7999999523162841796875 * q.x) + (0.60000002384185791015625 * t))) * sin(1.2000000476837158203125 * q.y);
+    float dPsiy_dz = (1.5 * cos((1.5 * q.z) - (0.4000000059604644775390625 * t))) * cos(1.60000002384185791015625 * q.x);
+    float dPsix_dz = ((-1.7000000476837158203125) * sin((1.2999999523162841796875 * q.y) + (0.5 * t))) * sin(1.7000000476837158203125 * q.z);
+    float dPsiz_dx = (1.7999999523162841796875 * cos((1.7999999523162841796875 * q.x) + (0.60000002384185791015625 * t))) * cos(1.2000000476837158203125 * q.y);
+    float dPsiy_dx = ((-1.60000002384185791015625) * sin((1.5 * q.z) - (0.4000000059604644775390625 * t))) * sin(1.60000002384185791015625 * q.x);
+    float dPsix_dy = (1.2999999523162841796875 * cos((1.2999999523162841796875 * q.y) + (0.5 * t))) * cos(1.7000000476837158203125 * q.z);
+    float3 f1 = float3(dPsiz_dy - dPsiy_dz, dPsix_dz - dPsiz_dx, dPsiy_dx - dPsix_dy);
     float3 q2 = (q * 2.13000011444091796875) + float3(1.7000000476837158203125, 3.099999904632568359375, 5.30000019073486328125);
-    sx += (0.449999988079071044921875 * (sin(q2.y + cos(q2.z)) - cos(q2.x + sin(q2.y))));
-    sy += (0.449999988079071044921875 * (sin(q2.z + cos(q2.x)) - cos(q2.y + sin(q2.z))));
-    sz += (0.449999988079071044921875 * (sin(q2.x + cos(q2.y)) - cos(q2.z + sin(q2.x))));
-    return float3(sx, sy, sz) * 0.64999997615814208984375;
+    float d2z_dy = (-sin(q2.x)) * sin(q2.y);
+    float d2y_dz = cos(q2.z) * cos(q2.x);
+    float d2x_dz = (-sin(q2.y)) * sin(q2.z);
+    float d2z_dx = cos(q2.x) * cos(q2.y);
+    float d2y_dx = (-sin(q2.z)) * sin(q2.x);
+    float d2x_dy = cos(q2.y) * cos(q2.z);
+    float3 f2 = float3(d2z_dy - d2y_dz, d2x_dz - d2z_dx, d2y_dx - d2x_dy) * 0.95850002765655517578125;
+    return (f1 + f2) * 0.449999988079071044921875;
 }
 
 static inline __attribute__((always_inline))
@@ -238,34 +283,34 @@ float vfx_sample_sdf(thread const texture3d<float> sdf_near, thread const sample
         return 100.0;
     }
     float3 nuvw = (world_pos - near_origin_step.xyz) * sdf_info.z;
-    bool _317 = all(nuvw > float3(0.0199999995529651641845703125));
-    bool _325;
-    if (_317)
+    bool _353 = all(nuvw > float3(0.0199999995529651641845703125));
+    bool _361;
+    if (_353)
     {
-        _325 = all(nuvw < float3(0.980000019073486328125));
+        _361 = all(nuvw < float3(0.980000019073486328125));
     }
     else
     {
-        _325 = _317;
+        _361 = _353;
     }
-    if (_325)
+    if (_361)
     {
         float dn = sdf_near.sample(sdf_nearSmplr, nuvw, level(0.0)).x;
         float margin = fast::min(fast::min(nuvw.x, 1.0 - nuvw.x), fast::min(fast::min(nuvw.y, 1.0 - nuvw.y), fast::min(nuvw.z, 1.0 - nuvw.z)));
         if (margin < 0.07999999821186065673828125)
         {
             float3 fuvw = (world_pos - far_origin_step.xyz) * sdf_info.w;
-            bool _373 = all(fuvw > float3(0.00999999977648258209228515625));
-            bool _381;
-            if (_373)
+            bool _410 = all(fuvw > float3(0.00999999977648258209228515625));
+            bool _418;
+            if (_410)
             {
-                _381 = all(fuvw < float3(0.9900000095367431640625));
+                _418 = all(fuvw < float3(0.9900000095367431640625));
             }
             else
             {
-                _381 = _373;
+                _418 = _410;
             }
-            if (_381)
+            if (_418)
             {
                 float df = sdf_far.sample(sdf_farSmplr, fuvw, level(0.0)).x;
                 return mix(df, dn, smoothstep(0.0199999995529651641845703125, 0.07999999821186065673828125, margin));
@@ -274,17 +319,17 @@ float vfx_sample_sdf(thread const texture3d<float> sdf_near, thread const sample
         return dn;
     }
     float3 fuvw_1 = (world_pos - far_origin_step.xyz) * sdf_info.w;
-    bool _407 = all(fuvw_1 > float3(0.00999999977648258209228515625));
-    bool _413;
-    if (_407)
+    bool _444 = all(fuvw_1 > float3(0.00999999977648258209228515625));
+    bool _450;
+    if (_444)
     {
-        _413 = all(fuvw_1 < float3(0.9900000095367431640625));
+        _450 = all(fuvw_1 < float3(0.9900000095367431640625));
     }
     else
     {
-        _413 = _407;
+        _450 = _444;
     }
-    if (_413)
+    if (_450)
     {
         return sdf_far.sample(sdf_farSmplr, fuvw_1, level(0.0)).x;
     }
@@ -317,16 +362,16 @@ float3 vfx_sdf_normal(thread const texture3d<float> sdf_near, thread const sampl
     float3 param_15 = p + (k3 * h);
     float3 g = (((k0 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param, param_1, param_2, param_3)) + (k1 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param_4, param_5, param_6, param_7))) + (k2 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param_8, param_9, param_10, param_11))) + (k3 * vfx_sample_sdf(sdf_near, sdf_nearSmplr, sdf_far, sdf_farSmplr, param_12, param_13, param_14, param_15));
     float len = length(g);
-    float3 _507;
+    float3 _545;
     if (len > 9.9999997473787516355514526367188e-06)
     {
-        _507 = g / float3(len);
+        _545 = g / float3(len);
     }
     else
     {
-        _507 = float3(0.0, 1.0, 0.0);
+        _545 = float3(0.0, 1.0, 0.0);
     }
-    return _507;
+    return _545;
 }
 
 static inline __attribute__((always_inline))
@@ -342,42 +387,39 @@ uint vfx_meta_with_bounces(thread const uint& m, thread const uint& b)
 }
 
 static inline __attribute__((always_inline))
-uint vfx_meta_render_mode(thread const uint& m)
-{
-    return (m >> 10u) & 3u;
-}
-
-static inline __attribute__((always_inline))
 uint vfx_meta_blend_mode(thread const uint& m)
 {
-    return (m >> 12u) & 1u;
+    return (m >> 13u) & 1u;
 }
 
-kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_552 [[buffer(0)]], device CountersBuf& v_537 [[buffer(1)]], device AliveOutBuf& _1857 [[buffer(2)]], device DeadStackBuf& v_563 [[buffer(3)]], const device AliveInBuf& _616 [[buffer(4)]], device DrawListsBuf& _1877 [[buffer(4)]], const device EmittersBuf& _689 [[buffer(5)]], device ContactsBuf& _1376 [[buffer(5)]], const device HashCntBuf& _930 [[buffer(6)]], device SubReqsBuf& _1444 [[buffer(6)]], const device HashSlotsBuf& _961 [[buffer(7)]], device RibbonBuf& _1719 [[buffer(7)]], texture3d<float> u_sdf_near [[texture(0)]], texture3d<float> u_sdf_far [[texture(1)]], sampler u_sdf_nearSmplr [[sampler(0)]], sampler u_sdf_farSmplr [[sampler(1)]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void main0(device ParticlesOutBuf& v_598 [[buffer(6)]], constant SimUBO& v_617 [[buffer(0)]], device CountersBuf& v_578 [[buffer(7)]], const device AliveInBuf& _681 [[buffer(1)]], device AliveOutBuf& _2040 [[buffer(8)]], device DeadStackBuf& v_628 [[buffer(9)]], const device EmittersBuf& _771 [[buffer(2)]], const device HashCntBuf& _1033 [[buffer(3)]], device DrawListsBuf& _2060 [[buffer(10)]], const device HashSlotsBuf& _1064 [[buffer(4)]], device ContactsBuf& _1497 [[buffer(11)]], const device ParticlesInBuf& _697 [[buffer(5)]], device SubReqsBuf& _1563 [[buffer(12)]], device RibbonBuf& _1877 [[buffer(13)]], texture3d<float> u_sdf_near [[texture(0)]], texture3d<float> u_sdf_far [[texture(1)]], sampler u_sdf_nearSmplr [[sampler(0)]], sampler u_sdf_farSmplr [[sampler(1)]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     threadgroup uint wg_alive;
     threadgroup uint wg_s_add;
     threadgroup uint wg_s_alpha;
     threadgroup uint wg_smoke;
+    threadgroup uint wg_liquid;
     threadgroup uint wg_p2p;
     threadgroup uint wg_coll;
     threadgroup uint base_alive;
     threadgroup uint base_s_add;
     threadgroup uint base_s_alpha;
     threadgroup uint base_smoke;
+    threadgroup uint base_liquid;
     if (gl_LocalInvocationIndex == 0u)
     {
         wg_alive = 0u;
         wg_s_add = 0u;
         wg_s_alpha = 0u;
         wg_smoke = 0u;
+        wg_liquid = 0u;
         wg_p2p = 0u;
         wg_coll = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint max_p = uint(v_552.dt_time.w);
+    uint max_p = uint(v_617.dt_time.w);
     uint thread_i = gl_GlobalInvocationID.x;
-    uint alive_n = v_537.ctr.alive_count;
+    uint alive_n = v_578.ctr.alive_count;
     bool survived = false;
     uint p_idx = 0u;
     uint local_alive_off = 0u;
@@ -385,7 +427,9 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
     uint local_draw_off = 0u;
     GpuParticle_1 p;
     GpuVfxEmitter em;
-    uint _1677;
+    int3 _957;
+    uint _1712;
+    uint _1837;
     GpuVfxRibbonNode node;
     do
     {
@@ -393,57 +437,62 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
         {
             break;
         }
-        p_idx = _616.alive_in[thread_i];
+        p_idx = _681.alive_in[thread_i];
         if (p_idx >= max_p)
         {
             break;
         }
-        p.pos_age = v_523.particles[p_idx].pos_age;
-        p.vel_life = v_523.particles[p_idx].vel_life;
-        p.col = v_523.particles[p_idx].col;
-        p.aux = v_523.particles[p_idx].aux;
+        p.pos_age = _697.particles_in[p_idx].pos_age;
+        p.vel_life = _697.particles_in[p_idx].vel_life;
+        p.col = _697.particles_in[p_idx].col;
+        p.size = _697.particles_in[p_idx].size;
+        p.rot_slot = _697.particles_in[p_idx].rot_slot;
+        p.heat = _697.particles_in[p_idx].heat;
+        p.meta = _697.particles_in[p_idx].meta;
         float age = p.pos_age.w;
         float max_life = p.vel_life.w;
         if ((age < 0.0) || (max_life <= 0.0))
         {
             break;
         }
-        float dt = fast::clamp(v_552.dt_time.x, 0.0, 0.0500000007450580596923828125);
+        uint meta = p.meta;
+        float dt = fast::clamp(v_617.dt_time.x, 0.0, 0.0500000007450580596923828125);
         age += dt;
         if (age >= max_life)
         {
             uint param = p_idx;
-            kill_particle(param, v_523, v_537, v_552, v_563);
+            uint param_1 = meta;
+            uint param_2 = p.rot_slot;
+            kill_particle(param, param_1, param_2, v_578, v_598, v_617, v_628);
             break;
         }
-        uint meta = as_type<uint>(p.aux.w);
-        uint param_1 = meta;
-        uint e_idx = min(vfx_meta_emitter(param_1), 255u);
-        em.pos_radius = _689.emitters[e_idx].pos_radius;
-        em.dir_spread = _689.emitters[e_idx].dir_spread;
-        em.vel_life = _689.emitters[e_idx].vel_life;
-        em.size_rot = _689.emitters[e_idx].size_rot;
-        em.color_start = _689.emitters[e_idx].color_start;
-        em.color_end = _689.emitters[e_idx].color_end;
-        em.physics = _689.emitters[e_idx].physics;
-        em.turbulence = _689.emitters[e_idx].turbulence;
-        em.sdf_params = _689.emitters[e_idx].sdf_params;
-        em.p2p_params = _689.emitters[e_idx].p2p_params;
-        em.p2p_extra = _689.emitters[e_idx].p2p_extra;
-        em.render_params = _689.emitters[e_idx].render_params;
-        em.attractor_pos = _689.emitters[e_idx].attractor_pos;
-        em.flags = _689.emitters[e_idx].flags;
+        uint param_3 = meta;
+        uint e_idx = min(vfx_meta_emitter(param_3), 255u);
+        em.pos_radius = _771.emitters[e_idx].pos_radius;
+        em.dir_spread = _771.emitters[e_idx].dir_spread;
+        em.vel_life = _771.emitters[e_idx].vel_life;
+        em.size_rot = _771.emitters[e_idx].size_rot;
+        em.color_start = _771.emitters[e_idx].color_start;
+        em.color_end = _771.emitters[e_idx].color_end;
+        em.physics = _771.emitters[e_idx].physics;
+        em.turbulence = _771.emitters[e_idx].turbulence;
+        em.sdf_params = _771.emitters[e_idx].sdf_params;
+        em.p2p_params = _771.emitters[e_idx].p2p_params;
+        em.p2p_extra = _771.emitters[e_idx].p2p_extra;
+        em.render_params = _771.emitters[e_idx].render_params;
+        em.attractor_pos = _771.emitters[e_idx].attractor_pos;
+        em.flags = _771.emitters[e_idx].flags;
         float3 pos = p.pos_age.xyz;
         float3 vel = p.vel_life.xyz;
-        float heat = p.aux.z;
+        float heat = p.heat;
         float life_frac = fast::clamp(age / max_life, 0.0, 1.0);
         vel.y -= (em.physics.x * dt);
-        vel += (v_552.wind_sub.xyz * (em.turbulence.z * dt));
+        vel += (v_617.wind_sub.xyz * (em.turbulence.z * dt));
         if (em.turbulence.x > 9.9999997473787516355514526367188e-05)
         {
-            float3 param_2 = pos * fast::max(em.turbulence.y, 0.100000001490116119384765625);
-            float param_3 = v_552.dt_time.y;
-            float3 curl = vfx_curl_noise(param_2, param_3);
+            float3 param_4 = pos * fast::max(em.turbulence.y, 0.100000001490116119384765625);
+            float param_5 = v_617.dt_time.y;
+            float3 curl = vfx_curl_noise(param_4, param_5);
             vel += (curl * (em.turbulence.x * dt));
         }
         if (abs(em.attractor_pos.w) > 9.9999997473787516355514526367188e-05)
@@ -454,17 +503,17 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
             vel += (dir_att * ((em.attractor_pos.w / (1.0 + (dist_sq * 0.0500000007450580596923828125))) * dt));
         }
         int p2p_mode = int(em.p2p_params.x + 0.5);
-        bool _835 = p2p_mode != 0;
-        bool _842;
-        if (_835)
+        bool _914 = p2p_mode != 0;
+        bool _921;
+        if (_914)
         {
-            _842 = (v_552.flags.w & 1u) != 0u;
+            _921 = (v_617.flags.w & 1u) != 0u;
         }
         else
         {
-            _842 = _835;
+            _921 = _914;
         }
-        if (_842)
+        if (_921)
         {
             float nbr_r = fast::max(em.p2p_params.y, 0.100000001490116119384765625);
             float nbr_r2 = nbr_r * nbr_r;
@@ -478,17 +527,26 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
             float best_chain_score = -1.0;
             uint nbr_count = 0u;
             uint pair_checks = 0u;
-            float3 scaled = (pos * v_552.dt_time.z) - float3(0.5);
-            int3 base_c = int3(floor(scaled));
-            for (int dz = 0; (dz <= 1) && (nbr_count < max_nbr); dz++)
+            bool use_3x3x3 = (nbr_r * v_617.dt_time.z) > 0.5;
+            if (use_3x3x3)
             {
-                for (int dy = 0; (dy <= 1) && (nbr_count < max_nbr); dy++)
+                _957 = int3(floor(pos * v_617.dt_time.z)) - int3(1);
+            }
+            else
+            {
+                _957 = int3(floor((pos * v_617.dt_time.z) - float3(0.5)));
+            }
+            int3 base_c = _957;
+            int n_span = use_3x3x3 ? 2 : 1;
+            for (int dz = 0; (dz <= n_span) && (nbr_count < max_nbr); dz++)
+            {
+                for (int dy = 0; (dy <= n_span) && (nbr_count < max_nbr); dy++)
                 {
-                    for (int dx = 0; (dx <= 1) && (nbr_count < max_nbr); dx++)
+                    for (int dx = 0; (dx <= n_span) && (nbr_count < max_nbr); dx++)
                     {
-                        int3 param_4 = base_c + int3(dx, dy, dz);
-                        uint bucket = vfx_spatial_cell_hash(param_4);
-                        uint cnt = _930.hash_counts[bucket];
+                        int3 param_6 = base_c + int3(dx, dy, dz);
+                        uint bucket = vfx_spatial_cell_hash(param_6);
+                        uint cnt = _1033.hash_counts[bucket];
                         if (cnt == 0u)
                         {
                             continue;
@@ -497,13 +555,13 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                         uint base_slot = bucket * 16u;
                         for (uint s = 0u; (s < cnt) && (nbr_count < max_nbr); s++)
                         {
-                            uint j = _961.hash_slots[base_slot + s];
-                            if (j == p_idx)
+                            uint j = _1064.hash_slots[base_slot + s];
+                            if ((j == p_idx) || (j >= max_p))
                             {
                                 continue;
                             }
                             pair_checks++;
-                            float3 q_pos = v_523.particles[j].pos_age.xyz;
+                            float3 q_pos = _697.particles_in[j].pos_age.xyz;
                             float3 diff = pos - q_pos;
                             float d2 = dot(diff, diff);
                             if ((d2 >= nbr_r2) || (d2 < 9.9999999747524270787835121154785e-07))
@@ -515,7 +573,7 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                             nbr_count++;
                             if (p2p_mode == 1)
                             {
-                                float3 q_vel = v_523.particles[j].vel_life.xyz;
+                                float3 q_vel = _697.particles_in[j].vel_life.xyz;
                                 sep_sum += ((diff / float3(d)) * w);
                                 align_sum += q_vel;
                                 coh_sum += q_pos;
@@ -524,15 +582,16 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                             {
                                 if (p2p_mode == 2)
                                 {
-                                    float3 q_vel_1 = v_523.particles[j].vel_life.xyz;
+                                    float3 q_vel_1 = _697.particles_in[j].vel_life.xyz;
                                     fluid_f += ((diff / float3(d)) * (w * w));
                                     align_sum += ((q_vel_1 - vel) * w);
+                                    coh_sum += q_pos;
                                 }
                                 else
                                 {
                                     if (p2p_mode == 3)
                                     {
-                                        float q_heat = ((device float*)&v_523.particles[j].aux)[2u];
+                                        float q_heat = _697.particles_in[j].heat;
                                         if (q_heat > heat)
                                         {
                                             heat_in += ((q_heat - heat) * w);
@@ -543,7 +602,7 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                                     {
                                         if (p2p_mode == 4)
                                         {
-                                            float score = ((device float*)&v_523.particles[j].aux)[2u] + w;
+                                            float score = _697.particles_in[j].heat + w;
                                             if ((score > best_chain_score) && (d > 0.0500000007450580596923828125))
                                             {
                                                 best_chain_score = score;
@@ -559,7 +618,7 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
             }
             if (pair_checks > 0u)
             {
-                uint _1127 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_p2p, pair_checks, memory_order_relaxed);
+                uint _1237 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_p2p, pair_checks, memory_order_relaxed);
             }
             if (nbr_count > 0u)
             {
@@ -573,7 +632,8 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                 {
                     if (p2p_mode == 2)
                     {
-                        vel += (((fluid_f * em.p2p_params.z) + (align_sum * em.p2p_params.w)) * dt);
+                        float3 coh_f = ((coh_sum * inv_n) - pos) * em.p2p_extra.x;
+                        vel += ((((fluid_f * em.p2p_params.z) + (align_sum * em.p2p_params.w)) + coh_f) * dt);
                     }
                     else
                     {
@@ -610,68 +670,72 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
         int sdf_mode = int(em.sdf_params.x + 0.5);
         float pradius = fast::max(em.sdf_params.y, 0.0199999995529651641845703125);
         bool killed_by_sdf = false;
-        bool _1291 = sdf_mode != 0;
-        bool _1297;
-        if (_1291)
+        bool _1412 = sdf_mode != 0;
+        bool _1418;
+        if (_1412)
         {
-            _1297 = v_552.sdf_info.x > 0.5;
+            _1418 = v_617.sdf_info.x > 0.5;
         }
         else
         {
-            _1297 = _1291;
+            _1418 = _1412;
         }
-        if (_1297)
+        if (_1418)
         {
-            float4 param_5 = v_552.sdf_info;
-            float4 param_6 = v_552.sdf_near_origin_step;
-            float4 param_7 = v_552.sdf_far_origin_step;
-            float3 param_8 = next_pos;
-            float sd = vfx_sample_sdf(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_5, param_6, param_7, param_8);
+            float4 param_7 = v_617.sdf_info;
+            float4 param_8 = v_617.sdf_near_origin_step;
+            float4 param_9 = v_617.sdf_far_origin_step;
+            float3 param_10 = next_pos;
+            float sd = vfx_sample_sdf(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_7, param_8, param_9, param_10);
             if (sd < pradius)
             {
-                float4 param_9 = v_552.sdf_info;
-                float4 param_10 = v_552.sdf_near_origin_step;
-                float4 param_11 = v_552.sdf_far_origin_step;
-                float3 param_12 = next_pos;
-                float3 n = vfx_sdf_normal(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_9, param_10, param_11, param_12);
+                float4 param_11 = v_617.sdf_info;
+                float4 param_12 = v_617.sdf_near_origin_step;
+                float4 param_13 = v_617.sdf_far_origin_step;
+                float3 param_14 = next_pos;
+                float3 n = vfx_sdf_normal(u_sdf_near, u_sdf_nearSmplr, u_sdf_far, u_sdf_farSmplr, param_11, param_12, param_13, param_14);
                 float push = pradius - sd;
                 next_pos += (n * push);
                 float impact_speed = length(vel);
-                uint _1345 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_coll, 1u, memory_order_relaxed);
-                uint param_13 = meta;
-                uint bounces = vfx_meta_bounces(param_13);
+                uint _1466 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_coll, 1u, memory_order_relaxed);
+                uint param_15 = meta;
+                uint bounces = vfx_meta_bounces(param_15);
                 if (((em.sdf_params.z > 0.5) && (impact_speed > 1.25)) && (bounces == 0u))
                 {
-                    uint _1364 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.contact_count, 1u, memory_order_relaxed);
-                    uint c_idx = _1364;
-                    if (c_idx < min(v_552.flags.y, 1024u))
+                    uint _1485 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.contact_count, 1u, memory_order_relaxed);
+                    uint c_idx = _1485;
+                    if (c_idx < min(v_617.flags.y, 1024u))
                     {
-                        _1376.contacts[c_idx].pos_speed = float4(next_pos, impact_speed);
-                        _1376.contacts[c_idx].normal_meta = float4(n, as_type<float>(e_idx));
+                        _1497.contacts[c_idx].pos_speed = float4(next_pos, impact_speed);
+                        _1497.contacts[c_idx].normal = n;
+                        _1497.contacts[c_idx].emitter_idx = e_idx;
                     }
                 }
                 int sub_idx = int(em.p2p_extra.z);
                 uint sub_cnt = uint(fast::max(em.p2p_extra.w, 0.0));
-                if (((((v_552.wind_sub.w > 0.5) && (sub_idx >= 0)) && (sub_cnt > 0u)) && (bounces < 2u)) && (impact_speed > 2.0))
+                if (((((v_617.wind_sub.w > 0.5) && (sub_idx >= 0)) && (sub_cnt > 0u)) && (bounces < 2u)) && (impact_speed > 2.0))
                 {
-                    uint _1423 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.sub_spawn_count, 1u, memory_order_relaxed);
-                    uint s_idx = _1423;
-                    if (s_idx < min(v_552.flags.z, 4096u))
+                    uint _1542 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.sub_spawn_count, 1u, memory_order_relaxed);
+                    uint s_idx = _1542;
+                    if (s_idx < min(v_617.flags.z, 4096u))
                     {
                         float3 refl = reflect(vel / float3(fast::max(impact_speed, 9.9999997473787516355514526367188e-05)), n);
-                        _1444.sub_reqs[s_idx].pos_speed = float4(next_pos + (n * 0.02999999932944774627685546875), impact_speed * 0.550000011920928955078125);
-                        _1444.sub_reqs[s_idx].dir_count = float4(normalize(mix(n, refl, float3(0.64999997615814208984375))), as_type<float>(min(sub_cnt, 64u)));
-                        _1444.sub_reqs[s_idx].col_override = float4(0.0, 0.0, 0.0, -1.0);
-                        _1444.sub_reqs[s_idx].meta = uint4(uint(sub_idx), p_idx ^ v_552.flags.x, as_type<uint>(heat * 0.800000011920928955078125), 1u);
+                        _1563.sub_reqs[s_idx].pos_speed = float4(next_pos + (n * 0.02999999932944774627685546875), impact_speed * 0.550000011920928955078125);
+                        _1563.sub_reqs[s_idx].dir = normalize(mix(n, refl, float3(0.64999997615814208984375)));
+                        _1563.sub_reqs[s_idx].count = min(sub_cnt, 64u);
+                        _1563.sub_reqs[s_idx].col_override = float4(0.0, 0.0, 0.0, -1.0);
+                        _1563.sub_reqs[s_idx].meta = uint4(uint(sub_idx), p_idx ^ v_617.flags.x, as_type<uint>(heat * 0.800000011920928955078125), 1u);
                     }
                 }
-                uint param_14 = meta;
-                uint param_15 = min((bounces + 1u), 250u);
-                meta = vfx_meta_with_bounces(param_14, param_15);
+                uint param_16 = meta;
+                uint param_17 = min((bounces + 1u), 250u);
+                meta = vfx_meta_with_bounces(param_16, param_17);
                 if (sdf_mode == 4)
                 {
-                    uint param_16 = p_idx;
-                    kill_particle(param_16, v_523, v_537, v_552, v_563);
+                    uint param_18 = p_idx;
+                    uint param_19 = meta;
+                    uint param_20 = p.rot_slot;
+                    kill_particle(param_18, param_19, param_20, v_578, v_598, v_617, v_628);
                     killed_by_sdf = true;
                 }
                 else
@@ -689,7 +753,7 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                             {
                                 vel -= (n * vn);
                             }
-                            vel *= fast::max(1.0 - em.physics.w, 0.0);
+                            vel *= exp(((-fast::max(em.physics.w, 0.0)) * 12.0) * dt);
                         }
                         else
                         {
@@ -697,7 +761,7 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                             if (vn_1 < 0.0)
                             {
                                 float3 vt = vel - (n * vn_1);
-                                vel = (vt * fast::max(1.0 - em.physics.w, 0.0)) - (n * (vn_1 * fast::clamp(em.physics.z, 0.0, 1.2000000476837158203125)));
+                                vel = (vt * fast::max(1.0 - em.physics.w, 0.0)) - (n * (vn_1 * fast::clamp(em.physics.z, 0.0, 1.0)));
                             }
                         }
                     }
@@ -708,97 +772,133 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
         {
             break;
         }
+        uint param_21 = meta;
+        uint render_mode = vfx_meta_render_mode(param_21);
+        uint param_22 = meta;
+        uint blend_mode = vfx_meta_blend_mode(param_22);
         float cur_size = mix(em.size_rot.x, em.size_rot.y, life_frac);
-        float cur_rot = p.aux.y + (em.size_rot.w * dt);
+        if (render_mode == 2u)
+        {
+            _1712 = p.rot_slot;
+        }
+        else
+        {
+            _1712 = as_type<uint>(as_type<float>(p.rot_slot) + (em.size_rot.w * dt));
+        }
+        uint cur_rot_slot = _1712;
         float4 cur_col = mix(em.color_start, em.color_end, float4(life_frac));
-        if (heat > 0.1500000059604644775390625)
+        if (((heat > 0.1500000059604644775390625) && (render_mode != 4u)) && (render_mode != 3u))
         {
             float3 fire_glow = float3(2.7999999523162841796875, 0.949999988079071044921875, 0.25) * fast::clamp((heat - 0.1500000059604644775390625) * 0.800000011920928955078125, 0.0, 1.5);
-            float4 _1605 = cur_col;
-            float4 _1607 = cur_col;
-            float3 _1612 = mix(_1605.xyz, _1607.xyz + fire_glow, float3(0.64999997615814208984375));
-            cur_col.x = _1612.x;
-            cur_col.y = _1612.y;
-            cur_col.z = _1612.z;
+            float4 _1756 = cur_col;
+            float4 _1758 = cur_col;
+            float3 _1763 = mix(_1756.xyz, _1758.xyz + fire_glow, float3(0.64999997615814208984375));
+            cur_col.x = _1763.x;
+            cur_col.y = _1763.y;
+            cur_col.z = _1763.z;
         }
         p.pos_age = float4(next_pos, age);
         p.vel_life = float4(vel, max_life);
         p.col = cur_col;
-        p.aux = float4(cur_size, cur_rot, heat, as_type<float>(meta));
-        v_523.particles[p_idx].pos_age = p.pos_age;
-        v_523.particles[p_idx].vel_life = p.vel_life;
-        v_523.particles[p_idx].col = p.col;
-        v_523.particles[p_idx].aux = p.aux;
+        p.size = cur_size;
+        p.rot_slot = cur_rot_slot;
+        p.heat = heat;
+        p.meta = meta;
+        v_598.particles_out[p_idx].pos_age = p.pos_age;
+        v_598.particles_out[p_idx].vel_life = p.vel_life;
+        v_598.particles_out[p_idx].col = p.col;
+        v_598.particles_out[p_idx].size = p.size;
+        v_598.particles_out[p_idx].rot_slot = p.rot_slot;
+        v_598.particles_out[p_idx].heat = p.heat;
+        v_598.particles_out[p_idx].meta = p.meta;
         survived = true;
-        uint _1653 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_alive, 1u, memory_order_relaxed);
-        local_alive_off = _1653;
-        uint param_17 = meta;
-        uint render_mode = vfx_meta_render_mode(param_17);
-        uint param_18 = meta;
-        uint blend_mode = vfx_meta_blend_mode(param_18);
+        uint _1811 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_alive, 1u, memory_order_relaxed);
+        local_alive_off = _1811;
         if (render_mode == 2u)
         {
-            uint r_slot = p_idx % 1024u;
-            uint prev_len = v_537.ctr.ribbon_len[r_slot];
-            if (prev_len == 0u)
+            uint r_slot = cur_rot_slot;
+            bool _1819 = r_slot < 1024u;
+            bool _1827;
+            if (_1819)
             {
-                _1677 = 0u;
+                _1827 = v_578.ctr.ribbon_owner[r_slot] == p_idx;
             }
             else
             {
-                _1677 = (v_537.ctr.ribbon_head[r_slot] + 1u) % 64u;
+                _1827 = _1819;
             }
-            uint head = _1677;
-            v_537.ctr.ribbon_head[r_slot] = head;
-            node.pos_width = float4(next_pos, fast::max(cur_size * 0.5, 0.0199999995529651641845703125));
-            node.col_age = float4(cur_col.xyz * cur_col.w, v_552.dt_time.y);
-            uint _1723 = (r_slot * 64u) + head;
-            _1719.ribbon_nodes[_1723].pos_width = node.pos_width;
-            _1719.ribbon_nodes[_1723].col_age = node.col_age;
-            if (prev_len < 64u)
+            if (_1827)
             {
-                v_537.ctr.ribbon_len[r_slot] = prev_len + 1u;
-            }
-            if (blend_mode == 1u)
-            {
-                uint _1745 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.ribbon_alpha_count, 1u, memory_order_relaxed);
-                uint ri = _1745;
-                if (ri < 1024u)
+                uint prev_len = v_578.ctr.ribbon_len[r_slot];
+                if (prev_len == 0u)
                 {
-                    v_537.ctr.ribbon_alpha_list[ri] = r_slot;
+                    _1837 = 0u;
                 }
-            }
-            else
-            {
-                uint _1757 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.ribbon_add_count, 1u, memory_order_relaxed);
-                uint ri_1 = _1757;
-                if (ri_1 < 1024u)
+                else
                 {
-                    v_537.ctr.ribbon_add_list[ri_1] = r_slot;
+                    _1837 = (v_578.ctr.ribbon_head[r_slot] + 1u) % 64u;
+                }
+                uint head = _1837;
+                v_578.ctr.ribbon_head[r_slot] = head;
+                node.pos_width = float4(next_pos, fast::max(cur_size * 0.5, 0.0199999995529651641845703125));
+                node.col_age = float4(cur_col.xyz, fast::clamp(cur_col.w, 0.0, 1.0));
+                uint _1881 = (r_slot * 64u) + head;
+                _1877.ribbon_nodes[_1881].pos_width = node.pos_width;
+                _1877.ribbon_nodes[_1881].col_age = node.col_age;
+                if (prev_len < 64u)
+                {
+                    v_578.ctr.ribbon_len[r_slot] = prev_len + 1u;
+                }
+                if (blend_mode == 1u)
+                {
+                    uint _1903 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.ribbon_alpha_count, 1u, memory_order_relaxed);
+                    uint ri = _1903;
+                    if (ri < 1024u)
+                    {
+                        v_578.ctr.ribbon_alpha_list[ri] = r_slot;
+                    }
+                }
+                else
+                {
+                    uint _1915 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.ribbon_add_count, 1u, memory_order_relaxed);
+                    uint ri_1 = _1915;
+                    if (ri_1 < 1024u)
+                    {
+                        v_578.ctr.ribbon_add_list[ri_1] = r_slot;
+                    }
                 }
             }
         }
         else
         {
-            if (render_mode == 1u)
+            if (render_mode == 5u)
             {
-                draw_kind = 3u;
-                uint _1771 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_smoke, 1u, memory_order_relaxed);
-                local_draw_off = _1771;
+                draw_kind = 4u;
+                uint _1930 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_liquid, 1u, memory_order_relaxed);
+                local_draw_off = _1930;
             }
             else
             {
-                if (blend_mode == 1u)
+                if ((render_mode == 1u) || (render_mode == 3u))
                 {
-                    draw_kind = 2u;
-                    uint _1777 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_s_alpha, 1u, memory_order_relaxed);
-                    local_draw_off = _1777;
+                    draw_kind = 3u;
+                    uint _1939 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_smoke, 1u, memory_order_relaxed);
+                    local_draw_off = _1939;
                 }
                 else
                 {
-                    draw_kind = 1u;
-                    uint _1779 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_s_add, 1u, memory_order_relaxed);
-                    local_draw_off = _1779;
+                    if ((render_mode == 4u) || (blend_mode == 1u))
+                    {
+                        draw_kind = 2u;
+                        uint _1948 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_s_alpha, 1u, memory_order_relaxed);
+                        local_draw_off = _1948;
+                    }
+                    else
+                    {
+                        draw_kind = 1u;
+                        uint _1950 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_s_add, 1u, memory_order_relaxed);
+                        local_draw_off = _1950;
+                    }
                 }
             }
         }
@@ -806,57 +906,68 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (gl_LocalInvocationIndex == 0u)
     {
-        uint _1787;
+        uint _1958;
         if (wg_alive > 0u)
         {
-            uint _1792 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.next_alive_count, wg_alive, memory_order_relaxed);
-            _1787 = _1792;
+            uint _1963 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.next_alive_count, wg_alive, memory_order_relaxed);
+            _1958 = _1963;
         }
         else
         {
-            _1787 = 0u;
+            _1958 = 0u;
         }
-        base_alive = _1787;
-        uint _1798;
+        base_alive = _1958;
+        uint _1969;
         if (wg_s_add > 0u)
         {
-            uint _1803 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.draw_sprite_add, wg_s_add, memory_order_relaxed);
-            _1798 = _1803;
+            uint _1974 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.draw_sprite_add, wg_s_add, memory_order_relaxed);
+            _1969 = _1974;
         }
         else
         {
-            _1798 = 0u;
+            _1969 = 0u;
         }
-        base_s_add = _1798;
-        uint _1809;
+        base_s_add = _1969;
+        uint _1980;
         if (wg_s_alpha > 0u)
         {
-            uint _1814 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.draw_sprite_alpha, wg_s_alpha, memory_order_relaxed);
-            _1809 = _1814;
+            uint _1985 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.draw_sprite_alpha, wg_s_alpha, memory_order_relaxed);
+            _1980 = _1985;
         }
         else
         {
-            _1809 = 0u;
+            _1980 = 0u;
         }
-        base_s_alpha = _1809;
-        uint _1820;
+        base_s_alpha = _1980;
+        uint _1991;
         if (wg_smoke > 0u)
         {
-            uint _1825 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.draw_smoke_alpha, wg_smoke, memory_order_relaxed);
-            _1820 = _1825;
+            uint _1996 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.draw_smoke_alpha, wg_smoke, memory_order_relaxed);
+            _1991 = _1996;
         }
         else
         {
-            _1820 = 0u;
+            _1991 = 0u;
         }
-        base_smoke = _1820;
+        base_smoke = _1991;
+        uint _2002;
+        if (wg_liquid > 0u)
+        {
+            uint _2008 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.draw_liquid, wg_liquid, memory_order_relaxed);
+            _2002 = _2008;
+        }
+        else
+        {
+            _2002 = 0u;
+        }
+        base_liquid = _2002;
         if (wg_p2p > 0u)
         {
-            uint _1834 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.telemetry_p2p_pairs, wg_p2p, memory_order_relaxed);
+            uint _2017 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.telemetry_p2p_pairs, wg_p2p, memory_order_relaxed);
         }
         if (wg_coll > 0u)
         {
-            uint _1841 = atomic_fetch_add_explicit((device atomic_uint*)&v_537.ctr.telemetry_collisions, wg_coll, memory_order_relaxed);
+            uint _2024 = atomic_fetch_add_explicit((device atomic_uint*)&v_578.ctr.telemetry_collisions, wg_coll, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -865,14 +976,14 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
         uint a_out = base_alive + local_alive_off;
         if (a_out < max_p)
         {
-            _1857.alive_out[a_out] = p_idx;
+            _2040.alive_out[a_out] = p_idx;
         }
         if (draw_kind == 1u)
         {
             uint d_1 = base_s_add + local_draw_off;
             if (d_1 < max_p)
             {
-                _1877.draw_lists[d_1] = p_idx;
+                _2060.draw_lists[d_1] = p_idx;
             }
         }
         else
@@ -882,7 +993,7 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                 uint d_2 = base_s_alpha + local_draw_off;
                 if (d_2 < max_p)
                 {
-                    _1877.draw_lists[max_p + d_2] = p_idx;
+                    _2060.draw_lists[max_p + d_2] = p_idx;
                 }
             }
             else
@@ -892,7 +1003,18 @@ kernel void main0(device ParticlesBuf& v_523 [[buffer(0)]], constant SimUBO& v_5
                     uint d_3 = base_smoke + local_draw_off;
                     if (d_3 < max_p)
                     {
-                        _1877.draw_lists[(2u * max_p) + d_3] = p_idx;
+                        _2060.draw_lists[(2u * max_p) + d_3] = p_idx;
+                    }
+                }
+                else
+                {
+                    if (draw_kind == 4u)
+                    {
+                        uint d_4 = base_liquid + local_draw_off;
+                        if (d_4 < max_p)
+                        {
+                            _2060.draw_lists[(3u * max_p) + d_4] = p_idx;
+                        }
                     }
                 }
             }

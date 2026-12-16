@@ -26,17 +26,35 @@ import "core:mem"
 import "core:reflect"
 import "core:strings"
 
-Value_Unmarshaler :: #type proc(v: json.Value, dst: any, allocator: runtime.Allocator) -> json.Unmarshal_Error
-
-@(private = "file")
-_value_unmarshalers: map[typeid]Value_Unmarshaler
-
-register_value_unmarshaler :: proc(tid: typeid, fn: Value_Unmarshaler) {
-	if tid == nil || fn == nil do return
-	if _value_unmarshalers == nil {
-		_value_unmarshalers = make(map[typeid]Value_Unmarshaler, runtime.default_allocator())
+// Returns the active variant typeid of an Odin union at `ptr`, handling both
+// tagged unions (tag sizes 1/2/4/8, `no_nil`) and single-variant pointer unions
+// (`Maybe(^T)` where `info.tag_type == nil`). Zero allocations.
+reflect_union_active_variant :: proc(ptr: rawptr, info: ^runtime.Type_Info_Union) -> (tid: typeid, is_nil: bool) {
+	if ptr == nil || info == nil || len(info.variants) == 0 do return nil, true
+	if info.tag_type == nil || reflect.type_info_union_is_pure_maybe(info^) {
+		// Single-variant pointer-like union (e.g. `Maybe(^T)`, `Maybe(cstring)`):
+		// no separate tag byte exists — non-nil iff stored pointer word != nil.
+		if (cast(^rawptr)ptr)^ == nil do return nil, true
+		return info.variants[0].id, false
 	}
-	_value_unmarshalers[tid] = fn
+	tag_ptr := rawptr(uintptr(ptr) + info.tag_offset)
+	tag: i64
+	switch info.tag_type.size {
+	case 1: tag = i64((cast(^u8)tag_ptr)^)
+	case 2: tag = i64((cast(^u16)tag_ptr)^)
+	case 4: tag = i64((cast(^u32)tag_ptr)^)
+	case 8: tag = i64((cast(^u64)tag_ptr)^)
+	case:   return nil, true
+	}
+	if !info.no_nil {
+		if tag == 0 do return nil, true
+		idx := int(tag - 1)
+		if idx < 0 || idx >= len(info.variants) do return nil, true
+		return info.variants[idx].id, false
+	}
+	idx := int(tag)
+	if idx < 0 || idx >= len(info.variants) do return nil, true
+	return info.variants[idx].id, false
 }
 
 type_reset_procs:       [TypeKey]proc(rawptr)
@@ -147,9 +165,11 @@ unmarshal_over_reset_object :: proc(
 ) -> json.Unmarshal_Error {
 	if !_needs_reset_defaults(tid) do return _unmarshal_plain(data, ptr, tid, spec, allocator)
 	key, _ := get_type_key_by_typeid(tid)
-	info := runtime.type_info_base(type_info_of(tid)).variant.(runtime.Type_Info_Struct)
+	info := runtime.type_info_base(type_info_of(tid)).variant.(^runtime.Type_Info_Struct)
 
+	prev_alloc := context.allocator
 	context.allocator = allocator
+	defer context.allocator = prev_alloc
 	ti := type_info_of(tid)
 	scratch, aerr := mem.alloc(ti.size, ti.align)
 	fmt.assertf(aerr == nil, "out of memory for a %v scratch", tid)
@@ -162,9 +182,8 @@ unmarshal_over_reset_object :: proc(
 	return nil
 }
 
-// unmarshal_over_reset for a caller that holds a json.Value: decodes directly
-// from the in-memory json.Value tree when supported, avoiding JSON text
-// re-marshaling and re-tokenization while preserving exact reset defaults.
+// unmarshal_over_reset for a caller that holds a json.Value (cold `.meta` /
+// settings / union JSON boundary only — binary scene/prefab paths use `Scene_TLV`).
 unmarshal_value_over_reset :: proc(
 	v: json.Value,
 	ptr: rawptr,
@@ -172,335 +191,13 @@ unmarshal_value_over_reset :: proc(
 	spec := json.DEFAULT_SPECIFICATION,
 	allocator := context.allocator,
 ) -> json.Unmarshal_Error {
-	if _value_unmarshalers != nil {
-		if fn, ok := _value_unmarshalers[tid]; ok && fn != nil {
-			return fn(v, any{ptr, tid}, allocator)
-		}
-	}
-
-	if _can_unmarshal_value_direct(tid) {
-		if !_needs_reset_defaults(tid) {
-			if handled, derr := _unmarshal_value_direct(v, ptr, tid, allocator); handled {
-				return derr
-			}
-		} else if obj, is_obj := v.(json.Object); is_obj {
-			key, _ := get_type_key_by_typeid(tid)
-			if len(obj) == 0 {
-				type_reset(key, ptr)
-				return nil
-			}
-			info := runtime.type_info_base(type_info_of(tid)).variant.(runtime.Type_Info_Struct)
-			prev_alloc := context.allocator
-			context.allocator = allocator
-			defer context.allocator = prev_alloc
-			ti := type_info_of(tid)
-			scratch, aerr := mem.alloc(ti.size, ti.align)
-			fmt.assertf(aerr == nil, "out of memory for a %v scratch", tid)
-			defer mem.free(scratch)
-			type_reset(key, scratch)
-			defer type_cleanup(key, scratch)
-
-			if handled, derr := _unmarshal_value_direct(v, ptr, tid, allocator); handled {
-				if derr != nil do return derr
-				_take_absent_fields(ptr, scratch, info, obj)
-				return nil
-			}
-			if key != INVALID_TYPE_KEY {
-				type_cleanup(key, ptr)
-			}
-		}
-	}
-
 	data, merr := json.marshal(v, {spec = .JSON}, context.temp_allocator)
 	if merr != nil do return json.Unmarshal_Data_Error.Invalid_Data
 	obj, is_obj := v.(json.Object)
 	if !is_obj {
-		// Not an object: the unmarshal reports what is wrong with it.
 		return _unmarshal_plain(data, ptr, tid, spec, allocator)
 	}
 	return unmarshal_over_reset_object(data, obj, ptr, tid, spec, allocator)
-}
-
-@(private = "file")
-_can_unmarshal_value_direct :: proc(tid: typeid, depth := 0) -> bool {
-	if tid == nil || depth > 24 do return false
-	if _value_unmarshalers != nil {
-		if fn, ok := _value_unmarshalers[tid]; ok && fn != nil {
-			return true
-		}
-	}
-	if json._user_unmarshalers != nil {
-		if fn, ok := json._user_unmarshalers[tid]; ok && fn != nil {
-			return false
-		}
-	}
-	if tid == typeid_of(json.Value) do return false
-
-	ti := type_info_of(tid)
-	if ti == nil do return false
-	base := runtime.type_info_base(ti)
-	#partial switch v in base.variant {
-	case runtime.Type_Info_Boolean, runtime.Type_Info_Float:
-		return true
-	case runtime.Type_Info_Integer:
-		return v.endianness == .Platform && ti.size <= 8
-	case runtime.Type_Info_String:
-		return !v.is_cstring
-	case runtime.Type_Info_Enum:
-		return v.base != nil && runtime.type_info_base(v.base).size <= 8
-	case runtime.Type_Info_Array:
-		return _can_unmarshal_value_direct(v.elem.id, depth + 1)
-	case runtime.Type_Info_Slice:
-		return _can_unmarshal_value_direct(v.elem.id, depth + 1)
-	case runtime.Type_Info_Dynamic_Array:
-		return _can_unmarshal_value_direct(v.elem.id, depth + 1)
-	case runtime.Type_Info_Struct:
-		if .raw_union in v.flags do return false
-		for i in 0 ..< int(v.field_count) {
-			if !_can_unmarshal_value_direct(v.types[i].id, depth + 1) do return false
-		}
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-_write_int_to_ptr :: proc(ptr: rawptr, size: int, signed: bool, val: i64) -> bool {
-	switch size {
-	case 1:
-		if signed { (cast(^i8)ptr)^ = i8(val) } else { (cast(^u8)ptr)^ = u8(val) }
-	case 2:
-		if signed { (cast(^i16)ptr)^ = i16(val) } else { (cast(^u16)ptr)^ = u16(val) }
-	case 4:
-		if signed { (cast(^i32)ptr)^ = i32(val) } else { (cast(^u32)ptr)^ = u32(val) }
-	case 8:
-		if signed { (cast(^i64)ptr)^ = val } else { (cast(^u64)ptr)^ = u64(val) }
-	case:
-		return false
-	}
-	return true
-}
-
-@(private = "file")
-_write_float_to_ptr :: proc(ptr: rawptr, size: int, val: f64) -> bool {
-	switch size {
-	case 2:
-		(cast(^f16)ptr)^ = f16(val)
-	case 4:
-		(cast(^f32)ptr)^ = f32(val)
-	case 8:
-		(cast(^f64)ptr)^ = val
-	case:
-		return false
-	}
-	return true
-}
-
-@(private = "file")
-_write_bool_to_ptr :: proc(ptr: rawptr, size: int, b: bool) -> bool {
-	switch size {
-	case 1:
-		(cast(^u8)ptr)^ = b ? 1 : 0
-	case 2:
-		(cast(^u16)ptr)^ = b ? 1 : 0
-	case 4:
-		(cast(^u32)ptr)^ = b ? 1 : 0
-	case 8:
-		(cast(^u64)ptr)^ = b ? 1 : 0
-	case:
-		return false
-	}
-	return true
-}
-
-@(private = "file")
-_unmarshal_value_direct :: proc(
-	v: json.Value,
-	ptr: rawptr,
-	tid: typeid,
-	allocator: runtime.Allocator,
-) -> (handled: bool, err: json.Unmarshal_Error) {
-	if tid == nil || ptr == nil do return false, nil
-	if _value_unmarshalers != nil {
-		if fn, ok := _value_unmarshalers[tid]; ok && fn != nil {
-			return true, fn(v, any{ptr, tid}, allocator)
-		}
-	}
-	if json._user_unmarshalers != nil {
-		if fn, ok := json._user_unmarshalers[tid]; ok && fn != nil {
-			return false, nil
-		}
-	}
-
-	ti := type_info_of(tid)
-	base := runtime.type_info_base(ti)
-
-	if v == nil {
-		mem.zero(ptr, ti.size)
-		return true, nil
-	}
-	if _, is_null := v.(json.Null); is_null {
-		mem.zero(ptr, ti.size)
-		return true, nil
-	}
-
-	#partial switch info in base.variant {
-	case runtime.Type_Info_Boolean:
-		b, ok := v.(json.Boolean)
-		if !ok do return true, json.Unmarshal_Data_Error.Invalid_Data
-		if !_write_bool_to_ptr(ptr, ti.size, b) do return false, nil
-		return true, nil
-
-	case runtime.Type_Info_Integer:
-		if info.endianness != .Platform || ti.size > 8 do return false, nil
-		#partial switch iv in v {
-		case json.Integer:
-			_ = _write_int_to_ptr(ptr, ti.size, info.signed, i64(iv))
-			return true, nil
-		case json.Float:
-			_ = _write_int_to_ptr(ptr, ti.size, info.signed, i64(iv))
-			return true, nil
-		}
-		return true, json.Unmarshal_Data_Error.Invalid_Data
-
-	case runtime.Type_Info_Float:
-		#partial switch fv in v {
-		case json.Float:
-			if !_write_float_to_ptr(ptr, ti.size, f64(fv)) do return false, nil
-			return true, nil
-		case json.Integer:
-			if !_write_float_to_ptr(ptr, ti.size, f64(fv)) do return false, nil
-			return true, nil
-		}
-		return true, json.Unmarshal_Data_Error.Invalid_Data
-
-	case runtime.Type_Info_String:
-		if info.is_cstring do return false, nil
-		s, ok := v.(json.String)
-		if !ok do return true, json.Unmarshal_Data_Error.Invalid_Data
-		dst := cast(^string)ptr
-		dst^ = strings.clone(s, allocator)
-		return true, nil
-
-	case runtime.Type_Info_Enum:
-		ebase := runtime.type_info_base(info.base)
-		eint, is_int := ebase.variant.(runtime.Type_Info_Integer)
-		if !is_int || ebase.size > 8 do return false, nil
-		#partial switch ev in v {
-		case json.String:
-			for name, idx in info.names {
-				if name == ev {
-					_ = _write_int_to_ptr(ptr, ebase.size, eint.signed, i64(info.values[idx]))
-					return true, nil
-				}
-			}
-			return true, nil
-		case json.Integer:
-			_ = _write_int_to_ptr(ptr, ebase.size, eint.signed, i64(ev))
-			return true, nil
-		case json.Float:
-			_ = _write_int_to_ptr(ptr, ebase.size, eint.signed, i64(ev))
-			return true, nil
-		}
-		return true, json.Unmarshal_Data_Error.Invalid_Data
-
-	case runtime.Type_Info_Array:
-		arr, ok := v.(json.Array)
-		if !ok do return true, json.Unmarshal_Data_Error.Invalid_Data
-		if len(arr) > info.count do return true, json.Unmarshal_Data_Error.Invalid_Data
-		for elem_v, i in arr {
-			elem_ptr := rawptr(uintptr(ptr) + uintptr(i * info.elem_size))
-			eh, eerr := _unmarshal_value_direct(elem_v, elem_ptr, info.elem.id, allocator)
-			if !eh do return false, nil
-			if eerr != nil do return true, eerr
-		}
-		return true, nil
-
-	case runtime.Type_Info_Slice:
-		arr, ok := v.(json.Array)
-		if !ok do return true, json.Unmarshal_Data_Error.Invalid_Data
-		raw := cast(^mem.Raw_Slice)ptr
-		if len(arr) == 0 {
-			raw.data = nil
-			raw.len = 0
-			return true, nil
-		}
-		buf, berr := mem.alloc_bytes(len(arr) * info.elem_size, info.elem.align, allocator)
-		if berr != nil do return true, json.Unmarshal_Data_Error.Invalid_Data
-		mem.zero_slice(buf)
-		raw.data = raw_data(buf)
-		raw.len = len(arr)
-		for elem_v, i in arr {
-			elem_ptr := rawptr(uintptr(raw.data) + uintptr(i * info.elem_size))
-			eh, eerr := _unmarshal_value_direct(elem_v, elem_ptr, info.elem.id, allocator)
-			if !eh {
-				mem.free_bytes(buf, allocator)
-				raw^ = {}
-				return false, nil
-			}
-			if eerr != nil do return true, eerr
-		}
-		return true, nil
-
-	case runtime.Type_Info_Dynamic_Array:
-		arr, ok := v.(json.Array)
-		if !ok do return true, json.Unmarshal_Data_Error.Invalid_Data
-		raw := cast(^mem.Raw_Dynamic_Array)ptr
-		raw.allocator = allocator
-		if len(arr) == 0 {
-			raw.data = nil
-			raw.len = 0
-			raw.cap = 0
-			return true, nil
-		}
-		buf, berr := mem.alloc_bytes(len(arr) * info.elem_size, info.elem.align, allocator)
-		if berr != nil do return true, json.Unmarshal_Data_Error.Invalid_Data
-		mem.zero_slice(buf)
-		raw.data = raw_data(buf)
-		raw.len = len(arr)
-		raw.cap = len(arr)
-		for elem_v, i in arr {
-			elem_ptr := rawptr(uintptr(raw.data) + uintptr(i * info.elem_size))
-			eh, eerr := _unmarshal_value_direct(elem_v, elem_ptr, info.elem.id, allocator)
-			if !eh {
-				mem.free_bytes(buf, allocator)
-				raw^ = {allocator = allocator}
-				return false, nil
-			}
-			if eerr != nil do return true, eerr
-		}
-		return true, nil
-
-	case runtime.Type_Info_Struct:
-		if .raw_union in info.flags do return false, nil
-		obj, ok := v.(json.Object)
-		if !ok do return true, json.Unmarshal_Data_Error.Invalid_Data
-		for i in 0 ..< int(info.field_count) {
-			off := info.offsets[i]
-			ftype := info.types[i]
-			name := info.names[i]
-			if (.Using in info.field_flags[i]) && name == "_" {
-				if _, is_sub := runtime.type_info_base(ftype).variant.(runtime.Type_Info_Struct); is_sub {
-					eh, eerr := _unmarshal_value_direct(v, rawptr(uintptr(ptr) + off), ftype.id, allocator)
-					if !eh do return false, nil
-					if eerr != nil do return true, eerr
-					continue
-				}
-			}
-			json_name := reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "json")
-			if comma := strings.index_byte(json_name, ','); comma >= 0 do json_name = json_name[:comma]
-			if json_name == "-" do continue
-			if json_name == "" do json_name = name
-			if fv, has := obj[json_name]; has {
-				eh, eerr := _unmarshal_value_direct(fv, rawptr(uintptr(ptr) + off), ftype.id, allocator)
-				if !eh do return false, nil
-				if eerr != nil do return true, eerr
-			}
-		}
-		return true, nil
-	}
-
-	return false, nil
 }
 
 // True when a load of `tid` keeps reset defaults for absent fields: the
@@ -510,7 +207,7 @@ _needs_reset_defaults :: proc(tid: typeid) -> bool {
 	if !serialization_settings.load_defaults_for_missing_fields do return false
 	key, keyed := get_type_key_by_typeid(tid)
 	if !keyed || !type_has_reset(key) do return false
-	_, is_struct := runtime.type_info_base(type_info_of(tid)).variant.(runtime.Type_Info_Struct)
+	_, is_struct := runtime.type_info_base(type_info_of(tid)).variant.(^runtime.Type_Info_Struct)
 	return is_struct
 }
 
@@ -531,25 +228,40 @@ _unmarshal_plain :: proc(
 	return json.unmarshal_any(data, any{&pp, ptr_tid}, spec, allocator)
 }
 
+// Returns true when a struct field tag marks it as transient/non-serialized runtime state
+// (Haati's clean zero-JSON `transient` tag or legacy Odin `json:"-"`).
+struct_tag_is_transient :: proc(raw_tag: string) -> bool {
+	if raw_tag == "" do return false
+	s := reflect.Struct_Tag(raw_tag)
+	if _, has_tr := reflect.struct_tag_lookup(s, "transient"); has_tr do return true
+	for tok in strings.fields(raw_tag, context.temp_allocator) {
+		if tok == "transient" do return true
+	}
+	if jv, ok := reflect.struct_tag_lookup(s, "json"); ok {
+		return jv == "-" || strings.has_prefix(jv, "-,")
+	}
+	return false
+}
+
 // Swaps every field of `dst` the JSON object does not name with the same field
 // of `src`. The names follow json.unmarshal: the `json` tag's name, else the
 // field name, and the fields of a `using _:` field sit in the parent object.
-// A `json:"-"` field is never in the data, so it always takes `src`'s value.
+// A `transient` (or `json:"-"`) field is never in the data, so it always takes `src`'s value.
 @(private = "file")
-_take_absent_fields :: proc(dst, src: rawptr, info: runtime.Type_Info_Struct, obj: json.Object) {
+_take_absent_fields :: proc(dst, src: rawptr, info: ^runtime.Type_Info_Struct, obj: json.Object) {
 	for i in 0 ..< int(info.field_count) {
 		off := info.offsets[i]
 		ftype := info.types[i]
 		name := info.names[i]
 		if (.Using in info.field_flags[i]) && name == "_" {
-			if sub, ok := runtime.type_info_base(ftype).variant.(runtime.Type_Info_Struct); ok {
+			if sub, ok := runtime.type_info_base(ftype).variant.(^runtime.Type_Info_Struct); ok {
 				_take_absent_fields(rawptr(uintptr(dst) + off), rawptr(uintptr(src) + off), sub, obj)
 				continue
 			}
 		}
-		json_name := reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "json")
-		if comma := strings.index_byte(json_name, ','); comma >= 0 do json_name = json_name[:comma]
-		if json_name != "-" {
+		if !struct_tag_is_transient(info.tags[i]) {
+			json_name := reflect.struct_tag_get(reflect.Struct_Tag(info.tags[i]), "json")
+			if comma := strings.index_byte(json_name, ','); comma >= 0 do json_name = json_name[:comma]
 			if json_name == "" do json_name = name
 			if json_name in obj do continue
 		}

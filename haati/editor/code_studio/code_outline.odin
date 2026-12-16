@@ -47,28 +47,80 @@ is_valid_odin_ident :: #force_inline proc(s: string) -> bool {
 	return true
 }
 
+is_odin_keyword :: proc(s: string) -> bool {
+	switch s {
+	case "import", "foreign", "package", "typeid", "when", "where",
+	     "if", "else", "for", "switch", "in", "not_in", "do", "case",
+	     "break", "continue", "fallthrough", "defer", "return",
+	     "proc", "struct", "union", "enum", "bit_field", "bit_set",
+	     "map", "dynamic", "auto_cast", "cast", "transmute", "distinct",
+	     "using", "context", "or_else", "or_return", "or_break", "or_continue",
+	     "asm", "matrix", "nil", "true", "false":
+		return true
+	}
+	return false
+}
+
 sanitize_odin_ident :: proc(raw: string, allocator := context.temp_allocator) -> string {
-	sb := strings.builder_make(allocator)
-	for i in 0 ..< len(raw) {
-		c := raw[i]
-		if (i == 0 ? is_odin_ident_start(c) : is_odin_ident_char(c)) {
-			strings.write_byte(&sb, c)
-		} else {
-			strings.write_byte(&sb, '_')
+	sb := strings.builder_make(0, max(len(raw) + 4, 8), allocator)
+	if len(raw) > 0 && raw[0] >= '0' && raw[0] <= '9' {
+		strings.write_byte(&sb, '_')
+		for i in 0 ..< len(raw) {
+			c := raw[i]
+			strings.write_byte(&sb, is_odin_ident_char(c) ? c : '_')
+		}
+	} else {
+		for i in 0 ..< len(raw) {
+			c := raw[i]
+			if (i == 0 ? is_odin_ident_start(c) : is_odin_ident_char(c)) {
+				strings.write_byte(&sb, c)
+			} else {
+				strings.write_byte(&sb, '_')
+			}
 		}
 	}
 	res := strings.to_string(sb)
-	return len(res) > 0 ? res : "unnamed"
+	if len(res) == 0 || res == "_" {
+		strings.builder_reset(&sb)
+		strings.write_string(&sb, "unnamed")
+		return strings.to_string(sb)
+	}
+	if is_odin_keyword(res) {
+		strings.write_string(&sb, "_var")
+		return strings.to_string(sb)
+	}
+	return res
 }
 
-// Extracts `receiver` before `.` or `^.` immediately preceding `ident_start`, ignoring `..` / `..<` ranges.
+// Extracts `receiver` before `.` / `^.` / `[idx].` / `().` immediately preceding `ident_start`, ignoring `..` / `..<` ranges.
 extract_dot_receiver_before :: proc(src: string, ident_start: int) -> string {
 	dot_idx := ident_start - 1
 	if dot_idx < 0 || dot_idx >= len(src) || src[dot_idx] != '.' do return ""
 	if dot_idx > 0 && src[dot_idx - 1] == '.' do return ""
 	rec_end := dot_idx
-	if rec_end > 0 && src[rec_end - 1] == '^' {
-		rec_end -= 1
+	// Strip trailing pointer deref `^`, balanced indexers `[...]`, and balanced calls `(...)`
+	for rec_end > 0 {
+		ch := src[rec_end - 1]
+		if ch == '^' {
+			rec_end -= 1
+			continue
+		}
+		if ch == ']' || ch == ')' {
+			open_ch := ch == ']' ? byte('[') : byte('(')
+			depth := 1
+			k := rec_end - 2
+			for k >= 0 && depth > 0 {
+				if src[k] == ch do depth += 1
+				else if src[k] == open_ch do depth -= 1
+				k -= 1
+			}
+			if depth == 0 {
+				rec_end = k + 1
+				continue
+			}
+			break
+		}
+		break
 	}
 	rec_start := rec_end
 	for rec_start > 0 && is_odin_ident_char(src[rec_start - 1]) {
@@ -88,16 +140,8 @@ odin_ident_at :: proc(line: string, col: int) -> (ident: string, receiver: strin
 }
 
 extract_odin_package_name :: proc(src: string) -> string {
-	for raw_ln in strings.split_lines(src, context.temp_allocator) {
-		ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
-		if strings.has_prefix(ln, "package ") {
-			rest := strings.trim_space(ln[len("package "):])
-			end := 0
-			for end < len(rest) && is_odin_ident_char(rest[end]) {
-				end += 1
-			}
-			if end > 0 do return rest[:end]
-		}
+	if pkg, _, ok := engine.extract_odin_package_name(src, context.temp_allocator); ok && pkg != "" {
+		return pkg
 	}
 	return "main"
 }
@@ -110,10 +154,46 @@ extract_odin_outline_symbols :: proc(src: string, allocator := context.temp_allo
 
 	for i in 0 ..< len(lines) {
 		ln := strings.trim_space(strings.trim_suffix(lines[i], "\r"))
-		if ln == "" || strings.has_prefix(ln, "//") || strings.has_prefix(ln, "@(") do continue
+		if ln == "" || strings.has_prefix(ln, "//") do continue
 		// Only consider unindented top-level declarations
 		raw_no_cr := strings.trim_suffix(lines[i], "\r")
 		if len(raw_no_cr) > 0 && (raw_no_cr[0] == ' ' || raw_no_cr[0] == '\t') do continue
+
+		// Strip leading inline attributes on the same line (e.g. `@(event = "custom") on_inline :: proc() {}`)
+		inline_hot := false
+		for strings.has_prefix(ln, "@") {
+			if len(ln) >= 2 && ln[1] == '(' {
+				depth := 0
+				in_s := false
+				end_attr := -1
+				for ci := 1; ci < len(ln); ci += 1 {
+					c := ln[ci]
+					if in_s {
+						if c == '\\' && ci + 1 < len(ln) { ci += 1; continue }
+						if c == '"' do in_s = false
+						continue
+					}
+					if c == '"' { in_s = true; continue }
+					if c == '(' do depth += 1
+					else if c == ')' {
+						depth -= 1
+						if depth == 0 { end_attr = ci + 1; break }
+					}
+				}
+				if end_attr <= 0 {
+					ln = ""
+					break
+				}
+				if strings.contains(ln[:end_attr], "hot_proc") do inline_hot = true
+				ln = strings.trim_space(ln[end_attr:])
+			} else {
+				sp := 1
+				for sp < len(ln) && is_odin_ident_char(ln[sp]) do sp += 1
+				if strings.contains(ln[:sp], "hot_proc") do inline_hot = true
+				ln = strings.trim_space(ln[sp:])
+			}
+		}
+		if ln == "" do continue
 
 		cc := strings.index(ln, "::")
 		if cc <= 0 do continue
@@ -142,7 +222,7 @@ extract_odin_outline_symbols :: proc(src: string, allocator := context.temp_allo
 		if !matched do continue
 
 		// Walk upward past `@(...)` attributes to gather `//` doc-comments AND detect `@(hot_proc)`!
-		is_hot := false
+		is_hot := inline_hot
 		scan   := i - 1
 		for scan >= 0 {
 			prev := strings.trim_space(strings.trim_suffix(lines[scan], "\r"))
@@ -235,43 +315,4 @@ enclosing_odin_symbol_at_line :: proc(symbols: []Outline_Symbol, caret_line: int
 		return symbols[best_idx].name, symbols[best_idx].kind, true
 	}
 	return "", .Proc, false
-}
-
-// Moves the line containing `cursor_pos` up (`dir = -1`) or down (`dir = +1`), preserving caret column!
-move_line_in_source :: proc(src: string, cursor_pos: int, dir: int, allocator := context.temp_allocator) -> (updated: string, new_cursor_pos: int, changed: bool) {
-	if len(src) == 0 || (dir != -1 && dir != 1) do return src, cursor_pos, false
-	cpos := clamp(cursor_pos, 0, len(src))
-	lines := strings.split_lines(src, context.temp_allocator)
-	if len(lines) <= 1 do return src, cursor_pos, false
-
-	// Locate current line index and column offset
-	off := 0
-	cur_idx := 0
-	col_off := 0
-	for ln, i in lines {
-		ln_len := len(ln)
-		if cpos <= off + ln_len || i == len(lines) - 1 {
-			cur_idx = i
-			col_off = clamp(cpos - off, 0, ln_len)
-			break
-		}
-		off += ln_len + 1
-	}
-
-	target_idx := cur_idx + dir
-	if target_idx < 0 || target_idx >= len(lines) do return src, cursor_pos, false
-
-	// Swap lines
-	lines[cur_idx], lines[target_idx] = lines[target_idx], lines[cur_idx]
-
-	sb := strings.builder_make(0, len(src) + 4, allocator)
-	new_cpos := 0
-	for ln, i in lines {
-		if i > 0 do strings.write_byte(&sb, '\n')
-		if i == target_idx {
-			new_cpos = strings.builder_len(sb) + min(col_off, len(ln))
-		}
-		strings.write_string(&sb, ln)
-	}
-	return strings.to_string(sb), new_cpos, true
 }

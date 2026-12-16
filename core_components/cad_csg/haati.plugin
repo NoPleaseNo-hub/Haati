@@ -1,0 +1,4 @@
+name = cad_csg
+guid = c4d8b102-7a91-4f58-8e12-65a30198f4d1
+description = Core FMesh (Faker Mesh), AutoCAD Precision Blockout & Runtime Destructible CSG
+dependencies = physics3d, physics_sdf

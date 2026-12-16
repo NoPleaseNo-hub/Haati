@@ -22,7 +22,6 @@ package adversarial_tests
 import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/endian"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:hash"
@@ -298,11 +297,9 @@ adversarial_2000_entity_real_frame_spike_and_alloc_hunter :: proc(t: ^testing.T)
 adversarial_transform_nan_inf_overflow_and_cycle_torture :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc)
+	tc := common.test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	root_h := engine.Transform_Handle(tc.scene.root.handle)
 	a := engine.transform_new("Cycle_A", root_h)
@@ -627,11 +624,9 @@ _snap_result_worker :: proc(raw: rawptr) {
 adversarial_concurrent_async_scene_snapshot_vs_main_mutation_race :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc)
+	tc := common.test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	root_h := engine.Transform_Handle(tc.scene.root.handle)
 	nodes := make([dynamic]engine.Transform_Handle, 0, 64)
@@ -659,7 +654,7 @@ adversarial_concurrent_async_scene_snapshot_vs_main_mutation_race :: proc(t: ^te
 	append(&ns.overrides, engine.Override{
 		target        = engine.PPtr{guid = engine.Asset_GUID(prefab_id), local_id = 42},
 		property_path = strings.clone("speed"),
-		value         = json.Integer(99),
+		value         = engine.tlv_make_int(99),
 	})
 	append(&tc.scene.nested_scenes, ns)
 
@@ -691,7 +686,8 @@ adversarial_concurrent_async_scene_snapshot_vs_main_mutation_race :: proc(t: ^te
 		extra := engine.transform_new("TransientSpawn", nodes[0])
 		engine.transform_destroy(extra)
 		if len(tc.scene.nested_scenes) > 0 && len(tc.scene.nested_scenes[0].overrides) > 0 {
-			tc.scene.nested_scenes[0].overrides[0].value = json.Integer(round + 100)
+			delete(tc.scene.nested_scenes[0].overrides[0].value)
+			tc.scene.nested_scenes[0].overrides[0].value = engine.tlv_make_int(i64(round + 100))
 		}
 
 		free_all(context.temp_allocator)
@@ -762,9 +758,9 @@ adversarial_shm_stuck_seqlock_and_path_chaos :: proc(t: ^testing.T) {
 	// Path/VFS chaos: missing files, dangling symlink cleanup, normalized dot-dot paths.
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
 	sandbox, _ := filepath.join({repo_root, "builds", fmt.tprintf("_adv_vfs_%d", os.get_pid())}, context.temp_allocator)
-	_ = os.remove_all(sandbox)
+	common.remove_tree(sandbox)
 	_ = os.make_directory_all(sandbox)
-	defer _ = os.remove_all(sandbox)
+	defer common.remove_tree(sandbox)
 
 	missing_p, _ := filepath.join({sandbox, "nonexistent", "dir", "Ghost.odin"}, context.temp_allocator)
 	testing.expect(t, !engine.vfs_exists(missing_p), "vfs_exists must return false for missing nested files")
@@ -782,10 +778,12 @@ adversarial_shm_stuck_seqlock_and_path_chaos :: proc(t: ^testing.T) {
 	link_target, _ := filepath.join({sandbox, "link_tgt"}, context.temp_allocator)
 	link_src, _ := filepath.join({sandbox, "link_src"}, context.temp_allocator)
 	_ = os.make_directory_all(link_target)
-	if engine.os_create_dir_link(link_src, link_target) {
+	link_created := engine.os_create_dir_link(link_src, link_target)
+	testing.expect(t, link_created, "os_create_dir_link must create directory junction/symlink for dangling link test")
+	if link_created {
 		_ = os.remove_all(link_target)
 		testing.expect(t, !engine.vfs_exists(fmt.tprintf("%s/missing.odin", link_src)), "dangling directory link must not panic VFS")
-		_ = engine.os_remove_dir_link(link_src)
+		testing.expect(t, engine.os_remove_dir_link(link_src), "os_remove_dir_link must remove dangling junction/symlink")
 	}
 }
 
@@ -890,11 +888,9 @@ adversarial_world_sdf_and_brickmap_500_hull_no_hitch_gate :: proc(t: ^testing.T)
 		engine.world_sdf_reset()
 	}
 
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc)
+	tc := common.test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 	defer physics3d.physics_shutdown()
 
 	engine.graphics_settings.gi_solver_mode = .Cascaded_SDFGI

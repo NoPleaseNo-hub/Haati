@@ -18,10 +18,8 @@ package asset_pipeline
 // engine (asset_importer_mesh.odin) — runtime mesh loading reads it.
 
 import cgltf "vendor:cgltf"
-import "core:encoding/json"
 import "core:fmt"
 import "core:math/linalg"
-import "core:os"
 import "core:strings"
 import "haati:engine"
 import gfx "haati:engine/gfx"
@@ -59,10 +57,13 @@ _import_mesh :: proc(source_path: string, artifact_path: string, settings: rawpt
         cgltf.node_transform_world(&node, &world_flat[0])
         world := transmute(matrix[4, 4]f32)world_flat // cgltf is column-major, same as Odin
 
-        // One skin per artifact. A file with several skinned characters is a
-        // scene, not a mesh — extract it and each character gets its own.
-        if node.skin != nil do _mesh_take_skin(&whole, node.skin, scale)
-        if !_mesh_append_mesh(&whole, node.mesh, world, scale, source_path, node.skin) do return false
+        // Merge skin joints (deduplicated by cgltf node pointer) and remap JOINTS_0 indices
+        // so multi-skin glTF whole-model imports (`part == 0`) never cross-corrupt palettes.
+        joint_remap: []u16
+        if node.skin != nil {
+            joint_remap = _mesh_take_skin(&whole, node.skin, scale)
+        }
+        if !_mesh_append_mesh(&whole, node.mesh, world, scale, source_path, node.skin, joint_remap) do return false
     }
 
     total_indices := 0
@@ -93,7 +94,7 @@ _import_mesh :: proc(source_path: string, artifact_path: string, settings: rawpt
                 break
             }
         }
-        if part_skin != nil do _mesh_take_skin(&part, part_skin, scale)
+        if part_skin != nil do _ = _mesh_take_skin(&part, part_skin, scale)
         if !_mesh_append_mesh(&part, &mesh, linalg.MATRIX4F32_IDENTITY, scale, source_path, part_skin) do return false
         if len(part.vertices) == 0 do continue
         part_path := engine.mesh_part_artifact_path(artifact_path, mi, context.temp_allocator)
@@ -115,12 +116,12 @@ _import_mesh :: proc(source_path: string, artifact_path: string, settings: rawpt
             out := engine.mesh_clip_artifact_path(artifact_path, ai, context.temp_allocator)
             // The clip's settings from the meta, matched by name (the list is
             // rebuilt below, so this reads the incoming one).
-            clip_settings: json.Value
+            clip_settings: engine.Opaque_TLV
             if settings != nil {
                 name := an.name != nil ? string(an.name) : fmt.tprintf("anim_%d", ai)
                 for c in (cast(^engine.MeshSettings)settings).clips do if c.name == name { clip_settings = c.settings; break }
             }
-            if !gltf_clip_baker(data, &an, clip_settings, out) {
+            if !gltf_clip_baker(data, &an, clip_settings, out, scale) {
                 fmt.printf("[Pipeline] Failed to bake clip %d of %s\n", ai, source_path)
                 return false
             }
@@ -182,27 +183,97 @@ _import_mesh :: proc(source_path: string, artifact_path: string, settings: rawpt
 @(private = "file")
 _mesh_build_make :: proc() -> _Mesh_Build {
     return {
-        vertices      = make([dynamic]gfx.Vertex, context.temp_allocator),
-        buckets       = make([dynamic]_Submesh_Bucket, context.temp_allocator),
-        skin          = nil, // stays nil until a skin is taken
-        joint_names   = make([dynamic]string, context.temp_allocator),
-        inverse_binds = make([dynamic]matrix[4, 4]f32, context.temp_allocator),
+        vertices         = make([dynamic]gfx.Vertex, context.temp_allocator),
+        buckets          = make([dynamic]_Submesh_Bucket, context.temp_allocator),
+        skin             = nil, // stays nil until a skin is taken
+        joint_names      = make([dynamic]string, context.temp_allocator),
+        inverse_binds    = make([dynamic]matrix[4, 4]f32, context.temp_allocator),
+        parent_indices   = make([dynamic]i16, context.temp_allocator),
+        topo_order       = make([dynamic]u16, context.temp_allocator),
+        rest_local_pos   = make([dynamic][3]f32, context.temp_allocator),
+        rest_local_rot   = make([dynamic][4]f32, context.temp_allocator),
+        rest_local_scale = make([dynamic][3]f32, context.temp_allocator),
     }
 }
 
-// Record a skin's joints on the build: their names, which is how a joint finds
-// its transform at bind time, and their inverse bind matrices.
-//
-// The translation part of an inverse bind matrix is in the file's units, so it
-// scales with the import scale exactly as vertex positions do. Missing it puts
-// every joint at the wrong offset and the mesh turns inside out.
 @(private = "file")
-_mesh_take_skin :: proc(build: ^_Mesh_Build, skin: ^cgltf.skin, scale: f32) {
-    if build.skin != nil do return // first skin wins
-    build.skin = make([dynamic]engine.Mesh_Skin_Vertex, context.temp_allocator)
+_normalize_quat_xyzw :: proc(q: [4]f32) -> [4]f32 {
+    len_sq := q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if len_sq > 1e-12 {
+        return q / linalg.sqrt(len_sq)
+    }
+    return {0, 0, 0, 1}
+}
+
+@(private = "file")
+_decompose_trs :: proc(m: matrix[4, 4]f32) -> (pos: [3]f32, rot: [4]f32, scl: [3]f32) {
+    pos = m[3].xyz
+    c0 := m[0].xyz
+    c1 := m[1].xyz
+    c2 := m[2].xyz
+    sx := linalg.length(c0)
+    sy := linalg.length(c1)
+    sz := linalg.length(c2)
+    // Flip Z axis on negative-determinant bases so rotation_from_matrix3 stays orthonormal (+1 det).
+    if linalg.dot(linalg.cross(c0, c1), c2) < 0 {
+        sz = -sz
+        c2 = -c2
+    }
+    scl = {sx, sy, sz}
+    r0 := (c0 / sx) if abs(sx) > 1e-6 else [3]f32{1, 0, 0}
+    r1 := (c1 / sy) if abs(sy) > 1e-6 else [3]f32{0, 1, 0}
+    r2 := (c2 / abs(sz)) if abs(sz) > 1e-6 else [3]f32{0, 0, 1}
+    rot_mat := matrix[3, 3]f32{
+        r0.x, r1.x, r2.x,
+        r0.y, r1.y, r2.y,
+        r0.z, r1.z, r2.z,
+    }
+    rot = _normalize_quat_xyzw(engine.quat_from_native(linalg.quaternion_from_matrix3(rot_mat)))
+    return pos, rot, scl
+}
+
+// Record a skin's joints, inverse binds, and embedded hierarchy/rest TRS on the
+// build. Vertex `JOINTS_0` indices index `skin.joints`, so skin joint order is
+// preserved and `topo_order` stores parent-before-child evaluation order.
+@(private = "file")
+_mesh_take_skin :: proc(build: ^_Mesh_Build, skin: ^cgltf.skin, scale: f32) -> (joint_remap: []u16) {
+    if skin == nil || len(skin.joints) == 0 do return nil
+    if build.skin == nil {
+        build.skin = make([dynamic]engine.Mesh_Skin_Vertex, context.temp_allocator)
+        build.skin_node_to_idx = make(map[^cgltf.node]i16, max(len(skin.joints) * 2, 16), context.temp_allocator)
+        build.skin_nodes = make([dynamic]^cgltf.node, 0, len(skin.joints), context.temp_allocator)
+    }
+
+    j_count := len(skin.joints)
+    remap := make([]u16, j_count, context.temp_allocator)
+    identity := true
+    added_any := false
+
+    // Pass 1: register any new joint nodes from `skin` into `build` so parent lookup sees them all.
+    new_local_indices := make([dynamic]int, 0, j_count, context.temp_allocator)
     for joint, ji in skin.joints {
+        if existing, ok := build.skin_node_to_idx[joint]; ok {
+            remap[ji] = u16(existing)
+            if int(existing) != ji do identity = false
+        } else {
+            new_idx := len(build.skin_nodes)
+            build.skin_node_to_idx[joint] = i16(new_idx)
+            append(&build.skin_nodes, joint)
+            remap[ji] = u16(new_idx)
+            if new_idx != ji do identity = false
+            append(&new_local_indices, ji)
+            added_any = true
+        }
+    }
+
+    if !added_any {
+        return identity ? nil : remap
+    }
+
+    for ji in new_local_indices {
+        joint := skin.joints[ji]
         name := joint.name != nil ? string(joint.name) : ""
-        if name == "" do name = fmt.tprintf("joint_%d", ji)
+        if name == "" do name = fmt.tprintf("joint_%d", int(remap[ji]))
         append(&build.joint_names, name)
 
         m := linalg.MATRIX4F32_IDENTITY
@@ -216,6 +287,91 @@ _mesh_take_skin :: proc(build: ^_Mesh_Build, skin: ^cgltf.skin, scale: f32) {
         m[2, 3] *= scale
         append(&build.inverse_binds, m)
     }
+
+    // Recompute parent links and rest local TRS across ALL merged skin joints so a subset skin
+    // appearing before the full-body skin never leaves shared joints orphaned from later-added parents.
+    total_j := len(build.skin_nodes)
+    clear(&build.parent_indices)
+    clear(&build.rest_local_pos)
+    clear(&build.rest_local_rot)
+    clear(&build.rest_local_scale)
+    for joint in build.skin_nodes {
+        p_idx: i16 = -1
+        curr := joint.parent
+        for curr != nil {
+            if idx, ok := build.skin_node_to_idx[curr]; ok {
+                p_idx = idx
+                break
+            }
+            curr = curr.parent
+        }
+        append(&build.parent_indices, p_idx)
+
+        pos: [3]f32
+        rot: [4]f32 = {0, 0, 0, 1}
+        scl: [3]f32 = {1, 1, 1}
+        if p_idx >= 0 {
+            parent_node := build.skin_nodes[p_idx]
+            if joint.parent == parent_node {
+                if joint.has_matrix {
+                    lm := transmute(matrix[4, 4]f32)joint.matrix_
+                    pos, rot, scl = _decompose_trs(lm)
+                } else {
+                    if joint.has_translation do pos = joint.translation
+                    if joint.has_rotation do rot = _normalize_quat_xyzw(joint.rotation)
+                    if joint.has_scale do scl = joint.scale
+                }
+            } else {
+                // Fold intermediate non-joint nodes between parent joint and child joint.
+                pw_flat, cw_flat: [16]f32
+                cgltf.node_transform_world(parent_node, &pw_flat[0])
+                cgltf.node_transform_world(joint, &cw_flat[0])
+                pw := transmute(matrix[4, 4]f32)pw_flat
+                cw := transmute(matrix[4, 4]f32)cw_flat
+                pos, rot, scl = _decompose_trs(linalg.inverse(pw) * cw)
+            }
+        } else {
+            // Root skin joint: fold any non-joint Armature ancestor transform (e.g. Blender 0.01 scale / 90deg X).
+            w_flat: [16]f32
+            cgltf.node_transform_world(joint, &w_flat[0])
+            pos, rot, scl = _decompose_trs(transmute(matrix[4, 4]f32)w_flat)
+        }
+        // Uniform-scale conjugation S(s) * L * S(1/s) scales local translation by import_scale.
+        pos *= scale
+        append(&build.rest_local_pos, pos)
+        append(&build.rest_local_rot, rot)
+        append(&build.rest_local_scale, scl)
+    }
+
+    // Deterministic parent-before-child topological order across all merged joints.
+    clear(&build.topo_order)
+    if total_j > 0 {
+        placed := make([]bool, total_j, context.temp_allocator)
+        for len(build.topo_order) < total_j {
+            progressed := false
+            for ji in 0 ..< total_j {
+                if placed[ji] do continue
+                p := int(build.parent_indices[ji])
+                if p < 0 || placed[p] {
+                    placed[ji] = true
+                    append(&build.topo_order, u16(ji))
+                    progressed = true
+                }
+            }
+            if !progressed {
+                // Defensive cycle breaker so corrupt glTF graphs still remain valid.
+                for ji in 0 ..< total_j {
+                    if !placed[ji] {
+                        build.parent_indices[ji] = -1
+                        placed[ji] = true
+                        append(&build.topo_order, u16(ji))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return identity ? nil : remap
 }
 
 // One material-keyed index bucket (nil = "no material") of a build in flight.
@@ -232,15 +388,22 @@ _Mesh_Build :: struct {
     // stays parallel to `vertices` — a build that mixes skinned and static
     // primitives pads the static ones with a zero binding rather than going
     // ragged.
-    skin:          [dynamic]engine.Mesh_Skin_Vertex,
-    joint_names:   [dynamic]string,
-    inverse_binds: [dynamic]matrix[4, 4]f32,
+    skin:             [dynamic]engine.Mesh_Skin_Vertex,
+    skin_nodes:       [dynamic]^cgltf.node,
+    skin_node_to_idx: map[^cgltf.node]i16,
+    joint_names:      [dynamic]string,
+    inverse_binds:    [dynamic]matrix[4, 4]f32,
+    parent_indices:   [dynamic]i16,
+    topo_order:       [dynamic]u16,
+    rest_local_pos:   [dynamic][3]f32,
+    rest_local_rot:   [dynamic][4]f32,
+    rest_local_scale: [dynamic][3]f32,
 }
 
 // Append every triangle primitive of one glTF mesh through `world`, bucketing
 // indices by material (first appearance within this build). Returns false
 // only on hard import errors (Draco).
-_mesh_append_mesh :: proc(build: ^_Mesh_Build, mesh: ^cgltf.mesh, world: matrix[4, 4]f32, scale: f32, source_path: string, skin: ^cgltf.skin = nil) -> bool {
+_mesh_append_mesh :: proc(build: ^_Mesh_Build, mesh: ^cgltf.mesh, world: matrix[4, 4]f32, scale: f32, source_path: string, skin: ^cgltf.skin = nil, joint_remap: []u16 = nil) -> bool {
     // Rotation/scale part for normals (unlit shader — plain rotation is
     // fine; inverse-transpose only matters once lighting lands).
     normal_mat := matrix[3, 3]f32{
@@ -337,7 +500,14 @@ _mesh_append_mesh :: proc(build: ^_Mesh_Build, mesh: ^cgltf.mesh, world: matrix[
                 j: [4]u32
                 _ = cgltf.accessor_read_uint(joint_acc, vi, &j[0], 4)
                 _ = cgltf.accessor_read_float(weight_acc, vi, &sv.weights[0], 4)
-                for k in 0 ..< 4 do sv.joints[k] = u16(j[k])
+                for k in 0 ..< 4 {
+                    idx := int(j[k])
+                    if joint_remap != nil && idx >= 0 && idx < len(joint_remap) {
+                        sv.joints[k] = joint_remap[idx]
+                    } else {
+                        sv.joints[k] = u16(j[k])
+                    }
+                }
                 // A zero-weight vertex would vanish at the origin. Pin it to
                 // its first joint instead, which is what a rigid vertex means.
                 if sv.weights[0] + sv.weights[1] + sv.weights[2] + sv.weights[3] <= 0 {
@@ -363,7 +533,7 @@ _mesh_append_mesh :: proc(build: ^_Mesh_Build, mesh: ^cgltf.mesh, world: matrix[
                 append(&bucket.indices, base_vertex + vi)
             }
         }
-        if flip_winding {
+        if flip_winding && !skinned {
             for tri := first_index; tri + 2 < len(bucket.indices); tri += 3 {
                 bucket.indices[tri + 1], bucket.indices[tri + 2] = bucket.indices[tri + 2], bucket.indices[tri + 1]
             }
@@ -408,13 +578,14 @@ _mesh_write_artifact :: proc(path: string, build: ^_Mesh_Build) -> bool {
     }
 
     header := engine.Mesh_Artifact_Header{
-        vertex_count  = u32(len(vertices)),
-        index_count   = u32(len(indices)),
-        submesh_count = u32(len(submeshes)),
-        aabb_min      = vertices[0].position,
-        aabb_max      = vertices[0].position,
+        vertex_count     = u32(len(vertices)),
+        index_count      = u32(len(indices)),
+        submesh_count    = u32(len(submeshes)),
+        aabb_min         = vertices[0].position,
+        aabb_max         = vertices[0].position,
         joint_count      = skinned ? u32(len(build.joint_names)) : 0,
         joint_name_bytes = skinned ? u32(len(name_blob)) : 0,
+        morph_count      = 0,
     }
     copy(header.magic[:], engine.MESH_ARTIFACT_MAGIC)
     for &v in vertices {
@@ -436,10 +607,20 @@ _mesh_write_artifact :: proc(path: string, build: ^_Mesh_Build) -> bool {
         append(&blob, ..skin_bytes)
         ib_bytes := ([^]u8)(raw_data(build.inverse_binds))[:len(build.inverse_binds) * size_of(matrix[4, 4]f32)]
         append(&blob, ..ib_bytes)
+        pos_bytes := ([^]u8)(raw_data(build.rest_local_pos))[:len(build.rest_local_pos) * size_of([3]f32)]
+        append(&blob, ..pos_bytes)
+        rot_bytes := ([^]u8)(raw_data(build.rest_local_rot))[:len(build.rest_local_rot) * size_of([4]f32)]
+        append(&blob, ..rot_bytes)
+        scl_bytes := ([^]u8)(raw_data(build.rest_local_scale))[:len(build.rest_local_scale) * size_of([3]f32)]
+        append(&blob, ..scl_bytes)
+        par_bytes := ([^]u8)(raw_data(build.parent_indices))[:len(build.parent_indices) * size_of(i16)]
+        append(&blob, ..par_bytes)
+        topo_bytes := ([^]u8)(raw_data(build.topo_order))[:len(build.topo_order) * size_of(u16)]
+        append(&blob, ..topo_bytes)
         append(&blob, ..name_blob[:])
     }
 
-    if write_err := os.write_entire_file(path, blob[:]); write_err != nil {
+    if !engine.os_write_file_atomic(path, blob[:]) {
         fmt.printf("[Pipeline] Failed to write mesh artifact: %s\n", path)
         return false
     }

@@ -38,10 +38,16 @@ Pool :: struct($T: typeid, $N: int = MAX) {
     _pages:         [dynamic]^[POOL_PAGE_SIZE]_Pool_Slot(T),
     _overflow_used: u32,
     _overflow_free: [dynamic]u32,
+    allocator:      runtime.Allocator,
     count:          int,
 }
 
-pool_init :: proc(p: ^Pool($T, $N)) {
+@(private = "file")
+_pool_alloc :: #force_inline proc(p: ^Pool($T, $N)) -> runtime.Allocator {
+    return p.allocator.procedure != nil ? p.allocator : runtime.default_allocator()
+}
+
+pool_init :: proc(p: ^Pool($T, $N), allocator := context.allocator) {
     for i in 0..<N {
         p._freelist[i] = u32(i)
         p._slots[i].generation = 1
@@ -50,16 +56,25 @@ pool_init :: proc(p: ^Pool($T, $N)) {
     p._pages = nil
     p._overflow_used = 0
     p._overflow_free = nil
+    p.allocator = allocator
     p.count = 0
 }
 
 pool_free :: proc(p: ^Pool($T, $N)) {
     if p == nil do return
+    alloc := _pool_alloc(p)
     for page in p._pages {
-        if page != nil do free(page, runtime.default_allocator())
+        if page != nil do free(page, alloc)
     }
     delete(p._pages)
     delete(p._overflow_free)
+    for i in 0..<N {
+        p._slots[i].alive = false
+        p._slots[i].generation += 1
+        if p._slots[i].generation == 0 do p._slots[i].generation = 1
+        p._freelist[i] = u32(i)
+    }
+    p._free_head = N - 1
     p._pages = nil
     p._overflow_used = 0
     p._overflow_free = nil
@@ -94,7 +109,7 @@ pool_create :: proc(p: ^Pool($T, $N)) -> (Handle, ^T) {
         return handle, &slot.data
     }
 
-    context.allocator = runtime.default_allocator()
+    alloc := _pool_alloc(p)
     if len(p._overflow_free) > 0 {
         idx := p._overflow_free[len(p._overflow_free) - 1]
         pop(&p._overflow_free)
@@ -106,13 +121,13 @@ pool_create :: proc(p: ^Pool($T, $N)) -> (Handle, ^T) {
     }
 
     if p._pages == nil {
-        p._pages = make([dynamic]^[POOL_PAGE_SIZE]_Pool_Slot(T), 0, 4)
+        p._pages = make([dynamic]^[POOL_PAGE_SIZE]_Pool_Slot(T), 0, 4, alloc)
     }
     ov := p._overflow_used
     page_idx := int(ov / POOL_PAGE_SIZE)
     slot_in_page := int(ov % POOL_PAGE_SIZE)
     for len(p._pages) <= page_idx {
-        page := new([POOL_PAGE_SIZE]_Pool_Slot(T))
+        page := new([POOL_PAGE_SIZE]_Pool_Slot(T), alloc)
         append(&p._pages, page)
     }
     slot := &p._pages[page_idx][slot_in_page]
@@ -131,6 +146,7 @@ pool_destroy :: proc(p: ^Pool($T, $N), h: Handle) {
         slot := &p._slots[h.index]
         slot.alive      = false
         slot.generation += 1
+        if slot.generation == 0 do slot.generation = 1
         p._free_head += 1
         p._freelist[p._free_head] = h.index
         p.count -= 1
@@ -139,9 +155,10 @@ pool_destroy :: proc(p: ^Pool($T, $N), h: Handle) {
     slot := _slot_ptr(p, h.index)
     slot.alive      = false
     slot.generation += 1
-    context.allocator = runtime.default_allocator()
+    if slot.generation == 0 do slot.generation = 1
+    alloc := _pool_alloc(p)
     if p._overflow_free == nil {
-        p._overflow_free = make([dynamic]u32, 0, 16)
+        p._overflow_free = make([dynamic]u32, 0, 16, alloc)
     }
     append(&p._overflow_free, h.index)
     p.count -= 1

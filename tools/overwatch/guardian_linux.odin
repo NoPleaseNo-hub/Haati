@@ -27,6 +27,8 @@ _capture_posix_hang_diagnostics :: proc(
 	label:         string,
 	stall_ms:      f64,
 	allocator := context.allocator,
+	engine_root:   string = "",
+	project_root:  string = "",
 ) -> string {
 	b := strings.builder_make(0, 2048, context.temp_allocator)
 	fmt.sbprintfln(&b, "Wolf Guard Main-Thread Hang Snapshot — PID %d (TID %d)", editor_pid, main_tid)
@@ -48,7 +50,7 @@ _capture_posix_hang_diagnostics :: proc(
 		}
 	}
 
-	txt := strings.to_string(b)
+	txt := ow.redact_report_text(strings.to_string(b), engine_root, project_root, context.temp_allocator)
 	logs_dir, _ := filepath.join({logs_base_dir, "logs"}, context.temp_allocator)
 	_ = os.make_directory_all(logs_dir)
 	p_pid, _  := filepath.join({logs_dir, fmt.tprintf("hang_%d.log", editor_pid)}, context.temp_allocator)
@@ -128,8 +130,11 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 		hb_ns     := intrinsics.atomic_load_explicit(&hdr.heartbeat_ns, .Acquire)
 		blk_depth := intrinsics.atomic_load_explicit(&hdr.legit_blocking_depth, .Acquire)
 		clean     := intrinsics.atomic_load_explicit(&hdr.clean_exit, .Acquire) != 0
+		if clean {
+			break
+		}
 		is_dbg    := ow.is_process_being_debugged(u32(cfg.editor_pid))
-		now_ns    := time.now()._nsec
+		now_ns    := time.tick_now()._nsec
 		stall_ms  := hb_ns > 0 ? f64(now_ns - hb_ns) / 1_000_000.0 : 0.0
 		stalled   := hb_ns > 0 && blk_depth <= 0 && !clean && !is_dbg && stall_ms >= f64(cfg.hang_timeout_ms)
 
@@ -140,6 +145,7 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 			stuck_label := ow.read_fixed_str(hdr.inflight_label[:])
 			if !hang_captured {
 				main_tid := intrinsics.atomic_load_explicit(&hdr.main_thread_id, .Acquire)
+				crashed_proj := guardian_extract_project_root(cfg)
 				delete(hang_note)
 				hang_note = _capture_posix_hang_diagnostics(
 					cfg.editor_pid,
@@ -149,6 +155,8 @@ run_unified_guardian :: proc(cfg: Guardian_Config) -> int {
 					stuck_label,
 					stall_ms,
 					context.allocator,
+					cfg.repo_root,
+					crashed_proj,
 				)
 				hang_captured = true
 			}

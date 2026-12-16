@@ -74,7 +74,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant BloomDownUBO& v_65 [
     float3 g = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(-2.0, 0.0) * ts))).xyz;
     float3 h = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(2.0, 0.0) * ts))).xyz;
     float3 i = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(-1.0, 1.0) * ts))).xyz;
-    float3 j = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(0.0) * ts))).xyz;
+    float3 j = e;
     float3 k = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(1.0) * ts))).xyz;
     float3 l = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(-2.0, 2.0) * ts))).xyz;
     float3 m = u_src.sample(u_srcSmplr, (in.frag_uv + (float2(0.0, 2.0) * ts))).xyz;
@@ -82,20 +82,20 @@ fragment main0_out main0(main0_in in [[stage_in]], constant BloomDownUBO& v_65 [
     if (v_65.params.z > 0.5)
     {
         float3 param = (((d + f) + i) + k) * 0.25;
-        float3 _270 = prefilter(param, v_65);
-        float3 q0 = _270;
+        float3 _263 = prefilter(param, v_65);
+        float3 q0 = _263;
         float3 param_1 = (((a + b) + g) + j) * 0.25;
-        float3 _281 = prefilter(param_1, v_65);
-        float3 q1 = _281;
+        float3 _274 = prefilter(param_1, v_65);
+        float3 q1 = _274;
         float3 param_2 = (((b + c) + j) + h) * 0.25;
-        float3 _292 = prefilter(param_2, v_65);
-        float3 q2 = _292;
+        float3 _285 = prefilter(param_2, v_65);
+        float3 q2 = _285;
         float3 param_3 = (((g + j) + l) + m) * 0.25;
-        float3 _303 = prefilter(param_3, v_65);
-        float3 q3 = _303;
+        float3 _296 = prefilter(param_3, v_65);
+        float3 q3 = _296;
         float3 param_4 = (((j + h) + m) + n) * 0.25;
-        float3 _314 = prefilter(param_4, v_65);
-        float3 q4 = _314;
+        float3 _307 = prefilter(param_4, v_65);
+        float3 q4 = _307;
         float3 param_5 = q0;
         float w0 = 0.5 * karis_weight(param_5);
         float3 param_6 = q1;

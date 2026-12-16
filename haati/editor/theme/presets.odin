@@ -35,21 +35,21 @@ from_key :: proc(key: string) -> (Theme_Id, bool) {
 
 display_name :: proc(id: Theme_Id) -> cstring {
 	switch id {
-	case .Antigravity_Dark:     return "Antigravity Dark"
-	case .Antigravity_Light:    return "Antigravity Light"
-	case .Antigravity_Midnight: return "Antigravity Midnight"
+	case .Antigravity_Dark:     return "Haati Dark"
+	case .Antigravity_Light:    return "Haati Light"
+	case .Antigravity_Midnight: return "Haati Midnight"
 	case .Void_Obsidian:        return "Void Obsidian"
 	case .Nordic_Slate:         return "Nordic Slate"
 	case .Spectrum_Neutral:     return "Spectrum Neutral"
 	case .Catppuccin_Mocha:     return "Catppuccin Mocha"
 	case .Paper_And_Ink:        return "Paper & Ink"
 	}
-	return "Antigravity Dark"
+	return "Haati Dark"
 }
 
 subtitle :: proc(id: Theme_Id) -> cstring {
 	switch id {
-	case .Antigravity_Dark:     return "Clean calm charcoal slate with soft Google studio blue"
+	case .Antigravity_Dark:     return "Clean calm charcoal slate with soft studio blue accent"
 	case .Antigravity_Light:    return "Airy cool alabaster daylight with crisp hairline borders"
 	case .Antigravity_Midnight: return "Deep pure carbon for dark-room & OLED focus"
 	case .Void_Obsidian:        return "Subtle amethyst-slate with refined Void lavender accent"
@@ -66,15 +66,15 @@ preset_palette :: proc(id: Theme_Id) -> Theme_Palette {
 	case .Antigravity_Dark:
 		return Theme_Palette{
 			is_light       = false,
-			bg_canvas      = rgb(0x111317),
-			bg_panel       = rgb(0x171A20),
-			bg_recessed    = rgb(0x121419),
-			bg_elevated    = rgb(0x1F232B),
-			bg_hover       = rgb(0x282D38),
-			bg_active      = rgb(0x313746),
-			bg_popup       = rgba(0x1C2028, 0.99),
-			border_subtle  = rgb(0x262B35),
-			border_strong  = rgb(0x363D4C),
+			bg_canvas      = rgb(0x0E1014),
+			bg_panel       = rgb(0x171B22),
+			bg_recessed    = rgb(0x12151B),
+			bg_elevated    = rgb(0x202530),
+			bg_hover       = rgb(0x2A303E),
+			bg_active      = rgb(0x333A4B),
+			bg_popup       = rgba(0x1B1F28, 0.99),
+			border_subtle  = rgb(0x252B36),
+			border_strong  = rgb(0x384152),
 			text_primary   = rgb(0xE6E9EF),
 			text_secondary = rgb(0xA3AAB8),
 			text_muted     = rgb(0x737B8C),

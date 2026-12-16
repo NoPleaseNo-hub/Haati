@@ -19,7 +19,7 @@ PROBE_CAPTURE_SIZE   :: 128
 PROBE_FACE_MIP0      :: 64
 PROBE_FACE_MIP1      :: 32
 PROBE_FACE_MIP2      :: 16
-PROBE_SAMPLER_SLOT   :: 6
+PROBE_SAMPLER_SLOT   :: 10
 PROBE_BOX_PROJ_FLAG  :: f32(128.0)
 
 // Matches GpuProbe in lighting_common.glsl (std140: three vec4s = 48 bytes).
@@ -105,8 +105,9 @@ probe_face_vp :: proc(pos: [3]f32, face: int, near_clip: f32 = 0.15, far_clip: f
 	view = linalg.matrix4_look_at_f32(pos, pos + dir, up)
 	proj = matrix4_perspective_z01(f32(math.PI * 0.5), 1.0, max(near_clip, 0.05), max(far_clip, max(near_clip, 0.05) + 1.0))
 	if jitter != {} {
-		proj[2, 0] += jitter.x * (2.0 / f32(PROBE_CAPTURE_SIZE))
-		proj[2, 1] += jitter.y * (2.0 / f32(PROBE_CAPTURE_SIZE))
+		// Odin matrices are [row, col]: perspective XY sub-pixel jitter lives in column 2 (rows 0, 1).
+		proj[0, 2] += jitter.x * (2.0 / f32(PROBE_CAPTURE_SIZE))
+		proj[1, 2] += jitter.y * (2.0 / f32(PROBE_CAPTURE_SIZE))
 	}
 	vp = proj * view
 	return view, proj, vp
@@ -361,7 +362,7 @@ probe_commit_face :: proc(slot, face: int, blend_alpha: f32 = 1.0) {
 	_probe_ensure_atlas_cleared(_gfx.cmd)
 
 	dx, dy, sz := probe_atlas_face_rect(slot, face, 0)
-	smp_src := _gfx.sampler_linear != nil ? _gfx.sampler_linear : _gfx.sampler_nearest
+	smp_src := _gfx.sampler_linear_no_aniso != nil ? _gfx.sampler_linear_no_aniso : (_gfx.sampler_linear != nil ? _gfx.sampler_linear : _gfx.sampler_nearest)
 	if smp_src == nil do return
 
 	ct := sdl.GPUColorTargetInfo{
@@ -414,7 +415,7 @@ probe_prefilter_slot :: proc(slot: int) {
 		sdl.BindGPUGraphicsPipeline(rp, _probe_gpu.prefilter_pipe)
 		ubo := _Probe_Prefilter_UBO{params = {f32(slot), 0.0, 0.35, 1.0 / f32(PROBE_ATLAS_SIZE)}}
 		sdl.PushGPUFragmentUniformData(_gfx.cmd, 0, &ubo, size_of(ubo))
-		smp := sdl.GPUTextureSamplerBinding{texture = _probe_gpu.atlas, sampler = _gfx.sampler_linear}
+		smp := sdl.GPUTextureSamplerBinding{texture = _probe_gpu.atlas, sampler = _gfx.sampler_linear_no_aniso != nil ? _gfx.sampler_linear_no_aniso : _gfx.sampler_linear}
 		sdl.BindGPUFragmentSamplers(rp, 0, &smp, 1)
 		sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)
 		sdl.EndGPURenderPass(rp)
@@ -441,7 +442,7 @@ probe_prefilter_slot :: proc(slot: int) {
 		sdl.BindGPUGraphicsPipeline(rp, _probe_gpu.prefilter_pipe)
 		ubo := _Probe_Prefilter_UBO{params = {f32(slot), 1.0, 1.0, 1.0 / f32(PROBE_ATLAS_SIZE)}}
 		sdl.PushGPUFragmentUniformData(_gfx.cmd, 0, &ubo, size_of(ubo))
-		smp := sdl.GPUTextureSamplerBinding{texture = _probe_gpu.atlas, sampler = _gfx.sampler_linear}
+		smp := sdl.GPUTextureSamplerBinding{texture = _probe_gpu.atlas, sampler = _gfx.sampler_linear_no_aniso != nil ? _gfx.sampler_linear_no_aniso : _gfx.sampler_linear}
 		sdl.BindGPUFragmentSamplers(rp, 0, &smp, 1)
 		sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)
 		sdl.EndGPURenderPass(rp)

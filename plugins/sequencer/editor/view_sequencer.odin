@@ -111,14 +111,12 @@ _sq_session: undo.Edit_Session
 
 @(private = "file")
 _sq_buf_set :: proc(buf: []u8, text: string) {
-	n := min(len(text), len(buf) - 1)
-	copy(buf[:n], text[:n])
-	buf[n] = 0
+	widgets.buf_set(buf, text)
 }
 
 @(private = "file")
 _sq_buf_get :: proc(buf: []u8) -> string {
-	return string(cstring(raw_data(buf)))
+	return widgets.buf_str(buf)
 }
 
 // The PlayableDirector the window targets: the active selection or its
@@ -295,7 +293,7 @@ sequencer_preview_exit_edit_mode :: proc() {
 	}
 }
 
-@(menu_item={path="Window/Animation/Sequencer", shortcut=""})
+@(menu_item={path="Window/Sequencer", order=-8, shortcut=""})
 sequencer_menu_open :: proc() {
 	wnd.open("sequencer")
 }
@@ -382,9 +380,9 @@ sequencer_window_draw :: proc() {
 		right := im.GetContentRegionAvail().x -
 			(im.CalcTextSize(label).x + im.GetStyle().FramePadding.x * 2)
 		if right > 0 do im.SetCursorPosX(im.GetCursorPosX() + right)
-		im.BeginDisabled(scene == nil || len(scene.path) == 0)
+		im.BeginDisabled(scene == nil || len(scene.path) == 0 || engine.application_is_playing())
 		if im.Button(label) {
-			if scene != nil do engine.scene_save(scene, scene.path)
+			if scene != nil && !engine.application_is_playing() do engine.scene_save(scene, scene.path)
 		}
 		im.EndDisabled()
 	}

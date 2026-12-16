@@ -14,11 +14,10 @@ package inspector
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:path/filepath"
-import "core:slice"
 import "core:strings"
 import im "haati:external/odin-imgui"
 import "../../engine"
-import "haati:editor/widgets"
+import gfx "../../engine/gfx"
 
 _SPRITE_REF_EXTS := [?]string{".png", ".jpg", ".jpeg", ".bmp"}
 
@@ -76,15 +75,25 @@ sprite_ref_row :: proc(label: cstring, ref: ^engine.PPtr) -> (changed: bool) {
 		}
 	}
 
+	im.SetNextWindowSizeConstraints({520, 340}, {660, 480})
 	if im.BeginPopup(popup_id) {
 		search := _picker_search_bar()
-		if im.Selectable("None") {
+		items := _collect_sprite_picker_items()
+		res := draw_asset_picker_panel("sprite_picker_panel", items[:], search, Asset_Picker_Opts{
+			show_none   = true,
+			show_locate = has_value,
+			current     = ref^,
+			popup_h     = 300,
+		})
+		if res.cleared {
 			ref^ = {}
 			changed = true
 		}
-		im.Separator()
-		if picked, ok := _sprite_ref_rows(search, ref^); ok {
-			ref^ = picked
+		if res.locate_clicked && has_value {
+			engine.inspector_request_ping_asset(ref.guid)
+		}
+		if res.has_picked {
+			ref^ = res.picked
 			changed = true
 		}
 		im.EndPopup()
@@ -92,46 +101,82 @@ sprite_ref_row :: proc(label: cstring, ref: ^engine.PPtr) -> (changed: bool) {
 	return changed
 }
 
-// Every pickable sprite, "texture" or "texture/slice", name-filtered.
-// Row IDs scope by list ORDER, never by the reference — pre-heal metas carry
-// id 0 on every slice, and an id-0 slice reference MEANS the whole texture,
-// so those are skipped rather than listed wrong.
+// Collects every pickable sprite (whole texture or slice) WITHOUT synchronously
+// decoding uncached textures on the main thread!
 @(private = "file")
-_sprite_ref_rows :: proc(search: []string, current: engine.PPtr) -> (picked: engine.PPtr, ok: bool) {
-	row :: proc(label: string, ref: engine.PPtr, current: engine.PPtr, search: []string, shown: ^int, picked: ^engine.PPtr, ok: ^bool) {
-		if !widgets.search_match(label, search) do return
-		shown^ += 1
-		c_label := strings.clone_to_cstring(fmt.tprintf("%s##row_%d", label, shown^), context.temp_allocator)
-		if im.Selectable(c_label, ref == current) {
-			picked^ = ref
-			ok^ = true
-		}
-	}
-
-	paths := make([dynamic]string, context.temp_allocator)
-	for path in engine.asset_db.path_to_guid {
-		if _sprite_ref_is_texture(path) do append(&paths, path)
-	}
-	slice.sort(paths[:])
-
-	shown := 0
-	for path in paths {
-		guid, _ := engine.asset_db_get_guid(path)
+_collect_sprite_picker_items :: proc() -> [dynamic]Asset_Picker_Item {
+	items := make([dynamic]Asset_Picker_Item, 0, 48, context.temp_allocator)
+	for path, raw_guid in engine.asset_db.path_to_guid {
+		if !_sprite_ref_is_texture(path) do continue
+		guid := engine.Asset_GUID(raw_guid)
 		base := filepath.stem(filepath.base(path))
-		tex, tok := engine.texture_load(engine.Asset_GUID(guid))
+		ext := filepath.ext(path)
+
+		// Read slice rects from resident texture_cache first, else lightweight import settings
 		listed := false
-		if tok {
+		if tex, cached := &engine.texture_cache[guid]; cached && tex != nil {
+			tex_id: im.TextureID = tex.gfx != nil ? im.TextureID(uintptr(gfx.texture_imgui_id(tex.gfx))) : 0
 			for s in tex.sprites {
 				if s.id == 0 do continue
 				listed = true
-				label := fmt.tprintf("%s/%s", base, s.name)
-				row(label, engine.PPtr{guid = engine.Asset_GUID(guid), local_id = s.id}, current, search, &shown, &picked, &ok)
+				uv0 := [2]f32{0, 0}
+				uv1 := [2]f32{1, 1}
+				has_uv := false
+				if tex.width > 0 && tex.height > 0 && s.rect[2] > 0 && s.rect[3] > 0 {
+					w := f32(tex.width)
+					h := f32(tex.height)
+					uv0 = {s.rect[0] / w, s.rect[1] / h}
+					uv1 = {(s.rect[0] + s.rect[2]) / w, (s.rect[1] + s.rect[3]) / h}
+					has_uv = true
+				}
+				append(&items, Asset_Picker_Item{
+					path       = path,
+					label      = fmt.tprintf("%s / %s", base, s.name),
+					sub_label  = fmt.tprintf("Slice %.0fx%.0f", s.rect[2], s.rect[3]),
+					ext        = ext,
+					entry      = engine.PPtr{guid = guid, local_id = s.id},
+					uv0        = uv0,
+					uv1        = uv1,
+					has_uv     = has_uv,
+					direct_tex = tex_id,
+				})
+			}
+			if !listed {
+				append(&items, Asset_Picker_Item{
+					path       = path,
+					label      = base,
+					sub_label  = tex.width > 0 ? fmt.tprintf("%dx%d px", tex.width, tex.height) : "",
+					ext        = ext,
+					entry      = engine.PPtr{guid = guid},
+					direct_tex = tex_id,
+				})
+			}
+			continue
+		}
+
+		if settings, sok := engine.asset_pipeline_get_settings(path, context.temp_allocator); sok {
+			if ts, is_tex := settings.(engine.TextureSettings); is_tex && ts.sprite_mode == .Multiple && len(ts.sprites) > 0 {
+				for s in ts.sprites {
+					if s.id == 0 do continue
+					listed = true
+					append(&items, Asset_Picker_Item{
+						path      = path,
+						label     = fmt.tprintf("%s / %s", base, s.name),
+						sub_label = fmt.tprintf("Slice %.0fx%.0f", s.rect[2], s.rect[3]),
+						ext       = ext,
+						entry     = engine.PPtr{guid = guid, local_id = s.id},
+					})
+				}
 			}
 		}
 		if !listed {
-			row(base, engine.PPtr{guid = engine.Asset_GUID(guid)}, current, search, &shown, &picked, &ok)
+			append(&items, Asset_Picker_Item{
+				path  = path,
+				label = base,
+				ext   = ext,
+				entry = engine.PPtr{guid = guid},
+			})
 		}
 	}
-	if shown == 0 do im.TextDisabled("(no matches)")
-	return picked, ok
+	return items
 }

@@ -23,6 +23,7 @@ package gizmos
 // Single-threaded: record from the main thread.
 
 import "base:runtime"
+import "core:math"
 import "core:strings"
 import "core:math/linalg"
 import "haati:engine"
@@ -484,7 +485,10 @@ _batch :: proc() -> ^_Batch {
 		lt: engine.Gizmo_Lifetime = engine.fixed_in_tick() ? .Fixed_Tick : .Frame
 		b = &uc.gizmos.batches[lt][_s.channel][_s.depth_test ? 1 : 0]
 	}
-	if b.prims == nil do b.prims = make([dynamic]engine.Gizmo_Prim, 0, 256, runtime.default_allocator())
+	if b.prims == nil {
+		init_cap := 16 if _s.group != nil else 256
+		b.prims = make([dynamic]engine.Gizmo_Prim, 0, init_cap, runtime.default_allocator())
+	}
 	return b
 }
 
@@ -553,5 +557,82 @@ label :: proc(pos: [3]f32, text: string, align := [2]f32{0, 0}, rotated := false
 		rotated   = rotated,
 		offset_px = offset_px,
 		scale     = scale,
+	})
+}
+
+// --- Engine Hot-API `.Game`-Channel Debug Draw Bridge -------------------------
+
+@(private = "file")
+_dd_safe_duration :: #force_inline proc(duration: f32) -> f32 {
+	if math.is_nan(duration) || math.is_inf(duration) || duration <= 0.0 do return 0.0
+	return duration
+}
+
+@(init)
+_install_hot_debug_draw_bridge :: proc "contextless" () {
+	context = runtime.default_context()
+	engine.visual_script_install_debug_draw_bridge(engine.Visual_Script_Debug_Draw_Bridge{
+		draw_line = proc(a, b: [3]f32, color: [4]f32, duration: f32) {
+			if engine.ctx_get() == nil do return
+			in_world_space()
+			with_channel(.Game)
+			with_color(color)
+			if dur := _dd_safe_duration(duration); dur > 0.0 {
+				with_duration(dur, .Game)
+				line(a, b)
+				return
+			}
+			line(a, b)
+		},
+		draw_ray = proc(origin, dir: [3]f32, length: f32, color: [4]f32, duration: f32) {
+			if engine.ctx_get() == nil do return
+			in_world_space()
+			with_channel(.Game)
+			with_color(color)
+			nd := linalg.normalize0(dir)
+			to := origin + nd * max(length, f32(0.01))
+			if dur := _dd_safe_duration(duration); dur > 0.0 {
+				with_duration(dur, .Game)
+				line_arrow(origin, to)
+				return
+			}
+			line_arrow(origin, to)
+		},
+		draw_sphere = proc(center: [3]f32, radius: f32, color: [4]f32, duration: f32) {
+			if radius <= 0 || engine.ctx_get() == nil do return
+			in_world_space()
+			with_channel(.Game)
+			with_color(color)
+			if dur := _dd_safe_duration(duration); dur > 0.0 {
+				with_duration(dur, .Game)
+				wire_sphere(center, radius, 20)
+				return
+			}
+			wire_sphere(center, radius, 20)
+		},
+		draw_box = proc(center, size: [3]f32, color: [4]f32, duration: f32) {
+			if engine.ctx_get() == nil do return
+			in_world_space()
+			with_channel(.Game)
+			with_color(color)
+			if dur := _dd_safe_duration(duration); dur > 0.0 {
+				with_duration(dur, .Game)
+				wire_box(center, size)
+				return
+			}
+			wire_box(center, size)
+		},
+		draw_capsule = proc(a, b: [3]f32, radius: f32, color: [4]f32, duration: f32) {
+			if radius <= 0 || engine.ctx_get() == nil do return
+			in_world_space()
+			with_channel(.Game)
+			with_color(color)
+			if dur := _dd_safe_duration(duration); dur > 0.0 {
+				with_duration(dur, .Game)
+				wire_capsule(a, b, radius, 16)
+				return
+			}
+			wire_capsule(a, b, radius, 16)
+		},
 	})
 }

@@ -1,5 +1,6 @@
 package gen_facts
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:slice"
@@ -90,11 +91,48 @@ dir_has_odin_files :: proc(dir: string, ignore_generated := false) -> bool {
 	return false
 }
 
+@(private = "file")
+_editor_only_cache: map[string]bool
+
+is_editor_only_plugin :: proc(pkg_name: string) -> bool {
+	if pkg_name == "" do return false
+	if cached, ok := _editor_only_cache[pkg_name]; ok {
+		return cached
+	}
+	dir := strings.concatenate({PLUGINS_ROOT, "/", pkg_name}, context.temp_allocator)
+	m, found, ok := plugin_manifest_read(dir, context.temp_allocator)
+	val := found && ok && m.editor_only
+	def_alloc := runtime.default_allocator()
+	if _editor_only_cache == nil {
+		_editor_only_cache = make(map[string]bool, 16, def_alloc)
+	}
+	_editor_only_cache[strings.clone(pkg_name, def_alloc)] = val
+	return val
+}
+
+// package_root extracts the root plugin folder name from `haati/packages/<root>[/...]`,
+// falling back to `fallback_pkg` for engine/editor/non-package paths.
+package_root :: proc(pkg_path, fallback_pkg: string) -> string {
+	PREFIX :: "haati/packages/"
+	if strings.has_prefix(pkg_path, PREFIX) {
+		rest := pkg_path[len(PREFIX):]
+		if slash := strings.index_byte(rest, '/'); slash >= 0 {
+			return rest[:slash]
+		}
+		return rest
+	}
+	return fallback_pkg
+}
+
 // is_included_for_host returns true if `owner_pkg` belongs in `host_name`'s generated dispatcher
-// (either `host_name == ""`, `owner_pkg == ""`, `owner_pkg == host_name`, or not another runnable host).
+// (either `host_name == ""`, `owner_pkg == ""`, `owner_pkg == host_name`, or a non-runnable
+// runtime plugin not marked `editor_only` in its `haati.plugin`).
 is_included_for_host :: proc(runnables: []Runnable_Pkg, host_name, owner_pkg: string) -> bool {
 	if host_name == "" || owner_pkg == "" do return true
-	return owner_pkg == host_name || !is_runnable(runnables, owner_pkg)
+	if owner_pkg == host_name do return true
+	if is_runnable(runnables, owner_pkg) do return false
+	if is_editor_only_plugin(owner_pkg) do return false
+	return true
 }
 
 Import_Entry :: struct {
@@ -122,14 +160,20 @@ import_set_destroy :: proc(s: ^Import_Set) {
 
 import_set_add :: proc(s: ^Import_Set, source_pkg, source_path: string) {
 	if source_pkg == "" || source_pkg == s.home_pkg do return
-	if existing, ok := s.entries[source_pkg]; ok && existing.path != "" do return
 	path := resolve_import_path(s.out_dir, source_path, allocator = s.entries.allocator)
+	if existing, ok := s.entries[source_pkg]; ok && existing.path != "" {
+		if path != "" && existing.path != path {
+			fmt.eprintf("gen_facts: import alias %q maps to both %q and %q in %s\n", source_pkg, existing.path, path, s.out_dir)
+		}
+		return
+	}
 	s.entries[source_pkg] = Import_Entry{alias = source_pkg, path = path}
 }
 
-_fallback_import_entry :: proc(pkg: string, allocator := context.temp_allocator) -> Import_Entry {
+_fallback_import_entry :: proc(out_dir, pkg: string, allocator := context.temp_allocator) -> Import_Entry {
 	if pkg == "engine" || pkg == "editor" {
-		return Import_Entry{alias = "", path = strings.concatenate({"../../", pkg}, allocator)}
+		src := strings.concatenate({"haati/", pkg}, context.temp_allocator)
+		return Import_Entry{alias = "", path = resolve_import_path(out_dir, src, allocator = allocator)}
 	}
 	return Import_Entry{alias = pkg, path = strings.concatenate({"haati:packages/", pkg}, allocator)}
 }
@@ -138,14 +182,14 @@ _fallback_import_entry :: proc(pkg: string, allocator := context.temp_allocator)
 // and overrides or adds `source_pkg` using `source_path` (or convention fallback when empty).
 import_set_add_type_and_source :: proc(s: ^Import_Set, type_name, source_pkg, source_path: string) {
 	if _, pkg, _, ok := unwrap_named_type(type_name); ok && pkg != "" && pkg != s.home_pkg {
-		if pkg not_in s.entries do s.entries[pkg] = _fallback_import_entry(pkg, s.entries.allocator)
+		if pkg not_in s.entries do s.entries[pkg] = _fallback_import_entry(s.out_dir, pkg, s.entries.allocator)
 	}
 	if source_pkg != "" && source_pkg != s.home_pkg {
 		if source_path != "" {
 			path := resolve_import_path(s.out_dir, source_path, allocator = s.entries.allocator)
 			s.entries[source_pkg] = Import_Entry{alias = source_pkg, path = path}
 		} else if source_pkg not_in s.entries {
-			s.entries[source_pkg] = _fallback_import_entry(source_pkg, s.entries.allocator)
+			s.entries[source_pkg] = _fallback_import_entry(s.out_dir, source_pkg, s.entries.allocator)
 		}
 	}
 }

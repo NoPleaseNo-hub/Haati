@@ -8,7 +8,6 @@ import "base:runtime"
 import "core:strings"
 
 Editor_Visuals_Settings :: struct {
-	enable_ctrl_scroll_zoom: bool,
 	enable_folder_colors:    bool,
 	outline_color:           [4]f32,
 	outline_scale:           f32,
@@ -18,7 +17,6 @@ Editor_Visuals_Settings :: struct {
 
 @(project_settings={name="Editor Visuals"})
 settings := Editor_Visuals_Settings{
-	enable_ctrl_scroll_zoom = true,
 	enable_folder_colors    = true,
 	outline_color           = {1.0, 0.60, 0.10, 1.0},
 	outline_scale           = 1.02,
@@ -36,10 +34,11 @@ External_IDE_Choice :: enum {
 }
 
 Graph_Wire_Style_Choice :: enum {
-	Smooth_Bezier = 0,
-	Electronic_45 = 1,
+	Smooth_Bezier   = 0,
+	Electronic_45   = 1,
 	Electric_Jagged = 2,
-	Orthogonal_90 = 3,
+	Orthogonal_90   = 3,
+	Electronic_75   = 4,
 }
 
 Present_Mode_Choice :: enum {
@@ -54,9 +53,15 @@ Viewport_Unfocused_Mode :: enum {
 	Strict_Idle = 2,
 }
 
+Native_Reload_Mode :: enum {
+	Seamless_Doppelganger = 0,
+	Low_Memory_Sequential = 1,
+}
+
 Editor_Appearance_Settings :: struct {
 	ui_scale:                 f32                     `decor:header("Display & Tooltips") decor:range(0.75, 1.75) decor:tooltip(desc="Global font & widget scale across editor panels.")`,
 	tooltip_idle_delay_sec:   f32                     `decor:range(0.10, 2.00) decor:tooltip(desc="Seconds the mouse must rest calmly before showing IDE/Graph hover tooltips.")`,
+	animated_search_focus:    bool                    `decor:tooltip(desc="Playfully enlarge and pop-forward the hovered or keyboard-selected row across Add Node, Add Component, Blueprint Picker, Search Everywhere, and Autocomplete lists.")`,
 	present_mode:             Present_Mode_Choice     `decor:header("Multi-Window & Frame Pacing") decor:tooltip(desc="Swapchain presentation mode. VSync locks to display refresh by default to avoid runaway GPU load and coil whine.")`,
 	foreground_fps_cap:       int                     `decor:range(0, 500) decor:tooltip(desc="Active foreground FPS cap when Present Mode is Mailbox or Immediate (default 240 for hardware safety; set 0 for Unlimited).")`,
 	viewport_unfocused_mode:  Viewport_Unfocused_Mode `decor:tooltip(desc="How visible 3D Scene/Game viewports behave while you work in another panel (Blueprint/Code Studio): Smart 30Hz paces continuous live VFX/probes at ~30 FPS while flushing hot-reloads/edits immediately; Hidden viewports always cost 0%.")`,
@@ -68,6 +73,7 @@ Editor_Appearance_Settings :: struct {
 appearance_settings := Editor_Appearance_Settings{
 	ui_scale                 = 1.00,
 	tooltip_idle_delay_sec   = 0.55,
+	animated_search_focus    = true,
 	present_mode             = .VSync,
 	foreground_fps_cap       = 240,
 	viewport_unfocused_mode  = .Smart_30Hz,
@@ -76,10 +82,11 @@ appearance_settings := Editor_Appearance_Settings{
 }
 
 Code_IDE_Settings :: struct {
-	prefer_external_ide:     bool                     `decor:header("External IDE") decor:tooltip(desc="Open .odin source files in an external IDE instead of the built-in Odin Micro-Studio (.bodin/.mhgraph still open in Blueprint Studio).")`,
+	prefer_external_ide:     bool                     `decor:header("External IDE") decor:tooltip(desc="Open .odin source files in an external IDE instead of the built-in Odin Micro-Studio (.bodin still opens in Blueprint Studio).")`,
 	external_ide:            External_IDE_Choice      `decor:tooltip(desc="External IDE preset used for .odin files when Prefer External IDE is enabled or Open in External IDE is clicked.")`,
 	custom_ide_executable:   string                   `decor:tooltip(desc="Custom external IDE executable path (used when External IDE is Custom, or as fallback).")`,
-	ide_sandbox_mode:        bool                     `decor:header("Odin Micro-Studio & Sandbox") decor:tooltip(desc="Stage unsaved scripts into builds/sandbox_cartridge/ on F7 without touching disk files, and trap runtime panics/exceptions safely.")`,
+	ide_sandbox_mode:        bool                     `decor:header("Odin Micro-Studio & Sandbox") decor:tooltip(desc="Compile Blueprint VM scripts in RAM on F7 with WolfGuard exception trapping; editing pure native .odin files saves dirty tabs and triggers native SHM relaunch.")`,
+	native_reload_mode:      Native_Reload_Mode       `decor:tooltip(desc="How F7 native .odin rebuilds hand off the editor window. Seamless (Doppelganger) boots the rebuilt editor hidden behind the live window and swaps on Frame #1 (~0 ms blink; auto-falls back to Sequential if free RAM is below 1.5 GB). Low-Memory (Sequential) closes the old editor before launching the replacement to halve peak RAM/VRAM.")`,
 	enable_wolf_guard:   bool                     `decor:tooltip(desc="Keep an idle 0% CPU out-of-process Wolf Guard Crash Guardian & Kernel RAM Vault active to resurrect unsaved scene, camera, and dirty Code Studio tabs after a hard crash and quarantine the crashing script.")`,
 	problem_check_delay_sec: f32                      `decor:range(0.25, 3.00) decor:tooltip(desc="Repeatable idle delay (seconds) after your last keystroke before checking code for errors/warnings.")`,
 	ide_explorer_zoom:       f32                      `decor:header("Pane Zooms") decor:range(0.75, 2.00) decor:tooltip(desc="Independent zoom scale for the Micro-Studio Explorer/Structure pane.")`,
@@ -87,6 +94,9 @@ Code_IDE_Settings :: struct {
 	ide_problems_zoom:       f32                      `decor:range(0.75, 2.00) decor:tooltip(desc="Independent zoom scale for the Micro-Studio Problems & Output dock.")`,
 	ide_show_breadcrumbs:    bool                     `decor:header("Blueprint & Graph Studio") decor:tooltip(desc="Show file > proc/struct breadcrumb scope bar above the code editor.")`,
 	ide_show_error_lens:     bool                     `decor:tooltip(desc="Show inline diagnostic text next to lines once idle problem check finishes.")`,
+	ide_drum_focus_enabled:  bool                     `decor:tooltip(desc="Text IDE Drum-Roll Focus Mode (ON by default): smoothly magnifies the active caret line while gently tapering outer lines vertically (never fights Ctrl+MouseWheel zoom).")`,
+	ide_drum_focus_boost:    f32                      `decor:range(1.00, 3.00) decor:tooltip(desc="Active-line magnification factor when Text IDE Drum-Roll Focus Mode is enabled (1.00x..3.00x, decoupled from Ctrl+MouseWheel base zoom).")`,
+	ide_drum_focus_range:    f32                      `decor:range(2.0, 28.0) decor:tooltip(desc="Number of lines above and below the active caret line affected by the Drum Focus wave (2..28 lines).")`,
 	graph_wire_style:        Graph_Wire_Style_Choice  `decor:tooltip(desc="Default global wire routing style across Blueprint, Motion, VFX, and Audio graph studios.")`,
 	graph_auto_bake_on_save: bool                     `decor:tooltip(desc="Automatically transpile/bake .bodin native Odin code when saving a Blueprint graph.")`,
 }
@@ -97,6 +107,7 @@ code_ide_settings := Code_IDE_Settings{
 	external_ide            = .Auto_Detect,
 	custom_ide_executable   = "",
 	ide_sandbox_mode        = true,
+	native_reload_mode      = .Seamless_Doppelganger,
 	enable_wolf_guard   = true,
 	problem_check_delay_sec = 0.90,
 	ide_explorer_zoom       = 1.00,
@@ -104,6 +115,9 @@ code_ide_settings := Code_IDE_Settings{
 	ide_problems_zoom       = 1.00,
 	ide_show_breadcrumbs    = true,
 	ide_show_error_lens     = true,
+	ide_drum_focus_enabled  = true,
+	ide_drum_focus_boost    = 1.25,
+	ide_drum_focus_range    = 5.0,
 	graph_wire_style        = .Electronic_45,
 	graph_auto_bake_on_save = true,
 }
@@ -197,11 +211,17 @@ get_all_folder_colors :: proc() -> []Folder_Color_Entry {
 	return _folder_colors[:]
 }
 
-// Bundled font removed (`segoeui.ttf` was 952 KB and unused; editor uses Roboto-Medium).
-get_shared_font_data :: proc() -> []byte {
-	return nil
-}
-
 get_shared_font_name :: proc() -> string {
 	return "Roboto-Medium"
+}
+
+@(phase={key=engine.Phase.EditorShutdown, mode=Editor})
+_editor_visuals_shutdown :: proc() {
+	def_alloc := runtime.default_allocator()
+	for entry in _folder_colors {
+		delete(entry.folder_key, def_alloc)
+	}
+	delete(_folder_colors)
+	_folder_colors = nil
+	_initialized = false
 }

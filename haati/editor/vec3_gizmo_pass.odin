@@ -5,6 +5,7 @@ package editor
 // the Scene 3D Viewport as a clickable 3D diamond handle with a dedicated translate gizmo,
 // full Undo support, and prefab/Blueprint override tracking.
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
@@ -37,6 +38,95 @@ _vec3_free_drag: _Vec3_Free_Drag_State
 
 @(private = "file")
 _last_vec3_scene_active: engine.Transform_Handle
+
+@(private = "file")
+_Vec3_BB_Slot :: struct {
+	bb:        engine.VG_Runtime_Blackboard,
+	graph_ptr: ^engine.Visual_Graph,
+	var_count: int,
+	next_uid:  int,
+	owner:     engine.Transform_Handle,
+	overrides: string,
+	last_use:  u64,
+}
+
+@(private = "file")
+_vec3_bb_slots: [8]_Vec3_BB_Slot
+
+@(private = "file")
+_vec3_bb_use_clock: u64
+
+vec3_gizmo_shutdown :: proc() {
+	undo.edit_session_abort(&_vec3_gizmo_edit)
+	_vec3_gizmo_dragging = false
+	_vec3_free_drag = {}
+	for &slot in _vec3_bb_slots {
+		if slot.bb.initialized {
+			engine.vg_destroy_blackboard(&slot.bb)
+		}
+		if slot.overrides != "" {
+			delete(slot.overrides, runtime.default_allocator())
+		}
+		slot = {}
+	}
+	_vec3_bb_use_clock = 0
+}
+
+@(private = "file")
+_vec3_bb_get_cached :: proc(r: ^engine.VisualScriptRunner, g: ^engine.Visual_Graph) -> ^engine.VG_Runtime_Blackboard {
+	_vec3_bb_use_clock += 1
+	// 1. Check for exact hit across all 8 LRU slots (prevents thrashing when >=2 entities have pinned vec3 gizmos)
+	for &slot in _vec3_bb_slots {
+		if slot.bb.initialized &&
+		   slot.owner == r.owner &&
+		   slot.graph_ptr == g &&
+		   slot.var_count == len(g.variables) &&
+		   slot.next_uid == g.next_uid &&
+		   slot.overrides == r.instance_overrides {
+			slot.last_use = _vec3_bb_use_clock
+			return &slot.bb
+		}
+	}
+	// 2. Reuse matching owner slot if stale, else pick an empty or least-recently-used slot
+	pick := 0
+	oldest := max(u64)
+	for i in 0 ..< len(_vec3_bb_slots) {
+		if _vec3_bb_slots[i].bb.initialized && _vec3_bb_slots[i].owner == r.owner {
+			pick = i
+			break
+		}
+		if !_vec3_bb_slots[i].bb.initialized {
+			pick = i
+			break
+		}
+		if _vec3_bb_slots[i].last_use < oldest {
+			oldest = _vec3_bb_slots[i].last_use
+			pick = i
+		}
+	}
+	slot := &_vec3_bb_slots[pick]
+	if slot.bb.initialized {
+		engine.vg_destroy_blackboard(&slot.bb)
+	}
+	if slot.overrides != "" {
+		delete(slot.overrides, runtime.default_allocator())
+		slot.overrides = ""
+	}
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
+	engine.vg_sync_blackboard(g, &slot.bb)
+	if r.instance_overrides != "" {
+		engine.vg_apply_instance_overrides(g, &slot.bb, r.instance_overrides)
+		slot.overrides = strings.clone(r.instance_overrides, runtime.default_allocator())
+	}
+	context.allocator = prev_a
+	slot.graph_ptr = g
+	slot.var_count = len(g.variables)
+	slot.next_uid  = g.next_uid
+	slot.owner     = r.owner
+	slot.last_use  = _vec3_bb_use_clock
+	return &slot.bb
+}
 
 @(private = "file")
 _VEC3_COLOR_LOCAL :: [4]f32{0.22, 0.86, 1.0, 0.96}
@@ -149,12 +239,7 @@ _vec3_pin_read_world :: proc(pin: ^inspector.Vec3_Gizmo_Pin) -> (world_pos, raw_
 	case .Blueprint_Var, .Blueprint_Struct_Field:
 		r, g, bok := _vec3_pin_blueprint_context(pin)
 		if !bok do return {}, {}, {}, false
-		bb: engine.VG_Runtime_Blackboard
-		defer engine.vg_destroy_blackboard(&bb)
-		engine.vg_sync_blackboard(g, &bb)
-		if r.instance_overrides != "" {
-			engine.vg_apply_instance_overrides(g, &bb, r.instance_overrides)
-		}
+		bb := _vec3_bb_get_cached(r, g)
 		if pin.kind == .Blueprint_Var {
 			vi := engine.vg_find_var_index(g, pin.bp_var_name)
 			if vi < 0 || vi >= engine.VG_MAX_VARS do return {}, {}, {}, false
@@ -440,7 +525,7 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 							nd_world := linalg.normalize0(move_tip - anchor_pos)
 							if linalg.length2(nd_world) > 1e-8 {
 								nd_out := pin.local_space ? linalg.normalize0(linalg.quaternion128_mul_vector3(linalg.quaternion_inverse(owner_rot), nd_world)) : nd_world
-								_vec3_pin_write_raw(pin, nd_out, commit_override = move_d.released)
+								_vec3_pin_write_raw(pin, nd_out, commit_override = false)
 							}
 						}
 						if move_d.released || (_vec3_gizmo_dragging && !move_d.dragging) {
@@ -490,7 +575,7 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 							}
 						}
 						if _vec3_gizmo_dragging && (sc_d.dragging || sc_d.released) {
-							_vec3_pin_write_raw(pin, edit_sc, commit_override = sc_d.released)
+							_vec3_pin_write_raw(pin, edit_sc, commit_override = false)
 						}
 						if sc_d.released || (_vec3_gizmo_dragging && !sc_d.dragging) {
 							_vec3_gizmo_dragging = false
@@ -545,7 +630,7 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 						if _vec3_gizmo_dragging && (rot_d.dragging || rot_d.released) {
 							out_q := pin.local_space ? (linalg.quaternion_inverse(owner_rot) * rot_q) : rot_q
 							new_euler := engine.quat_to_euler_xyz(engine.quat_from_native(out_q))
-							_vec3_pin_write_raw(pin, new_euler, commit_override = rot_d.released)
+							_vec3_pin_write_raw(pin, new_euler, commit_override = false)
 						}
 						if rot_d.released || (_vec3_gizmo_dragging && !rot_d.dragging) {
 							_vec3_gizmo_dragging = false
@@ -597,7 +682,7 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 		}
 		if _vec3_free_drag.dragging_id == pin.id && (pick_d.dragging || pick_d.released) {
 			new_w := _vec3_free_drag.start_world + (pick_d.delta - _vec3_free_drag.base_delta)
-			_vec3_pin_write_world(pin, new_w, commit_override = pick_d.released)
+			_vec3_pin_write_world(pin, new_w, commit_override = false)
 			world_pos = new_w
 		}
 		if pick_d.released {
@@ -648,7 +733,7 @@ vec3_gizmo_scene_frame :: proc() -> (owns_active_gizmo: bool) {
 					}
 				}
 				if _vec3_gizmo_dragging && (move_d.dragging || move_d.released) {
-					_vec3_pin_write_world(pin, move_pos, commit_override = move_d.released)
+					_vec3_pin_write_world(pin, move_pos, commit_override = false)
 				}
 				if move_d.released || (_vec3_gizmo_dragging && !move_d.dragging) {
 					_vec3_gizmo_dragging = false

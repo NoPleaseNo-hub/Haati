@@ -6,6 +6,7 @@ package editor
 // 16 MB Kernel RAM Vault (`Local\Haati_WD_*`), quarantines hot scripts on recovery, and
 // displays a non-intrusive top-center recovery banner.
 
+import "core:encoding/uuid"
 import "core:fmt"
 import "core:hash"
 import "core:mem"
@@ -17,6 +18,7 @@ import im "haati:external/odin-imgui"
 import "../engine"
 import crash_journal "../engine/crash_journal"
 import "../engine/log"
+import ow "../engine/overwatch_ipc"
 import cs "haati:editor/code_studio"
 import "haati:editor/editor_visuals"
 import "haati:editor/icons"
@@ -47,6 +49,9 @@ _wd: struct {
 	staged_tabs_bytes:        int,
 	pending_snap:             engine.Relaunch_SHM_Snapshot,
 	pending_tabs_json:        []byte,
+	pending_disk_sc_path:     string,
+	pending_disk_meta_path:   string,
+	pending_disk_tabs_path:   string,
 	show_banner:              bool,
 	exit_code_buf:            [32]u8,
 	exit_code_len:            int,
@@ -58,6 +63,10 @@ _wd: struct {
 	last_scene_path_buf:      [256]byte,
 	last_scene_path_len:      int,
 	last_wg_dirty_gen:        u64,
+	autopsy_path_buf:         [256]byte,
+	autopsy_path_len:         int,
+	autopsy_probe_uptime:     f32,
+	autopsy_probed:           bool,
 }
 
 // Intercepts `--wolf-guard-guardian <pid> <vault_name> [restart_args...]` before GPU/SDL init
@@ -171,9 +180,12 @@ _wolf_guard_start_guardian :: proc() {
 	env := make([dynamic]string, context.temp_allocator)
 	if cur, cerr := os.environ(context.temp_allocator); cerr == nil {
 		for kv in cur {
-			if strings.has_prefix(kv, "HAATI_WOLF_GUARD_VAULT=") ||
-			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") {
-				continue
+			if eq := strings.index_byte(kv, '='); eq > 0 {
+				k := kv[:eq]
+				if strings.equal_fold(k, "HAATI_WOLF_GUARD_VAULT") ||
+				   strings.equal_fold(k, "HAATI_WOLF_GUARD_EXIT_CODE") {
+					continue
+				}
 			}
 			append(&env, kv)
 		}
@@ -188,6 +200,9 @@ _wolf_guard_start_guardian :: proc() {
 	)
 	if started {
 		_wd.guardian_proc = proc_out
+		if _wd.has_pending_tabs_restore && len(_wd.pending_tabs_json) > 0 {
+			_ = engine.wolf_guard_vault_write_tabs(_wd.vault, _wd.pending_tabs_json)
+		}
 	} else {
 		engine.wolf_guard_vault_close(_wd.vault)
 		_wd.vault = nil
@@ -202,7 +217,8 @@ _wolf_guard_stop_guardian :: proc() {
 		engine.wolf_guard_vault_mark_clean_exit(_wd.vault)
 	}
 	if _wd.guardian_proc.pid > 0 {
-		_, _ = engine.bg_process_wait(&_wd.guardian_proc, 120)
+		// Guardian monitors clean_exit in SHM and exits cleanly on its own; detach without stalling UI.
+		engine.bg_process_detach(&_wd.guardian_proc)
 	}
 	_wd.guardian_proc = {}
 	if _wd.vault != nil {
@@ -218,22 +234,20 @@ wolf_guard_init :: proc() {
 	if _wd.initialized do return
 	_wd.initialized = true
 	_wd.uptime_sec  = 0
-	engine.g_hot_cartridge_pre_load_hook = wolf_guard_flush_now
 
 	if safe_env, has_safe := os.lookup_env("HAATI_WD_SAFE_HUB", context.temp_allocator); has_safe && safe_env == "1" {
 		_wd.safe_hub_triggered = true
 		_wd.show_banner        = true
 		wnd.close("odin_micro_studio")
-		wnd.close("mh_visual_script")
+		wnd.close("haati_visual_script")
 		wnd.close("material_editor")
 	}
 
 	if vault_env, has_v := os.lookup_env("HAATI_WOLF_GUARD_VAULT", context.temp_allocator); has_v && vault_env != "" {
 		// Prevent auto-reopened Code Studio / Blueprint Studio / Material Studio from immediately faulting on frame 1 during crash recovery.
 		wnd.close("odin_micro_studio")
-		wnd.close("mh_visual_script")
+		wnd.close("haati_visual_script")
 		wnd.close("material_editor")
-		snap, tabs_json, rok := engine.wolf_guard_vault_read_and_consume(vault_env, context.allocator)
 		engine.hot_cartridge_set_quarantined(true)
 		_wd.show_banner = true
 		_wd.exit_code_len = 0
@@ -241,50 +255,57 @@ wolf_guard_init :: proc() {
 			_wd.exit_code_len = copy(_wd.exit_code_buf[:len(_wd.exit_code_buf) - 1], ec)
 		}
 		exit_str := _wd.exit_code_len > 0 ? string(_wd.exit_code_buf[:_wd.exit_code_len]) : "unknown"
-		if rok {
-			_wd.has_pending_restore      = true
-			_wd.has_pending_tabs_restore = len(tabs_json) > 0
-			_wd.staged_tabs_bytes        = len(tabs_json)
-			_wd.pending_snap             = snap
-			_wd.pending_tabs_json        = tabs_json
-			_wd.restored_scene_bytes     = len(snap.scene_bytes)
-			log.warningf("[Wolf Guard] Resurrected after unexpected exit (%s); staged %d scene bytes + %d tab bytes; hot scripts & Studio quarantined.", exit_str, len(snap.scene_bytes), len(tabs_json))
+		// In Project Hub / Safe Hub startup, NEVER consume the RAM Vault or apply/delete recovery
+		// snapshots into the Hub's empty world — preserve isolation and keep disk recovery intact.
+		if engine.is_project_hub_startup() {
+			log.warningf("[Wolf Guard] Safe Project Hub active after unexpected exit (%s); preserving crash recovery files until a project opens.", exit_str)
 		} else {
-			engine.relaunch_shm_snapshot_destroy(&snap, context.allocator)
-			if tabs_json != nil do delete(tabs_json, context.allocator)
-
-			// Fallback to Guardian emergency disk spill if RAM Vault expired (e.g. cold boot > 6s)
-			rec_sc_path := _wd_find_log_file("logs/recovery/last_crash.scene")
-			if rec_sc_path != "" {
-				if raw_sc, serr := os.read_entire_file(rec_sc_path, context.allocator); serr == nil && len(raw_sc) > 0 {
-					_wd.pending_snap.has_scene_bytes = true
-					_wd.pending_snap.scene_bytes     = raw_sc
-					_wd.has_pending_restore          = true
-					_wd.restored_scene_bytes         = len(raw_sc)
+			snap, tabs_json, rok := engine.wolf_guard_vault_read_and_consume(vault_env, context.allocator)
+			if rok {
+				_wd.has_pending_restore      = true
+				_wd.has_pending_tabs_restore = len(tabs_json) > 0
+				_wd.staged_tabs_bytes        = len(tabs_json)
+				_wd.pending_snap             = snap
+				_wd.pending_tabs_json        = tabs_json
+				_wd.restored_scene_bytes     = len(snap.scene_bytes)
+				// Track any Guardian emergency disk-spill files so they are cleaned up once
+				// `relaunch_apply_snapshot` succeeds (and tabs are restored/discarded), preventing
+				// a stale crash #1 disk spill from overwriting a later session on cold boot.
+				if p := _wd_find_log_file("logs/recovery/last_crash.scene"); p != "" {
+					if _wd.pending_disk_sc_path != "" do delete(_wd.pending_disk_sc_path)
+					_wd.pending_disk_sc_path = strings.clone(p, context.allocator)
 				}
-			}
-			rec_meta_path := _wd_find_log_file("logs/recovery/last_crash_meta.txt")
-			if rec_meta_path != "" {
-				if mraw, merr := os.read_entire_file(rec_meta_path, context.temp_allocator); merr == nil {
-					for ln in strings.split_lines(string(mraw), context.temp_allocator) {
-						if strings.has_prefix(ln, "scene_path=") {
-							sp := strings.trim_space(ln[len("scene_path="):])
-							if sp != "" && _wd.pending_snap.scene_path == "" {
-								_wd.pending_snap.scene_path = strings.clone(sp, context.allocator)
-							}
-						}
+				if p := _wd_find_log_file("logs/recovery/last_crash_meta.txt"); p != "" {
+					if _wd.pending_disk_meta_path != "" do delete(_wd.pending_disk_meta_path)
+					_wd.pending_disk_meta_path = strings.clone(p, context.allocator)
+				}
+				if p := _wd_find_log_file("logs/recovery/last_crash_tabs.json"); p != "" {
+					if _wd.has_pending_tabs_restore {
+						if _wd.pending_disk_tabs_path != "" do delete(_wd.pending_disk_tabs_path)
+						_wd.pending_disk_tabs_path = strings.clone(p, context.allocator)
+					} else {
+						_ = os.remove(p)
 					}
 				}
+				log.warningf("[Wolf Guard] Resurrected after unexpected exit (%s); staged %d scene bytes + %d tab bytes; hot scripts & Studio quarantined.", exit_str, len(snap.scene_bytes), len(tabs_json))
+			} else {
+				engine.relaunch_shm_snapshot_destroy(&snap, context.allocator)
+				if tabs_json != nil do delete(tabs_json, context.allocator)
+
+				// Fallback to Guardian emergency disk spill if RAM Vault expired (e.g. cold boot > 6s).
+				_ = _wd_try_load_disk_recovery(exit_str, require_project_match = false)
 			}
-			rec_tb_path := _wd_find_log_file("logs/recovery/last_crash_tabs.json")
-			if rec_tb_path != "" {
-				if raw_tb, terr := os.read_entire_file(rec_tb_path, context.allocator); terr == nil && len(raw_tb) > 0 {
-					_wd.pending_tabs_json        = raw_tb
-					_wd.has_pending_tabs_restore = true
-					_wd.staged_tabs_bytes        = len(raw_tb)
-				}
-			}
-			log.warningf("[Wolf Guard] Resurrected after unexpected exit (%s); hot scripts & Studio quarantined (disk fallback: %d scene / %d tab bytes).", exit_str, _wd.restored_scene_bytes, _wd.staged_tabs_bytes)
+		}
+	} else if !engine.is_project_hub_startup() {
+		// After Safe Project Hub relaunch, `HAATI_WOLF_GUARD_VAULT` was stripped by `_relaunch_clean_env`.
+		// Probe for matching project-scoped disk spill files so rescued scenes & unsaved tabs are NEVER orphaned!
+		if _wd_try_load_disk_recovery("Safe Hub recovery", require_project_match = true) {
+			wnd.close("odin_micro_studio")
+			wnd.close("haati_visual_script")
+			wnd.close("material_editor")
+			engine.hot_cartridge_set_quarantined(true)
+			_wd.show_banner = true
+			_wd.exit_code_len = copy(_wd.exit_code_buf[:len(_wd.exit_code_buf) - 1], "SafeHub")
 		}
 	}
 
@@ -317,18 +338,176 @@ wolf_guard_notify_clean_exit :: proc() {
 
 wolf_guard_shutdown :: proc() {
 	if !_wd.initialized do return
-	engine.g_hot_cartridge_pre_load_hook = nil
-	if _wd.has_pending_restore {
-		engine.relaunch_shm_snapshot_destroy(&_wd.pending_snap, context.allocator)
-		_wd.has_pending_restore = false
-	}
+	// Always destroy pending_snap (even on tab-only recovery where scene_path may be allocated).
+	engine.relaunch_shm_snapshot_destroy(&_wd.pending_snap, context.allocator)
+	_wd.has_pending_restore = false
 	if _wd.pending_tabs_json != nil {
 		delete(_wd.pending_tabs_json, context.allocator)
 		_wd.pending_tabs_json = nil
 	}
+	remove_disk := !engine.is_project_hub_startup()
+	if _wd.pending_disk_sc_path != "" {
+		if remove_disk do _ = os.remove(_wd.pending_disk_sc_path)
+		delete(_wd.pending_disk_sc_path, context.allocator)
+		_wd.pending_disk_sc_path = ""
+	}
+	if _wd.pending_disk_meta_path != "" {
+		if remove_disk do _ = os.remove(_wd.pending_disk_meta_path)
+		delete(_wd.pending_disk_meta_path, context.allocator)
+		_wd.pending_disk_meta_path = ""
+	}
+	if _wd.pending_disk_tabs_path != "" {
+		if remove_disk do _ = os.remove(_wd.pending_disk_tabs_path)
+		delete(_wd.pending_disk_tabs_path, context.allocator)
+		_wd.pending_disk_tabs_path = ""
+	}
 	_wd.has_pending_tabs_restore = false
 	_wolf_guard_stop_guardian()
 	_wd.initialized = false
+}
+
+// Loads emergency disk crash-spill files (`logs/recovery/last_crash.*`).
+// When `require_project_match` is true (e.g. reopening a project after Safe Project Hub),
+// ONLY consumes spills whose `project_root=` matches the active project (or engine root in `--no-project`).
+@(private = "file")
+_wd_try_load_disk_recovery :: proc(exit_str: string, require_project_match: bool) -> bool {
+	rec_meta_path := _wd_find_log_file("logs/recovery/last_crash_meta.txt")
+	if rec_meta_path == "" {
+		if require_project_match do return false
+	}
+
+	meta_scene_bytes := -1
+	meta_proj_root := ""
+	meta_proj_hash := u64(0)
+	meta_scene_path := ""
+	meta_scene_guid: [16]u8 = {}
+	if rec_meta_path != "" {
+		if mraw, merr := os.read_entire_file(rec_meta_path, context.temp_allocator); merr == nil {
+			for ln in strings.split_lines(string(mraw), context.temp_allocator) {
+				if strings.has_prefix(ln, "project_root_hash=") {
+					if hv, hok := strconv.parse_u64_of_base(strings.trim_space(ln[len("project_root_hash="):]), 16); hok {
+						meta_proj_hash = hv
+					}
+				} else if strings.has_prefix(ln, "project_root=") {
+					meta_proj_root = strings.trim_space(ln[len("project_root="):])
+				} else if strings.has_prefix(ln, "scene_path=") {
+					meta_scene_path = strings.trim_space(ln[len("scene_path="):])
+				} else if strings.has_prefix(ln, "scene_guid=") {
+					sg := strings.trim_space(ln[len("scene_guid="):])
+					if sg != "" {
+						if parsed_g, gerr := uuid.read(sg); gerr == nil {
+							meta_scene_guid = ([16]u8)(parsed_g)
+						}
+					}
+				} else if strings.has_prefix(ln, "scene_bytes=") {
+					sb_str := strings.trim_space(ln[len("scene_bytes="):])
+					if sb_str == "0" {
+						meta_scene_bytes = 0
+					} else if len(sb_str) > 0 {
+						meta_scene_bytes = 1
+					}
+				}
+			}
+		} else if require_project_match {
+			return false
+		}
+	}
+
+	if require_project_match {
+		cur_root := engine.active_project_root(context.temp_allocator)
+		if cur_root == "" do cur_root = engine.engine_root(context.temp_allocator)
+		if cur_root == "" do return false
+		real_cur := engine.os_resolve_real_path(cur_root, context.temp_allocator)
+		if meta_proj_hash != 0 {
+			cur_h := ow.hash_project_root(real_cur != "" ? real_cur : cur_root)
+			raw_h := ow.hash_project_root(cur_root)
+			matched := (cur_h == meta_proj_hash || raw_h == meta_proj_hash)
+			if !matched && engine.active_project_root(context.temp_allocator) == "" {
+				haati_d := engine.engine_haati_dir(context.temp_allocator)
+				real_hd := engine.os_resolve_real_path(haati_d, context.temp_allocator)
+				if ow.hash_project_root(haati_d) == meta_proj_hash ||
+				   (real_hd != "" && ow.hash_project_root(real_hd) == meta_proj_hash) {
+					matched = true
+				}
+			}
+			if !matched {
+				return false
+			}
+		} else if meta_proj_root != "" {
+			real_meta := engine.os_resolve_real_path(meta_proj_root, context.temp_allocator)
+			if real_cur == "" || real_meta == "" || !engine.paths_equal(real_cur, real_meta) {
+				return false
+			}
+		} else {
+			// Legacy meta without `project_root=`: only match if the meta file itself lives inside `cur_root`.
+			real_mp := engine.os_resolve_real_path(rec_meta_path, context.temp_allocator)
+			if real_cur == "" || real_mp == "" || !engine.os_path_within_dir(real_mp, real_cur) {
+				return false
+			}
+		}
+	}
+
+	if meta_scene_path != "" {
+		if strings.has_prefix(meta_scene_path, "<project>/") {
+			meta_scene_path = meta_scene_path[len("<project>/"):]
+		} else if strings.has_prefix(meta_scene_path, "<engine>/") {
+			meta_scene_path = meta_scene_path[len("<engine>/"):]
+			if strings.has_prefix(meta_scene_path, "haati/") && engine.active_project_root(context.temp_allocator) == "" {
+				meta_scene_path = meta_scene_path[len("haati/"):]
+			}
+		} else if strings.has_prefix(meta_scene_path, "<user>/") || strings.has_prefix(meta_scene_path, "<external>/") {
+			meta_scene_path = ""
+		}
+	}
+	if meta_scene_path != "" && _wd.pending_snap.scene_path == "" {
+		_wd.pending_snap.scene_path = strings.clone(meta_scene_path, context.allocator)
+	}
+	if meta_scene_guid != {} && _wd.pending_snap.scene_guid == {} {
+		_wd.pending_snap.scene_guid = meta_scene_guid
+	}
+	if rec_meta_path != "" {
+		if _wd.pending_disk_meta_path != "" do delete(_wd.pending_disk_meta_path)
+		_wd.pending_disk_meta_path = strings.clone(rec_meta_path, context.allocator)
+	}
+
+	rec_sc_path := _wd_find_log_file("logs/recovery/last_crash.scene")
+	if rec_sc_path != "" && meta_scene_bytes != 0 {
+		if raw_sc, serr := os.read_entire_file(rec_sc_path, context.allocator); serr == nil && len(raw_sc) > 0 {
+			_wd.pending_snap.has_scene_bytes = true
+			_wd.pending_snap.scene_dirty     = true
+			_wd.pending_snap.scene_bytes     = raw_sc
+			_wd.has_pending_restore          = true
+			_wd.restored_scene_bytes         = len(raw_sc)
+			if _wd.pending_disk_sc_path != "" do delete(_wd.pending_disk_sc_path)
+			_wd.pending_disk_sc_path = strings.clone(rec_sc_path, context.allocator)
+		}
+	} else if rec_sc_path != "" && meta_scene_bytes == 0 {
+		_ = os.remove(rec_sc_path)
+	}
+	rec_tb_path := _wd_find_log_file("logs/recovery/last_crash_tabs.json")
+	if rec_tb_path != "" {
+		if raw_tb, terr := os.read_entire_file(rec_tb_path, context.allocator); terr == nil && len(raw_tb) > 0 {
+			_wd.pending_tabs_json        = raw_tb
+			_wd.has_pending_tabs_restore = true
+			_wd.staged_tabs_bytes        = len(raw_tb)
+			if _wd.pending_disk_tabs_path != "" do delete(_wd.pending_disk_tabs_path)
+			_wd.pending_disk_tabs_path = strings.clone(rec_tb_path, context.allocator)
+		}
+	}
+	if !_wd.has_pending_restore && !_wd.has_pending_tabs_restore {
+		if _wd.pending_disk_meta_path != "" {
+			_ = os.remove(_wd.pending_disk_meta_path)
+			delete(_wd.pending_disk_meta_path)
+			_wd.pending_disk_meta_path = ""
+		}
+		if _wd.pending_snap.scene_path != "" {
+			delete(_wd.pending_snap.scene_path, context.allocator)
+			_wd.pending_snap.scene_path = ""
+		}
+		return false
+	}
+	log.warningf("[Wolf Guard] Resurrected after unexpected exit (%s); hot scripts & Studio quarantined (disk fallback: %d scene / %d tab bytes).", exit_str, _wd.restored_scene_bytes, _wd.staged_tabs_bytes)
+	return true
 }
 
 @(private = "file")
@@ -399,8 +578,8 @@ _wd_flush_tabs :: proc(cur_tabs_rev: u64) {
 	if _wd.vault == nil do return
 	engine.overwatch_phase_begin(.Asset_Refresh, "wolf_guard_tabs_flush")
 	defer engine.overwatch_phase_end(.Asset_Refresh)
-	tabs_json := cs.export_dirty_tabs_json(context.temp_allocator)
-	if engine.wolf_guard_vault_write_tabs(_wd.vault, tabs_json) {
+	tabs_bin := cs.export_dirty_tabs_bin(context.temp_allocator)
+	if engine.wolf_guard_vault_write_tabs(_wd.vault, tabs_bin) {
 		_wd.last_tabs_rev = cur_tabs_rev
 	}
 	_wd.tabs_idle_sec = 0
@@ -446,7 +625,8 @@ _wd_flush_scene_async :: proc(active_sc: ^engine.Scene, cur_mut: u64, cur_wg_gen
 // Updates Zone 0/1 immediately and stages dirty Zone 2 entities asynchronously (~50 us, zero `job_wait`!).
 wolf_guard_flush_now :: proc() {
 	if _wd.vault == nil do return
-	if !sim_is_active() {
+	sim_or_preview := sim_is_active() || scene_2d_is_preview_active()
+	if !sim_or_preview {
 		_wd_flush_meta()
 		_wd.meta_timer = 0
 	}
@@ -459,7 +639,7 @@ wolf_guard_flush_now :: proc() {
 	cur_wg_gen := engine.wg_dirty_generation()
 	sc_dirty   := active_sc != nil && active_sc.dirty
 	sc_sid     := active_sc != nil ? active_sc.session_id : 0
-	if !sim_is_active() {
+	if !sim_or_preview {
 		if !sc_dirty {
 			if _wd.last_scene_dirty || sc_sid != _wd.last_scene_sid {
 				_wd_flush_scene_async(active_sc, cur_mut, cur_wg_gen, sc_sid, false)
@@ -484,10 +664,43 @@ wolf_guard_tick :: proc(frames_presented: int, dt: f32) {
 	}
 	engine.wg_firewall_poll_memory(playing)
 
-	if _wd.has_pending_restore && frames_presented >= 4 && len(_pending_scene_loads) == 0 {
-		relaunch_apply_snapshot(&_wd.pending_snap)
+	if !engine.is_project_hub_startup() && _wd.has_pending_restore && frames_presented >= 4 && len(_pending_scene_loads) == 0 {
+		applied := relaunch_apply_snapshot(&_wd.pending_snap)
+		// Arm Vault #2 and mirror the rescued scene + staged tabs directly into it BEFORE removing
+		// on-disk `last_crash.scene`, eliminating the 2-crash Safe Hub recovery loss window.
+		if applied && _wd.want_enabled && _wd.vault == nil {
+			_wolf_guard_start_guardian()
+		}
+		vault_seeded := !_wd.want_enabled
+		if applied && _wd.vault != nil {
+			_wd_flush_meta()
+			if _wd.pending_snap.has_scene_bytes && len(_wd.pending_snap.scene_bytes) > 0 {
+				if engine.wolf_guard_vault_write_scene_v4(_wd.vault, true, _wd.pending_snap.scene_bytes) {
+					vault_seeded = true
+					_wd.last_scene_dirty   = true
+					_wd.last_scene_mut_seq = undo.current_scene_mutation_seq()
+					_wd.last_wg_dirty_gen  = engine.wg_dirty_generation()
+					if asc := engine.sm_scene_get_active(); asc != nil do _wd.last_scene_sid = asc.session_id
+				}
+			} else {
+				vault_seeded = true
+			}
+			if _wd.has_pending_tabs_restore && len(_wd.pending_tabs_json) > 0 {
+				_ = engine.wolf_guard_vault_write_tabs(_wd.vault, _wd.pending_tabs_json)
+			}
+		}
 		engine.relaunch_shm_snapshot_destroy(&_wd.pending_snap, context.allocator)
 		_wd.has_pending_restore = false
+		if _wd.pending_disk_sc_path != "" {
+			if applied && vault_seeded do _ = os.remove(_wd.pending_disk_sc_path)
+			delete(_wd.pending_disk_sc_path)
+			_wd.pending_disk_sc_path = ""
+		}
+		if _wd.pending_disk_meta_path != "" && !_wd.has_pending_tabs_restore {
+			if applied && vault_seeded do _ = os.remove(_wd.pending_disk_meta_path)
+			delete(_wd.pending_disk_meta_path)
+			_wd.pending_disk_meta_path = ""
+		}
 	}
 
 	if pf, pf_ok := sim.take_last_play_fault(); pf_ok {
@@ -496,8 +709,9 @@ wolf_guard_tick :: proc(frames_presented: int, dt: f32) {
 		_wd.show_banner    = true
 	}
 
-	// Arm WolfGuard Vault & Guardian immediately (no 3s blind window; Guardian's 90s crash-streak breaker still protects boot loops).
-	if _wd.want_enabled && _wd.vault == nil && frames_presented >= 2 {
+	// Arm WolfGuard Vault & Guardian once any pending startup restore has completed
+	// (avoids spawning an empty Vault #2 while a crash-recovery snapshot is still staged).
+	if _wd.want_enabled && _wd.vault == nil && frames_presented >= 2 && !_wd.has_pending_restore {
 		_wolf_guard_start_guardian()
 	}
 
@@ -510,7 +724,8 @@ wolf_guard_tick :: proc(frames_presented: int, dt: f32) {
 	scene_switched := cur_sc_path != prev_sc_path
 
 	_wd.meta_timer += dt_c
-	if (_wd.meta_timer >= 0.5 || scene_switched) && !playing {
+	sim_or_preview := playing || scene_2d_is_preview_active()
+	if (_wd.meta_timer >= 0.5 || scene_switched) && !sim_or_preview {
 		_wd.meta_timer = 0
 		_wd_flush_meta()
 	}
@@ -532,13 +747,15 @@ wolf_guard_tick :: proc(frames_presented: int, dt: f32) {
 	cur_wg_gen := engine.wg_dirty_generation()
 	sc_dirty   := active_sc != nil && active_sc.dirty
 	sc_sid     := active_sc != nil ? active_sc.session_id : 0
-	if !sc_dirty {
+	if sim_or_preview {
+		_wd.scene_idle_sec = 0
+	} else if !sc_dirty {
 		_wd.scene_idle_sec = 0
 		if _wd.last_scene_dirty || sc_sid != _wd.last_scene_sid {
 			_wd_flush_scene_async(active_sc, cur_mut, cur_wg_gen, sc_sid, false)
 		}
 	} else if cur_mut != _wd.last_scene_mut_seq || cur_wg_gen != _wd.last_wg_dirty_gen || sc_sid != _wd.last_scene_sid || !_wd.last_scene_dirty {
-		if !playing && !im.IsAnyItemActive() && !im.IsMouseDown(.Left) && !im.IsMouseDown(.Right) && !im.IsMouseDown(.Middle) {
+		if !im.IsAnyItemActive() && !im.IsMouseDown(.Left) && !im.IsMouseDown(.Right) && !im.IsMouseDown(.Middle) {
 			_wd.scene_idle_sec += dt_c
 			if _wd.scene_idle_sec >= 0.60 {
 				_wd_flush_scene_async(active_sc, cur_mut, cur_wg_gen, sc_sid, true, force_full = (sc_sid != _wd.last_scene_sid))
@@ -594,6 +811,12 @@ wolf_guard_draw_recovery_banner :: proc() {
 			f_proc   := crash_journal.sandbox_fault_proc(&_wd.play_fault)
 			widgets.text_coloredf(p.status_error, "%s %s", icons.ICON_MD_WARNING, f_head)
 			widgets.textf("%s (%s:%d in %s)", f_reason != "" ? f_reason : "Runtime fault", f_file != "" ? filepath.base(f_file) : "<script>", _wd.play_fault.line, f_proc != "" ? f_proc : "proc")
+		} else if engine.is_project_hub_startup() {
+			widgets.text_coloredf(p.status_warning, "%s Wolf Guard Safe Project Hub -- Crash Recovery Preserved", icons.ICON_MD_WARNING)
+			if _wd.safe_hub_triggered {
+				widgets.text_coloredf(p.status_warning, "Wolf Guard Safe Mode: 2 rapid crashes detected (<90s) -- booted safely into Project Hub.")
+			}
+			widgets.textf("Unexpected exit (code %s): open your project below to restore rescued scene & script buffers.", exit_str)
 		} else {
 			widgets.text_coloredf(p.status_error, "%s Wolf Guard Recovery -- Restored From Kernel RAM Vault", icons.ICON_MD_WARNING)
 			if _wd.safe_hub_triggered {
@@ -631,14 +854,25 @@ wolf_guard_draw_recovery_banner :: proc() {
 			f_file := crash_journal.sandbox_fault_file(&_wd.play_fault)
 			if f_file != "" && im.Button("Jump to Fault") {
 				_ = cs.open_file_in_studio(f_file, int(_wd.play_fault.line))
+				wnd.open("odin_micro_studio")
 			}
 			if f_file != "" do im.SameLine(0, 8)
 		} else if _wd.has_pending_tabs_restore && len(_wd.pending_tabs_json) > 0 {
 			if im.Button("Restore Unsaved Script Tabs") {
-				_wd.restored_tabs_count = cs.restore_dirty_tabs_json(_wd.pending_tabs_json)
+				_wd.restored_tabs_count = cs.restore_dirty_tabs_bin(_wd.pending_tabs_json)
 				delete(_wd.pending_tabs_json, context.allocator)
 				_wd.pending_tabs_json = nil
 				_wd.has_pending_tabs_restore = false
+				if _wd.pending_disk_tabs_path != "" {
+					_ = os.remove(_wd.pending_disk_tabs_path)
+					delete(_wd.pending_disk_tabs_path)
+					_wd.pending_disk_tabs_path = ""
+				}
+				if !_wd.has_pending_restore && _wd.pending_disk_meta_path != "" {
+					_ = os.remove(_wd.pending_disk_meta_path)
+					delete(_wd.pending_disk_meta_path)
+					_wd.pending_disk_meta_path = ""
+				}
 				if _wd.restored_tabs_count > 0 {
 					wnd.open("odin_micro_studio")
 				}
@@ -648,6 +882,16 @@ wolf_guard_draw_recovery_banner :: proc() {
 				delete(_wd.pending_tabs_json, context.allocator)
 				_wd.pending_tabs_json = nil
 				_wd.has_pending_tabs_restore = false
+				if _wd.pending_disk_tabs_path != "" {
+					_ = os.remove(_wd.pending_disk_tabs_path)
+					delete(_wd.pending_disk_tabs_path)
+					_wd.pending_disk_tabs_path = ""
+				}
+				if !_wd.has_pending_restore && _wd.pending_disk_meta_path != "" {
+					_ = os.remove(_wd.pending_disk_meta_path)
+					delete(_wd.pending_disk_meta_path)
+					_wd.pending_disk_meta_path = ""
+				}
 			}
 			im.SameLine(0, 8)
 		}
@@ -666,7 +910,7 @@ wolf_guard_draw_recovery_banner :: proc() {
 				engine.os_open_in_os(lp)
 			}
 		}
-		autopsy_path := _wd_find_log_file("logs/overwatch/crash_autopsy_latest.md")
+		autopsy_path := _wd_cached_autopsy_path()
 		if autopsy_path != "" {
 			im.SameLine(0, 8)
 			if im.Button("Open Crash Autopsy") {
@@ -690,6 +934,23 @@ wolf_guard_draw_recovery_banner :: proc() {
 		if im.Button("Dismiss") {
 			_wd.show_banner    = false
 			_wd.has_play_fault = false
+			if _wd.has_pending_tabs_restore {
+				if _wd.pending_tabs_json != nil {
+					delete(_wd.pending_tabs_json, context.allocator)
+					_wd.pending_tabs_json = nil
+				}
+				_wd.has_pending_tabs_restore = false
+				if _wd.pending_disk_tabs_path != "" {
+					_ = os.remove(_wd.pending_disk_tabs_path)
+					delete(_wd.pending_disk_tabs_path)
+					_wd.pending_disk_tabs_path = ""
+				}
+			}
+			if !_wd.has_pending_restore && _wd.pending_disk_meta_path != "" {
+				_ = os.remove(_wd.pending_disk_meta_path)
+				delete(_wd.pending_disk_meta_path)
+				_wd.pending_disk_meta_path = ""
+			}
 		}
 	}
 	im.End()
@@ -846,14 +1107,17 @@ wolf_guard_draw_shield_pill :: proc() {
 			im.SameLine(0, 6)
 		}
 		if _wd.vault != nil {
-			if im.Button("Async Snapshot Now") {
+			sim_or_preview := sim_is_active() || scene_2d_is_preview_active()
+			im.BeginDisabled(sim_or_preview)
+			if im.Button("Async Snapshot Now") && !sim_or_preview {
 				if active_sc := engine.sm_scene_get_active(); active_sc != nil {
 					_ = engine.wg_snapshot_dispatch_async(active_sc, _wd.vault, true)
 				}
 			}
+			im.EndDisabled()
 			im.SameLine(0, 6)
 		}
-		if autopsy := _wd_find_log_file("logs/overwatch/crash_autopsy_latest.md"); autopsy != "" {
+		if autopsy := _wd_cached_autopsy_path(); autopsy != "" {
 			if im.Button("Open Autopsy") {
 				_ = cs.open_file_in_studio(autopsy)
 				wnd.open("odin_micro_studio")
@@ -862,7 +1126,7 @@ wolf_guard_draw_shield_pill :: proc() {
 			im.SameLine(0, 6)
 		}
 		if im.Button("WolfGuard Settings") {
-			wnd.open_settings_tab("Wolf Guard")
+			wnd.open_settings_tab("Code & Script IDE")
 			im.CloseCurrentPopup()
 		}
 		if fw.total_scrubbed_transforms > 0 || fw.sim_fuse_trips > 0 {
@@ -874,4 +1138,15 @@ wolf_guard_draw_shield_pill :: proc() {
 
 		im.EndPopup()
 	}
+}
+
+@(private = "file")
+_wd_cached_autopsy_path :: proc() -> string {
+	if !_wd.autopsy_probed || (_wd.uptime_sec - _wd.autopsy_probe_uptime) >= 2.0 {
+		_wd.autopsy_probed       = true
+		_wd.autopsy_probe_uptime = _wd.uptime_sec
+		found := _wd_find_log_file("logs/overwatch/crash_autopsy_latest.md")
+		_wd.autopsy_path_len = copy(_wd.autopsy_path_buf[:], found)
+	}
+	return string(_wd.autopsy_path_buf[:_wd.autopsy_path_len])
 }

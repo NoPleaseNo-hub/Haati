@@ -46,11 +46,22 @@ package_name_of :: proc(pkg_path: string) -> (name: string, sub: string, ok: boo
 	return rest, "", true
 }
 
-// Subpackages declare "<name>_<sub>" (foo/util -> foo_util), slashes
-// underscored — generated imports address them by path, the declaration
-// carries uniqueness.
+// Subpackages declare "<name>_<sub>" (foo/util -> foo_util), non-alphanumeric
+// runs underscored (matching `engine.expected_odin_package_for_dir` 1:1).
 _expected_sub_pkg_name :: proc(name, sub: string) -> string {
-	flat, _ := strings.replace_all(sub, "/", "_", context.temp_allocator)
+	b := strings.builder_make(0, len(sub), context.temp_allocator)
+	prev_us := false
+	for r in sub {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			strings.write_byte(&b, byte(r))
+			prev_us = false
+		} else if strings.builder_len(b) > 0 && !prev_us {
+			strings.write_byte(&b, '_')
+			prev_us = true
+		}
+	}
+	flat := strings.trim(strings.to_string(b), "_")
+	if flat == "" do return name
 	return fmt.tprintf("%s_%s", name, flat)
 }
 
@@ -90,7 +101,7 @@ generate :: proc(w: ^db.World) -> bool {
 				fmt.eprintf("packages_gen: %s declares 'package %s' — must be 'package %s'\n", decl.pkg_path, decl.pkg.name, expect)
 				return false
 			}
-			if sub == "editor" || strings.has_suffix(sub, "/editor") {
+			if sub == "editor" || strings.has_suffix(sub, "/editor") || strings.has_prefix(sub, "editor/") || strings.contains(sub, "/editor/") {
 				_append_unique(&editor_pkgs, decl.pkg_path[len(PACKAGES_PREFIX):])
 				continue
 			}

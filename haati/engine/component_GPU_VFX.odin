@@ -11,6 +11,8 @@ GPU_VFX_Preset :: enum u8 {
 	Boids_Swarm      = 4,
 	Ember_Heat_Smoke = 5,
 	Fluid_Splash     = 6,
+	Realistic_Flame  = 7,
+	Liquid_Gel       = 8,
 }
 
 @(component={max=256, menu="Effects/GPU VFX Emitter (AAA)"})
@@ -53,14 +55,17 @@ GPU_VFX_Emitter :: struct {
 	attractor_strength: f32,
 
 	// World SDF Collision & Contact
-	sdf_mode:           gfx.Vfx_Sdf_Mode `decor:header("World SDF Collision & Contact")`,
-	particle_radius:    f32,
-	bounce_restitution: f32,
-	slide_friction:     f32,
-	report_contacts:    bool,
-	contact_event_proc: string,
-	sub_emit_preset:    GPU_VFX_Preset,
-	sub_emit_count:     i32,
+	sdf_mode:            gfx.Vfx_Sdf_Mode `decor:header("World SDF Collision & Contact")`,
+	particle_radius:     f32,
+	bounce_restitution:  f32,
+	slide_friction:      f32,
+	report_contacts:     bool,
+	contact_event_proc:  string,
+	impact_tag:          string `decor:tooltip(desc="Open-ended Gameplay Tag dispatched as a coalesced Hot_Gameplay_Event to hit entities (e.g. 'VFX.Fire', 'VFX.Spark', 'VFX.Water').")`,
+	impact_delay_sec:    f32    `decor:range(0.0, 5.0) decor:tooltip(desc="Optional delay (seconds) before coalesced impact events arrive at the target (great for thermal ignition or pawn reaction delay).")`,
+	impact_energy_scale: f32    `decor:range(0.01, 100.0)`,
+	sub_emit_preset:     GPU_VFX_Preset,
+	sub_emit_count:      i32,
 
 	// GPU P2P Communication
 	p2p_mode:                 gfx.Vfx_P2P_Mode `decor:header("GPU P2P Communication")`,
@@ -71,16 +76,27 @@ GPU_VFX_Emitter :: struct {
 	max_neighbors:            i32,
 
 	// Internal runtime tracking (not persisted/inspected)
-	_runtime_slot: i32  `inspector:"hidden"`,
-	_spawn_accum:  f32  `inspector:"hidden"`,
-	_burst_fired:  bool `inspector:"hidden"`,
-	_last_preset:  GPU_VFX_Preset `inspector:"hidden"`,
+	_runtime_slot:  i32            `json:"-" inspector:"hidden"`,
+	_slot_bound:    bool           `json:"-" inspector:"hidden"`,
+	_spawn_accum:   f32            `json:"-" inspector:"hidden"`,
+	_play_elapsed:  f32            `json:"-" inspector:"hidden"`,
+	_burst_fired:   bool           `json:"-" inspector:"hidden"`,
+	_last_preset:   GPU_VFX_Preset `json:"-" inspector:"hidden"`,
+	_preset_synced: bool           `json:"-" inspector:"hidden"`,
 }
 
 gpu_vfx_apply_preset :: proc(comp: ^GPU_VFX_Emitter, preset: GPU_VFX_Preset) {
 	if comp == nil do return
-	comp.preset       = preset
-	comp._last_preset = preset
+	comp.preset         = preset
+	comp._last_preset   = preset
+	comp._preset_synced = true
+	if preset == .Custom do return
+	// Clear optional preset-specific fields so switching presets never leaks stale attractor/contact/sub-emitter state.
+	comp.attractor_position = {}
+	comp.attractor_strength = 0.0
+	comp.report_contacts    = false
+	comp.sub_emit_preset    = .Custom
+	comp.sub_emit_count     = 0
 	switch preset {
 	case .Custom:
 		return
@@ -246,63 +262,151 @@ gpu_vfx_apply_preset :: proc(comp: ^GPU_VFX_Emitter, preset: GPU_VFX_Preset) {
 		comp.cohesion_or_buoyancy     = 2.8
 		comp.max_neighbors            = 12
 	case .Fluid_Splash:
-		comp.spawn_rate               = 800
-		comp.burst_on_start           = 256
-		comp.spawn_radius             = 0.2
-		comp.life_min                 = 1.5
-		comp.life_max                 = 3.0
-		comp.world_direction          = {0, 1, 0}
-		comp.cone_spread_deg          = 40
-		comp.speed_min                = 4.0
-		comp.speed_max                = 9.0
-		comp.render_mode              = .Sprite
+		comp.spawn_rate               = 420
+		comp.burst_on_start           = 96
+		comp.spawn_radius             = 0.16
+		comp.life_min                 = 1.6
+		comp.life_max                 = 2.6
+		comp.world_direction          = {0, 0.35, -1}
+		comp.cone_spread_deg          = 14
+		comp.speed_min                = 2.6
+		comp.speed_max                = 4.2
+		comp.render_mode              = .Liquid
 		comp.blend_mode               = .Alpha
-		comp.size_start               = 0.16
-		comp.size_end                 = 0.28
-		comp.velocity_stretch         = 0.08
-		comp.color_start              = {0.35, 0.75, 1.35, 0.85}
-		comp.color_end                = {0.65, 0.90, 1.15, 0.0}
+		comp.size_start               = 0.28
+		comp.size_end                 = 0.34
+		comp.velocity_stretch         = 0.0
+		comp.color_start              = {0.14, 0.64, 0.86, 0.92}
+		comp.color_end                = {0.22, 0.72, 0.92, 0.78}
 		comp.gravity                  = 9.81
-		comp.drag                     = 0.15
-		comp.curl_amp                 = 0.4
-		comp.curl_freq                = 0.8
+		comp.drag                     = 0.12
+		comp.curl_amp                 = 0.18
+		comp.curl_freq                = 0.65
+		comp.heat_emission            = 0.0
 		comp.sdf_mode                 = .Slide
-		comp.particle_radius          = 0.09
-		comp.bounce_restitution       = 0.15
-		comp.slide_friction           = 0.04
+		comp.particle_radius          = 0.11
+		comp.bounce_restitution       = 0.08
+		comp.slide_friction           = 0.03
 		comp.p2p_mode                 = .Fluid
-		comp.neighbor_radius          = 0.55
-		comp.separation_strength      = 8.5
-		comp.alignment_or_heat_absorb = 2.5
-		comp.cohesion_or_buoyancy     = 0.0
-		comp.max_neighbors            = 14
+		comp.neighbor_radius          = 0.58
+		comp.separation_strength      = 6.5
+		comp.alignment_or_heat_absorb = 3.6
+		comp.cohesion_or_buoyancy     = 5.2
+		comp.max_neighbors            = 16
+	case .Liquid_Gel:
+		comp.spawn_rate               = 480
+		comp.burst_on_start           = 128
+		comp.spawn_radius             = 0.14
+		comp.life_min                 = 2.2
+		comp.life_max                 = 3.4
+		comp.world_direction          = {0, 0.2, -1}
+		comp.cone_spread_deg          = 10
+		comp.speed_min                = 2.4
+		comp.speed_max                = 3.8
+		comp.render_mode              = .Liquid
+		comp.blend_mode               = .Alpha
+		comp.size_start               = 0.32
+		comp.size_end                 = 0.38
+		comp.velocity_stretch         = 0.0
+		comp.color_start              = {0.12, 0.52, 0.98, 1.0}
+		comp.color_end                = {0.08, 0.44, 0.94, 0.95}
+		comp.gravity                  = 9.81
+		comp.drag                     = 0.20
+		comp.curl_amp                 = 0.10
+		comp.curl_freq                = 0.5
+		comp.heat_emission            = 0.0
+		comp.sdf_mode                 = .Slide
+		comp.particle_radius          = 0.13
+		comp.bounce_restitution       = 0.12
+		comp.slide_friction           = 0.05
+		comp.p2p_mode                 = .Fluid
+		comp.neighbor_radius          = 0.64
+		comp.separation_strength      = 5.8
+		comp.alignment_or_heat_absorb = 4.5
+		comp.cohesion_or_buoyancy     = 6.8
+		comp.max_neighbors            = 16
+	case .Realistic_Flame:
+		comp.spawn_rate               = 95
+		comp.burst_on_start           = 24
+		comp.spawn_radius             = 0.42
+		comp.life_min                 = 0.65
+		comp.life_max                 = 1.35
+		comp.world_direction          = {0, 1, 0}
+		comp.cone_spread_deg          = 16
+		comp.speed_min                = 1.2
+		comp.speed_max                = 2.6
+		comp.render_mode              = .Flame
+		comp.blend_mode               = .Alpha
+		comp.size_start               = 0.62
+		comp.size_end                 = 1.38
+		comp.velocity_stretch         = 0.0
+		comp.angular_vel              = 0.0
+		comp.color_start              = {1.0, 0.94, 0.82, 0.95}
+		comp.color_end                = {0.82, 0.42, 0.22, 0.0}
+		comp.gravity                  = -2.4
+		comp.drag                     = 0.70
+		comp.curl_amp                 = 1.65
+		comp.curl_freq                = 1.15
+		comp.wind_multiplier          = 0.55
+		comp.heat_emission            = 2.8
+		comp.sdf_mode                 = .Slide
+		comp.particle_radius          = 0.22
+		comp.bounce_restitution       = 0.08
+		comp.slide_friction           = 0.10
+		comp.p2p_mode                 = .Heat_Smoke
+		comp.neighbor_radius          = 0.90
+		comp.separation_strength      = 1.2
+		comp.alignment_or_heat_absorb = 2.4
+		comp.cohesion_or_buoyancy     = 2.6
+		comp.max_neighbors            = 10
 	}
 }
 
 reset_GPU_VFX_Emitter :: proc(comp: ^GPU_VFX_Emitter) {
 	if comp == nil do return
-	comp.playing        = true
-	comp.looping        = true
-	comp._runtime_slot  = -1
-	comp._spawn_accum   = 0
-	comp._burst_fired   = false
-	comp.max_neighbors  = 12
+	if len(comp.contact_event_proc) > 0 {
+		delete(comp.contact_event_proc)
+		comp.contact_event_proc = ""
+	}
+	if len(comp.impact_tag) > 0 {
+		delete(comp.impact_tag)
+		comp.impact_tag = ""
+	}
+	comp.playing             = true
+	comp.looping             = true
+	comp._runtime_slot       = -1
+	comp._slot_bound         = false
+	comp._spawn_accum        = 0
+	comp._burst_fired        = false
+	comp.max_neighbors       = 12
+	comp.impact_energy_scale = 1.0
 	gpu_vfx_apply_preset(comp, .SDF_Sparks)
-	comp._last_preset   = comp.preset
+	comp._last_preset        = comp.preset
+	comp._preset_synced      = false
 }
 
 cleanup_GPU_VFX_Emitter :: proc(comp: ^GPU_VFX_Emitter) {
 	if comp == nil do return
 	on_destroy_GPU_VFX_Emitter(comp)
+	if len(comp.contact_event_proc) > 0 {
+		delete(comp.contact_event_proc)
+		comp.contact_event_proc = ""
+	}
+	if len(comp.impact_tag) > 0 {
+		delete(comp.impact_tag)
+		comp.impact_tag = ""
+	}
 	comp_zero(comp)
+	comp._runtime_slot = -1
 }
 
 on_destroy_GPU_VFX_Emitter :: proc(comp: ^GPU_VFX_Emitter) {
 	if comp == nil do return
-	if comp._runtime_slot >= 0 {
+	if comp._slot_bound && comp._runtime_slot >= 0 {
 		gpu_vfx_release_slot(int(comp._runtime_slot))
-		comp._runtime_slot = -1
 	}
+	comp._slot_bound   = false
+	comp._runtime_slot = -1
 	if comp.owner != {} {
 		gpu_vfx_unbind_entity(comp.owner)
 	}
@@ -327,7 +431,7 @@ _gpu_vfx_to_desc :: proc(comp: ^GPU_VFX_Emitter, world_pos: [3]f32, slot: int, s
 		color_end     = comp.color_end,
 		physics       = {comp.gravity, max(comp.drag, 0), comp.bounce_restitution, comp.slide_friction},
 		turbulence    = {comp.curl_amp, max(comp.curl_freq, 0.05), comp.wind_multiplier, comp.heat_emission},
-		sdf_params    = {f32(comp.sdf_mode), max(comp.particle_radius, 0.02), comp.report_contacts ? 1.0 : 0.0, 0},
+		sdf_params    = {f32(comp.sdf_mode), max(comp.particle_radius, 0.02), (comp.report_contacts || comp.impact_tag != "") ? 1.0 : 0.0, 0},
 		p2p_params    = {f32(comp.p2p_mode), max(comp.neighbor_radius, 0.1), comp.separation_strength, comp.alignment_or_heat_absorb},
 		p2p_extra     = {comp.cohesion_or_buoyancy, f32(clamp(comp.max_neighbors, 4, 24)), f32(sub_slot), f32(max(comp.sub_emit_count, 0))},
 		render_params = {f32(comp.render_mode), f32(comp.blend_mode), 1.0, f32(slot)},

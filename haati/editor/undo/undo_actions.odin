@@ -67,9 +67,16 @@ record_create :: proc(root: engine.Transform_Handle, parent: engine.Transform_Ha
 		}
 	}
 
-	// Prefab content must be captured too, or undo of a nested delete has
-	// nothing to restore.
-	payload := engine.scene_copy_subtree(root, include_nested_owned = true)
+	// Capture host-owned subtrees with `include_nested_owned = false` so prefab
+	// `nested_scenes`, overrides, and breadcrumbs are preserved instead of baking
+	// prefab children verbatim; only capture verbatim when `root` itself is nested-owned.
+	owned := false
+	if w != nil {
+		if rt := engine.pool_get(&w.transforms, engine.Handle(root)); rt != nil {
+			owned = rt.nested_owned
+		}
+	}
+	payload := engine.scene_copy_subtree(root, include_nested_owned = owned)
 	if payload == nil do return
 
 	sibling_idx := engine.transform_get_sibling_index(root)
@@ -91,18 +98,18 @@ record_delete_pre :: proc(root: engine.Transform_Handle) -> (Delete_Subtree_Comm
 	if !ok do return {}, false
 	parent_lid := parent_local_id(root)
 
-	// Prefab content must be captured too, or undo of a nested delete has
-	// nothing to restore.
-	payload := engine.scene_copy_subtree(root, include_nested_owned = true)
-	if payload == nil do return {}, false
-
-	sibling_idx := engine.transform_get_sibling_index(root)
 	owned := false
 	if w := engine.ctx_world(); w != nil {
 		if rt := engine.pool_get(&w.transforms, engine.Handle(root)); rt != nil {
 			owned = rt.nested_owned
 		}
 	}
+	// Preserve `sf.nested_scenes` & breadcrumbs for host-owned roots (including
+	// prefab hosts); only capture verbatim when deleting a nested-owned child.
+	payload := engine.scene_copy_subtree(root, include_nested_owned = owned)
+	if payload == nil do return {}, false
+
+	sibling_idx := engine.transform_get_sibling_index(root)
 	return Delete_Subtree_Command{
 		scene = scene_ref(scene),
 		parent_local_id = parent_lid,
@@ -173,6 +180,7 @@ record_remove_component_pre :: proc(owner_tH: engine.Transform_Handle, comp_hand
 		comp_local_id = cbase.local_id,
 		payload = payload,
 		list_index = list_index,
+		nested_owned = cbase.nested_owned,
 	}, true
 }
 

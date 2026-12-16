@@ -17,7 +17,7 @@ _import_texture :: proc(source_path: string, artifact_path: string, settings: ra
 
 	engine._ensure_artifact_dir(artifact_path)
 
-	if write_err := os.write_entire_file(artifact_path, data); write_err != nil {
+	if !engine.os_write_file_atomic(artifact_path, data) {
 		fmt.printf("[Pipeline] Failed to write artifact: %s\n", artifact_path)
 		return false
 	}

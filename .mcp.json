@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "haati": {
-      "command": "tools/odin/odin.exe",
-      "args": ["run", "haati/mcp_shim", "-collection:haati=haati", "--"]
+      "command": "builds/mcp_shim",
+      "args": []
     }
   }
 }

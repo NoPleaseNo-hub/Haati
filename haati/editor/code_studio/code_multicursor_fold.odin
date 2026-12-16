@@ -17,227 +17,17 @@ import widgets "haati:editor/widgets"
 import im "haati:external/odin-imgui"
 
 // =============================================================================
-// 1. Multi-Cursor Editing (`Alt+Click`, `Ctrl+Alt+Up/Down`, `Ctrl+Shift+L`, `Alt+J`)
-// =============================================================================
-
-Multi_Cursor_Point :: struct {
-	pos:       int,
-	sel_start: int,
-	sel_end:   int,
-}
-
-@(private = "file")
-_Cursor_Work :: struct {
-	pos:        int,
-	sel_lo:     int,
-	sel_hi:     int,
-	is_primary: bool,
-}
-
-_collect_sorted_cursors_desc :: proc(
-	src_len: int,
-	primary: int,
-	p_sels:  int,
-	p_sele:  int,
-	extras:  []Multi_Cursor_Point,
-	allocator := context.temp_allocator,
-) -> []_Cursor_Work {
-	work := make([dynamic]_Cursor_Work, 0, len(extras) + 1, allocator)
-	append(&work, _Cursor_Work{
-		pos        = clamp(primary, 0, src_len),
-		sel_lo     = clamp(min(p_sels, p_sele), 0, src_len),
-		sel_hi     = clamp(max(p_sels, p_sele), 0, src_len),
-		is_primary = true,
-	})
-	for ex in extras {
-		ep := clamp(ex.pos, 0, src_len)
-		dup := false
-		for &w in work {
-			if w.pos == ep && w.sel_lo == clamp(min(ex.sel_start, ex.sel_end), 0, src_len) {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			append(&work, _Cursor_Work{
-				pos        = ep,
-				sel_lo     = clamp(min(ex.sel_start, ex.sel_end), 0, src_len),
-				sel_hi     = clamp(max(ex.sel_start, ex.sel_end), 0, src_len),
-				is_primary = false,
-			})
-		}
-	}
-	slice.sort_by(work[:], proc(a, b: _Cursor_Work) -> bool {
-		if a.pos != b.pos do return a.pos > b.pos
-		return a.is_primary && !b.is_primary
-	})
-	return work[:]
-}
-
-// Applies a synchronized text insertion across primary + all secondary cursors safely from highest
-// byte offset downward so earlier edits never shift later cursor coordinates!
-apply_multicursor_insert :: proc(
-	src:        string,
-	primary:    int,
-	p_sel_s:    int,
-	p_sel_e:    int,
-	extras:     []Multi_Cursor_Point,
-	ins_text:   string,
-	allocator   := context.temp_allocator,
-) -> (
-	updated:     string,
-	new_primary: int,
-	new_extras:  []Multi_Cursor_Point,
-) {
-	if len(extras) == 0 {
-		lo := clamp(min(p_sel_s, p_sel_e), 0, len(src))
-		hi := clamp(max(p_sel_s, p_sel_e), 0, len(src))
-		if hi <= lo do lo = clamp(primary, 0, len(src)); hi = lo
-		out := strings.concatenate({src[:lo], ins_text, src[hi:]}, allocator)
-		return out, lo + len(ins_text), nil
-	}
-
-	work := _collect_sorted_cursors_desc(len(src), primary, p_sel_s, p_sel_e, extras, context.temp_allocator)
-	cur := strings.clone(src, context.temp_allocator)
-	// Apply edits descending; track net byte delta each cursor receives from edits BELOW it!
-	for &w, wi in work {
-		lo := w.sel_hi > w.sel_lo ? w.sel_lo : w.pos
-		hi := w.sel_hi > w.sel_lo ? w.sel_hi : w.pos
-		lo = clamp(lo, 0, len(cur))
-		hi = clamp(hi, lo, len(cur))
-		cur = strings.concatenate({cur[:lo], ins_text, cur[hi:]}, context.temp_allocator)
-		delta := len(ins_text) - (hi - lo)
-		w.pos = lo + len(ins_text)
-		w.sel_lo = w.pos
-		w.sel_hi = w.pos
-		// All earlier entries `work[0 .. wi-1]` sit AT OR ABOVE `hi`, so shift them by `delta`!
-		for prev_i in 0 ..< wi {
-			work[prev_i].pos    += delta
-			work[prev_i].sel_lo += delta
-			work[prev_i].sel_hi += delta
-		}
-	}
-
-	ex_out := make([dynamic]Multi_Cursor_Point, 0, len(work), allocator)
-	new_primary = 0
-	for w in work {
-		if w.is_primary {
-			new_primary = clamp(w.pos, 0, len(cur))
-		} else {
-			append(&ex_out, Multi_Cursor_Point{pos = clamp(w.pos, 0, len(cur)), sel_start = clamp(w.pos, 0, len(cur)), sel_end = clamp(w.pos, 0, len(cur))})
-		}
-	}
-	return strings.clone(cur, allocator), new_primary, ex_out[:]
-}
-
-apply_multicursor_backspace :: proc(
-	src:      string,
-	primary:  int,
-	p_sel_s:  int,
-	p_sel_e:  int,
-	extras:   []Multi_Cursor_Point,
-	allocator := context.temp_allocator,
-) -> (
-	updated:     string,
-	new_primary: int,
-	new_extras:  []Multi_Cursor_Point,
-) {
-	work := _collect_sorted_cursors_desc(len(src), primary, p_sel_s, p_sel_e, extras, context.temp_allocator)
-	cur := strings.clone(src, context.temp_allocator)
-	for &w, wi in work {
-		lo := w.sel_hi > w.sel_lo ? w.sel_lo : max(w.pos - 1, 0)
-		hi := w.sel_hi > w.sel_lo ? w.sel_hi : w.pos
-		lo = _clamp_utf8_boundary(cur, clamp(lo, 0, len(cur)))
-		hi = clamp(hi, lo, len(cur))
-		if hi <= lo do continue
-		cur = strings.concatenate({cur[:lo], cur[hi:]}, context.temp_allocator)
-		delta := -(hi - lo)
-		w.pos = lo
-		w.sel_lo = lo
-		w.sel_hi = lo
-		for prev_i in 0 ..< wi {
-			work[prev_i].pos    += delta
-			work[prev_i].sel_lo += delta
-			work[prev_i].sel_hi += delta
-		}
-	}
-
-	ex_out := make([dynamic]Multi_Cursor_Point, 0, len(work), allocator)
-	new_primary = 0
-	for w in work {
-		if w.is_primary {
-			new_primary = clamp(w.pos, 0, len(cur))
-		} else {
-			append(&ex_out, Multi_Cursor_Point{pos = clamp(w.pos, 0, len(cur)), sel_start = clamp(w.pos, 0, len(cur)), sel_end = clamp(w.pos, 0, len(cur))})
-		}
-	}
-	return strings.clone(cur, allocator), new_primary, ex_out[:]
-}
-
-// Adds a secondary cursor vertically (`dir = -1` above, `+1` below) preserving visual column.
-add_vertical_cursor_point :: proc(src: string, extras: ^[dynamic]Multi_Cursor_Point, primary_pos, caret_line, caret_col, dir: int) {
-	if extras == nil || len(src) == 0 do return
-	ls_starts := compute_line_starts(src, context.temp_allocator)
-	if len(ls_starts) == 0 do return
-	base_ln := caret_line
-	if len(extras^) > 0 {
-		last := extras^[len(extras^) - 1]
-		base_ln = _line_num_at_offset(src, last.pos)
-	}
-	target_ln := clamp(base_ln + dir, 1, len(ls_starts))
-	if target_ln == base_ln do return
-	ls := ls_starts[target_ln - 1]
-	le := target_ln < len(ls_starts) ? (ls_starts[target_ln] - 1) : len(src)
-	if le > ls && src[le - 1] == '\r' do le -= 1
-	off := _clamp_utf8_boundary(src, clamp(ls + max(caret_col - 1, 0), ls, le))
-	if off == primary_pos do return
-	for e in extras^ do if e.pos == off do return
-	append(extras, Multi_Cursor_Point{pos = off, sel_start = off, sel_end = off})
-}
-
-// Adds the next matching identifier (`Alt+J`) or all occurrences (`Ctrl+Shift+L`).
-add_occurrence_cursors :: proc(src: string, extras: ^[dynamic]Multi_Cursor_Point, primary_pos, sel_s, sel_e: int, select_all: bool) {
-	if extras == nil || len(src) == 0 do return
-	word := ""
-	lo := clamp(min(sel_s, sel_e), 0, len(src))
-	hi := clamp(max(sel_s, sel_e), 0, len(src))
-	if hi > lo {
-		word = src[lo:hi]
-	} else {
-		word = extract_ident_at(src, primary_pos)
-	}
-	if word == "" do return
-
-	occs, _ := collect_symbol_occurrences(src, lo > 0 ? lo : primary_pos, context.temp_allocator)
-	ls_starts := compute_line_starts(src, context.temp_allocator)
-	last_pos := primary_pos
-	if len(extras^) > 0 do last_pos = extras^[len(extras^) - 1].pos
-
-	for occ in occs {
-		if occ.line <= 0 || occ.line > len(ls_starts) do continue
-		off := _clamp_utf8_boundary(src, ls_starts[occ.line - 1] + occ.col_end)
-		s0  := _clamp_utf8_boundary(src, ls_starts[occ.line - 1] + occ.col_start)
-		if off == primary_pos do continue
-		already := false
-		for e in extras^ do if e.pos == off { already = true; break }
-		if already do continue
-		if select_all || off > last_pos {
-			append(extras, Multi_Cursor_Point{pos = off, sel_start = s0, sel_end = off})
-			if !select_all do return
-		}
-	}
-}
-
-// =============================================================================
-// 2. AST Code Folding & Sticky Scroll Header
+// 1. AST Code Folding & Sticky Scroll Header
 // =============================================================================
 
 Code_Fold_Region :: struct {
-	start_line:  int,
-	end_line:    int,
-	kind:        string,
-	header_text: string,
-	collapsed:   bool,
+	start_line:    int,
+	end_line:      int,
+	kind:          string,
+	header_text:   string,
+	collapsed:     bool,
+	pinned_open:   bool,
+	temp_expanded: bool,
 }
 
 compute_ast_fold_regions :: proc(src: string, allocator := context.temp_allocator) -> []Code_Fold_Region {
@@ -245,42 +35,265 @@ compute_ast_fold_regions :: proc(src: string, allocator := context.temp_allocato
 	if len(src) == 0 do return out[:]
 
 	arena: mem.Dynamic_Arena
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
 	mem.dynamic_arena_init(&arena)
-	context.allocator = prev_a
-	defer {
-		pa := context.allocator
-		context.allocator = runtime.default_allocator()
-		mem.dynamic_arena_destroy(&arena)
-		context.allocator = pa
-	}
+	defer mem.dynamic_arena_destroy(&arena)
 
 	pf, _, used := parse_odin_in_arena(src, "folds.odin", false, &arena)
+	seen_start := make(map[int]bool, 32, context.temp_allocator)
+
+	_add_fold :: proc(out: ^[dynamic]Code_Fold_Region, seen: ^map[int]bool, used: string, s_ln, e_ln: int, kind: string, alloc: runtime.Allocator) {
+		if e_ln <= s_ln || s_ln < 1 || seen^[s_ln] do return
+		seen^[s_ln] = true
+		_, _, h_txt := _line_slice_1based(used, s_ln)
+		append(out, Code_Fold_Region{
+			start_line  = s_ln,
+			end_line    = e_ln,
+			kind        = strings.clone(kind, alloc),
+			header_text = strings.clone(strings.trim_space(h_txt), alloc),
+		})
+	}
+
+	_collect_stmt_folds :: proc(stmt: ^ast.Stmt, out: ^[dynamic]Code_Fold_Region, seen: ^map[int]bool, used: string, alloc: runtime.Allocator, depth: int) {
+		if stmt == nil || depth > 12 do return
+		#partial switch s in stmt.derived_stmt {
+		case ^ast.Block_Stmt:
+			for sub in s.stmts do _collect_stmt_folds(sub, out, seen, used, alloc, depth + 1)
+		case ^ast.If_Stmt:
+			_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "if", alloc)
+			_collect_stmt_folds(s.body, out, seen, used, alloc, depth + 1)
+			_collect_stmt_folds(s.else_stmt, out, seen, used, alloc, depth + 1)
+		case ^ast.When_Stmt:
+			_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "when", alloc)
+			_collect_stmt_folds(s.body, out, seen, used, alloc, depth + 1)
+			_collect_stmt_folds(s.else_stmt, out, seen, used, alloc, depth + 1)
+		case ^ast.For_Stmt:
+			_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "for", alloc)
+			_collect_stmt_folds(s.body, out, seen, used, alloc, depth + 1)
+		case ^ast.Range_Stmt:
+			_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "for", alloc)
+			_collect_stmt_folds(s.body, out, seen, used, alloc, depth + 1)
+		case ^ast.Switch_Stmt:
+			_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "switch", alloc)
+			_collect_stmt_folds(s.body, out, seen, used, alloc, depth + 1)
+		case ^ast.Type_Switch_Stmt:
+			_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "switch", alloc)
+			_collect_stmt_folds(s.body, out, seen, used, alloc, depth + 1)
+		case ^ast.Case_Clause:
+			if len(s.body) > 0 {
+				for sub in s.body do _collect_stmt_folds(sub, out, seen, used, alloc, depth + 1)
+			}
+		case ^ast.Value_Decl:
+			if len(s.values) > 0 && s.values[0] != nil {
+				v0 := s.values[0]
+				for v0 != nil {
+					if dt, is_dt := v0.derived_expr.(^ast.Distinct_Type); is_dt {
+						v0 = dt.type
+					} else if pe, is_pe := v0.derived_expr.(^ast.Paren_Expr); is_pe {
+						v0 = pe.expr
+					} else {
+						break
+					}
+				}
+				if v0 != nil {
+					#partial switch vv in v0.derived_expr {
+					case ^ast.Proc_Lit:
+						_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "proc", alloc)
+						_collect_stmt_folds(vv.body, out, seen, used, alloc, depth + 1)
+					case ^ast.Struct_Type:
+						_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "struct", alloc)
+					case ^ast.Bit_Field_Type:
+						_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "bit_field", alloc)
+					case ^ast.Enum_Type:
+						_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "enum", alloc)
+					case ^ast.Union_Type:
+						_add_fold(out, seen, used, max(s.pos.line, 1), max(s.end.line, 1), "union", alloc)
+					}
+				}
+			}
+		}
+	}
+
+	// Group consecutive top-level `import` declarations into a single foldable `import` block!
+	imp_start := 0
+	imp_end   := 0
+	_flush_imp_block :: proc(out: ^[dynamic]Code_Fold_Region, seen: ^map[int]bool, used: string, s_ln, e_ln: ^int, alloc: runtime.Allocator) {
+		if s_ln^ > 0 && e_ln^ > s_ln^ {
+			_add_fold(out, seen, used, s_ln^, e_ln^, "import", alloc)
+		}
+		s_ln^ = 0
+		e_ln^ = 0
+	}
+
 	for decl in pf.decls {
 		if decl == nil do continue
+		if imp, is_imp := decl.derived.(^ast.Import_Decl); is_imp {
+			is_l := max(imp.pos.line, 1)
+			ie_l := max(imp.end.line, is_l)
+			if imp_start == 0 {
+				imp_start = is_l
+			}
+			if ie_l > imp_end {
+				imp_end = ie_l
+			}
+			continue
+		}
+		_flush_imp_block(&out, &seen_start, used, &imp_start, &imp_end, allocator)
+
+		if fb, is_fb := decl.derived.(^ast.Foreign_Block_Decl); is_fb {
+			_add_fold(&out, &seen_start, used, max(fb.pos.line, 1), max(fb.end.line, 1), "foreign", allocator)
+			continue
+		}
+		if ws, is_ws := decl.derived.(^ast.When_Stmt); is_ws {
+			_add_fold(&out, &seen_start, used, max(ws.pos.line, 1), max(ws.end.line, 1), "when", allocator)
+			_collect_stmt_folds(ws.body, &out, &seen_start, used, allocator, 0)
+			_collect_stmt_folds(ws.else_stmt, &out, &seen_start, used, allocator, 0)
+			continue
+		}
+
 		vd, ok_v := decl.derived.(^ast.Value_Decl)
 		if !ok_v || len(vd.names) == 0 || len(vd.values) == 0 do continue
 		s_ln := max(vd.pos.line, 1)
 		e_ln := max(vd.end.line, s_ln)
-		if e_ln <= s_ln + 1 do continue
+		if e_ln <= s_ln do continue
+
+		val0 := vd.values[0]
+		for val0 != nil {
+			if dt, is_dt := val0.derived_expr.(^ast.Distinct_Type); is_dt {
+				val0 = dt.type
+			} else if pe, is_pe := val0.derived_expr.(^ast.Paren_Expr); is_pe {
+				val0 = pe.expr
+			} else {
+				break
+			}
+		}
+		if val0 == nil do continue
 
 		kind := ""
-		#partial switch _ in vd.values[0].derived_expr {
-		case ^ast.Proc_Lit:    kind = "proc"
-		case ^ast.Struct_Type: kind = "struct"
-		case ^ast.Enum_Type:   kind = "enum"
-		case ^ast.Union_Type:  kind = "union"
+		#partial switch v0 in val0.derived_expr {
+		case ^ast.Proc_Lit:
+			kind = "proc"
+			_add_fold(&out, &seen_start, used, s_ln, e_ln, kind, allocator)
+			_collect_stmt_folds(v0.body, &out, &seen_start, used, allocator, 0)
+			continue
+		case ^ast.Proc_Group:     kind = "proc_group"
+		case ^ast.Struct_Type:    kind = "struct"
+		case ^ast.Enum_Type:      kind = "enum"
+		case ^ast.Union_Type:     kind = "union"
+		case ^ast.Bit_Field_Type: kind = "bit_field"
+		case ^ast.Comp_Lit:       kind = "const"
 		}
 		if kind == "" do continue
-		_, _, h_txt := _line_slice_1based(used, s_ln)
-		append(&out, Code_Fold_Region{
-			start_line  = s_ln,
-			end_line    = e_ln,
-			kind        = strings.clone(kind, allocator),
-			header_text = strings.clone(strings.trim_space(h_txt), allocator),
-		})
+		_add_fold(&out, &seen_start, used, s_ln, e_ln, kind, allocator)
 	}
+	_flush_imp_block(&out, &seen_start, used, &imp_start, &imp_end, allocator)
+
+	// Unclosed-`}` resilience: if the user temporarily deletes a closing `}` while editing inside
+	// a proc/struct, Odin's parser can stretch that declaration's `end_line` to EOF and drop all
+	// subsequent declarations. Clamp runaway AST regions before the next column-0 top-level decl
+	// and supplement any top-level blocks after the syntax error using a fast lexical brace scan.
+	_is_col0_top_decl_line :: proc(line: string) -> (kind: string, ok: bool) {
+		if len(line) == 0 do return "", false
+		// Must start at column 0 with an identifier char (not whitespace/comment/closing brace)
+		c0 := line[0]
+		if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') do return "", false
+		if strings.contains(line, ":: proc")       do return "proc", true
+		if strings.contains(line, ":: struct")     do return "struct", true
+		if strings.contains(line, ":: enum")       do return "enum", true
+		if strings.contains(line, ":: union")      do return "union", true
+		if strings.contains(line, ":: bit_field")  do return "bit_field", true
+		return "", false
+	}
+
+	// Collect all column-0 top-level decl line numbers in a single linear pass over `used`.
+	top_decl_lines := make([dynamic]int, 0, 32, context.temp_allocator)
+	top_decl_kinds := make([dynamic]string, 0, 32, context.temp_allocator)
+	{
+		ln_no := 1
+		rest  := used
+		for len(rest) > 0 {
+			nl := strings.index_byte(rest, '\n')
+			ln_s := nl >= 0 ? rest[:nl] : rest
+			rest = nl >= 0 ? rest[nl + 1:] : ""
+			ln_s = strings.trim_right(ln_s, "\r")
+			if dk, is_d := _is_col0_top_decl_line(ln_s); is_d {
+				append(&top_decl_lines, ln_no)
+				append(&top_decl_kinds, dk)
+			}
+			ln_no += 1
+		}
+	}
+
+	// 1. Clamp any runaway region whose `end_line` swallows a later column-0 top-level declaration.
+	for &fr in out {
+		for dl in top_decl_lines {
+			if dl > fr.start_line && dl <= fr.end_line {
+				fr.end_line = max(dl - 1, fr.start_line)
+				break
+			}
+		}
+	}
+	// Remove any degenerate regions collapsed to a single line by clamping.
+	for i := len(out) - 1; i >= 0; i -= 1 {
+		if out[i].end_line <= out[i].start_line {
+			delete(out[i].kind, allocator)
+			delete(out[i].header_text, allocator)
+			delete_key(&seen_start, out[i].start_line)
+			ordered_remove(&out, i)
+		}
+	}
+
+	// 2. Supplement any column-0 top-level declarations missed due to an upstream unclosed `}`.
+	if len(top_decl_lines) > 0 {
+		total_ln := 1
+		for bi := 0; bi < len(used); bi += 1 {
+			if used[bi] == '\n' do total_ln += 1
+		}
+		for dl, di in top_decl_lines {
+			if seen_start[dl] do continue
+			next_dl := di + 1 < len(top_decl_lines) ? top_decl_lines[di + 1] : (total_ln + 1)
+			// Find balanced `{ ... }` span within `[dl, next_dl - 1]`
+			depth := 0
+			saw_open := false
+			end_ln := dl
+			in_str := false
+			in_raw := false
+			for scan_ln := dl; scan_ln < next_dl; scan_ln += 1 {
+				_, _, ltxt := _line_slice_1based(used, scan_ln)
+				for ci := 0; ci < len(ltxt); ci += 1 {
+					ch := ltxt[ci]
+					if !in_str && !in_raw && ch == '/' && ci + 1 < len(ltxt) && ltxt[ci + 1] == '/' do break
+					if !in_raw && ch == '"' && (ci == 0 || ltxt[ci - 1] != '\\') {
+						in_str = !in_str
+						continue
+					}
+					if !in_str && ch == '`' {
+						in_raw = !in_raw
+						continue
+					}
+					if in_str || in_raw do continue
+					if ch == '{' {
+						depth += 1
+						saw_open = true
+					} else if ch == '}' && depth > 0 {
+						depth -= 1
+						if saw_open && depth == 0 {
+							end_ln = scan_ln
+							break
+						}
+					}
+				}
+				if saw_open && depth == 0 do break
+			}
+			if saw_open && depth == 0 && end_ln > dl {
+				_add_fold(&out, &seen_start, used, dl, end_ln, top_decl_kinds[di], allocator)
+			}
+		}
+	}
+
+	slice.sort_by(out[:], proc(a, b: Code_Fold_Region) -> bool {
+		if a.start_line != b.start_line do return a.start_line < b.start_line
+		return a.end_line > b.end_line
+	})
 	return out[:]
 }
 
@@ -393,16 +406,8 @@ compute_ast_selection_chain :: proc(src: string, cursor_pos: int, allocator := c
 
 	// 4. Enclosing top-level AST declarations & full file
 	arena: mem.Dynamic_Arena
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
 	mem.dynamic_arena_init(&arena)
-	context.allocator = prev_a
-	defer {
-		pa := context.allocator
-		context.allocator = runtime.default_allocator()
-		mem.dynamic_arena_destroy(&arena)
-		context.allocator = pa
-	}
+	defer mem.dynamic_arena_destroy(&arena)
 	pf, _, _ := parse_odin_in_arena(src, "expand_sel.odin", false, &arena)
 	for decl in pf.decls {
 		if decl == nil do continue
@@ -443,16 +448,33 @@ compute_smart_enter :: proc(src: string, cursor_pos: int, allocator := context.t
 		lead_len += 1
 	}
 	indent := line_txt[:lead_len]
-	tr := strings.trim_space(line_txt)
 
-	// Balance `(` and `[` and `"` on current line
+	// Balance `(`, `[`, `"`, and `` ` `` on current line, respecting `\\` escapes and `//` comments.
 	p_bal := 0
 	b_bal := 0
 	in_q := false
+	in_raw := false
+	code_end := len(line_txt)
 	for i := 0; i < len(line_txt); i += 1 {
 		c := line_txt[i]
-		if c == '"' && (i == 0 || line_txt[i - 1] != '\\') { in_q = !in_q; continue }
-		if in_q do continue
+		if in_raw {
+			if c == '`' do in_raw = false
+			continue
+		}
+		if in_q {
+			if c == '\\' && i + 1 < len(line_txt) {
+				i += 1
+				continue
+			}
+			if c == '"' do in_q = false
+			continue
+		}
+		if c == '/' && i + 1 < len(line_txt) && line_txt[i + 1] == '/' {
+			code_end = i
+			break
+		}
+		if c == '"' { in_q = true; continue }
+		if c == '`' { in_raw = true; continue }
 		if c == '(' do p_bal += 1
 		else if c == ')' && p_bal > 0 do p_bal -= 1
 		else if c == '[' do b_bal += 1
@@ -461,24 +483,27 @@ compute_smart_enter :: proc(src: string, cursor_pos: int, allocator := context.t
 
 	sb := strings.builder_make(0, 64, context.temp_allocator)
 	if in_q do strings.write_byte(&sb, '"')
+	if in_raw do strings.write_byte(&sb, '`')
 	for _ in 0 ..< b_bal do strings.write_byte(&sb, ']')
 	for _ in 0 ..< p_bal do strings.write_byte(&sb, ')')
 	close_tail := strings.to_string(sb)
 
-	needs_block := !strings.has_suffix(tr, "{") && (
-		strings.has_prefix(tr, "if ") ||
-		strings.has_prefix(tr, "for ") ||
-		tr == "for" ||
-		strings.has_prefix(tr, "switch ") ||
-		strings.contains(tr, ":: proc") ||
-		strings.contains(tr, ":: struct") ||
-		strings.contains(tr, ":: enum") ||
-		strings.contains(tr, ":: union"))
+	code_tr := strings.trim_space(line_txt[:code_end])
+	needs_block := !strings.has_suffix(code_tr, "{") && (
+		strings.has_prefix(code_tr, "if ") ||
+		strings.has_prefix(code_tr, "for ") ||
+		code_tr == "for" ||
+		strings.has_prefix(code_tr, "switch ") ||
+		strings.contains(code_tr, ":: proc") ||
+		strings.contains(code_tr, ":: struct") ||
+		strings.contains(code_tr, ":: enum") ||
+		strings.contains(code_tr, ":: union"))
 
 	if needs_block {
-		ins := fmt.tprintf("%s {{\n%s    \n%s}}", close_tail, indent, indent)
+		indent_step := strings.index_byte(indent, '\t') >= 0 ? "\t" : "    "
+		ins := fmt.tprintf("%s {{\n%s%s\n%s}}", close_tail, indent, indent_step, indent)
 		out := strings.concatenate({src[:le], ins, src[le:]}, allocator)
-		caret := le + len(close_tail) + 3 + len(indent) + 4
+		caret := le + len(close_tail) + 3 + len(indent) + len(indent_step)
 		return out, caret, true
 	}
 

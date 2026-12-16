@@ -33,6 +33,11 @@ Render_Target :: struct {
 	sp_prev_norm_tex:     ^sdl.GPUTexture,
 	sp_prev_rad_tex:      ^sdl.GPUTexture,
 	sp_sh_tex:            ^sdl.GPUTexture,
+	fluid_depth_d32:      ^sdl.GPUTexture,
+	fluid_depth_a:        ^sdl.GPUTexture,
+	fluid_depth_b:        ^sdl.GPUTexture,
+	fluid_thick:          ^sdl.GPUTexture,
+	fluid_shaded:         ^sdl.GPUTexture,
 	sp_has_prev:          bool,
 	ao_w, ao_h:           u32,
 	sp_cols, sp_rows:     u32,
@@ -44,32 +49,92 @@ Render_Target :: struct {
 
 MAX_RT_DIM :: i32(8192)
 
+// Compact 2-byte draw flags packed via Odin native bit_field (eliminates bool padding holes in _Draw).
+_Draw_Flags :: bit_field u16 {
+	kind:         _Pipeline_Kind | 4,
+	is_mesh:      bool           | 1,
+	no_shadow:    bool           | 1,
+	double_sided: bool           | 1,
+	has_bounds:   bool           | 1,
+	has_scissor:  bool           | 1,
+	_pad:         u8             | 7,
+}
+#assert(size_of(_Draw_Flags) == 2)
+
+// 1-to-1 shadow atlas tile visibility bitmask + caster metadata packed into one u32:
+//   bits  0..2  = directional CSM tiles 0..2
+//   bit   3     = primary spot tile 3
+//   bits  4..9  = point0 cubemap tiles 4..9
+//   bits 10..15 = point1 cubemap tiles 10..15
+//   bit  16     = world-anchored probe directional atlas
+_Shadow_Caster_Flags :: bit_field u32 {
+	csm_mask:     u8             | 3,
+	spot_vis:     bool           | 1,
+	p0_face_mask: u8             | 6,
+	p1_face_mask: u8             | 6,
+	probe_vis:    bool           | 1,
+	kind:         _Pipeline_Kind | 4,
+	double_sided: bool           | 1,
+	has_bounds:   bool           | 1,
+	_pad:         u16            | 9,
+}
+#assert(size_of(_Shadow_Caster_Flags) == 4)
+
+_SHADOW_ANY_TILE_MASK :: u32(0x1FFFF)
+
+// Tight 128-byte (2 cache lines) shadow caster record with optional alpha-cutout texture + threshold.
+_Shadow_Caster :: struct {
+	model:         matrix[4, 4]f32,
+	vbuf:          ^sdl.GPUBuffer,
+	ibuf:          ^sdl.GPUBuffer,
+	alpha_tex:     ^Texture,
+	bounds_center: [3]f32,
+	bounds_radius: f32,
+	mesh_first:    u32,
+	mesh_count:    u32,
+	alpha_cutoff:  f32,
+	color_alpha:   f32,
+	flags:         _Shadow_Caster_Flags,
+	base_vertex:   i32,
+}
+#assert(size_of(_Shadow_Caster) == 128)
+
+// Per-instance payload uploaded to vertex RO storage buffer (std430: mat4 + vec4 = 80 bytes).
+Mesh_Instance :: struct {
+	model: matrix[4, 4]f32,
+	color: [4]f32,
+}
+#assert(size_of(Mesh_Instance) == 80)
+
 _Draw :: struct {
-	kind:         _Pipeline_Kind,
-	is_mesh:      bool,
-	texture:      ^Texture, // nil = white
-	vp_index:     i32,
-	first_vertex: u32, // batch draws
-	vertex_count: u32,
-	mesh:         Mesh, // mesh draws
-	mesh_first:   u32, // index range within the mesh (submeshes)
-	mesh_count:   u32,
-	model:        matrix[4, 4]f32,
-	color:        [4]f32,
-	shader:       string, // "" = DEFAULT_SHADER (meshes and batched quads)
-	material:     []u8,   // fragment UBO slot 1 bytes (shader property block); nil = none
-	extra_tex:     []^Texture, // fragment sampler bindings 1..N (multi-texture shaders); nil entries = white
-	no_shadow:     bool,   // when true, skip drawing this mesh into shadow maps
-	bounds_center: [3]f32, // conservative world-space bounding sphere center (for shadow culling)
-	bounds_radius: f32,    // >0 enables shadow frustum/range culling
+	model:          matrix[4, 4]f32,
+	color:          [4]f32,
+	bounds_center:  [3]f32, // conservative world-space bounding sphere center (for shadow culling)
+	bounds_radius:  f32,    // >0 enables shadow frustum/range culling
+	texture:        ^Texture, // nil = white
+	mesh:           Mesh,     // mesh draws
+	shader:         string,   // "" = DEFAULT_SHADER (meshes and batched quads)
+	material:       []u8,     // fragment UBO slot 1 bytes (shader property block); nil = none
+	extra_tex:      []^Texture, // fragment sampler bindings 1..N (multi-texture shaders); nil entries = white
+	vp_index:       i32,
+	first_vertex:   u32, // batch draws
+	vertex_count:   u32,
+	mesh_first:     u32, // index range within the mesh (submeshes)
+	mesh_count:     u32,
+	first_instance: u32, // offset into _pass.instances when instance_count > 0
+	instance_count: u32, // >0 = GPU-instanced mesh draw
+	scissor_rect:   [4]i32, // optional UI overlay scissor [x, y, w, h] when flags.has_scissor
+	flags:          _Draw_Flags,
 }
 
 // Fragment sampler slots a single draw can bind (mirrors the importer's
 // SHADER_MAX_SAMPLERS — pipelines are created with at most this many).
-MAX_FRAGMENT_SAMPLERS :: 12
-SHADOW_SAMPLER_SLOT   :: 7
-DDGI_IRRADIANCE_SLOT  :: 8
-DDGI_DEPTH_SLOT       :: 9
+// Slots 0..9 are user material textures (10 samplers); slots 10..15 are engine globals.
+MAX_FRAGMENT_SAMPLERS :: 16
+SHADOW_SAMPLER_SLOT   :: 11
+DDGI_IRRADIANCE_SLOT  :: 12
+DDGI_DEPTH_SLOT       :: 13
+_ENGINE_GLOBAL_SAMPLER_MASK :: u16((1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15))
 
 // Must match the GLSL UBO (std140: mat4, mat4, vec4). Batch draws push
 // model = identity (vertices are pre-transformed to world space).
@@ -87,6 +152,20 @@ Light_Kind :: enum u32 {
 	Directional,
 	Point,
 	Spot,
+}
+
+@(private)
+_sampler_for_texture :: #force_inline proc(t: ^Texture, is_mesh: bool) -> ^sdl.GPUSampler {
+	if t == nil do return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
+	wrap_idx: int
+	switch t.wrap {
+	case .Default: wrap_idx = is_mesh ? 1 : 0
+	case .Repeat:  wrap_idx = 1
+	case .Clamp:   wrap_idx = 0
+	case .Mirror:  wrap_idx = 2
+	}
+	if s := _gfx.samplers[t.filter][wrap_idx]; s != nil do return s
+	return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
 }
 
 // One light as the renderer takes it (set_lights). Angles arrive as cosines of
@@ -118,8 +197,8 @@ _Gpu_Light :: struct {
 // (set_view_proj), not set_lights — it's filled in at push time per view
 // switch.
 _Light_Uniform :: struct {
-	ambient_count:     [4]f32, // x = ambient floor, y = light count
-	cam_pos:           [4]f32, // xyz = camera world position (specular shaders), w unused
+	ambient_count:     [4]f32, // x = ambient floor, y = light count, z = delta_time (s), w = preview debug view mode (0 = final)
+	cam_pos:           [4]f32, // xyz = camera world position (specular shaders), w = elapsed time (s)
 	lights:            [MAX_LIGHTS]_Gpu_Light,
 	shadow_mats:       [16]matrix[4, 4]f32, // 0..2 dir CSM, 3 spot, 4..9 point0, 10..15 point1
 	cascade_splits:    [4]f32,              // xyz = cascade max distances, w = spot caster light index (<0 if none)
@@ -129,9 +208,6 @@ _Light_Uniform :: struct {
 	probe_sky_top:     [4]f32,              // rgb = linear sky top color, w = 1.0 / 2048.0
 	probe_sky_horizon: [4]f32,              // rgb = linear sky horizon color, w = unused
 	probes:            [PROBE_UBO_MAX]Gpu_Probe,
-	ddgi_info:            [4]f32,              // x = enabled (>0.5), y = intensity, z = normal_bias, w = view_bias
-	ddgi_origin_step:     [3][4]f32,           // xyz = cascade world origin, w = spacing
-	ddgi_scroll_count:    [3][4]f32,           // xyz = integer toroidal scroll offset, w = capture active (>0.5)
 	sdf_info:             [4]f32,              // x = enabled (>0.5), y = dfao_intensity, z = near_inv_extent, w = far_inv_extent
 	sdf_near_origin_step: [4]f32,              // xyz = near origin, w = near step
 	sdf_far_origin_step:  [4]f32,              // xyz = far origin,  w = far step
@@ -175,14 +251,21 @@ _pass: struct {
 	depth_store:         bool,
 	light:               Maybe(_Light_Uniform), // nil = _LIGHT_DEFAULT; reset each pass_end
 	post_fx:             Post_FX_Config,
+	preview_debug_mode:    i32,        // 0 = final lit; 1..N = Material Studio preview debug channel; reset each pass_end
+	preview_time_override: Maybe(f32), // nil = live elapsed_time(); reset each pass_end
 	vps:            [dynamic]_View,
 	vtx:            [dynamic]Vertex,
+	instances:      [dynamic]Mesh_Instance,
 	draws:          [dynamic]_Draw,
-	shadow_casters: [dynamic]_Draw,
+	ui_draws:       [dynamic]_Draw,
+	shadow_casters: [dynamic]_Shadow_Caster,
 	// GPU-side batch storage, grown on demand, reused across passes/frames
 	vbuf:          ^sdl.GPUBuffer,
 	transfer:      ^sdl.GPUTransferBuffer,
 	vbuf_capacity: u32, // in vertices
+	inst_buf:      ^sdl.GPUBuffer,
+	inst_transfer: ^sdl.GPUTransferBuffer,
+	inst_capacity: u32, // in Mesh_Instance entries
 } = {
 	post_fx = POST_FX_DEFAULT,
 }
@@ -190,9 +273,13 @@ _pass: struct {
 _pass_shutdown :: proc() {
 	if _pass.vbuf != nil do sdl.ReleaseGPUBuffer(_gfx.device, _pass.vbuf)
 	if _pass.transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, _pass.transfer)
+	if _pass.inst_buf != nil do sdl.ReleaseGPUBuffer(_gfx.device, _pass.inst_buf)
+	if _pass.inst_transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, _pass.inst_transfer)
 	delete(_pass.vps)
 	delete(_pass.vtx)
+	delete(_pass.instances)
 	delete(_pass.draws)
+	delete(_pass.ui_draws)
 	delete(_pass.shadow_casters)
 	_pass = {post_fx = POST_FX_DEFAULT}
 }
@@ -222,6 +309,11 @@ _rt_release_textures :: proc(rt: ^Render_Target) {
 	if rt.sp_prev_norm_tex != nil do _defer_release_gpu_texture(rt.sp_prev_norm_tex)
 	if rt.sp_prev_rad_tex != nil do _defer_release_gpu_texture(rt.sp_prev_rad_tex)
 	if rt.sp_sh_tex != nil do _defer_release_gpu_texture(rt.sp_sh_tex)
+	if rt.fluid_depth_d32 != nil do _defer_release_gpu_texture(rt.fluid_depth_d32)
+	if rt.fluid_depth_a != nil do _defer_release_gpu_texture(rt.fluid_depth_a)
+	if rt.fluid_depth_b != nil do _defer_release_gpu_texture(rt.fluid_depth_b)
+	if rt.fluid_thick != nil do _defer_release_gpu_texture(rt.fluid_thick)
+	if rt.fluid_shaded != nil do _defer_release_gpu_texture(rt.fluid_shaded)
 	rt.color = nil
 	rt.hdr_color = nil
 	rt.albedo_tex = nil
@@ -244,6 +336,11 @@ _rt_release_textures :: proc(rt: ^Render_Target) {
 	rt.sp_prev_norm_tex = nil
 	rt.sp_prev_rad_tex = nil
 	rt.sp_sh_tex = nil
+	rt.fluid_depth_d32 = nil
+	rt.fluid_depth_a = nil
+	rt.fluid_depth_b = nil
+	rt.fluid_thick = nil
+	rt.fluid_shaded = nil
 	rt.sp_has_prev = false
 	rt.ao_w = 0
 	rt.ao_h = 0
@@ -292,7 +389,7 @@ _rt_populate :: proc(rt: ^Render_Target, width, height: i32, with_color: bool) -
 	})
 	depth := sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
 		type                 = .D2,
-		format               = _shadow_probe_depth_format(),
+		format               = _depth_format(),
 		usage                = {.DEPTH_STENCIL_TARGET, .SAMPLER},
 		width                = u32(w),
 		height               = u32(h),
@@ -314,129 +411,17 @@ _rt_populate :: proc(rt: ^Render_Target, width, height: i32, with_color: bool) -
 	rt.albedo_tex = albedo_tex
 	rt.depth = depth
 
+	// Compute half-res AO/GI and Screen-Probe grid dimensions upfront, but LAZY-ALLOCATE
+	// those 15 heavyweight RGBA16F textures on first use so 2D/preview/GI-Off viewports
+	// never burn ~75+ MB VRAM on unused GI/AO buffers!
 	ao_w := max(u32(w) / 2, 1)
 	ao_h := max(u32(h) / 2, 1)
-	rt.ao_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.ao_blur_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.bent_norm_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.bent_norm_blur_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.ssgi_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.ssgi_blur_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.lumen_hist_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.lumen_hist_next_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = _gfx.hdr_format,
-		usage                = {.COLOR_TARGET, .SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = ao_w,
-		height               = ao_h,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	sp_cols := max((ao_w + 7) / 8, 1)
-	sp_rows := max((ao_h + 7) / 8, 1)
-	sp_pos_info := sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = .R16G16B16A16_FLOAT,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = sp_cols,
-		height               = sp_rows * 2,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	}
-	sp_rad_info := sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = .R16G16B16A16_FLOAT,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = sp_cols * 8,
-		height               = sp_rows * 16,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	}
-	rt.sp_pos_tex       = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
-	rt.sp_norm_tex      = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
-	rt.sp_rad_tex       = sdl.CreateGPUTexture(_gfx.device, sp_rad_info)
-	rt.sp_prev_pos_tex  = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
-	rt.sp_prev_norm_tex = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
-	rt.sp_prev_rad_tex  = sdl.CreateGPUTexture(_gfx.device, sp_rad_info)
-	rt.sp_sh_tex = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-		type                 = .D2,
-		format               = .R16G16B16A16_FLOAT,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
-		width                = sp_cols * 3,
-		height               = sp_rows * 2,
-		layer_count_or_depth = 1,
-		num_levels           = 1,
-	})
-	rt.sp_has_prev = false
 	rt.ao_w = ao_w
 	rt.ao_h = ao_h
-	rt.sp_cols = sp_cols
-	rt.sp_rows = sp_rows
-	if rt.ao_tex == nil || rt.ao_blur_tex == nil || rt.bent_norm_tex == nil || rt.bent_norm_blur_tex == nil ||
-	   rt.ssgi_tex == nil || rt.ssgi_blur_tex == nil ||
-	   rt.lumen_hist_tex == nil || rt.lumen_hist_next_tex == nil ||
-	   rt.sp_pos_tex == nil || rt.sp_norm_tex == nil || rt.sp_rad_tex == nil ||
-	   rt.sp_prev_pos_tex == nil || rt.sp_prev_norm_tex == nil || rt.sp_prev_rad_tex == nil ||
-	   rt.sp_sh_tex == nil {
-		_rt_release_textures(rt)
-		return false
-	}
+	rt.sp_cols = max((ao_w + 7) / 8, 1)
+	rt.sp_rows = max((ao_h + 7) / 8, 1)
+	rt.sp_has_prev = false
+	rt.lumen_has_history = false
 
 	mw := u32(w)
 	mh := u32(h)
@@ -461,6 +446,148 @@ _rt_populate :: proc(rt: ^Render_Target, width, height: i32, with_color: bool) -
 		rt.bloom_mip_h[i] = mh
 	}
 	return true
+}
+
+// Lazily allocates half-res GTAO + Bent Normal ping-pong targets only when AO is enabled on this RT.
+@(private)
+_rt_ensure_ao_textures :: proc(rt: ^Render_Target) -> bool {
+	if _gfx.device == nil || rt == nil || rt.ao_w == 0 || rt.ao_h == 0 do return false
+	if rt.ao_tex != nil && rt.ao_blur_tex != nil && rt.bent_norm_tex != nil && rt.bent_norm_blur_tex != nil {
+		return true
+	}
+	info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = rt.ao_w,
+		height               = rt.ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	if rt.ao_tex == nil             do rt.ao_tex             = sdl.CreateGPUTexture(_gfx.device, info)
+	if rt.ao_blur_tex == nil        do rt.ao_blur_tex        = sdl.CreateGPUTexture(_gfx.device, info)
+	if rt.bent_norm_tex == nil      do rt.bent_norm_tex      = sdl.CreateGPUTexture(_gfx.device, info)
+	if rt.bent_norm_blur_tex == nil do rt.bent_norm_blur_tex = sdl.CreateGPUTexture(_gfx.device, info)
+	return rt.ao_tex != nil && rt.ao_blur_tex != nil && rt.bent_norm_tex != nil && rt.bent_norm_blur_tex != nil
+}
+
+// Lazily allocates half-res GI resolve/denoise/temporal targets only when a GI solver runs on this RT.
+@(private)
+_rt_ensure_gi_textures :: proc(rt: ^Render_Target) -> bool {
+	if _gfx.device == nil || rt == nil || rt.ao_w == 0 || rt.ao_h == 0 do return false
+	if rt.ssgi_tex != nil && rt.ssgi_blur_tex != nil && rt.lumen_hist_tex != nil && rt.lumen_hist_next_tex != nil {
+		return true
+	}
+	color_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = rt.ao_w,
+		height               = rt.ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	hist_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = _gfx.hdr_format,
+		usage                = {.COLOR_TARGET, .SAMPLER},
+		width                = rt.ao_w,
+		height               = rt.ao_h,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	if rt.ssgi_tex == nil            do rt.ssgi_tex            = sdl.CreateGPUTexture(_gfx.device, color_info)
+	if rt.ssgi_blur_tex == nil       do rt.ssgi_blur_tex       = sdl.CreateGPUTexture(_gfx.device, color_info)
+	if rt.lumen_hist_tex == nil      do rt.lumen_hist_tex      = sdl.CreateGPUTexture(_gfx.device, hist_info)
+	if rt.lumen_hist_next_tex == nil do rt.lumen_hist_next_tex = sdl.CreateGPUTexture(_gfx.device, hist_info)
+	return rt.ssgi_tex != nil && rt.ssgi_blur_tex != nil && rt.lumen_hist_tex != nil && rt.lumen_hist_next_tex != nil
+}
+
+// Lazily allocates Screen-Space Fluid Rendering (SSFR) targets ONLY when `.Liquid` emitters are active!
+@(private)
+_rt_ensure_fluid_textures :: proc(rt: ^Render_Target) -> bool {
+	if _gfx.device == nil || rt == nil || rt.width <= 0 || rt.height <= 0 || rt.ao_w == 0 || rt.ao_h == 0 do return false
+	if rt.fluid_depth_d32 != nil && rt.fluid_depth_a != nil && rt.fluid_depth_b != nil &&
+	   rt.fluid_thick != nil && rt.fluid_shaded != nil {
+		return true
+	}
+	w := u32(rt.width)
+	h := u32(rt.height)
+	if rt.fluid_depth_d32 == nil {
+		rt.fluid_depth_d32 = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type = .D2, format = _depth_format(), usage = {.DEPTH_STENCIL_TARGET},
+			width = w, height = h, layer_count_or_depth = 1, num_levels = 1,
+		})
+	}
+	dfmt := _vfx_fluid_depth_format()
+	lin_info := sdl.GPUTextureCreateInfo{
+		type = .D2, format = dfmt, usage = {.COLOR_TARGET, .SAMPLER},
+		width = w, height = h, layer_count_or_depth = 1, num_levels = 1,
+	}
+	if rt.fluid_depth_a == nil do rt.fluid_depth_a = sdl.CreateGPUTexture(_gfx.device, lin_info)
+	if rt.fluid_depth_b == nil do rt.fluid_depth_b = sdl.CreateGPUTexture(_gfx.device, lin_info)
+	if rt.fluid_thick == nil {
+		rt.fluid_thick = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type = .D2, format = _gfx.hdr_format, usage = {.COLOR_TARGET, .SAMPLER},
+			width = rt.ao_w, height = rt.ao_h, layer_count_or_depth = 1, num_levels = 1,
+		})
+	}
+	if rt.fluid_shaded == nil {
+		rt.fluid_shaded = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
+			type = .D2, format = _gfx.hdr_format, usage = {.COLOR_TARGET, .SAMPLER},
+			width = w, height = h, layer_count_or_depth = 1, num_levels = 1,
+		})
+	}
+	return rt.fluid_depth_d32 != nil && rt.fluid_depth_a != nil && rt.fluid_depth_b != nil &&
+	       rt.fluid_thick != nil && rt.fluid_shaded != nil
+}
+
+// Lazily allocates the 7 Screen-Probe Lumen textures strictly when `Screen_Probe_Lumen` (Mode 1) is active.
+@(private)
+_rt_ensure_screen_probe_textures :: proc(rt: ^Render_Target) -> bool {
+	if _gfx.device == nil || rt == nil || rt.sp_cols == 0 || rt.sp_rows == 0 do return false
+	if rt.sp_pos_tex != nil && rt.sp_norm_tex != nil && rt.sp_rad_tex != nil &&
+	   rt.sp_prev_pos_tex != nil && rt.sp_prev_norm_tex != nil && rt.sp_prev_rad_tex != nil &&
+	   rt.sp_sh_tex != nil {
+		return true
+	}
+	sp_pos_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R16G16B16A16_FLOAT,
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = rt.sp_cols,
+		height               = rt.sp_rows * 2,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	sp_rad_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R16G16B16A16_FLOAT,
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = rt.sp_cols * 8,
+		height               = rt.sp_rows * 16,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	sp_sh_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R16G16B16A16_FLOAT,
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		width                = rt.sp_cols * 3,
+		height               = rt.sp_rows * 2,
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+	}
+	if rt.sp_pos_tex == nil       do rt.sp_pos_tex       = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	if rt.sp_norm_tex == nil      do rt.sp_norm_tex      = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	if rt.sp_rad_tex == nil       do rt.sp_rad_tex       = sdl.CreateGPUTexture(_gfx.device, sp_rad_info)
+	if rt.sp_prev_pos_tex == nil  do rt.sp_prev_pos_tex  = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	if rt.sp_prev_norm_tex == nil do rt.sp_prev_norm_tex = sdl.CreateGPUTexture(_gfx.device, sp_pos_info)
+	if rt.sp_prev_rad_tex == nil  do rt.sp_prev_rad_tex  = sdl.CreateGPUTexture(_gfx.device, sp_rad_info)
+	if rt.sp_sh_tex == nil        do rt.sp_sh_tex        = sdl.CreateGPUTexture(_gfx.device, sp_sh_info)
+	return rt.sp_pos_tex != nil && rt.sp_norm_tex != nil && rt.sp_rad_tex != nil &&
+	       rt.sp_prev_pos_tex != nil && rt.sp_prev_norm_tex != nil && rt.sp_prev_rad_tex != nil &&
+	       rt.sp_sh_tex != nil
 }
 
 rt_create :: proc(width, height: i32) -> ^Render_Target {
@@ -599,7 +726,7 @@ _swapchain_this_frame: struct {
 // Returns nil when there is no swapchain image this frame.
 swapchain_capture_begin :: proc() -> ^Texture_Download {
 	if _gfx.device == nil || _swapchain_this_frame.tex == nil do return nil
-	if _gfx.cmd == nil do return nil
+	if _gfx.cmd == nil || _swapchain_pending_download != nil do return nil
 	w := _swapchain_this_frame.w
 	h := _swapchain_this_frame.h
 	if w < 2 || h < 2 do return nil
@@ -850,19 +977,34 @@ _current_vp :: proc() -> i32 {
 // by lighting shaders. Same-state consecutive quads merge into one draw —
 // distinct material slices don't merge (compared by pointer). depth_test=false
 // draws over everything (gizmo icons).
-draw_quad :: proc(corners: [4][3]f32, uvs: [4][2]f32, color: [4]f32, tex: ^Texture, shader := "", material: []u8 = nil, normal := [3]f32{0, 0, 1}, extra_tex: []^Texture = nil, depth_test := true) {
-	c := _color_u8(color)
+draw_quad_colors :: proc(corners: [4][3]f32, uvs: [4][2]f32, colors: [4][4]f32, tex: ^Texture, shader := "", material: []u8 = nil, normal := [3]f32{0, 0, 1}, extra_tex: []^Texture = nil, depth_test := true, blend_mode: Blend_Mode = .Opaque, ui_overlay := false, has_scissor := false, scissor_rect := [4]i32{}) {
+	c0 := _color_u8(colors[0])
+	c1 := _color_u8(colors[1])
+	c2 := _color_u8(colors[2])
+	c3 := _color_u8(colors[3])
 	first := u32(len(_pass.vtx))
 	n := normal
 	append(&_pass.vtx,
-		Vertex{corners[0], n, uvs[0], c},
-		Vertex{corners[1], n, uvs[1], c},
-		Vertex{corners[2], n, uvs[2], c},
-		Vertex{corners[0], n, uvs[0], c},
-		Vertex{corners[2], n, uvs[2], c},
-		Vertex{corners[3], n, uvs[3], c},
+		Vertex{corners[0], n, uvs[0], c0},
+		Vertex{corners[1], n, uvs[1], c1},
+		Vertex{corners[2], n, uvs[2], c2},
+		Vertex{corners[0], n, uvs[0], c0},
+		Vertex{corners[2], n, uvs[2], c2},
+		Vertex{corners[3], n, uvs[3], c3},
 	)
-	_batch_append(.Tris if depth_test else .Tris_Overlay, tex, first, 6, shader, material, extra_tex)
+	if ui_overlay {
+		_batch_append_ui(tex, first, 6, shader, material, extra_tex, has_scissor, scissor_rect)
+		return
+	}
+	kind: _Pipeline_Kind = .Tris_Overlay
+	if depth_test {
+		kind = blend_mode == .Additive ? .Tris_Additive : .Tris
+	}
+	_batch_append(kind, tex, first, 6, shader, material, extra_tex)
+}
+
+draw_quad :: proc(corners: [4][3]f32, uvs: [4][2]f32, color: [4]f32, tex: ^Texture, shader := "", material: []u8 = nil, normal := [3]f32{0, 0, 1}, extra_tex: []^Texture = nil, depth_test := true, blend_mode: Blend_Mode = .Opaque, ui_overlay := false, has_scissor := false, scissor_rect := [4]i32{}) {
+	draw_quad_colors(corners, uvs, {color, color, color, color}, tex, shader, material, normal, extra_tex, depth_test, blend_mode, ui_overlay, has_scissor, scissor_rect)
 }
 
 // Untextured filled triangle (white 1x1 texture bound at draw). Winding is
@@ -892,20 +1034,40 @@ draw_line :: proc(a, b: [3]f32, color: [4]f32, depth_test := true, depth_write :
 // `material` (property-block UBO bytes for fragment slot 1) may be
 // temp-allocated — it's read at pass_end within the same frame.
 // index_count=0 draws the whole mesh; a submesh passes its index range.
-draw_mesh :: proc(mesh: Mesh, tex: ^Texture, model: matrix[4, 4]f32, color: [4]f32, shader := "", first_index: u32 = 0, index_count: u32 = 0, material: []u8 = nil, extra_tex: []^Texture = nil, no_shadow: bool = false, bounds_center: [3]f32 = {}, bounds_radius: f32 = 0, double_sided: bool = false) {
-	if mesh.index_count == 0 do return
+draw_mesh :: proc(mesh: Mesh, tex: ^Texture, model: matrix[4, 4]f32, color: [4]f32, shader := "", first_index: u32 = 0, index_count: u32 = 0, material: []u8 = nil, extra_tex: []^Texture = nil, no_shadow: bool = false, bounds_center: [3]f32 = {}, bounds_radius: f32 = 0, double_sided: bool = false, transparent: bool = false, blend_mode: Blend_Mode = .Opaque) {
+	if mesh.index_count == 0 || mesh.vbuf == nil || mesh.ibuf == nil do return
 	count := index_count == 0 ? mesh.index_count : index_count
 	if first_index >= mesh.index_count do return
 	count = min(count, mesh.index_count - first_index)
+	if count == 0 do return
+	eff_blend := blend_mode
+	if eff_blend == .Opaque && (transparent || color.a < 0.999) {
+		eff_blend = .Alpha_Blend
+	}
 	kind: _Pipeline_Kind = .Tris_Depth
-	if double_sided {
-		kind = .Tris_Depth_TwoSided
-	} else if model_has_negative_scale(model) {
-		kind = .Tris_Depth_Front
+	eff_no_shadow := no_shadow
+	switch eff_blend {
+	case .Opaque, .Alpha_Cutout:
+		if double_sided {
+			kind = .Tris_Depth_TwoSided
+		} else if model_has_negative_scale(model) {
+			kind = .Tris_Depth_Front
+		}
+	case .Alpha_Blend:
+		kind = (double_sided || model_has_negative_scale(model)) ? .Tris : .Tris_Alpha_Cull
+		eff_no_shadow = true
+	case .Additive:
+		kind = .Tris_Additive
+		eff_no_shadow = true
 	}
 	append(&_pass.draws, _Draw{
-		kind          = kind,
-		is_mesh       = true,
+		flags = {
+			kind         = kind,
+			is_mesh      = true,
+			no_shadow    = eff_no_shadow,
+			double_sided = double_sided,
+			has_bounds   = bounds_radius > 0,
+		},
 		texture       = tex,
 		vp_index      = _current_vp(),
 		mesh          = mesh,
@@ -916,9 +1078,57 @@ draw_mesh :: proc(mesh: Mesh, tex: ^Texture, model: matrix[4, 4]f32, color: [4]f
 		shader        = shader,
 		material      = material,
 		extra_tex     = extra_tex,
-		no_shadow     = no_shadow,
 		bounds_center = bounds_center,
 		bounds_radius = bounds_radius,
+	})
+}
+
+// Draws N opaque/alpha-cutout copies of `mesh` in 1 GPU indexed instanced draw call.
+// Every built-in and custom fragment shader works automatically via world_instanced.vert.
+draw_mesh_instanced :: proc(
+	mesh:           Mesh,
+	tex:            ^Texture,
+	instances:      []Mesh_Instance,
+	shader          := "",
+	first_index:    u32 = 0,
+	index_count:    u32 = 0,
+	material:       []u8 = nil,
+	extra_tex:      []^Texture = nil,
+	double_sided:   bool = false,
+	negative_scale: bool = false,
+) {
+	if len(instances) == 0 || mesh.index_count == 0 || mesh.vbuf == nil || mesh.ibuf == nil do return
+	count := index_count == 0 ? mesh.index_count : index_count
+	if first_index >= mesh.index_count do return
+	count = min(count, mesh.index_count - first_index)
+	if count == 0 do return
+
+	kind: _Pipeline_Kind = .Tris_Depth_Instanced
+	if double_sided {
+		kind = .Tris_Depth_TwoSided_Instanced
+	} else if negative_scale {
+		kind = .Tris_Depth_Front_Instanced
+	}
+
+	first_inst := u32(len(_pass.instances))
+	append(&_pass.instances, ..instances)
+	append(&_pass.draws, _Draw{
+		flags = {
+			kind         = kind,
+			is_mesh      = true,
+			no_shadow    = true,
+			double_sided = double_sided,
+		},
+		texture        = tex,
+		vp_index       = _current_vp(),
+		mesh           = mesh,
+		mesh_first     = first_index,
+		mesh_count     = count,
+		first_instance = first_inst,
+		instance_count = u32(len(instances)),
+		shader         = shader,
+		material       = material,
+		extra_tex      = extra_tex,
 	})
 }
 
@@ -932,17 +1142,31 @@ draw_shadow_caster :: proc(
 	bounds_center: [3]f32 = {},
 	bounds_radius: f32 = 0,
 	double_sided:  bool = false,
+	alpha_tex:     ^Texture = nil,
+	alpha_cutoff:  f32 = 0,
+	color_alpha:   f32 = 1.0,
 ) {
 	if mesh.index_count == 0 || mesh.vbuf == nil || mesh.ibuf == nil do return
-	append(&_pass.shadow_casters, _Draw{
-		kind          = double_sided ? .Tris_Depth_TwoSided : .Tris_Depth,
-		is_mesh       = true,
-		mesh          = mesh,
-		mesh_first    = first_index,
-		mesh_count    = count > 0 ? count : mesh.index_count,
+	if first_index >= mesh.index_count do return
+	eff_count := min(count > 0 ? count : mesh.index_count, mesh.index_count - first_index)
+	if eff_count == 0 do return
+	append(&_pass.shadow_casters, _Shadow_Caster{
 		model         = model,
+		vbuf          = mesh.vbuf,
+		ibuf          = mesh.ibuf,
+		alpha_tex     = alpha_tex,
 		bounds_center = bounds_center,
 		bounds_radius = bounds_radius,
+		mesh_first    = first_index,
+		mesh_count    = eff_count,
+		alpha_cutoff  = alpha_cutoff,
+		color_alpha   = color_alpha,
+		flags         = {
+			kind         = double_sided ? .Tris_Depth_TwoSided : .Tris_Depth,
+			double_sided = double_sided,
+			has_bounds   = bounds_radius > 0,
+		},
+		base_vertex   = mesh.base_vertex,
 	})
 }
 
@@ -951,8 +1175,7 @@ draw_shadow_caster :: proc(
 draw_mesh_lines :: proc(mesh: Mesh, model: matrix[4, 4]f32, color: [4]f32, depth_test := true) {
 	if mesh.index_count == 0 || mesh.vbuf == nil || mesh.ibuf == nil do return
 	append(&_pass.draws, _Draw{
-		kind       = depth_test ? .Lines : .Lines_Overlay,
-		is_mesh    = true,
+		flags      = {kind = depth_test ? .Lines : .Lines_Overlay, is_mesh = true},
 		texture    = nil,
 		vp_index   = _current_vp(),
 		mesh       = mesh,
@@ -980,7 +1203,7 @@ _batch_append :: proc(kind: _Pipeline_Kind, tex: ^Texture, first: u32, count: u3
 	vp := _current_vp()
 	if len(_pass.draws) > 0 {
 		last := &_pass.draws[len(_pass.draws)-1]
-		if !last.is_mesh && last.kind == kind && last.texture == tex && last.vp_index == vp &&
+		if !last.flags.is_mesh && last.flags.kind == kind && last.texture == tex && last.vp_index == vp &&
 		   last.shader == shader &&
 		   raw_data(last.material) == raw_data(material) && len(last.material) == len(material) &&
 		   raw_data(last.extra_tex) == raw_data(extra_tex) && len(last.extra_tex) == len(extra_tex) &&
@@ -990,7 +1213,7 @@ _batch_append :: proc(kind: _Pipeline_Kind, tex: ^Texture, first: u32, count: u3
 		}
 	}
 	append(&_pass.draws, _Draw{
-		kind         = kind,
+		flags        = {kind = kind},
 		texture      = tex,
 		vp_index     = vp,
 		first_vertex = first,
@@ -1001,10 +1224,39 @@ _batch_append :: proc(kind: _Pipeline_Kind, tex: ^Texture, first: u32, count: u3
 	})
 }
 
+_batch_append_ui :: proc(tex: ^Texture, first: u32, count: u32, shader := "", material: []u8 = nil, extra_tex: []^Texture = nil, has_scissor := false, scissor_rect := [4]i32{}) {
+	vp := _current_vp()
+	if len(_pass.ui_draws) > 0 {
+		last := &_pass.ui_draws[len(_pass.ui_draws) - 1]
+		if !last.flags.is_mesh && last.flags.kind == .Tris_UI_Overlay && last.texture == tex && last.vp_index == vp &&
+		   last.shader == shader &&
+		   last.flags.has_scissor == has_scissor && (!has_scissor || last.scissor_rect == scissor_rect) &&
+		   raw_data(last.material) == raw_data(material) && len(last.material) == len(material) &&
+		   raw_data(last.extra_tex) == raw_data(extra_tex) && len(last.extra_tex) == len(extra_tex) &&
+		   last.first_vertex + last.vertex_count == first {
+			last.vertex_count += count
+			return
+		}
+	}
+	append(&_pass.ui_draws, _Draw{
+		flags        = {kind = .Tris_UI_Overlay, has_scissor = has_scissor},
+		texture      = tex,
+		vp_index     = vp,
+		first_vertex = first,
+		vertex_count = count,
+		shader       = shader,
+		material     = material,
+		extra_tex    = extra_tex,
+		scissor_rect = scissor_rect,
+	})
+}
+
 @(private = "file")
 _pass_finish_reset :: proc() {
 	clear(&_pass.vtx)
+	clear(&_pass.instances)
 	clear(&_pass.draws)
+	clear(&_pass.ui_draws)
 	clear(&_pass.shadow_casters)
 	clear(&_pass.vps)
 	_pass.active = false
@@ -1020,7 +1272,19 @@ _pass_finish_reset :: proc() {
 	_pass.depth_store = false
 	_pass.light = nil
 	_pass.post_fx = POST_FX_DEFAULT
+	_pass.preview_debug_mode = 0
+	_pass.preview_time_override = nil
 	_probe_gpu.capture_active = false
+}
+
+// Scoped to the active/next pass and auto-cleared in pass_end so scene/game views stay unaffected.
+set_preview_debug_mode :: proc(mode: i32) {
+	_pass.preview_debug_mode = mode
+}
+
+// Overrides LightUBO elapsed time (`cam_pos.w`) for the active/next pass (e.g. paused/scrubbed Material Studio preview).
+set_preview_time_override :: proc(t: Maybe(f32)) {
+	_pass.preview_time_override = t
 }
 
 @(private = "file")
@@ -1036,6 +1300,14 @@ _apply_viewport_scissor :: #force_inline proc(rp: ^sdl.GPURenderPass, vp: sdl.GP
 	sdl.SetGPUScissor(rp, sc)
 }
 
+// Aborts an active CPU-recorded render pass (e.g. after a WolfGuard UI sandbox `longjmp`
+// unwound past `pass_end` before any SDL_GPU pass began), resetting `_pass` so subsequent
+// guarded views and the unguarded main swapchain pass never hit `assert(!_pass.active)`.
+pass_abort_if_active :: proc() {
+	if !_pass.active || _gfx.in_gpu_render_pass do return
+	_pass_finish_reset()
+}
+
 // Encodes the pass: batch upload (copy pass), then the render pass replaying
 // draws. before_end runs inside the render pass (the editor renders imgui
 // draw data there).
@@ -1049,14 +1321,41 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	defer crash_journal.leave_unrecoverable_zone()
 	_flush_pending_mesh_uploads(_gfx.cmd)
 	_flush_pending_deform(_gfx.cmd)
+	_flush_pending_water_waves(_gfx.cmd)
 	_flush_pending_skinning(_gfx.cmd)
-	_gpu_particles_flush_compute(_gfx.cmd)
-	_upload_batch()
-
 	_shadow_ensure_fallback_cleared(_gfx.cmd)
 	_sdf_clear_1x1_fallbacks(_gfx.cmd)
 	if _probe_gpu.atlas != nil && !_probe_gpu.capture_active && !_probe_gpu.atlas_cleared {
 		_probe_ensure_atlas_cleared_raw(_gfx.cmd)
+	}
+	_gpu_particles_flush_compute(_gfx.cmd)
+	batch_ok := _upload_batch()
+	inst_ok  := _upload_instances()
+
+	// World pipelines declare 2-MRT HDR+Albedo+Depth attachments; never bind them onto a 1-target
+	// depth-less swapchain pass (which also hosts ImGui in `before_end`). Reflection probe face
+	// captures intentionally leave `_pass.target_rt == nil` while supplying valid 2-MRT HDR+Albedo+Depth
+	// attachments, so only intercept passes that lack MRT albedo or depth!
+	overlay_after_hdr := false
+	overlay_swap_tex: ^sdl.GPUTexture
+	if _pass.target_rt == nil && !_probe_gpu.capture_active && (_pass.target_albedo == nil || _pass.target_depth == nil) && len(_pass.draws) > 0 {
+		if _pass.target_color == _swapchain_this_frame.tex && _swapchain_this_frame.w > 0 && _swapchain_this_frame.h > 0 {
+			if hdr_rt := _window_hdr_rt_ensure(i32(_swapchain_this_frame.w), i32(_swapchain_this_frame.h)); hdr_rt != nil {
+				overlay_swap_tex = _swapchain_this_frame.tex
+				overlay_after_hdr = (before_end != nil)
+				_pass.target_rt = hdr_rt
+				_pass.target_color = hdr_rt.hdr_color
+				_pass.target_albedo = hdr_rt.albedo_tex
+				_pass.target_depth = hdr_rt.depth
+				_pass.resolve_dst = overlay_swap_tex
+				_pass.resolve_w = _swapchain_this_frame.w
+				_pass.resolve_h = _swapchain_this_frame.h
+			} else {
+				clear(&_pass.draws)
+			}
+		} else {
+			clear(&_pass.draws)
+		}
 	}
 
 	color_info := sdl.GPUColorTargetInfo{
@@ -1066,7 +1365,12 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	}
 	if clear, ok := _pass.clear.?; ok {
 		color_info.load_op = .CLEAR
-		if _pass.target_rt != nil && _gfx.hdr_format != _gfx.swapchain_format {
+		if _pass.target_rt != nil && _pass.post_fx.skybox_enabled && _pass.post_fx.has_world_xform {
+			// Clear HDR to zero RGB + zero coverage alpha when procedural skybox is active so
+			// alpha-blended meshes, water, 3D quads, and particles accumulate premultiplied RGB +
+			// coverage A and composite cleanly over the procedural sky in composite_tonemap.
+			color_info.clear_color = {0, 0, 0, 0}
+		} else if _pass.target_rt != nil && _gfx.hdr_format != _gfx.swapchain_format {
 			lin := core.srgb_to_linear_rgb({clear.r, clear.g, clear.b})
 			color_info.clear_color = {lin.x, lin.y, lin.z, clear.a}
 		} else {
@@ -1084,28 +1388,22 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			store_op    = _pass.target_rt != nil ? .STORE : .DONT_CARE,
 		}
 	}
-	// If draws were recorded in a pass started with depth = false (STUB-11),
-	// bind the shared scratch depth buffer so standard pipelines remain valid.
-	if _pass.target_depth == nil && len(_pass.draws) > 0 {
-		ps := pixel_size()
-		w, h := u32(max(ps.x, 1)), u32(max(ps.y, 1))
-		if _gfx.window_depth == nil || _gfx.window_depth_w != w || _gfx.window_depth_h != h {
-			if _gfx.window_depth != nil do sdl.ReleaseGPUTexture(_gfx.device, _gfx.window_depth)
-			_gfx.window_depth = sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
-				type                 = .D2,
-				format               = _depth_format(),
-				usage                = {.DEPTH_STENCIL_TARGET},
-				width                = w,
-				height               = h,
-				layer_count_or_depth = 1,
-				num_levels           = 1,
-			})
-			_gfx.window_depth_w = w
-			_gfx.window_depth_h = h
+	// Pre-warm all graphic pipelines BEFORE BeginGPURenderPass so CreateGPUShader /
+	// CreateGPUGraphicsPipeline never run inside an active render pass.
+	{
+		prev_sh := ""
+		prev_id := -1
+		for &d in _pass.draws {
+			if !d.flags.is_mesh && (!batch_ok || _pass.vbuf == nil) do continue
+			if d.flags.is_mesh && (d.mesh.vbuf == nil || d.mesh.ibuf == nil || d.mesh_count == 0) do continue
+			if prev_id < 0 || d.shader != prev_sh {
+				prev_id, _ = _lookup_shader_id(d.shader)
+				prev_sh = d.shader
+			}
+			_ = _shader_get_pipeline(prev_id, d.flags.kind)
 		}
-		_pass.target_depth = _gfx.window_depth
 	}
-	_sdf_ensure_fallback_initialized(_gfx.cmd)
+
 	rp: ^sdl.GPURenderPass
 	if _pass.target_depth != nil {
 		keep_depth := _pass.depth_store || (_pass.target_rt != nil && _pass.resolve_dst != nil && _pass.post_fx.has_inv_proj)
@@ -1126,7 +1424,16 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 		return
 	}
 	_gfx.in_gpu_render_pass = true
+	default_vp := sdl.GPUViewport{
+		x         = 0,
+		y         = 0,
+		w         = f32(_pass.target_rt != nil ? max(_pass.target_rt.width, 1) : (_probe_gpu.capture_active ? PROBE_CAPTURE_SIZE : i32(max(_swapchain_this_frame.w, 1)))),
+		h         = f32(_pass.target_rt != nil ? max(_pass.target_rt.height, 1) : (_probe_gpu.capture_active ? PROBE_CAPTURE_SIZE : i32(max(_swapchain_this_frame.h, 1)))),
+		min_depth = 0.0,
+		max_depth = 1.0,
+	}
 	if vp, has_vp := _pass.viewport.?; has_vp {
+		default_vp = vp
 		_apply_viewport_scissor(rp, vp)
 	}
 
@@ -1134,15 +1441,15 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	// cam_pos is per-view (multi-camera passes). Only pipelines that declare
 	// the fragment UBO (lit, user shaders) consume them.
 	light := _pass.light.? or_else _LIGHT_DEFAULT
+	light.ambient_count.z = _platform.delta
+	light.ambient_count.w = f32(_pass.preview_debug_mode)
+	eff_time := _pass.preview_time_override.? or_else elapsed_time()
 	capturing_probe := _probe_gpu.capture_active
 	if !capturing_probe {
 		light.probe_info             = _probe_gpu.uniform_data.probe_info
 		light.probe_sky_top          = _probe_gpu.uniform_data.probe_sky_top
 		light.probe_sky_horizon      = _probe_gpu.uniform_data.probe_sky_horizon
 		light.probes                 = _probe_gpu.uniform_data.probes
-		light.ddgi_info              = {}
-		light.ddgi_origin_step       = {}
-		light.ddgi_scroll_count      = {}
 		light.sdf_info               = _sdf_gpu.uniform_data.sdf_info
 		light.sdf_near_origin_step   = _sdf_gpu.uniform_data.sdf_near_origin_step
 		light.sdf_far_origin_step    = _sdf_gpu.uniform_data.sdf_far_origin_step
@@ -1150,13 +1457,13 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 		light.sdf_info               = {}
 		light.sdf_near_origin_step   = {}
 		light.sdf_far_origin_step    = {}
-		use_probe_dir := _probe_gpu.capture_use_shadows && _shadow.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
+		use_probe_dir := _probe_gpu.capture_use_shadows && _shadow.flags.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
 		if use_probe_dir {
 			light.shadow_mats[0]    = _shadow.probe_dir_mat
 			light.cascade_splits    = {shadow_probe_dir_radius(), 0.0, 0.0, -1.0}
-			light.shadow_atlas_info = {1.0 / f32(SHADOW_DIR_TILE_SIZE), 1.0, 0.0, 1.0}
+			light.shadow_atlas_info = {1.0 / f32(SHADOW_DIR_TILE_SIZE), 1.0, 0.0, 2.0}
 			light.point_shadow_info = {-1, -1, 0, 0}
-		} else if _probe_gpu.capture_use_shadows && _shadow.has_valid_atlas {
+		} else if _probe_gpu.capture_use_shadows && _shadow.flags.has_valid_atlas {
 			light.shadow_mats       = _shadow.last_shadow_mats
 			light.cascade_splits    = _shadow.last_cascade_splits
 			light.shadow_atlas_info = _shadow.last_shadow_atlas_info
@@ -1166,48 +1473,30 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			light.point_shadow_info = {-1, -1, 0, 0}
 		}
 		light.probe_info        = {}
-		light.ddgi_info         = {}
-		light.ddgi_scroll_count = {}
 	}
 
 	// Precompute pass-invariant global sampler bindings (slots 6..11) and UBO defaults outside the draw loop.
-	_sampler_for_texture :: #force_inline proc(t: ^Texture, is_mesh: bool) -> ^sdl.GPUSampler {
-		if t == nil do return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
-		wrap_idx: int
-		switch t.wrap {
-		case .Default: wrap_idx = is_mesh ? 1 : 0
-		case .Repeat:  wrap_idx = 1
-		case .Clamp:   wrap_idx = 0
-		case .Mirror:  wrap_idx = 2
-		}
-		if s := _gfx.samplers[t.filter][wrap_idx]; s != nil do return s
-		return is_mesh ? _gfx.sampler_repeat : _gfx.sampler_linear
-	}
 	white_gpu := _gfx.white_tex.gpu
 	mesh_default_smp := _sampler_for_texture(_gfx.white_tex, true)
 	quad_default_smp := _sampler_for_texture(_gfx.white_tex, false)
 
+	atlas_smp := _gfx.sampler_linear_no_aniso != nil ? _gfx.sampler_linear_no_aniso : _gfx.sampler_linear
 	probe_tex := (!capturing_probe && _probe_gpu.atlas != nil) ? _probe_gpu.atlas : white_gpu
-	probe_smp := (!capturing_probe && _probe_gpu.atlas != nil) ? _gfx.sampler_linear : mesh_default_smp
+	probe_smp := (!capturing_probe && _probe_gpu.atlas != nil) ? atlas_smp : mesh_default_smp
 	probe_binding_mesh := sdl.GPUTextureSamplerBinding{texture = probe_tex, sampler = probe_smp}
-	probe_binding_quad := sdl.GPUTextureSamplerBinding{texture = probe_tex, sampler = (!capturing_probe && _probe_gpu.atlas != nil) ? _gfx.sampler_linear : quad_default_smp}
+	probe_binding_quad := sdl.GPUTextureSamplerBinding{texture = probe_tex, sampler = (!capturing_probe && _probe_gpu.atlas != nil) ? atlas_smp : quad_default_smp}
 
-	use_probe_dir_tex := capturing_probe && _probe_gpu.capture_use_shadows && _shadow.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
+	use_probe_dir_tex := capturing_probe && _probe_gpu.capture_use_shadows && _shadow.flags.has_valid_probe_dir && _shadow.probe_dir_atlas != nil
 	shadow_fallback := _shadow.fallback_depth != nil ? _shadow.fallback_depth : white_gpu
-	shadow_tex := use_probe_dir_tex ? _shadow.probe_dir_atlas : (_shadow.atlas != nil ? _shadow.atlas : shadow_fallback)
+	shadow_tex := use_probe_dir_tex ? _shadow.probe_dir_atlas : ((_shadow.flags.has_valid_atlas && _shadow.atlas != nil) ? _shadow.atlas : shadow_fallback)
 	shadow_smp := _shadow.sampler != nil ? _shadow.sampler : _gfx.sampler_nearest
 	shadow_binding := sdl.GPUTextureSamplerBinding{texture = shadow_tex, sampler = shadow_smp}
-
-	ddgi_irr_binding_mesh := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = mesh_default_smp}
-	ddgi_irr_binding_quad := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = quad_default_smp}
-	ddgi_dep_binding_mesh := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = mesh_default_smp}
-	ddgi_dep_binding_quad := sdl.GPUTextureSamplerBinding{texture = white_gpu, sampler = quad_default_smp}
 
 	can_sample_sdf := !capturing_probe && _sdf_gpu.uniform_data.sdf_info.x > 0.5 && _sdf_gpu.fallback_cleared
 	sdf_near_tex := (can_sample_sdf && _sdf_gpu.has_baked[0] && _sdf_gpu.tex_near != nil) ? _sdf_gpu.tex_near : _sdf_gpu.fallback_tex
 	sdf_far_tex  := (can_sample_sdf && _sdf_gpu.has_baked[1] && _sdf_gpu.tex_far != nil) ? _sdf_gpu.tex_far : _sdf_gpu.fallback_tex
-	sdf_near_binding := sdl.GPUTextureSamplerBinding{texture = sdf_near_tex != nil ? sdf_near_tex : white_gpu, sampler = _gfx.sampler_linear}
-	sdf_far_binding  := sdl.GPUTextureSamplerBinding{texture = sdf_far_tex != nil ? sdf_far_tex : white_gpu, sampler = _gfx.sampler_linear}
+	sdf_near_binding := sdl.GPUTextureSamplerBinding{texture = sdf_near_tex != nil ? sdf_near_tex : white_gpu, sampler = atlas_smp}
+	sdf_far_binding  := sdl.GPUTextureSamplerBinding{texture = sdf_far_tex != nil ? sdf_far_tex : white_gpu, sampler = atlas_smp}
 
 	default_lit_ubo := [3][4]f32{
 		{0, 0, 0, 0},       // u_emission
@@ -1217,6 +1506,7 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 
 	bound: ^sdl.GPUGraphicsPipeline
 	batch_bound := false
+	inst_bound := false
 	bound_vbuf: ^sdl.GPUBuffer
 	bound_ibuf: ^sdl.GPUBuffer
 	bound_samplers: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
@@ -1235,16 +1525,26 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	pushed_mesh := false
 	pushed_mat: []u8
 	pushed_mat_is_zero := false
+	custom_vp_applied := false
 	for &d in _pass.draws {
+		if !d.flags.is_mesh && (!batch_ok || _pass.vbuf == nil) do continue
+		if d.flags.is_mesh && (d.mesh.vbuf == nil || d.mesh.ibuf == nil || d.mesh_count == 0) do continue
+		if d.instance_count > 0 && (!inst_ok || _pass.inst_buf == nil) do continue
 		if pushed_light_vp != d.vp_index {
 			if _pass.vps[d.vp_index].has_viewport {
 				_apply_viewport_scissor(rp, _pass.vps[d.vp_index].viewport)
+				custom_vp_applied = true
+			} else if custom_vp_applied {
+				_apply_viewport_scissor(rp, default_vp)
+				custom_vp_applied = false
 			}
 			light.cam_pos.xyz = _pass.vps[d.vp_index].cam_pos
+			light.cam_pos.w = eff_time
 			sdl.PushGPUFragmentUniformData(_gfx.cmd, 0, &light, size_of(_Light_Uniform))
 			pushed_light_vp = d.vp_index
 		}
-		eff_kind := d.kind
+		eff_kind := d.flags.kind
+		d_is_mesh := d.flags.is_mesh
 		if !has_last_shader || d.shader != last_shader_name {
 			last_shader_id, last_shader_entry = _lookup_shader_id(d.shader)
 			last_shader_name = d.shader
@@ -1256,6 +1556,7 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			sdl.BindGPUGraphicsPipeline(rp, pipeline)
 			bound = pipeline
 			batch_bound = false // vertex buffer binding survives, but re-bind cheaply per pipeline switch
+			inst_bound = false
 			bound_num_samplers = 0
 			last_tex = nil
 			last_extra_ptr = nil
@@ -1263,45 +1564,37 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			pushed_mat = nil
 			pushed_mat_is_zero = false
 		}
-		tex := d.texture != nil ? d.texture : _gfx.white_tex
-		req_samplers := last_shader_entry.samplers
-		if req_samplers == 0 do req_samplers = 1
-		req_samplers = min(req_samplers, MAX_FRAGMENT_SAMPLERS)
+		tex := (d.texture != nil && d.texture.gpu != nil) ? d.texture : _gfx.white_tex
+		req_samplers := min(last_shader_entry.samplers, MAX_FRAGMENT_SAMPLERS)
 
 		extra_len := len(d.extra_tex)
 		extra_ptr := extra_len > 0 ? rawptr(raw_data(d.extra_tex)) : nil
-		if !(bound_num_samplers > 0 && tex == last_tex && d.is_mesh == last_tex_is_mesh && req_samplers == last_req_samplers && extra_len == last_extra_len && extra_ptr == last_extra_ptr) {
+		if req_samplers == 0 {
+			bound_num_samplers = 0
+		} else if !(bound_num_samplers > 0 && tex == last_tex && d_is_mesh == last_tex_is_mesh && req_samplers == last_req_samplers && extra_len == last_extra_len && extra_ptr == last_extra_ptr) {
 			bindings: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
-			default_smp := d.is_mesh ? mesh_default_smp : quad_default_smp
-			bindings[0] = {texture = tex.gpu, sampler = _sampler_for_texture(tex, d.is_mesh)}
+			default_smp := d_is_mesh ? mesh_default_smp : quad_default_smp
+			tex_gpu := (tex != nil && tex.gpu != nil) ? tex.gpu : white_gpu
+			bindings[0] = {texture = tex_gpu, sampler = _sampler_for_texture(tex, d_is_mesh)}
 			for i in u32(1) ..< MAX_FRAGMENT_SAMPLERS {
 				bindings[i] = {texture = white_gpu, sampler = default_smp}
 			}
 			for et, idx in d.extra_tex {
 				slot := u32(idx + 1)
 				if slot >= MAX_FRAGMENT_SAMPLERS do break
-				if (slot == SHADOW_SAMPLER_SLOT && req_samplers > SHADOW_SAMPLER_SLOT) ||
-				   (slot == PROBE_SAMPLER_SLOT && req_samplers > PROBE_SAMPLER_SLOT) ||
-				   (slot == DDGI_IRRADIANCE_SLOT && req_samplers > DDGI_IRRADIANCE_SLOT) ||
-				   (slot == DDGI_DEPTH_SLOT && req_samplers > DDGI_DEPTH_SLOT) ||
-				   (slot == WORLD_SDF_NEAR_SLOT && req_samplers > WORLD_SDF_NEAR_SLOT) ||
-				   (slot == WORLD_SDF_FAR_SLOT && req_samplers > WORLD_SDF_FAR_SLOT) {
+				// Single-cycle bitmask check protects engine global sampler slots 10..15.
+				if ((_ENGINE_GLOBAL_SAMPLER_MASK & (u16(1) << slot)) != 0) && req_samplers > slot {
 					continue
 				}
-				t := et != nil ? et : _gfx.white_tex
-				bindings[slot] = {texture = t.gpu, sampler = _sampler_for_texture(t, d.is_mesh)}
+				t := (et != nil && et.gpu != nil) ? et : _gfx.white_tex
+				t_gpu := (t != nil && t.gpu != nil) ? t.gpu : white_gpu
+				bindings[slot] = {texture = t_gpu, sampler = _sampler_for_texture(t, d_is_mesh)}
 			}
 			if req_samplers > PROBE_SAMPLER_SLOT {
-				bindings[PROBE_SAMPLER_SLOT] = d.is_mesh ? probe_binding_mesh : probe_binding_quad
+				bindings[PROBE_SAMPLER_SLOT] = d_is_mesh ? probe_binding_mesh : probe_binding_quad
 			}
 			if req_samplers > SHADOW_SAMPLER_SLOT {
 				bindings[SHADOW_SAMPLER_SLOT] = shadow_binding
-			}
-			if req_samplers > DDGI_IRRADIANCE_SLOT {
-				bindings[DDGI_IRRADIANCE_SLOT] = d.is_mesh ? ddgi_irr_binding_mesh : ddgi_irr_binding_quad
-			}
-			if req_samplers > DDGI_DEPTH_SLOT {
-				bindings[DDGI_DEPTH_SLOT] = d.is_mesh ? ddgi_dep_binding_mesh : ddgi_dep_binding_quad
 			}
 			if req_samplers > WORLD_SDF_NEAR_SLOT {
 				bindings[WORLD_SDF_NEAR_SLOT] = sdf_near_binding
@@ -1309,7 +1602,7 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			if req_samplers > WORLD_SDF_FAR_SLOT {
 				bindings[WORLD_SDF_FAR_SLOT] = sdf_far_binding
 			}
-			num_bindings := max(req_samplers, min(u32(1 + extra_len), MAX_FRAGMENT_SAMPLERS))
+			num_bindings := min(req_samplers, MAX_FRAGMENT_SAMPLERS)
 			samplers_changed := num_bindings != bound_num_samplers
 			if !samplers_changed {
 				for si in u32(0) ..< num_bindings {
@@ -1319,15 +1612,17 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 					}
 				}
 			}
-			if samplers_changed {
+			if samplers_changed && num_bindings > 0 {
 				sdl.BindGPUFragmentSamplers(rp, 0, &bindings[0], num_bindings)
 				for si in u32(0) ..< num_bindings {
 					bound_samplers[si] = bindings[si]
 				}
 				bound_num_samplers = num_bindings
+			} else if num_bindings == 0 {
+				bound_num_samplers = 0
 			}
 			last_tex = tex
-			last_tex_is_mesh = d.is_mesh
+			last_tex_is_mesh = d_is_mesh
 			last_req_samplers = req_samplers
 			last_extra_ptr = extra_ptr
 			last_extra_len = extra_len
@@ -1344,15 +1639,30 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 			}
 		} else if req_ubos > 1 {
 			if !pushed_mat_is_zero {
-				sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, &default_lit_ubo, size_of(default_lit_ubo))
+				if last_shader_name == "lit" {
+					sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, &default_lit_ubo, size_of(default_lit_ubo))
+				} else {
+					zero_mat_ubo: [256]u8
+					sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, &zero_mat_ubo[0], size_of(zero_mat_ubo))
+				}
 				pushed_mat = nil
 				pushed_mat_is_zero = true
 			}
 		}
 
-		if d.is_mesh {
-			u := _Uniform{view_proj = _pass.vps[d.vp_index].vp, model = d.model, tint = d.color}
-			sdl.PushGPUVertexUniformData(_gfx.cmd, 0, &u, size_of(_Uniform))
+		if d_is_mesh {
+			if d.instance_count > 0 {
+				u := _Uniform{view_proj = _pass.vps[d.vp_index].vp, model = _MAT4_IDENTITY, tint = {f32(d.first_instance), 0, 0, 0}}
+				sdl.PushGPUVertexUniformData(_gfx.cmd, 0, &u, size_of(_Uniform))
+				if !inst_bound {
+					ib := _pass.inst_buf
+					sdl.BindGPUVertexStorageBuffers(rp, 0, &ib, 1)
+					inst_bound = true
+				}
+			} else {
+				u := _Uniform{view_proj = _pass.vps[d.vp_index].vp, model = d.model, tint = d.color}
+				sdl.PushGPUVertexUniformData(_gfx.cmd, 0, &u, size_of(_Uniform))
+			}
 			pushed_vp = -1
 			pushed_mesh = true
 
@@ -1365,7 +1675,8 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 				sdl.BindGPUIndexBuffer(rp, {buffer = d.mesh.ibuf}, ._32BIT)
 				bound_ibuf = d.mesh.ibuf
 			}
-			sdl.DrawGPUIndexedPrimitives(rp, d.mesh_count, 1, d.mesh_first, 0, 0)
+			inst_n := d.instance_count > 0 ? d.instance_count : u32(1)
+			sdl.DrawGPUIndexedPrimitives(rp, d.mesh_count, inst_n, d.mesh_first, d.mesh.base_vertex, 0)
 			batch_bound = false
 		} else {
 			if pushed_vp != d.vp_index || pushed_mesh {
@@ -1387,29 +1698,136 @@ pass_end :: proc(before_end: proc(cmd: ^sdl.GPUCommandBuffer, rp: ^sdl.GPURender
 	}
 
 	if _pass.target_depth != nil && _pass.post_fx.has_world_xform && !_probe_gpu.capture_active && len(_pass.vps) > 0 {
-		light_u := _pass.light.? or_else _LIGHT_DEFAULT
-		_gpu_particles_draw_in_pass(_gfx.cmd, rp, _pass.target_rt != nil, _pass.vps[0].vp, _pass.vps[0].cam_pos, _pass.post_fx.inv_view, light_u)
+		if _pass.vps[0].has_viewport {
+			_apply_viewport_scissor(rp, _pass.vps[0].viewport)
+			custom_vp_applied = true
+		} else if custom_vp_applied {
+			_apply_viewport_scissor(rp, default_vp)
+			custom_vp_applied = false
+		}
+		_gpu_particles_draw_in_pass(_gfx.cmd, rp, _pass.target_rt != nil, _pass.vps[0].vp, _pass.vps[0].cam_pos, _pass.post_fx.inv_view, light)
 	}
-	if before_end != nil do before_end(_gfx.cmd, rp)
+	if !overlay_after_hdr && before_end != nil {
+		if custom_vp_applied {
+			_apply_viewport_scissor(rp, default_vp)
+		}
+		before_end(_gfx.cmd, rp)
+	}
 	sdl.EndGPURenderPass(rp)
 	_gfx.in_gpu_render_pass = false
 
 	if _pass.target_rt != nil && _pass.resolve_dst != nil {
-		_post_fx_resolve(_gfx.cmd, _pass.target_rt, _pass.resolve_dst, _pass.resolve_w, _pass.resolve_h, _pass.post_fx)
+		_post_fx_resolve(_gfx.cmd, _pass.target_rt, _pass.resolve_dst, _pass.resolve_w, _pass.resolve_h, _pass.post_fx, light)
+	}
+	// Post-PostFX LDR HUD UI Overlay Pass: draws ScreenSpaceOverlay / 3DTracked Game UI directly onto
+	// the resolved LDR target with zero bloom, tonemap, RCAS oversharpening, double-gamma, or 3D depth clip!
+	if len(_pass.ui_draws) > 0 && batch_ok && _pass.vbuf != nil {
+		ui_dst := _pass.resolve_dst != nil ? _pass.resolve_dst : _pass.target_color
+		if ui_dst != nil {
+			ui_color := sdl.GPUColorTargetInfo{
+				texture  = ui_dst,
+				load_op  = .LOAD,
+				store_op = .STORE,
+			}
+			if ui_rp := sdl.BeginGPURenderPass(_gfx.cmd, &ui_color, 1, nil); ui_rp != nil {
+				_gfx.in_gpu_render_pass = true
+				ui_vp := default_vp
+				if vp_ov, has_vp := _pass.viewport.?; has_vp {
+					ui_vp = vp_ov
+				}
+				_apply_viewport_scissor(ui_rp, ui_vp)
+				vb_ui := sdl.GPUBufferBinding{buffer = _pass.vbuf}
+				sdl.BindGPUVertexBuffers(ui_rp, 0, &vb_ui, 1)
+
+				ui_bound: ^sdl.GPUGraphicsPipeline
+				ui_vp_idx := i32(-1)
+				ui_has_custom_sc := false
+				ui_last_sc: [4]i32
+				for &ud in _pass.ui_draws {
+					if ud.vertex_count == 0 do continue
+					sh_name := ud.shader != "" ? ud.shader : "ui_overlay"
+					sh_id, sh_entry := _lookup_shader_id(sh_name)
+					pipe := _shader_get_pipeline(sh_id, .Tris_UI_Overlay)
+					if pipe == nil do continue
+					if pipe != ui_bound {
+						sdl.BindGPUGraphicsPipeline(ui_rp, pipe)
+						ui_bound = pipe
+					}
+					if ud.flags.has_scissor {
+						if !ui_has_custom_sc || ui_last_sc != ud.scissor_rect {
+							sc := sdl.Rect{
+								x = max(ud.scissor_rect[0], 0),
+								y = max(ud.scissor_rect[1], 0),
+								w = max(ud.scissor_rect[2], 0),
+								h = max(ud.scissor_rect[3], 0),
+							}
+							sdl.SetGPUScissor(ui_rp, sc)
+							ui_has_custom_sc = true
+							ui_last_sc = ud.scissor_rect
+						}
+					} else if ui_has_custom_sc {
+						_apply_viewport_scissor(ui_rp, ui_vp)
+						ui_has_custom_sc = false
+					}
+					if ui_vp_idx != ud.vp_index && int(ud.vp_index) < len(_pass.vps) {
+						u := _Uniform{view_proj = _pass.vps[ud.vp_index].vp, model = _MAT4_IDENTITY, tint = {1, 1, 1, 1}}
+						sdl.PushGPUVertexUniformData(_gfx.cmd, 0, &u, size_of(_Uniform))
+						ui_vp_idx = ud.vp_index
+					}
+					req_smp := max(sh_entry.samplers, u32(1))
+					if req_smp > MAX_FRAGMENT_SAMPLERS do req_smp = MAX_FRAGMENT_SAMPLERS
+					ui_smps: [MAX_FRAGMENT_SAMPLERS]sdl.GPUTextureSamplerBinding
+					t0_gpu := (ud.texture != nil && ud.texture.gpu != nil) ? ud.texture.gpu : white_gpu
+					t0_smp := _sampler_for_texture(ud.texture, false)
+					ui_smps[0] = {texture = t0_gpu, sampler = t0_smp}
+					for si := u32(1); si < req_smp; si += 1 {
+						ex_t: ^Texture
+						if int(si - 1) < len(ud.extra_tex) do ex_t = ud.extra_tex[si - 1]
+						ui_smps[si] = {
+							texture = (ex_t != nil && ex_t.gpu != nil) ? ex_t.gpu : white_gpu,
+							sampler = _sampler_for_texture(ex_t, false),
+						}
+					}
+					sdl.BindGPUFragmentSamplers(ui_rp, 0, &ui_smps[0], req_smp)
+					if sh_entry.ubos >= 2 && len(ud.material) > 0 {
+						sdl.PushGPUFragmentUniformData(_gfx.cmd, 1, raw_data(ud.material), u32(len(ud.material)))
+					}
+					sdl.DrawGPUPrimitives(ui_rp, ud.vertex_count, 1, ud.first_vertex, 0)
+				}
+				sdl.EndGPURenderPass(ui_rp)
+				_gfx.in_gpu_render_pass = false
+			}
+		}
+	}
+	if overlay_after_hdr && before_end != nil && overlay_swap_tex != nil {
+		ov_color := sdl.GPUColorTargetInfo{
+			texture  = overlay_swap_tex,
+			load_op  = .LOAD,
+			store_op = .STORE,
+		}
+		if ov_rp := sdl.BeginGPURenderPass(_gfx.cmd, &ov_color, 1, nil); ov_rp != nil {
+			_gfx.in_gpu_render_pass = true
+			if vp, has_vp := _pass.viewport.?; has_vp {
+				_apply_viewport_scissor(ov_rp, vp)
+			}
+			before_end(_gfx.cmd, ov_rp)
+			sdl.EndGPURenderPass(ov_rp)
+			_gfx.in_gpu_render_pass = false
+		}
 	}
 	_pass_finish_reset()
 }
 
 // One copy pass uploading this pass's vertices. cycle=true keeps earlier
 // encoded passes (and in-flight frames) reading their own allocation.
-_upload_batch :: proc() {
+_upload_batch :: proc() -> bool {
 	count := u32(len(_pass.vtx))
-	if count == 0 do return
+	if count == 0 do return true
 
 	if count > _pass.vbuf_capacity {
 		new_cap := max(u32(4096), _pass.vbuf_capacity)
 		for new_cap < count do new_cap *= 2
-		if _pass.vbuf != nil do sdl.ReleaseGPUBuffer(_gfx.device, _pass.vbuf)
+		if _pass.vbuf != nil do _defer_release_gpu_buffer(_pass.vbuf)
 		if _pass.transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, _pass.transfer)
 		_pass.vbuf = nil
 		_pass.transfer = nil
@@ -1420,25 +1838,68 @@ _upload_batch :: proc() {
 		if vbuf == nil || transfer == nil {
 			if vbuf != nil do sdl.ReleaseGPUBuffer(_gfx.device, vbuf)
 			if transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, transfer)
-			return
+			return false
 		}
 		_pass.vbuf = vbuf
 		_pass.transfer = transfer
 		_pass.vbuf_capacity = new_cap
 	}
-	if _pass.vbuf == nil || _pass.transfer == nil do return
+	if _pass.vbuf == nil || _pass.transfer == nil do return false
 
 	byte_count := int(count) * size_of(Vertex)
 	mapped := sdl.MapGPUTransferBuffer(_gfx.device, _pass.transfer, true)
-	if mapped == nil do return
+	if mapped == nil do return false
 	runtime.mem_copy_non_overlapping(mapped, raw_data(_pass.vtx), byte_count)
 	sdl.UnmapGPUTransferBuffer(_gfx.device, _pass.transfer)
 
 	copy_pass := sdl.BeginGPUCopyPass(_gfx.cmd)
-	if copy_pass == nil do return
+	if copy_pass == nil do return false
 	sdl.UploadToGPUBuffer(copy_pass, {transfer_buffer = _pass.transfer},
 		{buffer = _pass.vbuf, size = u32(byte_count)}, true)
 	sdl.EndGPUCopyPass(copy_pass)
+	return true
+}
+
+// Uploads per-frame GPU instancing transforms into a cycled vertex RO storage buffer.
+// Zero cost when no instanced draws are queued this pass.
+_upload_instances :: proc() -> bool {
+	count := u32(len(_pass.instances))
+	if count == 0 do return true
+
+	if count > _pass.inst_capacity {
+		new_cap := max(u32(256), _pass.inst_capacity)
+		for new_cap < count do new_cap *= 2
+		if _pass.inst_buf != nil do _defer_release_gpu_buffer(_pass.inst_buf)
+		if _pass.inst_transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, _pass.inst_transfer)
+		_pass.inst_buf = nil
+		_pass.inst_transfer = nil
+		_pass.inst_capacity = 0
+		size := new_cap * size_of(Mesh_Instance)
+		ibuf := sdl.CreateGPUBuffer(_gfx.device, {usage = {.GRAPHICS_STORAGE_READ}, size = size})
+		transfer := sdl.CreateGPUTransferBuffer(_gfx.device, {usage = .UPLOAD, size = size})
+		if ibuf == nil || transfer == nil {
+			if ibuf != nil do sdl.ReleaseGPUBuffer(_gfx.device, ibuf)
+			if transfer != nil do sdl.ReleaseGPUTransferBuffer(_gfx.device, transfer)
+			return false
+		}
+		_pass.inst_buf = ibuf
+		_pass.inst_transfer = transfer
+		_pass.inst_capacity = new_cap
+	}
+	if _pass.inst_buf == nil || _pass.inst_transfer == nil do return false
+
+	byte_count := int(count) * size_of(Mesh_Instance)
+	mapped := sdl.MapGPUTransferBuffer(_gfx.device, _pass.inst_transfer, true)
+	if mapped == nil do return false
+	runtime.mem_copy_non_overlapping(mapped, raw_data(_pass.instances), byte_count)
+	sdl.UnmapGPUTransferBuffer(_gfx.device, _pass.inst_transfer)
+
+	copy_pass := sdl.BeginGPUCopyPass(_gfx.cmd)
+	if copy_pass == nil do return false
+	sdl.UploadToGPUBuffer(copy_pass, {transfer_buffer = _pass.inst_transfer},
+		{buffer = _pass.inst_buf, size = u32(byte_count)}, true)
+	sdl.EndGPUCopyPass(copy_pass)
+	return true
 }
 
 // Frame teardown: the swapchain image is only valid until submit.
@@ -1451,4 +1912,11 @@ _swapchain_take_pending :: proc() -> ^Texture_Download {
 	d := _swapchain_pending_download
 	_swapchain_pending_download = nil
 	return d
+}
+
+@(private)
+_swapchain_clear_pending_if :: proc(d: ^Texture_Download) {
+	if d != nil && _swapchain_pending_download == d {
+		_swapchain_pending_download = nil
+	}
 }

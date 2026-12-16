@@ -1,0 +1,73 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct FluidBlurUBO
+{
+    float4 dir_params;
+    float4 blur_params;
+};
+
+struct main0_out
+{
+    float out_depth [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], constant FluidBlurUBO& _38 [[buffer(0)]], texture2d<float> u_fluid_depth [[texture(0)]], sampler u_fluid_depthSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float d0 = u_fluid_depth.sample(u_fluid_depthSmplr, in.frag_uv).x;
+    if (d0 <= 9.9999997473787516355514526367188e-05)
+    {
+        out.out_depth = 0.0;
+        return out;
+    }
+    int max_r = int(fast::clamp(_38.blur_params.w, 2.0, 18.0));
+    int r_px = clamp(int((_38.blur_params.y * _38.blur_params.x) / fast::max(d0, 0.3499999940395355224609375)), 2, max_r);
+    float sigma_s = fast::max(float(r_px) * 0.519999980926513671875, 1.0);
+    float inv_2ss = 0.5 / (sigma_s * sigma_s);
+    float thresh = _38.blur_params.z * (1.0 + (d0 * 0.039999999105930328369140625));
+    float inv_2sr = 0.5 / fast::max((thresh * thresh) * 0.3499999940395355224609375, 9.9999997473787516355514526367188e-06);
+    float hi_clip = d0 + (thresh * 1.39999997615814208984375);
+    float lo_clip = fast::max(d0 - (thresh * 1.10000002384185791015625), 0.00999999977648258209228515625);
+    float2 step_uv = _38.dir_params.xy * _38.dir_params.zw;
+    float sum = d0;
+    float wsum = 1.0;
+    for (int i = 1; i <= 18; i++)
+    {
+        if (i > r_px)
+        {
+            break;
+        }
+        float fi = float(i);
+        float ws = exp(((-fi) * fi) * inv_2ss);
+        float2 off = step_uv * fi;
+        float dp = u_fluid_depth.sample(u_fluid_depthSmplr, fast::clamp(in.frag_uv + off, float2(0.0), float2(1.0))).x;
+        if (((dp > 9.9999997473787516355514526367188e-05) && (dp >= lo_clip)) && (dp <= hi_clip))
+        {
+            float dd = dp - d0;
+            float wr = exp(((-dd) * dd) * inv_2sr);
+            float w = ws * wr;
+            sum += (dp * w);
+            wsum += w;
+        }
+        float dm = u_fluid_depth.sample(u_fluid_depthSmplr, fast::clamp(in.frag_uv - off, float2(0.0), float2(1.0))).x;
+        if (((dm > 9.9999997473787516355514526367188e-05) && (dm >= lo_clip)) && (dm <= hi_clip))
+        {
+            float dd_1 = dm - d0;
+            float wr_1 = exp(((-dd_1) * dd_1) * inv_2sr);
+            float w_1 = ws * wr_1;
+            sum += (dm * w_1);
+            wsum += w_1;
+        }
+    }
+    out.out_depth = sum / fast::max(wsum, 9.9999997473787516355514526367188e-06);
+    return out;
+}
+

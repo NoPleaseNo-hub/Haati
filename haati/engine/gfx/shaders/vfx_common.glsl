@@ -9,7 +9,7 @@
 #define VFX_HASH_SLOTS          16u
 #define VFX_MAX_CONTACTS        1024u
 #define VFX_MAX_SPAWN_REQS      4096u
-#define VFX_HASH_CELL_SIZE      0.40
+#define VFX_HASH_CELL_SIZE      1.15
 
 // Modes stored inside emitter parameters
 #define VFX_SDF_NONE   0
@@ -24,33 +24,43 @@
 #define VFX_P2P_HEAT_SMOKE 3
 #define VFX_P2P_CHAIN      4
 
-#define VFX_RENDER_SPRITE 0
-#define VFX_RENDER_SMOKE  1
-#define VFX_RENDER_RIBBON 2
+#define VFX_RENDER_SPRITE  0
+#define VFX_RENDER_SMOKE   1
+#define VFX_RENDER_RIBBON  2
+#define VFX_RENDER_FLAME   3
+#define VFX_RENDER_DROPLET 4
+#define VFX_RENDER_LIQUID  5
 
 #define VFX_BLEND_ADDITIVE 0
 #define VFX_BLEND_ALPHA    1
 
-// Particle metadata bit packing (inside aux.w)
+// Particle metadata bit packing (inside meta):
+//   bits  0..9  : emitter_idx (0..1023)
+//   bits 10..12 : render_mode (0..7: Sprite, Smoke, Ribbon, Flame, Droplet)
+//   bit  13     : blend_mode  (0 = Additive, 1 = Alpha/Premultiplied)
+//   bits 16..23 : bounces     (0..255)
 uint vfx_pack_meta(uint emitter_idx, uint render_mode, uint blend_mode, uint bounces) {
     return (emitter_idx & 0x3FFu)
-         | ((render_mode & 0x3u) << 10u)
-         | ((blend_mode & 0x1u) << 12u)
+         | ((render_mode & 0x7u) << 10u)
+         | ((blend_mode & 0x1u) << 13u)
          | ((bounces & 0xFFu) << 16u);
 }
 
 uint vfx_meta_emitter(uint m)     { return m & 0x3FFu; }
-uint vfx_meta_render_mode(uint m) { return (m >> 10u) & 0x3u; }
-uint vfx_meta_blend_mode(uint m)  { return (m >> 12u) & 0x1u; }
+uint vfx_meta_render_mode(uint m) { return (m >> 10u) & 0x7u; }
+uint vfx_meta_blend_mode(uint m)  { return (m >> 13u) & 0x1u; }
 uint vfx_meta_bounces(uint m)     { return (m >> 16u) & 0xFFu; }
 uint vfx_meta_with_bounces(uint m, uint b) { return (m & 0xFF00FFFFu) | ((b & 0xFFu) << 16u); }
 
-// 64 bytes per particle (single cache line AoS)
+// 64 bytes per particle (single cache line AoS — zero FTZ bit-packing through floats!)
 struct GpuParticle {
-    vec4 pos_age;   // xyz = world position, w = age (<0 means dead)
-    vec4 vel_life;  // xyz = velocity, w = max_life
-    vec4 col;       // rgba linear HDR color
-    vec4 aux;       // x = size, y = rotation_rad, z = heat, w = uintBitsToFloat(meta)
+    vec4  pos_age;  // xyz = world position, w = age (<0 means dead)
+    vec4  vel_life; // xyz = velocity, w = max_life
+    vec4  col;      // rgba linear HDR color
+    float size;     // world billboard / ribbon size
+    uint  rot_slot; // floatBitsToUint(rot_rad) for sprite/smoke; raw uint ribbon_slot for ribbons
+    float heat;     // thermal energy
+    uint  meta;     // raw uint vfx_pack_meta(...)
 };
 
 // 224 bytes (14 x vec4) per emitter
@@ -74,7 +84,8 @@ struct GpuVfxEmitter {
 // 64 bytes per spawn request (CPU burst/rate or GPU sub-spawn)
 struct GpuVfxSpawnReq {
     vec4  pos_speed;    // xyz = pos, w = speed override (<0 uses emitter speed)
-    vec4  dir_count;    // xyz = direction (len<=0 uses emitter cone), w = uintBitsToFloat(count)
+    vec3  dir;          // direction (len<=0 uses emitter cone)
+    uint  count;        // raw uint particle count (FTZ-safe)
     vec4  col_override; // rgba (a < 0 uses emitter color_start)
     uvec4 meta;         // x = emitter_idx, y = seed_offset, z = floatBitsToUint(heat_init), w = spawn_kind
 };
@@ -82,7 +93,8 @@ struct GpuVfxSpawnReq {
 // 32 bytes per async contact event
 struct GpuVfxContact {
     vec4 pos_speed;   // xyz = world impact point, w = impact speed
-    vec4 normal_meta; // xyz = world surface normal, w = uintBitsToFloat(emitter_idx)
+    vec3 normal;      // xyz = world surface normal
+    uint emitter_idx; // raw uint emitter index (FTZ-safe)
 };
 
 // 32 bytes per ribbon trail ring node
@@ -91,7 +103,7 @@ struct GpuVfxRibbonNode {
     vec4 col_age;   // rgb = HDR color, w = creation time_sec
 };
 
-// 1088 bytes global atomic counters & ribbon rings
+// 20544 bytes global atomic counters, lock-free ribbon ownership & ribbon rings
 struct GpuVfxCounters {
     uint alive_count;
     uint next_alive_count;
@@ -111,15 +123,16 @@ struct GpuVfxCounters {
     uint telemetry_p2p_pairs;
     uint telemetry_hash_overflows;
     uint telemetry_hash_inserts;
-    uint pad0;
+    uint draw_liquid;
 
     uint ribbon_add_list[VFX_MAX_RIBBONS];
     uint ribbon_alpha_list[VFX_MAX_RIBBONS];
     uint ribbon_head[VFX_MAX_RIBBONS];
     uint ribbon_len[VFX_MAX_RIBBONS];
+    uint ribbon_owner[VFX_MAX_RIBBONS];
 };
 
-// 112 bytes indirect compute + draw command block (never bound when consumed as INDIRECT)
+// 128 bytes indirect compute + draw command block (never bound when consumed as INDIRECT)
 struct GpuVfxIndirect {
     uint disp_sim[4];
     uint disp_sub[4];
@@ -128,6 +141,7 @@ struct GpuVfxIndirect {
     uint draw_smoke_alpha[4];
     uint draw_ribbon_add[4];
     uint draw_ribbon_alpha[4];
+    uint draw_liquid[4];
 };
 
 // 48 bytes compact telemetry download struct
@@ -184,18 +198,31 @@ uint vfx_spatial_cell_hash(ivec3 c) {
     return h & (VFX_HASH_BUCKETS - 1u);
 }
 
-// Lightweight 3D trigonometric-value simplex-like noise for divergence-free curl turbulence
+// True analytical divergence-free curl turbulence: F = curl(Psi), so div(F) == 0 identically everywhere.
+// Vector potential Psi = (sin(a*y)*cos(b*z), sin(c*z)*cos(d*x), sin(e*x)*cos(f*y)) + harmonic octave.
 vec3 vfx_curl_noise(vec3 p, float t) {
     vec3 q = p + vec3(t * 0.37, -t * 0.23, t * 0.19);
-    float sx = sin(q.y * 1.7 + cos(q.z * 1.3 + t * 0.5)) - cos(q.z * 1.9 + sin(q.x * 1.1));
-    float sy = sin(q.z * 1.5 + cos(q.x * 1.6 - t * 0.4)) - cos(q.x * 1.4 + sin(q.y * 1.8));
-    float sz = sin(q.x * 1.8 + cos(q.y * 1.2 + t * 0.6)) - cos(q.y * 1.7 + sin(q.z * 1.5));
-    // Add high-frequency harmonic octave
+    // Octave 1 partial derivatives of Psi:
+    float dPsiz_dy = -1.2 * sin(1.8 * q.x + 0.6 * t) * sin(1.2 * q.y);
+    float dPsiy_dz =  1.5 * cos(1.5 * q.z - 0.4 * t) * cos(1.6 * q.x);
+    float dPsix_dz = -1.7 * sin(1.3 * q.y + 0.5 * t) * sin(1.7 * q.z);
+    float dPsiz_dx =  1.8 * cos(1.8 * q.x + 0.6 * t) * cos(1.2 * q.y);
+    float dPsiy_dx = -1.6 * sin(1.5 * q.z - 0.4 * t) * sin(1.6 * q.x);
+    float dPsix_dy =  1.3 * cos(1.3 * q.y + 0.5 * t) * cos(1.7 * q.z);
+
+    vec3 f1 = vec3(dPsiz_dy - dPsiy_dz, dPsix_dz - dPsiz_dx, dPsiy_dx - dPsix_dy);
+
+    // Octave 2 (scaled harmonic vector potential):
     vec3 q2 = q * 2.13 + vec3(1.7, 3.1, 5.3);
-    sx += 0.45 * (sin(q2.y + cos(q2.z)) - cos(q2.x + sin(q2.y)));
-    sy += 0.45 * (sin(q2.z + cos(q2.x)) - cos(q2.y + sin(q2.z)));
-    sz += 0.45 * (sin(q2.x + cos(q2.y)) - cos(q2.z + sin(q2.x)));
-    return vec3(sx, sy, sz) * 0.65;
+    float d2z_dy = -sin(q2.x) * sin(q2.y);
+    float d2y_dz =  cos(q2.z) * cos(q2.x);
+    float d2x_dz = -sin(q2.y) * sin(q2.z);
+    float d2z_dx =  cos(q2.x) * cos(q2.y);
+    float d2y_dx = -sin(q2.z) * sin(q2.x);
+    float d2x_dy =  cos(q2.y) * cos(q2.z);
+
+    vec3 f2 = vec3(d2z_dy - d2y_dz, d2x_dz - d2z_dx, d2y_dx - d2x_dy) * (0.45 * 2.13);
+    return (f1 + f2) * 0.45;
 }
 
 // Sample near/far 3D World SDF given explicitly bound sampler3D volumes & uniform vec4s

@@ -5,12 +5,14 @@ import "core:encoding/endian"
 import "core:fmt"
 import "core:hash"
 import "core:io"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 
-PAK_MAGIC   :: "MHPAK001"
+PAK_MAGIC   :: "HTPAK001"
 PAK_VERSION :: u32(1)
 _PAK_HEADER_SIZE :: 24
 PAK_STREAM_CHUNK_BYTES :: 256 * 1024
@@ -25,6 +27,9 @@ Pak_Entry :: struct {
 Pak_Archive :: struct {
 	file:      ^os.File,
 	file_size: u64,
+	mmap_view: []u8,
+	mmap_os:   rawptr,
+	read_mu:   sync.Mutex, // serializes fallback os.read_at only when mmap is unavailable
 	entries:   map[string]Pak_Entry,
 	alloc:     runtime.Allocator,
 }
@@ -75,8 +80,8 @@ _pak_read_at_all :: proc(f: ^os.File, dst: []u8, offset: i64) -> bool {
 }
 
 @(private = "file")
-_normalize_rel_path :: proc(p: string, allocator := context.temp_allocator) -> string {
-	replaced, _ := strings.replace_all(p, "\\", "/", allocator)
+_normalize_rel_path :: proc(p: string) -> string {
+	replaced, _ := strings.replace_all(p, "\\", "/", context.temp_allocator)
 	res := replaced
 	for strings.has_prefix(res, "./") {
 		res = res[2:]
@@ -85,7 +90,7 @@ _normalize_rel_path :: proc(p: string, allocator := context.temp_allocator) -> s
 	return res
 }
 
-@(private = "file")
+// Package-internal path safety check shared with catalog.odin (`export_from`).
 _is_safe_rel_path :: proc(p: string) -> bool {
 	if len(p) == 0 do return false
 	if p[0] == '/' || p[0] == '\\' do return false
@@ -114,7 +119,7 @@ _collect_files :: proc(root_dir: string, rel_prefix: string, out: ^[dynamic]stri
 		if e.type == .Directory {
 			if !_collect_files(root_dir, rel, out, alloc) do return false
 		} else if os.is_file(full) {
-			norm := _normalize_rel_path(rel, context.temp_allocator)
+			norm := _normalize_rel_path(rel)
 			append(out, strings.clone(norm, alloc))
 		}
 	}
@@ -151,7 +156,8 @@ pak_pack_directory :: proc(src_dir: string, out_pak_path: string) -> (count: int
 	norm_out, _ := strings.replace_all(out_pak_path, "\\", "/", context.temp_allocator)
 	ensure_parent_dirs(norm_out)
 
-	out_f, oerr := os.create(out_pak_path)
+	tmp_pak_path := strings.concatenate({out_pak_path, ".tmp"}, context.temp_allocator)
+	out_f, oerr := os.create(tmp_pak_path)
 	if oerr != nil {
 		return 0, false
 	}
@@ -161,7 +167,7 @@ pak_pack_directory :: proc(src_dir: string, out_pak_path: string) -> (count: int
 			os.close(out_f)
 		}
 		if !pack_ok {
-			_ = os.remove(out_pak_path)
+			_ = os.remove(tmp_pak_path)
 		}
 	}
 
@@ -256,6 +262,12 @@ pak_pack_directory :: proc(src_dir: string, out_pak_path: string) -> (count: int
 	out_f = nil
 	if cerr != nil {
 		return 0, false
+	}
+	if os.rename(tmp_pak_path, out_pak_path) != nil {
+		_ = os.remove(out_pak_path)
+		if os.rename(tmp_pak_path, out_pak_path) != nil {
+			return 0, false
+		}
 	}
 	pack_ok = true
 	return len(metas), true
@@ -352,9 +364,13 @@ pak_open :: proc(pak_path: string, allocator := context.allocator) -> (ar: Pak_A
 		}
 	}
 
+	mmap_view, mmap_os, _ := _pak_mmap_open(f, fsz)
+
 	ar = Pak_Archive{
 		file      = f,
 		file_size = fsz,
+		mmap_view = mmap_view,
+		mmap_os   = mmap_os,
 		entries   = entries,
 		alloc     = allocator,
 	}
@@ -368,15 +384,31 @@ pak_close :: proc(ar: ^Pak_Archive) {
 		delete(k, alloc)
 	}
 	delete(ar.entries)
+	_pak_mmap_close(&ar.mmap_view, &ar.mmap_os)
 	if ar.file != nil {
 		os.close(ar.file)
 	}
 	ar^ = {}
 }
 
+// Returns a direct zero-copy read-only byte slice into the archive's memory map when available
+// (verifies FNV-1a64 integrity before returning; caller MUST NOT free or mutate the returned slice).
+pak_entry_slice_mmap :: proc(ar: ^Pak_Archive, rel_path: string) -> (bytes: []u8, ok: bool) {
+	if ar == nil || ar.file == nil || len(ar.mmap_view) < int(ar.file_size) do return nil, false
+	norm := _normalize_rel_path(rel_path)
+	entry, has := ar.entries[norm]
+	if !has do return nil, false
+	if entry.offset > ar.file_size || entry.size > ar.file_size - entry.offset do return nil, false
+	if entry.size > u64(max(int)) do return nil, false
+	if entry.size == 0 do return nil, pak_fnv1a64(nil) == entry.fnv1a64
+	src := ar.mmap_view[entry.offset : entry.offset + entry.size]
+	if pak_fnv1a64(src) != entry.fnv1a64 do return nil, false
+	return src, true
+}
+
 pak_read_entry :: proc(ar: ^Pak_Archive, rel_path: string, allocator := context.temp_allocator) -> (bytes: []u8, ok: bool) {
 	if ar == nil || ar.file == nil do return nil, false
-	norm := _normalize_rel_path(rel_path, context.temp_allocator)
+	norm := _normalize_rel_path(rel_path)
 	entry, has := ar.entries[norm]
 	if !has do return nil, false
 
@@ -389,8 +421,23 @@ pak_read_entry :: proc(ar: ^Pak_Archive, rel_path: string, allocator := context.
 		return out, true
 	}
 
-	out := make([]u8, int(entry.size), allocator)
-	if !_pak_read_at_all(ar.file, out, i64(entry.offset)) {
+	// Lock-free, zero-syscall read from read-only memory map (eliminates Win32 os.read_at seek race).
+	// Allocate 16-byte aligned so binary artifact parsers can safely slice typed views on any allocator.
+	if len(ar.mmap_view) >= int(ar.file_size) {
+		src := ar.mmap_view[entry.offset : entry.offset + entry.size]
+		if pak_fnv1a64(src) != entry.fnv1a64 do return nil, false
+		out, aerr := mem.alloc_bytes(int(entry.size), alignment = 16, allocator = allocator)
+		if aerr != nil do return nil, false
+		copy(out, src)
+		return out, true
+	}
+
+	out, aerr := mem.alloc_bytes(int(entry.size), alignment = 16, allocator = allocator)
+	if aerr != nil do return nil, false
+	sync.mutex_lock(&ar.read_mu)
+	read_ok := _pak_read_at_all(ar.file, out, i64(entry.offset))
+	sync.mutex_unlock(&ar.read_mu)
+	if !read_ok {
 		delete(out, allocator)
 		return nil, false
 	}
@@ -408,7 +455,7 @@ pak_extract_directory :: proc(pak_path: string, dst_dir: string, allocator := co
 	defer pak_close(&ar)
 
 	for _, entry in ar.entries {
-		norm := _normalize_rel_path(entry.path, context.temp_allocator)
+		norm := _normalize_rel_path(entry.path)
 		if !_is_safe_rel_path(norm) do return false
 
 		payload, rok := pak_read_entry(&ar, norm, allocator)

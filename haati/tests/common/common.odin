@@ -17,6 +17,7 @@ package tests_common
 import "base:runtime"
 import "core:os"
 import "core:strings"
+import "core:testing"
 import "../../engine"
 import "haati:engine_editor/asset_pipeline"
 import "../../engine/registration"
@@ -28,7 +29,7 @@ import "../../engine/registration"
 // channel wait. Enforce single-threaded test execution at compile time.
 #assert(
 	#config(ODIN_TEST_THREADS, 0) == 1,
-	"MoonHug tests must run single-threaded: pass -define:ODIN_TEST_THREADS=1 (or run: odin run tools/mh -- test).",
+	"Haati tests must run single-threaded: pass -define:ODIN_TEST_THREADS=1 (or run: odin run tools/haati -- test).",
 )
 
 TestCtx :: struct {
@@ -111,9 +112,32 @@ teardown :: proc(tc: ^TestCtx) {
 	if tc.path != "" do os.remove(tc.path)
 }
 
+test_ctx_begin :: proc(path: string = "") -> ^TestCtx {
+	tc := new(TestCtx)
+	setup(tc, path)
+	return tc
+}
+
+test_ctx_end :: proc(tc: ^TestCtx) {
+	if tc == nil do return
+	teardown(tc)
+	free(tc)
+}
+
+with_test_ctx :: proc(t: ^testing.T, body: proc(t: ^testing.T, tc: ^TestCtx), path: string = "") {
+	tc := test_ctx_begin(path)
+	context.user_ptr = &tc.uc
+	defer test_ctx_end(tc)
+	body(t, tc)
+}
+
 // Deletes `dir` and everything under it (a fixture library/, a temp source
-// folder).
+// folder). Never recurses into symlinks or Windows NTFS junctions.
 remove_tree :: proc(dir: string) {
+	if linfo, lerr := os.lstat(dir, context.temp_allocator); lerr == nil && linfo.type == .Symlink {
+		_ = engine.os_remove_dir_link(dir)
+		return
+	}
 	handle, err := os.open(dir)
 	if err != nil do return
 	entries, rerr := os.read_dir(handle, -1, context.temp_allocator)
@@ -121,7 +145,9 @@ remove_tree :: proc(dir: string) {
 	if rerr != nil do return
 	for entry in entries {
 		full := strings.concatenate({dir, "/", entry.name}, context.temp_allocator)
-		if entry.type == .Directory {
+		if entry.type == .Symlink {
+			_ = engine.os_remove_dir_link(full)
+		} else if entry.type == .Directory {
 			remove_tree(full)
 		} else {
 			os.remove(full)

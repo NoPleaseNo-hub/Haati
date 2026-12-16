@@ -15,6 +15,37 @@ import "core:slice"
 
 PIXELS_PER_UNIT :: 100.0
 
+// Generic post-scene overlay render hook (zero-alloc fixed table) so optional
+// plugins (e.g., `haati_demos` SDFTestBall) can draw custom transparent overlays
+// without coupling `haati/engine` to demo components.
+Render_Overlay_Hook :: proc(view: Render_View)
+
+@(private = "file") _render_overlay_hooks: [16]Render_Overlay_Hook
+@(private = "file") _render_overlay_hook_count: int
+
+render_register_overlay_hook :: proc(fn: Render_Overlay_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _render_overlay_hook_count {
+		if _render_overlay_hooks[i] == fn do return
+	}
+	if _render_overlay_hook_count < len(_render_overlay_hooks) {
+		_render_overlay_hooks[_render_overlay_hook_count] = fn
+		_render_overlay_hook_count += 1
+	}
+}
+
+render_unregister_overlay_hook :: proc(fn: Render_Overlay_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _render_overlay_hook_count {
+		if _render_overlay_hooks[i] == fn {
+			_render_overlay_hook_count -= 1
+			_render_overlay_hooks[i] = _render_overlay_hooks[_render_overlay_hook_count]
+			_render_overlay_hooks[_render_overlay_hook_count] = nil
+			return
+		}
+	}
+}
+
 // Unity's CameraType: which surface a view renders. Collectors differentiate
 // — the particles edit preview draws in scene views but never in an
 // edit-mode game view.
@@ -82,11 +113,17 @@ QUAD_UVS_FULL :: [4][2]f32{{0, 1}, {1, 1}, {1, 0}, {0, 0}}
 
 // A textured quad with a transparent sort key — sprites, any 2D emitter.
 Draw_Quad :: struct {
-	texture:  Asset_GUID,
-	material: Asset_GUID, // shader/tint/properties; texture stays the quad's own. empty = unlit
-	corners:  [4][3]f32, // world-space bl, br, tr, tl — shared with picking
-	uvs:      [4][2]f32, // per corner; QUAD_UVS_FULL for the whole texture, a sub-rect for slices
-	color:    [4]f32,
+	texture:           Asset_GUID,
+	material:          Asset_GUID, // shader/tint/properties; texture stays the quad's own. empty = unlit
+	corners:           [4][3]f32, // world-space bl, br, tr, tl — shared with picking
+	uvs:               [4][2]f32, // per corner; QUAD_UVS_FULL for the whole texture, a sub-rect for slices
+	color:             [4]f32,
+	corner_colors:     [4][4]f32, // optional per-corner vertex colors (bl, br, tr, tl)
+	has_corner_colors: bool,
+	untextured:        bool,      // true = bind built-in 1x1 white texture (rich-text highlight quads)
+	is_ui_overlay:     bool,      // true = ScreenSpaceOverlay / 3DTracked Game HUD (rendered post-PostFX in direct sRGB)
+	has_scissor:       bool,
+	scissor_rect:      [4]i32,    // pixel rect [x, y, w, h] when has_scissor is true
 }
 
 Draw_Mesh :: struct {
@@ -104,7 +141,11 @@ Draw_Mesh :: struct {
 	// Heatmap / weight paint mode: draws unlit with white texture so vertex heat colors are 100% vibrant
 	unlit_heatmap: bool,
 	// Opt out of GPU shadow map casting (cast_shadows = false / translucent / unlit overlays)
-	no_shadow:     bool,
+	no_shadow:        bool,
+	// Explicit world-space bounds (e.g. posed skinned meshes whose `model` is identity).
+	has_world_bounds: bool,
+	world_bounds_min: [3]f32,
+	world_bounds_max: [3]f32,
 }
 
 Render_Command :: struct {
@@ -193,15 +234,15 @@ render_view_frustum_test_aabb :: proc(view: Render_View, aabb_min, aabb_max: [3]
 render_view_make :: proc(view, proj: matrix[4, 4]f32, width, height: f32, layer_mask: u32, kind: View_Kind = .Game) -> Render_View {
 	vp := proj * view
 	// Camera world position = translation column of the inverted view matrix
-	// — derived here so every caller (game cameras, editor scene view) gets it
-	// without extra plumbing.
-	inv_view := linalg.inverse(view)
+	// (guarded against singular matrices so degenerate transforms never emit NaNs).
+	inv_view := abs(linalg.determinant(view)) > 1e-10 ? linalg.inverse(view) : linalg.MATRIX4F32_IDENTITY
+	inv_vp   := abs(linalg.determinant(vp))   > 1e-12 ? linalg.inverse(vp)   : linalg.MATRIX4F32_IDENTITY
 	planes, has_frustum := _extract_frustum_planes(vp)
 	return Render_View{
 		view           = view,
 		proj           = proj,
 		view_proj      = vp,
-		inv_view_proj  = linalg.inverse(vp),
+		inv_view_proj  = inv_vp,
 		cam_pos        = {inv_view[0, 3], inv_view[1, 3], inv_view[2, 3]},
 		width          = width,
 		height         = height,
@@ -220,7 +261,9 @@ camera_render_view :: proc(cam: ^Camera, width, height: f32) -> Render_View {
 	rot := quat_to_matrix3(tw.rotation)
 	forward := [3]f32{-rot[0, 2], -rot[1, 2], -rot[2, 2]}
 	up := [3]f32{rot[0, 1], rot[1, 1], rot[2, 1]}
-	view := linalg.matrix4_look_at_f32(tw.position, tw.position + forward, up)
+	shake_local := camera_current_shake_offset()
+	eye_pos := tw.position + rot * shake_local
+	view := linalg.matrix4_look_at_f32(eye_pos, eye_pos + forward, up)
 	aspect := width / max(height, 1)
 	proj: matrix[4, 4]f32
 	if cam.projection == .Orthographic {
@@ -242,9 +285,11 @@ render_view_screen_ray :: proc(view: Render_View, px, py: f32) -> Ray {
 	ndc_y := 1 - 2 * py / max(view.height, 1)
 	near4 := view.inv_view_proj * [4]f32{ndc_x, ndc_y, 0, 1} // z01: near plane at 0
 	far4 := view.inv_view_proj * [4]f32{ndc_x, ndc_y, 1, 1}
-	near := near4.xyz / near4.w
-	far := far4.xyz / far4.w
-	return Ray{origin = near, direction = linalg.normalize(far - near)}
+	near := abs(near4.w) > 1e-6 ? (near4.xyz / near4.w) : view.cam_pos
+	far  := abs(far4.w)  > 1e-6 ? (far4.xyz  / far4.w)  : (near + [3]f32{0, 0, -1})
+	dir := far - near
+	dlen := linalg.length(dir)
+	return Ray{origin = near, direction = dlen > 1e-6 ? (dir / dlen) : [3]f32{0, 0, -1}}
 }
 
 camera_screen_ray :: proc(cam: ^Camera, screen_pos: [2]f32, viewport: [2]f32) -> Ray {
@@ -255,6 +300,40 @@ camera_screen_ray :: proc(cam: ^Camera, screen_pos: [2]f32, viewport: [2]f32) ->
 trs_matrix :: proc(position: [3]f32, rotation: [4]f32, scale: [3]f32) -> matrix[4, 4]f32 {
 	q := quaternion(x = rotation.x, y = rotation.y, z = rotation.z, w = rotation.w)
 	return linalg.matrix4_from_trs_f32(position, q, scale)
+}
+
+// Decomposes a TRS 4x4 affine matrix into `(position, rotation_xyzw, scale)`,
+// preserving negative handedness cleanly on Z when determinant < 0.
+trs_decompose :: proc(m: matrix[4, 4]f32) -> (pos: [3]f32, rot: [4]f32, scl: [3]f32) {
+	pos = {m[0, 3], m[1, 3], m[2, 3]}
+	c0 := [3]f32{m[0, 0], m[1, 0], m[2, 0]}
+	c1 := [3]f32{m[0, 1], m[1, 1], m[2, 1]}
+	c2 := [3]f32{m[0, 2], m[1, 2], m[2, 2]}
+	sx := linalg.length(c0)
+	sy := linalg.length(c1)
+	sz := linalg.length(c2)
+	if linalg.dot(linalg.cross(c0, c1), c2) < 0 {
+		sz = -sz
+		c2 = -c2
+	}
+	scl = {sx, sy, sz}
+	r0 := (c0 / sx) if abs(sx) > 1e-6 else [3]f32{1, 0, 0}
+	r1 := (c1 / sy) if abs(sy) > 1e-6 else [3]f32{0, 1, 0}
+	r2 := (c2 / abs(sz)) if abs(sz) > 1e-6 else [3]f32{0, 0, 1}
+	rm := matrix[3, 3]f32{
+		r0.x, r1.x, r2.x,
+		r0.y, r1.y, r2.y,
+		r0.z, r1.z, r2.z,
+	}
+	q := linalg.quaternion_from_matrix3(rm)
+	q_len := linalg.length(q)
+	if q_len > 1e-6 {
+		inv_q := f32(1.0) / q_len
+		rot = {imag(q) * inv_q, jmag(q) * inv_q, kmag(q) * inv_q, real(q) * inv_q}
+	} else {
+		rot = {0, 0, 0, 1}
+	}
+	return pos, rot, scl
 }
 
 // A collector appends commands for the renderers it owns that are visible to
@@ -285,9 +364,15 @@ _frame_probe_mesh_cache: struct {
 	frame_idx:     u64,
 	world_ptr:     rawptr,
 	view_kind:     View_Kind,
-	cmds:          []Render_Command,
+	cmds:          [dynamic]Render_Command,
 	xform_frame:   u64,
 	xform_world:   rawptr,
+}
+
+@(phase={key=Shutdown})
+_render_probe_cache_shutdown :: proc() {
+	delete(_frame_probe_mesh_cache.cmds)
+	_frame_probe_mesh_cache = {}
 }
 
 // Appends commands for every renderer visible to `view`: the engine's
@@ -325,7 +410,7 @@ render_collect_probe_meshes :: proc(view_kind: View_Kind, out: ^[dynamic]Render_
 		if _frame_probe_mesh_cache.frame_idx == gfx.frame_index &&
 		   _frame_probe_mesh_cache.world_ptr == rawptr(w) &&
 		   same_world_view {
-			append(out, .._frame_probe_mesh_cache.cmds)
+			append(out, .._frame_probe_mesh_cache.cmds[:])
 			return
 		}
 	}
@@ -350,16 +435,19 @@ render_collect_probe_meshes :: proc(view_kind: View_Kind, out: ^[dynamic]Render_
 
 	if gfx.device() != nil && gfx.frame_index > 0 {
 		added := out^[start_len:]
-		mesh_only := make([dynamic]Render_Command, 0, len(added), context.temp_allocator)
+		if _frame_probe_mesh_cache.cmds == nil {
+			_frame_probe_mesh_cache.cmds = make([dynamic]Render_Command, 0, max(len(added), 32), runtime.default_allocator())
+		} else {
+			clear(&_frame_probe_mesh_cache.cmds)
+		}
 		for &cmd in added {
 			if _, is_mesh := cmd.variant.(Draw_Mesh); is_mesh {
-				append(&mesh_only, cmd)
+				append(&_frame_probe_mesh_cache.cmds, cmd)
 			}
 		}
 		_frame_probe_mesh_cache.frame_idx = gfx.frame_index
 		_frame_probe_mesh_cache.world_ptr = rawptr(w)
 		_frame_probe_mesh_cache.view_kind = view_kind
-		_frame_probe_mesh_cache.cmds      = mesh_only[:]
 	}
 }
 
@@ -371,28 +459,44 @@ _Filter_Probe_Ctx :: struct {
 }
 
 @(private = "file")
+_draw_mesh_sort_center :: #force_inline proc(dm: Draw_Mesh) -> [3]f32 {
+	if dm.has_world_bounds {
+		return (dm.world_bounds_min + dm.world_bounds_max) * 0.5
+	}
+	return {dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]}
+}
+
+@(private = "file")
+_draw_mesh_passes_frustum :: #force_inline proc(view: Render_View, dm: Draw_Mesh) -> bool {
+	if !view.has_frustum do return true
+	if dm.has_world_bounds {
+		return render_view_frustum_test_aabb(view, dm.world_bounds_min, dm.world_bounds_max, linalg.MATRIX4F32_IDENTITY)
+	}
+	if dm.skinned == nil && len(mesh_cache) > 0 {
+		if m, ok := &mesh_cache[Mesh_Key{dm.mesh, dm.part}]; ok {
+			if m.aabb_max != m.aabb_min {
+				return render_view_frustum_test_aabb(view, m.aabb_min, m.aabb_max, dm.model)
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file")
 _filter_probe_cmd_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
 	ctx := (^_Filter_Probe_Ctx)(user_data)
 	for i in start_idx ..< end_idx {
 		cmd := &ctx.all_cmds[i]
 		dm, is_mesh := cmd.variant.(Draw_Mesh)
 		if !is_mesh do continue
-		if dm.skinned == nil && ctx.view.has_frustum && len(mesh_cache) > 0 {
-			if m, ok := &mesh_cache[Mesh_Key{dm.mesh, dm.part}]; ok {
-				if m.aabb_max != m.aabb_min {
-					if !render_view_frustum_test_aabb(ctx.view, m.aabb_min, m.aabb_max, dm.model) {
-						continue
-					}
-				}
-			}
-		}
+		if !_draw_mesh_passes_frustum(ctx.view, dm) do continue
 		ctx.keep[i] = 1
 	}
 }
 
 // Filters pre-collected `all_cmds` against `view`'s frustum into `out`.
 render_filter_probe_commands :: proc(view: Render_View, all_cmds: []Render_Command, out: ^[dynamic]Render_Command) {
-	if len(all_cmds) >= 24 && view.has_frustum && len(mesh_cache) > 0 && job_system_worker_count() > 1 {
+	if len(all_cmds) >= 24 && view.has_frustum && job_system_worker_count() > 1 {
 		keep := make([]u8, len(all_cmds), context.temp_allocator)
 		fctx := _Filter_Probe_Ctx{
 			view     = view,
@@ -410,15 +514,7 @@ render_filter_probe_commands :: proc(view: Render_View, all_cmds: []Render_Comma
 	for &cmd in all_cmds {
 		dm, is_mesh := cmd.variant.(Draw_Mesh)
 		if !is_mesh do continue
-		if dm.skinned == nil && view.has_frustum && len(mesh_cache) > 0 {
-			if m, ok := &mesh_cache[Mesh_Key{dm.mesh, dm.part}]; ok {
-				if m.aabb_max != m.aabb_min {
-					if !render_view_frustum_test_aabb(view, m.aabb_min, m.aabb_max, dm.model) {
-						continue
-					}
-				}
-			}
-		}
+		if !_draw_mesh_passes_frustum(view, dm) do continue
 		append(out, cmd)
 	}
 }
@@ -498,12 +594,19 @@ _collect_mesh_renderers :: proc(view: Render_View, out: ^[dynamic]Render_Command
 		part, part_ok := mesh_filter_part(mf)
 		if !part_ok do continue
 
+		tw := transform_world(Transform_Handle(mr.owner))
+		sel_mesh := mf.mesh.guid
+		sel_part := part
+		if len(mr.lod_levels) > 0 && view.has_frustum {
+			sel_mesh, sel_part = mesh_renderer_select_lod(mf.mesh.guid, part, mr.lod_levels[:], view.cam_pos, tw.position)
+		}
+
 		append(&items, _Mesh_Collect_Item{
 			owner     = Transform_Handle(mr.owner),
-			mesh      = mf.mesh.guid,
-			part      = part,
+			mesh      = sel_mesh,
+			part      = sel_part,
 			materials = mr.materials[:],
-			tw        = transform_world(Transform_Handle(mr.owner)),
+			tw        = tw,
 			no_shadow = !mr.cast_shadows,
 		})
 	}
@@ -545,13 +648,23 @@ _collect_mesh_renderers :: proc(view: Render_View, out: ^[dynamic]Render_Command
 scene_collect_lights :: proc(buf: []gfx.Light) -> (n: int, ambient: f32) {
 	world := ctx_world()
 	it := pool_iterator(lights(world))
+	has_dir_ambient := false
 	for l, _ in pool_next(&it) {
 		if n >= len(buf) do break
 		if !l.enabled do continue
 		if !transform_active_in_hierarchy(l.owner) do continue
 
 		tw := transform_world(Transform_Handle(l.owner))
-		if n == 0 do ambient = l.ambient
+		if l.type == .Directional && l.ambient > 0 {
+			if !has_dir_ambient {
+				ambient = l.ambient
+				has_dir_ambient = true
+			} else {
+				ambient = max(ambient, l.ambient)
+			}
+		} else if !has_dir_ambient {
+			ambient = max(ambient, l.ambient)
+		}
 		buf[n] = light_to_gfx(l, tw)
 		n += 1
 	}
@@ -784,8 +897,8 @@ render_sort_commands :: proc(commands: []Render_Command, cam_pos: [3]f32) {
 				bmk := transmute(u128)bm.mesh
 				if amk != bmk do return amk < bmk
 				if am.part != bm.part do return am.part < bm.part
-				ap := [3]f32{am.model[0, 3], am.model[1, 3], am.model[2, 3]} - _sort_cam_pos
-				bp := [3]f32{bm.model[0, 3], bm.model[1, 3], bm.model[2, 3]} - _sort_cam_pos
+				ap := _draw_mesh_sort_center(am) - _sort_cam_pos
+				bp := _draw_mesh_sort_center(bm) - _sort_cam_pos
 				return (ap.x*ap.x + ap.y*ap.y + ap.z*ap.z) < (bp.x*bp.x + bp.y*bp.y + bp.z*bp.z)
 			}
 			return sort_key_less(a.key, b.key)
@@ -816,7 +929,7 @@ render_sort_commands :: proc(commands: []Render_Command, cam_pos: [3]f32) {
 					s.mat0 = len(dm.materials) > 0 ? transmute(u128)dm.materials[0] : 0
 					s.mesh = transmute(u128)dm.mesh
 					s.part = dm.part
-					dp := [3]f32{dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]} - ctx.cam_pos
+					dp := _draw_mesh_sort_center(dm) - ctx.cam_pos
 					s.dist_sq = dp.x*dp.x + dp.y*dp.y + dp.z*dp.z
 				}
 			}
@@ -830,7 +943,7 @@ render_sort_commands :: proc(commands: []Render_Command, cam_pos: [3]f32) {
 				s.mat0 = len(dm.materials) > 0 ? transmute(u128)dm.materials[0] : 0
 				s.mesh = transmute(u128)dm.mesh
 				s.part = dm.part
-				dp := [3]f32{dm.model[0, 3], dm.model[1, 3], dm.model[2, 3]} - cam_pos
+				dp := _draw_mesh_sort_center(dm) - cam_pos
 				s.dist_sq = dp.x*dp.x + dp.y*dp.y + dp.z*dp.z
 			}
 		}
@@ -901,10 +1014,11 @@ _render_execute_internal :: proc(
 	// SAME packed property slice, which is what lets their draws merge in
 	// the gfx batch (material compares by pointer).
 	Quad_Mat :: struct {
-		shader: string,
-		color:  [4]f32,
-		data:   []u8,
-		extra:  []^gfx.Texture, // sampler bindings 1+ (binding 0 is the quad's own texture)
+		shader:     string,
+		color:      [4]f32,
+		data:       []u8,
+		extra:      []^gfx.Texture, // sampler bindings 1+ (binding 0 is the quad's own texture)
+		blend_mode: Material_Blend_Mode,
 	}
 	quad_mats_init := false
 	quad_mats: map[Asset_GUID]Quad_Mat
@@ -915,8 +1029,22 @@ _render_execute_internal :: proc(
 		mat_data:     []u8,
 		extra_tex:    []^gfx.Texture,
 		double_sided: bool,
+		blend_mode:   Material_Blend_Mode,
+		alpha_cutoff: f32,
+	}
+	Trans_Mesh_Draw :: struct {
+		gpu:           gfx.Mesh,
+		model:         matrix[4, 4]f32,
+		first_index:   u32,
+		index_count:   u32,
+		bounds_center: [3]f32,
+		bounds_radius: f32,
+		dist_sq:       f32,
+		mm:            Mesh_Mat,
 	}
 	mesh_mats := make(map[Asset_GUID]Mesh_Mat, 64, context.temp_allocator)
+	trans_meshes: [dynamic]Trans_Mesh_Draw
+	trans_flushed := false
 	last_mesh_key: Mesh_Key
 	last_mesh: ^Mesh
 	has_last_mesh := false
@@ -924,25 +1052,111 @@ _render_execute_internal :: proc(
 	last_mm: Mesh_Mat
 	has_last_mm := false
 
+	flush_transparent_meshes :: proc(list: ^[dynamic]Trans_Mesh_Draw) {
+		if len(list^) == 0 do return
+		if len(list^) > 1 {
+			slice.sort_by(list^[:], proc(a, b: Trans_Mesh_Draw) -> bool {
+				return a.dist_sq > b.dist_sq // Back-to-front camera-distance sort for translucent/additive meshes
+			})
+		}
+		for &tm in list^ {
+			gfx.draw_mesh(
+				tm.gpu, tm.mm.gpu_tex, tm.model, tm.mm.color, tm.mm.shader,
+				tm.first_index, tm.index_count, tm.mm.mat_data, tm.mm.extra_tex,
+				no_shadow = true, bounds_center = tm.bounds_center, bounds_radius = tm.bounds_radius,
+				double_sided = tm.mm.double_sided, blend_mode = tm.mm.blend_mode,
+			)
+		}
+		clear(list)
+	}
+
+	Opaque_Inst_Key :: struct {
+		gpu:            gfx.Mesh,
+		first_index:    u32,
+		index_count:    u32,
+		mat_guid:       Asset_GUID,
+		double_sided:   bool,
+		negative_scale: bool,
+	}
+	Opaque_Inst_Run :: struct {
+		active:        bool,
+		key:           Opaque_Inst_Key,
+		mm:            Mesh_Mat,
+		no_shadow:     bool,
+		bounds_center: [3]f32,
+		bounds_radius: f32,
+		items:         [dynamic]gfx.Mesh_Instance,
+	}
+	inst_run := Opaque_Inst_Run{
+		items = make([dynamic]gfx.Mesh_Instance, 0, 16, context.temp_allocator),
+	}
+	flush_instanced_run :: proc(run: ^Opaque_Inst_Run) {
+		if !run.active || len(run.items) == 0 {
+			run.active = false
+			clear(&run.items)
+			return
+		}
+		if len(run.items) == 1 {
+			it := run.items[0]
+			gfx.draw_mesh(
+				run.key.gpu, run.mm.gpu_tex, it.model, it.color, run.mm.shader,
+				run.key.first_index, run.key.index_count, run.mm.mat_data, run.mm.extra_tex,
+				no_shadow = run.no_shadow, bounds_center = run.bounds_center, bounds_radius = run.bounds_radius,
+				double_sided = run.mm.double_sided, blend_mode = run.mm.blend_mode,
+			)
+		} else {
+			gfx.draw_mesh_instanced(
+				run.key.gpu, run.mm.gpu_tex, run.items[:], run.mm.shader,
+				run.key.first_index, run.key.index_count, run.mm.mat_data, run.mm.extra_tex,
+				double_sided = run.mm.double_sided, negative_scale = run.key.negative_scale,
+			)
+		}
+		run.active = false
+		clear(&run.items)
+	}
+
 	for &cmd in commands {
 		switch d in cmd.variant {
 		case Draw_Quad:
-			tex, ok := texture_load(d.texture)
-			if !ok do continue
+			flush_instanced_run(&inst_run)
+			if !trans_flushed {
+				flush_transparent_meshes(&trans_meshes)
+				trans_flushed = true
+			}
+			tex_gfx: ^gfx.Texture = nil
+			if !d.untextured {
+				tex, ok := texture_load(d.texture)
+				if !ok do continue
+				tex_gfx = tex.gfx
+			}
 			if !quad_mats_init {
 				quad_mats = make(map[Asset_GUID]Quad_Mat, 16, context.temp_allocator)
 				quad_mats_init = true
 			}
 			sm, cached := quad_mats[d.material]
 			if !cached {
-				shader, _, mcolor, mdata, mextra := _resolve_material(d.material) // material texture ignored: quads use their own
-				sm = Quad_Mat{shader = shader, color = mcolor, data = mdata, extra = mextra}
+				shader, _, mcolor, mdata, mextra, _, mblend, _ := _resolve_material_ex(d.material) // material texture ignored: quads use their own
+				sm = Quad_Mat{shader = shader, color = mcolor, data = mdata, extra = mextra, blend_mode = mblend}
 				quad_mats[d.material] = sm
 			}
 			// Quad facing for lighting shaders (quads are transform-
 			// oriented, not billboards).
 			normal := linalg.normalize0(linalg.cross(d.corners[1] - d.corners[0], d.corners[3] - d.corners[0]))
-			gfx.draw_quad(d.corners, d.uvs, d.color * sm.color, tex.gfx, sm.shader, sm.data, normal, sm.extra)
+			eff_shader := sm.shader
+			if d.is_ui_overlay && (eff_shader == "" || eff_shader == gfx.DEFAULT_SHADER) {
+				eff_shader = "ui_overlay"
+			}
+			if d.has_corner_colors {
+				cc := [4][4]f32{
+					d.corner_colors[0] * sm.color,
+					d.corner_colors[1] * sm.color,
+					d.corner_colors[2] * sm.color,
+					d.corner_colors[3] * sm.color,
+				}
+				gfx.draw_quad_colors(d.corners, d.uvs, cc, tex_gfx, eff_shader, sm.data, normal, sm.extra, blend_mode = sm.blend_mode, ui_overlay = d.is_ui_overlay, has_scissor = d.has_scissor, scissor_rect = d.scissor_rect)
+			} else {
+				gfx.draw_quad(d.corners, d.uvs, d.color * sm.color, tex_gfx, eff_shader, sm.data, normal, sm.extra, blend_mode = sm.blend_mode, ui_overlay = d.is_ui_overlay, has_scissor = d.has_scissor, scissor_rect = d.scissor_rect)
+			}
 		case Draw_Mesh:
 			mkey := Mesh_Key{d.mesh, d.part}
 			mesh: ^Mesh
@@ -964,7 +1178,10 @@ _render_execute_internal :: proc(
 			gpu := d.skinned != nil ? d.skinned^ : mesh.gpu
 			bounds_center: [3]f32
 			bounds_radius: f32
-			if mesh.aabb_min != mesh.aabb_max {
+			if d.has_world_bounds {
+				bounds_center = (d.world_bounds_min + d.world_bounds_max) * 0.5
+				bounds_radius = linalg.length((d.world_bounds_max - d.world_bounds_min) * 0.5) * 1.05
+			} else if mesh.aabb_min != mesh.aabb_max {
 				local_center := (mesh.aabb_min + mesh.aabb_max) * 0.5
 				local_half := (mesh.aabb_max - mesh.aabb_min) * 0.5
 				wc := d.model * [4]f32{local_center.x, local_center.y, local_center.z, 1.0}
@@ -977,6 +1194,7 @@ _render_execute_internal :: proc(
 			for sub, i in mesh.submeshes {
 				if sub.index_count == 0 do continue
 				if d.unlit_heatmap {
+					flush_instanced_run(&inst_run)
 					// Weight Heatmap / Inspection mode:
 					// Draw unlit with white texture so vertex heat colors (Red = 1.0, Yellow = 0.75, Green = 0.5, Blue = 0.25)
 					// display at 100% full, vibrant brightness without being darkened by scene shadows, ambient falloff, or material textures!
@@ -991,7 +1209,7 @@ _render_execute_internal :: proc(
 						cached: bool
 						mm, cached = mesh_mats[mat_guid]
 						if !cached {
-							shader, gpu_tex, color, mat_data, extra_tex, double_sided := _resolve_material_ex(mat_guid, .Lit)
+							shader, gpu_tex, color, mat_data, extra_tex, double_sided, blend_mode, alpha_cutoff := _resolve_material_ex(mat_guid, .Lit)
 							mm = Mesh_Mat{
 								shader       = shader,
 								gpu_tex      = gpu_tex,
@@ -999,6 +1217,8 @@ _render_execute_internal :: proc(
 								mat_data     = mat_data,
 								extra_tex    = extra_tex,
 								double_sided = double_sided,
+								blend_mode   = blend_mode,
+								alpha_cutoff = alpha_cutoff,
 							}
 							mesh_mats[mat_guid] = mm
 						}
@@ -1006,15 +1226,68 @@ _render_execute_internal :: proc(
 						last_mm = mm
 						has_last_mm = true
 					}
-					gfx.draw_mesh(gpu, mm.gpu_tex, d.model, mm.color, mm.shader, sub.first_index, sub.index_count, mm.mat_data, mm.extra_tex, no_shadow = d.no_shadow, bounds_center = bounds_center, bounds_radius = bounds_radius, double_sided = mm.double_sided)
+					is_transparent := mm.blend_mode == .Alpha_Blend || mm.blend_mode == .Additive || (mm.blend_mode == .Opaque && mm.color.a < 0.999)
+					if is_transparent {
+						if trans_meshes == nil {
+							trans_meshes = make([dynamic]Trans_Mesh_Draw, 0, 16, context.temp_allocator)
+						}
+						ref_pos := bounds_radius > 0 ? bounds_center : [3]f32{d.model[0, 3], d.model[1, 3], d.model[2, 3]}
+						dp := ref_pos - view.cam_pos
+						append(&trans_meshes, Trans_Mesh_Draw{
+							gpu           = gpu,
+							model         = d.model,
+							first_index   = sub.first_index,
+							index_count   = sub.index_count,
+							bounds_center = bounds_center,
+							bounds_radius = bounds_radius,
+							dist_sq       = dp.x * dp.x + dp.y * dp.y + dp.z * dp.z,
+							mm            = mm,
+						})
+					} else if d.skinned == nil {
+						// Coalesce consecutive identical static opaque (mesh, submesh, material, cull) draws into 1 GPU instanced call.
+						neg_scale := !mm.double_sided && gfx.model_has_negative_scale(d.model)
+						ikey := Opaque_Inst_Key{
+							gpu            = gpu,
+							first_index    = sub.first_index,
+							index_count    = sub.index_count,
+							mat_guid       = mat_guid,
+							double_sided   = mm.double_sided,
+							negative_scale = neg_scale,
+						}
+						if inst_run.active && inst_run.key == ikey {
+							append(&inst_run.items, gfx.Mesh_Instance{model = d.model, color = mm.color})
+						} else {
+							flush_instanced_run(&inst_run)
+							inst_run.active        = true
+							inst_run.key           = ikey
+							inst_run.mm            = mm
+							inst_run.no_shadow     = d.no_shadow
+							inst_run.bounds_center = bounds_center
+							inst_run.bounds_radius = bounds_radius
+							append(&inst_run.items, gfx.Mesh_Instance{model = d.model, color = mm.color})
+						}
+					} else {
+						flush_instanced_run(&inst_run)
+						gfx.draw_mesh(gpu, mm.gpu_tex, d.model, mm.color, mm.shader, sub.first_index, sub.index_count, mm.mat_data, mm.extra_tex, no_shadow = d.no_shadow, bounds_center = bounds_center, bounds_radius = bounds_radius, double_sided = mm.double_sided, blend_mode = mm.blend_mode)
+					}
 				}
 			}
 			if d.wire_mesh != nil && d.wire_mesh.index_count > 0 && d.wire_color.a > 0.001 {
+				flush_instanced_run(&inst_run)
 				gfx.draw_mesh_lines(d.wire_mesh^, d.model, d.wire_color)
 			}
 		}
 	}
-	sdf_test_balls_render(view)
+	flush_instanced_run(&inst_run)
+	if !trans_flushed {
+		flush_transparent_meshes(&trans_meshes)
+	}
+	water_surfaces_render_view(view)
+	for hi in 0 ..< _render_overlay_hook_count {
+		if fn := _render_overlay_hooks[hi]; fn != nil {
+			fn(view)
+		}
+	}
 	if render_shadows && gfx.command_buffer() != nil {
 		render_submit_shadow_casters(view.kind, view.cam_pos)
 		cam_fwd := linalg.normalize0([3]f32{-view.view[2, 0], -view.view[2, 1], -view.view[2, 2]})
@@ -1051,7 +1324,14 @@ render_submit_shadow_casters :: proc(view_kind: View_Kind, cam_pos: [3]f32) {
 	has_last_mesh := false
 	last_mesh_key: Mesh_Key
 	last_mesh: ^Mesh
-	mat_ds_cache := make(map[Asset_GUID]bool, 32, context.temp_allocator)
+	Shadow_Mat_Info :: struct {
+		double_sided: bool,
+		skip_shadow:  bool,
+		alpha_tex:    ^gfx.Texture,
+		alpha_cutoff: f32,
+		color_alpha:  f32,
+	}
+	mat_shadow_cache := make(map[Asset_GUID]Shadow_Mat_Info, 32, context.temp_allocator)
 
 	for &cmd in shadow_cmds {
 		dm, is_mesh := cmd.variant.(Draw_Mesh)
@@ -1078,7 +1358,12 @@ render_submit_shadow_casters :: proc(view_kind: View_Kind, cam_pos: [3]f32) {
 
 		bounds_center: [3]f32
 		bounds_radius: f32
-		if mesh.aabb_min != mesh.aabb_max {
+		has_bounds := false
+		if dm.has_world_bounds {
+			bounds_center = (dm.world_bounds_min + dm.world_bounds_max) * 0.5
+			bounds_radius = linalg.length((dm.world_bounds_max - dm.world_bounds_min) * 0.5) * 1.05
+			has_bounds = true
+		} else if mesh.aabb_min != mesh.aabb_max {
 			local_center := (mesh.aabb_min + mesh.aabb_max) * 0.5
 			local_half := (mesh.aabb_max - mesh.aabb_min) * 0.5
 			wc := dm.model * [4]f32{local_center.x, local_center.y, local_center.z, 1.0}
@@ -1087,25 +1372,42 @@ render_submit_shadow_casters :: proc(view_kind: View_Kind, cam_pos: [3]f32) {
 			sy := abs(dm.model[1, 0]) * local_half.x + abs(dm.model[1, 1]) * local_half.y + abs(dm.model[1, 2]) * local_half.z
 			sz := abs(dm.model[2, 0]) * local_half.x + abs(dm.model[2, 1]) * local_half.y + abs(dm.model[2, 2]) * local_half.z
 			bounds_radius = math.sqrt(sx * sx + sy * sy + sz * sz) * (dm.skinned != nil ? 2.5 : 1.05)
+			has_bounds = true
+		}
+		if has_bounds {
 			delta := bounds_center - cam_pos
 			limit := max_r + bounds_radius
 			if linalg.dot(delta, delta) > limit * limit do continue
 		}
 		for sub, si in mesh.submeshes {
 			if sub.index_count == 0 do continue
-			double_sided := false
+			sinfo := Shadow_Mat_Info{color_alpha = 1.0}
 			if si < len(dm.materials) && dm.materials[si] != {} {
 				mguid := dm.materials[si]
-				if cached_ds, found := mat_ds_cache[mguid]; found {
-					double_sided = cached_ds
+				if cached_si, found := mat_shadow_cache[mguid]; found {
+					sinfo = cached_si
 				} else {
 					if mat, ok := material_load(mguid); ok {
-						double_sided = mat.double_sided
+						sinfo.double_sided = mat.double_sided
+						sinfo.color_alpha  = mat.color.a
+						sinfo.skip_shadow  = mat.blend_mode == .Alpha_Blend || mat.blend_mode == .Additive || (mat.blend_mode == .Opaque && mat.color.a < 0.999)
+						if !sinfo.skip_shadow && (mat.shader != .Unlit || mat.custom_shader != {}) {
+							eff_cut := material_effective_alpha_cutoff(mat^)
+							if eff_cut > 0.001 {
+								sinfo.alpha_cutoff = eff_cut
+								if mat.texture != {} {
+									if t, tok := texture_load(mat.texture); tok {
+										sinfo.alpha_tex = t.gfx
+									}
+								}
+							}
+						}
 					}
-					mat_ds_cache[mguid] = double_sided
+					mat_shadow_cache[mguid] = sinfo
 				}
 			}
-			gfx.draw_shadow_caster(gpu, dm.model, sub.first_index, sub.index_count, bounds_center, bounds_radius, double_sided)
+			if sinfo.skip_shadow do continue
+			gfx.draw_shadow_caster(gpu, dm.model, sub.first_index, sub.index_count, bounds_center, bounds_radius, sinfo.double_sided, sinfo.alpha_tex, sinfo.alpha_cutoff, sinfo.color_alpha)
 		}
 	}
 }
@@ -1151,18 +1453,22 @@ render_world_cameras :: proc(target: ^gfx.Render_Target = nil) -> bool {
 		width, height = f32(target.width), f32(target.height)
 	} else {
 		if !gfx.pass_begin_swapchain(clear_color) do return false
-		ws := gfx.window_size()
-		width, height = f32(ws.x), f32(ws.y)
+		ps := gfx.pixel_size()
+		width, height = f32(max(ps.x, 1)), f32(max(ps.y, 1))
 	}
 	if len(cams) > 0 {
 		pfx := camera_post_fx_config(cams[0])
 		primary_view := camera_render_view(cams[0], width, height)
 		pfx.proj = primary_view.proj
-		pfx.inv_proj = linalg.inverse(primary_view.proj)
-		pfx.has_inv_proj = true
+		if abs(linalg.determinant(primary_view.proj)) > 1e-12 {
+			pfx.inv_proj = linalg.inverse(primary_view.proj)
+			pfx.has_inv_proj = true
+		}
 		pfx.view_proj = primary_view.view_proj
-		pfx.inv_view = linalg.inverse(primary_view.view)
-		pfx.has_world_xform = true
+		if abs(linalg.determinant(primary_view.view)) > 1e-12 {
+			pfx.inv_view = linalg.inverse(primary_view.view)
+			pfx.has_world_xform = true
+		}
 		pfx.cam_pos = primary_view.cam_pos
 		if pfx.lumen_mode != 0 {
 			emit_dyn := make([dynamic]gfx.Lumen_Emitter, 0, gfx.LUMEN_MAX_EMITTERS, context.temp_allocator)

@@ -30,6 +30,7 @@ setup_undo :: proc(tc: ^TestCtx) -> ^undo.Undo_Stack {
 }
 
 teardown_undo :: proc(tc: ^TestCtx, s: ^undo.Undo_Stack) {
+	undo.install(nil)
 	undo.destroy(s)
 	free(s)
 	teardown(tc)

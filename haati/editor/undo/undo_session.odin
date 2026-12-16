@@ -26,7 +26,12 @@ package undo
 // one grouped action when it closes, so an N-target session is already one undo
 // step and needs no group around it.
 
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import "core:reflect"
 import "core:slice"
+import "core:strings"
 import engine "../../engine"
 
 // One thing being edited. The three kinds cover every call site in the editor:
@@ -46,6 +51,9 @@ Edit_Target :: struct {
 	asset_guid: engine.Asset_GUID,
 	asset_tid:  typeid,
 	asset_doc:  Doc_Kind,
+
+	// .Scene — a scene-level field resolved via Scene_Ref + byte offset.
+	scene_ptr:  ^engine.Scene,
 
 	// The field inside it. A nil field_ptr means the WHOLE target, which is what
 	// a structural change (array add/remove) needs.
@@ -69,6 +77,10 @@ edit_target_whole :: proc(h: engine.Handle) -> Edit_Target {
 
 edit_target_asset :: proc(guid: engine.Asset_GUID, tid: typeid, doc := Doc_Kind.File) -> Edit_Target {
 	return Edit_Target{kind = .Asset, asset_guid = guid, asset_tid = tid, asset_doc = doc}
+}
+
+edit_target_scene :: proc(s: ^engine.Scene, field_ptr: rawptr, field_tid: typeid) -> Edit_Target {
+	return Edit_Target{kind = .Scene, scene_ptr = s, field_ptr = field_ptr, field_tid = field_tid}
 }
 
 @(private)
@@ -125,7 +137,9 @@ edit_session_begin :: proc(
 		return {}
 	}
 
-	sess := Edit_Session{label = label}
+	sess := Edit_Session{
+		label = len(label) > 0 ? strings.clone(label, runtime.default_allocator()) : "",
+	}
 	sess.entries = make([dynamic]_Edit_Entry, 0, len(targets), allocator)
 
 	// Roll the edit back, capture every target at its OWN granularity, roll it
@@ -141,6 +155,7 @@ edit_session_begin :: proc(
 
 	if len(sess.entries) == 0 {
 		delete(sess.entries)
+		if len(sess.label) > 0 do delete(sess.label, runtime.default_allocator())
 		return {}
 	}
 	sess.active = true
@@ -155,7 +170,7 @@ edit_session_end :: proc(sess: ^Edit_Session) {
 	defer _session_reset(sess)
 
 	s := get()
-	if s == nil {
+	if s == nil || !s.recording || s.applying {
 		_session_free_payloads(sess)
 		return
 	}
@@ -164,11 +179,21 @@ edit_session_end :: proc(sess: ^Edit_Session) {
 	begin_group_command(s)
 	wrote := false
 
+	_Changed_Pooled :: struct {
+		target:   Property_Target,
+		ptr:      rawptr,
+		old_snap: []byte, // non-owning slice kept alive by the open group entry until end_group_command
+	}
+	changed_pooled := make([dynamic]_Changed_Pooled, 0, len(sess.entries), context.temp_allocator)
+
 	for &e in sess.entries {
 		ptr := e.ptr
-		if e.target.kind == .Pooled {
-			// Re-resolve: a pool slot can move if something else ran mid-gesture.
+		if e.target.kind == .Pooled || e.target.kind == .Scene {
+			// Re-resolve: a pool slot or Scene pointer can move if something else ran mid-gesture.
 			ptr = resolve_target_ptr(e.target)
+		} else if e.target.kind == .Asset {
+			// Re-resolve: an asset document can be reloaded/replaced mid-gesture.
+			ptr = _asset_doc_ptr(e.target.asset_guid, e.target.asset_doc)
 		}
 		if ptr == nil {
 			delete(e.old_json)
@@ -187,13 +212,23 @@ edit_session_end :: proc(sess: ^Edit_Session) {
 			e.old_json = nil
 			continue
 		}
+		old_view := e.old_json
 		// push_value takes ownership of both payloads.
 		push_value(s, e.target, e.old_json, new_json, sess.label)
 		e.old_json = nil
 		wrote = true
+		if e.target.kind == .Pooled {
+			append(&changed_pooled, _Changed_Pooled{target = e.target, ptr = ptr, old_snap = old_view})
+		}
 	}
 
 	if wrote {
+		// Record nested-prefab overrides INSIDE the same group BEFORE closing it:
+		// Undo runs group children LIFO (removing newly created overrides before reverting values),
+		// Redo runs FIFO (restoring values before re-recording overrides) — all in ONE Ctrl+Z step.
+		for cp in changed_pooled {
+			_session_record_nested_override(cp.target, cp.ptr, cp.old_snap)
+		}
 		end_group_command(s, sess.label)
 	} else {
 		abort_group_command(s)
@@ -201,18 +236,138 @@ edit_session_end :: proc(sess: ^Edit_Session) {
 
 }
 
+@(private = "file")
+_struct_field_path_at_offset :: proc(struct_tid: typeid, target_off: uintptr, target_tid: typeid, allocator := context.temp_allocator) -> (string, bool) {
+	if struct_tid == nil || target_tid == nil do return "", false
+	ti := type_info_of(struct_tid)
+	if ti == nil do return "", false
+	base := reflect.type_info_base(ti)
+	sinfo, is_struct := base.variant.(^reflect.Type_Info_Struct)
+	if !is_struct do return "", false
+
+	for i in 0 ..< int(sinfo.field_count) {
+		ft := sinfo.types[i]
+		if ft == nil || ft.id == typeid_of(engine.CompData) do continue
+		fname := sinfo.names[i]
+		foff := sinfo.offsets[i]
+		tag := reflect.Struct_Tag(sinfo.tags[i])
+		if jv, has_j := reflect.struct_tag_lookup(tag, "json"); has_j && jv == "-" do continue
+		if foff == target_off && ft.id == target_tid {
+			return fname, true
+		}
+		if foff <= target_off && target_off < foff + uintptr(ft.size) {
+			if sub, sok := _struct_field_path_at_offset(ft.id, target_off - foff, target_tid, allocator); sok {
+				return fmt.aprintf("%s.%s", fname, sub, allocator = allocator), true
+			}
+		}
+	}
+	return "", false
+}
+
+@(private = "file")
+_session_record_nested_override :: proc(t: Property_Target, live_ptr: rawptr, old_snap: []byte) {
+	if live_ptr == nil || t.kind != .Pooled do return
+	s := resolve_scene(t.scene)
+	w := engine.ctx_world()
+	if s == nil || w == nil do return
+
+	owner_tid: typeid
+	tH: engine.Transform_Handle
+	target_lid: engine.Local_ID
+
+	if t.handle.type_key == .Transform {
+		h, found := _find_transform_for_undo(s, t.local_id)
+		if !found do return
+		tH = engine.Transform_Handle(h)
+		tr := engine.pool_get(&w.transforms, engine.Handle(tH))
+		if tr == nil do return
+		is_host := engine.scene_find_nested_scene_for_host(tr.scene, tH) != nil
+		if !tr.nested_owned && !is_host do return
+		owner_tid = typeid_of(engine.Transform)
+		target_lid = tr.local_id
+	} else {
+		comp_h, found := scene_find_component_by_local_id(s, t.local_id)
+		if !found do return
+		comp_base := engine.world_pool_get(w, comp_h)
+		if comp_base == nil do return
+		cd := cast(^engine.CompData)comp_base
+		// Host-added components (`!cd.nested_owned`) are NOT prefab content:
+		// recording an `Override` for them would target the source prefab's
+		// namespace with an unrelated host Local_ID! Their current field values
+		// are serialized directly in `Added_Component.data` at save time.
+		if !cd.nested_owned do return
+		tH = cd.owner
+		tr := engine.pool_get(&w.transforms, engine.Handle(tH))
+		if tr == nil do return
+		is_host := engine.scene_find_nested_scene_for_host(tr.scene, tH) != nil
+		if !tr.nested_owned && !is_host do return
+		owner_tid = engine.get_typeid_by_type_key(t.handle.type_key)
+		target_lid = cd.local_id
+	}
+
+	if owner_tid == nil do return
+
+	tr := engine.pool_get(&w.transforms, engine.Handle(tH))
+	if tr == nil do return
+	is_host := engine.scene_find_nested_scene_for_host(tr.scene, tH) != nil
+	host_tH := tH if is_host else engine.transform_immediate_nested_host(tH)
+	if host_tH == {} do return
+	if t.handle.type_key == .Transform && tH == host_tH {
+		if ns := engine.scene_find_nested_scene_for_host(tr.scene, host_tH); ns != nil && ns.source_root_id != 0 {
+			target_lid = ns.source_root_id
+		}
+	}
+	ht := engine.pool_get(&w.transforms, engine.Handle(host_tH))
+	if ht == nil || ht.scene == nil do return
+
+	// Whole-component / whole-transform structural edit (e.g. dynamic array add/remove/reorder,
+	// union variant change): diff top-level serializable fields against the pre-edit snapshot
+	// and record a prefab override for every field that changed.
+	if t.type_id == owner_tid {
+		if !engine.binary_snapshot_is_tagged(old_snap) do return
+		ti := type_info_of(owner_tid)
+		if ti == nil || ti.size <= 0 do return
+		base := reflect.type_info_base(ti)
+		sinfo, is_struct := base.variant.(^reflect.Type_Info_Struct)
+		if !is_struct do return
+		old_buf, perr := mem.alloc_bytes(ti.size, max(ti.align, 1), context.temp_allocator)
+		if perr != nil do return
+		mem.zero_slice(old_buf)
+		if !engine.binary_snapshot_decode_tagged(old_snap, raw_data(old_buf), owner_tid, false, context.temp_allocator) do return
+		old_base := raw_data(old_buf)
+		for i in 0 ..< int(sinfo.field_count) {
+			ft := sinfo.types[i]
+			if ft == nil || ft.id == typeid_of(engine.CompData) do continue
+			fname := sinfo.names[i]
+			if len(fname) > 0 && fname[0] == '_' do continue
+			tag := reflect.Struct_Tag(sinfo.tags[i])
+			if jv, has_j := reflect.struct_tag_lookup(tag, "json"); has_j && jv == "-" do continue
+			foff := sinfo.offsets[i]
+			live_fp := rawptr(uintptr(live_ptr) + foff)
+			old_fp  := rawptr(uintptr(old_base) + foff)
+			old_snap_f := capture_json(old_fp, ft.id, context.temp_allocator)
+			new_snap_f := capture_json(live_fp, ft.id, context.temp_allocator)
+			if old_snap_f == nil || new_snap_f == nil || slice.equal(old_snap_f, new_snap_f) do continue
+			created, ok := engine.nested_scene_record_override_for_host(ht.scene, host_tH, target_lid, fname, live_fp, ft.id)
+			if ok && created {
+				record_override_created(ht.scene, host_tH, target_lid, fname)
+			}
+		}
+		return
+	}
+
+	prop_path, pok := _struct_field_path_at_offset(owner_tid, uintptr(t.offset), t.type_id, context.temp_allocator)
+	if !pok || prop_path == "" do return
+	created, ok := engine.nested_scene_record_override_for_host(ht.scene, host_tH, target_lid, prop_path, live_ptr, t.type_id)
+	if ok && created {
+		record_override_created(ht.scene, host_tH, target_lid, prop_path)
+	}
+}
+
 // Abandons the transaction without recording. Values the caller already wrote
 // stay written — this only drops the pending record, for a gesture that should
 // not appear in the undo history.
 edit_session_abort :: proc(sess: ^Edit_Session) {
-	if sess == nil || !sess.active do return
-	_session_free_payloads(sess)
-	_session_reset(sess)
-}
-
-// Drops a session without recording: the write it bracketed did not happen
-// (a JSON value that failed to decode), so there is no after-state to keep.
-edit_session_abandon :: proc(sess: ^Edit_Session) {
 	if sess == nil || !sess.active do return
 	_session_free_payloads(sess)
 	_session_reset(sess)
@@ -235,6 +390,7 @@ _session_free_payloads :: proc(sess: ^Edit_Session) {
 @(private = "file")
 _session_reset :: proc(sess: ^Edit_Session) {
 	if sess.entries != nil do delete(sess.entries)
+	if len(sess.label) > 0 do delete(sess.label, runtime.default_allocator())
 	sess^ = {}
 }
 
@@ -310,6 +466,18 @@ _entry_begin :: proc(t: Edit_Target) -> (_Edit_Entry, bool) {
 			target = make_pooled_target(t.handle, offset, field_tid),
 			old_json = old,
 			ptr = field_ptr,
+		}, true
+
+	case .Scene:
+		if t.scene_ptr == nil || t.field_ptr == nil || t.field_tid == nil do return {}, false
+		if !_ptr_within(t.scene_ptr, typeid_of(engine.Scene), t.field_ptr, t.field_tid) do return {}, false
+		offset := uintptr(t.field_ptr) - uintptr(t.scene_ptr)
+		old := capture_json(t.field_ptr, t.field_tid)
+		if old == nil do return {}, false
+		return _Edit_Entry{
+			target = make_scene_target(t.scene_ptr, offset, t.field_tid),
+			old_json = old,
+			ptr = t.field_ptr,
 		}, true
 	}
 	return {}, false

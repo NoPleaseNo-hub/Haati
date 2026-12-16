@@ -35,6 +35,7 @@ _rotation_peer_start_clear :: proc() {
 }
 
 rotation_euler_cache_shutdown :: proc() {
+	undo.edit_session_abort(&_inspector_rot_drag)
 	if _rotation_peer_start != nil {
 		delete(_rotation_peer_start)
 		_rotation_peer_start = nil
@@ -90,6 +91,7 @@ _rotation_apply_to_peers :: proc(
 			e := undo.edit_begin(peer.handle, &pt.rotation, typeid_of([4]f32), "Rotation")
 			pt.rotation = new_rot
 			undo.edit_end(&e)
+			inspector.record_peer_override(peer, &pt.rotation, typeid_of([4]f32), "rotation")
 		} else {
 			pt.rotation = new_rot
 		}
@@ -255,22 +257,20 @@ _wrap_transform_rotation_override :: proc(
 		inspector.mark_inspector_changed()
 	}
 
-	if committed && _inspector_rot_drag.active {
-		undo.edit_end(&_inspector_rot_drag)
-	}
-
-	if committed || euler_changed {
-		multi_offset := uintptr(uintptr(rawptr(&t.rotation)) - uintptr(t))
-		_rotation_apply_to_peers(t, multi_offset, prev_euler, _inspector_euler_cache, _rotation_moved_axes, committed)
-	}
 	if committed {
-		inspector.record_nested_override(&t.rotation, typeid_of([4]f32), "rotation", true)
-		for peer in inspector.multi_peers() {
-			if peer.base == nil do continue
-			pt := cast(^engine.Transform)peer.base
-			inspector.record_peer_override(peer, &pt.rotation, typeid_of([4]f32), "rotation")
+		g := undo.group_begin("Rotation")
+		defer undo.group_end(&g)
+		if _inspector_rot_drag.active {
+			undo.edit_end(&_inspector_rot_drag)
 		}
+		inspector.record_nested_override(&t.rotation, typeid_of([4]f32), "rotation", true)
+		multi_offset := uintptr(uintptr(rawptr(&t.rotation)) - uintptr(t))
+		_rotation_apply_to_peers(t, multi_offset, prev_euler, _inspector_euler_cache, _rotation_moved_axes, true)
+		undo.group_commit(&g)
 		_rotation_moved_axes = {}
+	} else if euler_changed {
+		multi_offset := uintptr(uintptr(rawptr(&t.rotation)) - uintptr(t))
+		_rotation_apply_to_peers(t, multi_offset, prev_euler, _inspector_euler_cache, _rotation_moved_axes, false)
 	}
 }
 

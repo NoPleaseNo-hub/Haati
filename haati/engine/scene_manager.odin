@@ -3,6 +3,7 @@ package engine
 import "base:runtime"
 import "core:fmt"
 import "core:slice"
+import "core:strings"
 import "core:encoding/uuid"
 import "core:path/filepath"
 
@@ -64,6 +65,7 @@ sm_loaded_scene_count :: proc() -> int {
 
 sm_scene_set_active :: proc(s: ^Scene) {
     scene_manager := ctx_scene_manager()
+    if scene_manager == nil do return
     if s == nil {
         scene_manager.active_scene = -1
         return
@@ -84,6 +86,22 @@ sm_scene_set_active :: proc(s: ^Scene) {
     }
 }
 
+// Returns the active scene (ensuring its root transform is valid), or creates
+// and activates a fresh untitled scene with a valid Root transform if no scene
+// is currently active. Prevents interactive spawners (CAD CSG/Mesh tools,
+// Shift+A catalog, GameObject menu) from silently no-oping in an empty viewport.
+sm_ensure_active_scene :: proc(kind: Scene_Kind = .Scene3D) -> ^Scene {
+    if s := sm_scene_get_active(); s != nil {
+        scene_ensure_root(s)
+        return s
+    }
+    if ctx_world() == nil || ctx_scene_manager() == nil do return nil
+    s := scene_new(kind)
+    sm_scene_set_active(s)
+    scene_ensure_root(s)
+    return s
+}
+
 sm_find_free_slot :: proc() -> Scene_ID {
     scene_manager := ctx_scene_manager()
     if scene_manager == nil do return -1
@@ -93,6 +111,170 @@ sm_find_free_slot :: proc() -> Scene_ID {
         }
     }
     return -1
+}
+
+// Extensible per-scene asset eviction hooks (lets plugins pin active GUIDs or
+// evict their own caches like audio buffers when scenes unload without upward imports).
+Scene_Asset_Keep_Collector :: proc(keep: ^map[Asset_GUID]bool)
+Scene_Asset_Evict_Hook     :: proc(keep: map[Asset_GUID]bool)
+
+@(private = "file")
+_scene_asset_keep_collectors: [dynamic]Scene_Asset_Keep_Collector
+@(private = "file")
+_scene_asset_evict_hooks: [dynamic]Scene_Asset_Evict_Hook
+
+scene_register_asset_keep_collector :: proc(fn: Scene_Asset_Keep_Collector) {
+    if fn == nil do return
+    if _scene_asset_keep_collectors == nil {
+        _scene_asset_keep_collectors = make([dynamic]Scene_Asset_Keep_Collector, 0, 4, runtime.default_allocator())
+    }
+    for existing in _scene_asset_keep_collectors {
+        if existing == fn do return
+    }
+    append(&_scene_asset_keep_collectors, fn)
+}
+
+scene_register_asset_evict_hook :: proc(fn: Scene_Asset_Evict_Hook) {
+    if fn == nil do return
+    if _scene_asset_evict_hooks == nil {
+        _scene_asset_evict_hooks = make([dynamic]Scene_Asset_Evict_Hook, 0, 4, runtime.default_allocator())
+    }
+    for existing in _scene_asset_evict_hooks {
+        if existing == fn do return
+    }
+    append(&_scene_asset_evict_hooks, fn)
+}
+
+@(phase={key=Shutdown})
+_scene_asset_evict_hooks_shutdown :: proc() {
+    delete(_scene_asset_keep_collectors)
+    delete(_scene_asset_evict_hooks)
+    _scene_asset_keep_collectors = nil
+    _scene_asset_evict_hooks = nil
+}
+
+@(private = "file")
+_collect_value_asset_guids :: proc(val_ptr: rawptr, ti: ^runtime.Type_Info, keep: ^map[Asset_GUID]bool, depth: int) {
+    if val_ptr == nil || ti == nil || depth > 8 do return
+    if ti.id == typeid_of(Asset_GUID) {
+        g := (^Asset_GUID)(val_ptr)^
+        if !asset_guid_is_empty(g) {
+            keep^[g] = true
+        }
+        return
+    }
+    if ti.id == typeid_of(PPtr) {
+        p := (^PPtr)(val_ptr)^
+        if !asset_guid_is_empty(p.guid) {
+            keep^[p.guid] = true
+        }
+        return
+    }
+    base := runtime.type_info_base(ti)
+    #partial switch v in base.variant {
+    case ^runtime.Type_Info_Struct:
+        for fi in 0 ..< int(v.field_count) {
+            ft := v.types[fi]
+            if ft == nil do continue
+            _collect_value_asset_guids(rawptr(uintptr(val_ptr) + v.offsets[fi]), ft, keep, depth + 1)
+        }
+    case ^runtime.Type_Info_Array:
+        if v.elem == nil || v.elem_size <= 0 do return
+        for i in 0 ..< v.count {
+            _collect_value_asset_guids(rawptr(uintptr(val_ptr) + uintptr(i * v.elem_size)), v.elem, keep, depth + 1)
+        }
+    case ^runtime.Type_Info_Slice:
+        if v.elem == nil || v.elem_size <= 0 do return
+        raw := (^runtime.Raw_Slice)(val_ptr)^
+        if raw.data == nil || raw.len <= 0 do return
+        for i in 0 ..< raw.len {
+            _collect_value_asset_guids(rawptr(uintptr(raw.data) + uintptr(i * v.elem_size)), v.elem, keep, depth + 1)
+        }
+    case ^runtime.Type_Info_Dynamic_Array:
+        if v.elem == nil || v.elem_size <= 0 do return
+        raw := (^runtime.Raw_Dynamic_Array)(val_ptr)^
+        if raw.data == nil || raw.len <= 0 do return
+        for i in 0 ..< raw.len {
+            _collect_value_asset_guids(rawptr(uintptr(raw.data) + uintptr(i * v.elem_size)), v.elem, keep, depth + 1)
+        }
+    }
+}
+
+// Generic RTTI collector: scans every live component on every Transform in `w`
+// (covering engine, plugin, and user script components with zero hardcoded switches)
+// plus expands textures referenced by live Material cache entries.
+scene_collect_live_asset_guids :: proc(w: ^World, keep: ^map[Asset_GUID]bool) {
+    if w == nil || keep == nil do return
+    it := pool_iterator(&w.transforms)
+    for t, _ in pool_next(&it) {
+        if !asset_guid_is_empty(t.scene_asset_guid) {
+            keep^[t.scene_asset_guid] = true
+        }
+        for c in t.components {
+            if !_type_key_valid(c.handle.type_key) do continue
+            raw := world_pool_get(w, c.handle)
+            if raw == nil do continue
+            tid := get_typeid_by_type_key(c.handle.type_key)
+            if tid == nil do continue
+            _collect_value_asset_guids(raw, type_info_of(tid), keep, 0)
+        }
+    }
+    // Expand transitive material -> texture/shader references for already-loaded materials.
+    mat_guids := make([dynamic]Asset_GUID, 0, len(keep^), context.temp_allocator)
+    for g in keep^ {
+        if g in material_cache {
+            append(&mat_guids, g)
+        }
+    }
+    for mg in mat_guids {
+        if mat, ok := &material_cache[mg]; ok {
+            if !asset_guid_is_empty(mat.texture)       do keep^[mat.texture] = true
+            if !asset_guid_is_empty(mat.normal_map)    do keep^[mat.normal_map] = true
+            if !asset_guid_is_empty(mat.orm_map)       do keep^[mat.orm_map] = true
+            if !asset_guid_is_empty(mat.emissive_map)  do keep^[mat.emissive_map] = true
+            if !asset_guid_is_empty(mat.custom_shader) do keep^[mat.custom_shader] = true
+            for mt in mat.textures {
+                if !asset_guid_is_empty(mt.texture) do keep^[mt.texture] = true
+            }
+        }
+    }
+}
+
+// Evicts unused cached textures, meshes, and plugin-registered caches that are
+// not referenced by any remaining loaded scene (or `extra_world`).
+scene_evict_unused_assets :: proc(extra_world: ^World = nil) -> (evicted_textures: int, evicted_meshes: int) {
+    keep := make(map[Asset_GUID]bool, 64, context.temp_allocator)
+    visited_worlds := make([dynamic]^World, 0, 4, context.temp_allocator)
+    collect_world := proc(w: ^World, visited: ^[dynamic]^World, keep: ^map[Asset_GUID]bool) {
+        if w == nil do return
+        for vw in visited^ {
+            if vw == w do return
+        }
+        append(visited, w)
+        scene_collect_live_asset_guids(w, keep)
+    }
+
+    if sm := ctx_scene_manager(); sm != nil {
+        for i in 0 ..< sm.count {
+            sc := sm.loaded[i]
+            if sc != nil && sm_scene_is_valid(sc) {
+                collect_world(sc.world, &visited_worlds, &keep)
+            }
+        }
+    }
+    collect_world(extra_world, &visited_worlds, &keep)
+    collect_world(ctx_world(), &visited_worlds, &keep)
+
+    for fn in _scene_asset_keep_collectors {
+        if fn != nil do fn(&keep)
+    }
+
+    evicted_textures = texture_cache_evict_unused(keep)
+    evicted_meshes   = mesh_cache_evict_unused(keep)
+    for hook in _scene_asset_evict_hooks {
+        if hook != nil do hook(keep)
+    }
+    return evicted_textures, evicted_meshes
 }
 
 sm_scene_unload :: proc(scene: ^Scene) {
@@ -123,17 +305,21 @@ sm_scene_unload :: proc(scene: ^Scene) {
             cand := scene_manager.loaded[i]
             if cand != nil && sm_scene_is_valid(cand) && cand.world == w {
                 scene_manager.active_scene = Scene_ID(i)
-                return
+                break
             }
         }
-        for i in 0..<scene_manager.count {
-            cand := scene_manager.loaded[i]
-            if cand != nil && sm_scene_is_valid(cand) {
-                scene_manager.active_scene = Scene_ID(i)
-                return
+        if scene_manager.active_scene < 0 {
+            for i in 0..<scene_manager.count {
+                cand := scene_manager.loaded[i]
+                if cand != nil && sm_scene_is_valid(cand) {
+                    scene_manager.active_scene = Scene_ID(i)
+                    break
+                }
             }
         }
     }
+    // Reclaim VRAM for textures/meshes no longer referenced by any remaining loaded scene.
+    _, _ = scene_evict_unused_assets(w)
 }
 
 sm_scene_destroy_or_unload :: proc(scene: ^Scene) {
@@ -171,6 +357,7 @@ sm_scene_is_loaded :: proc(scene: ^Scene) -> bool {
 sm_scene_find_by_session_id :: proc(id: u32) -> ^Scene {
     if id == 0 do return nil
     scene_manager := ctx_scene_manager()
+    if scene_manager == nil do return nil
     for i in 0..<scene_manager.count {
         s := scene_manager.loaded[i]
         if s != nil && sm_scene_is_valid(s) && s.session_id == id do return s
@@ -182,6 +369,7 @@ sm_scene_find_by_session_id :: proc(id: u32) -> ^Scene {
 sm_scene_find_by_guid :: proc(guid: Asset_GUID) -> ^Scene {
     if asset_guid_is_empty(guid) do return nil
     scene_manager := ctx_scene_manager()
+    if scene_manager == nil do return nil
     for i in 0..<scene_manager.count {
         s := scene_manager.loaded[i]
         if s != nil && sm_scene_is_valid(s) && s.asset_guid == guid do return s
@@ -204,6 +392,7 @@ _scene_load_single :: proc(scene_file: ^SceneFile, scene_asset_guid: Asset_GUID 
     }
     scene_manager.count = 0
     scene_manager.active_scene = -1
+    gpu_vfx_clear_all()
     return _scene_load_additive(scene_file, scene_asset_guid)
 }
 
@@ -232,11 +421,12 @@ scene_reload_in_place :: proc(target: ^Scene, scene_file: ^SceneFile, scene_asse
     was_active := scene_manager.active_scene == Scene_ID(slot)
     session_id := target.session_id
 
-    // Free the slot before building the replacement, so _scene_load_additive's own
-    // slot search cannot pick a different one.
+    // Destroy `target` BEFORE clearing the slot (matching `sm_scene_unload`) so entity
+    // cleanup hooks see live-scene membership, then clear the slot before building the
+    // replacement so `_scene_load_additive`'s slot search can reuse it.
+    scene_destroy(target)
     scene_manager.loaded[slot] = nil
     if was_active do scene_manager.active_scene = -1
-    scene_destroy(target)
 
     s := _scene_load_additive(scene_file, scene_asset_guid)
     if s == nil {
@@ -326,16 +516,28 @@ _variant_materialize_root :: proc(s: ^Scene, root_ns: ^NestedScene, file_root_li
     // base root transform itself — it is this scene's native root). The base
     // root belongs to THIS scene now, so retag its scope guid to the variant's
     // (otherwise the hierarchy/host checks reject it as foreign content). Its
-    // COMPONENTS, however, are inherited baseline — mark them nested-owned so
-    // overrides on the root's components are captured on save like child ones.
+    // inherited COMPONENTS are baseline (`nested_owned = true`), while components
+    // and objects added by this variant stay host-authored (`nested_owned = false`)
+    // so subsequent saves re-capture them cleanly.
+    added_objs_live := make(map[Local_ID]bool, 0, context.temp_allocator)
+    for ao in rns.added_objects {
+        if ao.parent.guid == guid do added_objs_live[ao.local_id] = true
+    }
+    added_comps_live := make(map[Local_ID]bool, 0, context.temp_allocator)
+    for ac in rns.added_components {
+        if ac.owner.guid == guid do added_comps_live[ac.local_id] = true
+    }
     br := pool_get(&w.transforms, Handle(base_root_tH))
     if br != nil {
         br.scene_asset_guid = s.asset_guid
         for &c in br.components {
             raw := world_pool_get(w, c.handle)
-            if raw != nil do (cast(^CompData)raw).nested_owned = true
+            if raw != nil {
+                base := cast(^CompData)raw
+                base.nested_owned = !(base.local_id in added_comps_live)
+            }
         }
-        for child in br.children do _mark_subtree_nested_owned(Transform_Handle(child.handle))
+        for child in br.children do _mark_subtree_nested_owned(Transform_Handle(child.handle), &added_objs_live, &added_comps_live)
     }
     // Inner NSs the base pulled in are anchored to the base subtree.
     for i in nested_before..<len(s.nested_scenes) {
@@ -353,11 +555,9 @@ _variant_materialize_root :: proc(s: ^Scene, root_ns: ^NestedScene, file_root_li
     }
 
     // Graft the variant's own additions (loaded rootless because their parent
-    // lid == the base root lid the variant file lacks) under the base root.
-    // Collect first, then graft in local_id order: the slot scan visits in
-    // arbitrary slot order, which is not stable across save+reload and made the
-    // additions' sibling order drift. local_id is persisted and stable, so
-    // ordering by it keeps siblings in a fixed order every reload.
+    // lid lives in the base prefab, which the variant file omits) under their
+    // matching base transform (root OR any non-root base descendant). Collect
+    // first, then graft in local_id order so sibling order stays deterministic.
     if br != nil {
         added: [dynamic]Transform_Handle
         defer delete(added)
@@ -369,7 +569,7 @@ _variant_materialize_root :: proc(s: ^Scene, root_ns: ^NestedScene, file_root_li
             atH := Transform_Handle(h)
             if atH == base_root_tH do continue
             if pool_valid(&w.transforms, at.parent.handle) do continue
-            if at.parent.pptr.local_id != base_root_lid do continue
+            if at.parent.pptr.local_id == 0 do continue
             append(&added, atH)
         }
         slice.sort_by(added[:], proc(a, b: Transform_Handle) -> bool {
@@ -382,12 +582,188 @@ _variant_materialize_root :: proc(s: ^Scene, root_ns: ^NestedScene, file_root_li
         for atH in added {
             at := pool_get(&w.transforms, Handle(atH))
             if at == nil do continue
-            at.parent = make_transform_ref(base_root_tH)
-            br = pool_get(&w.transforms, Handle(base_root_tH))
-            if br != nil do append(&br.children, Ref{ pptr = PPtr{local_id = at.local_id}, handle = Handle(atH) })
+            // If `at.local_id` already exists in the materialized base (e.g. an Applied
+            // Added_Object now baked into Base), drop the stale rootless duplicate instead
+            // of grafting a colliding Local_ID.
+            if _find_lid_in_subtree(base_root_tH, at.local_id) != {} {
+                transform_destroy(atH)
+                continue
+            }
+            target_parent_tH := base_root_tH
+            if at.parent.pptr.local_id != base_root_lid {
+                ph := _find_lid_in_subtree(base_root_tH, at.parent.pptr.local_id)
+                if ph == {} || ph.type_key != .Transform do continue
+                target_parent_tH = Transform_Handle(ph)
+            }
+            at.parent = make_transform_ref(target_parent_tH)
+            pt := pool_get(&w.transforms, Handle(target_parent_tH))
+            if pt != nil do append(&pt.children, Ref{ pptr = PPtr{local_id = at.local_id}, handle = Handle(atH) })
         }
     }
     return base_root_tH
+}
+
+// Re-materializes an open top-level Prefab Variant scene `s` in-place after its
+// Base Prefab (or any ancestor / inner nested prefab) was saved, preserving:
+// - `s`'s `^Scene` pointer, `path`, `asset_guid`, and `dirty` flag,
+// - existing variant overrides & structural edits on the root NS (WITHOUT re-diffing
+//   old live base values against the newly updated Base, which would invent fake reverse overrides!),
+// - all live variant-added children (under root OR any non-root base descendant),
+// - the uncomposed base `Local_ID` namespace (never poisoning lids with `INSTANCE_LID_BIT`).
+@(private = "package")
+_variant_rematerialize_in_place :: proc(s: ^Scene) -> bool {
+    if s == nil do return false
+    w := ctx_world()
+    if w == nil do return false
+
+    root_tH := Transform_Handle(s.root.handle)
+    if root_tH == {} || !pool_valid(&w.transforms, Handle(root_tH)) do return false
+
+    var_ns: ^NestedScene = nil
+    for &ns in s.nested_scenes {
+        if nested_scene_is_root_variant(s, &ns) {
+            var_ns = &ns
+            break
+        }
+    }
+    if var_ns == nil do return false
+
+    // Refresh any live unsaved Added_Components (and edits to them) BEFORE tearing down
+    // the scene root so unsaved edits survive Base Prefab save propagation!
+    nested_scene_sync_live_additions(s, var_ns)
+
+    // Build an in-memory variant delta `SceneFile` containing:
+    //  1) The root variant NestedScene record (with `transform_parent = 0` and its existing overrides/structural records),
+    //  2) Any non-root native NestedScenes (e.g. a prefab attached under a variant-added child) + their breadcrumbs,
+    //  3) All live `!nested_owned` variant-added subtrees anchored to their base parent lids.
+    sf: SceneFile
+    defer scene_file_destroy(&sf)
+    sf.root = var_ns.source_root_id
+    if sf.root == 0 {
+        if rt := pool_get(&w.transforms, Handle(root_tH)); rt != nil {
+            sf.root = rt.local_id
+        }
+    }
+    _collect_variant_added_subtree(w, root_tH, &sf, root_tH, sf.root)
+
+    ns_copy := NestedScene{
+        local_id         = var_ns.local_id,
+        source_prefab    = var_ns.source_prefab,
+        transform_parent = 0,
+        source_root_id   = sf.root,
+    }
+    for ov in var_ns.overrides {
+        val_copy := make([]byte, len(ov.value))
+        copy(val_copy, ov.value)
+        append(&ns_copy.overrides, Override{
+            target        = ov.target,
+            property_path = strings.clone(ov.property_path),
+            value         = val_copy,
+        })
+    }
+    for rc in var_ns.removed_components {
+        append(&ns_copy.removed_components, rc)
+    }
+    for ac in var_ns.added_components {
+        dc := make([]byte, len(ac.data))
+        copy(dc, ac.data)
+        append(&ns_copy.added_components, Added_Component{
+            owner     = ac.owner,
+            local_id  = ac.local_id,
+            type_guid = strings.clone(ac.type_guid),
+            data      = dc,
+        })
+    }
+    for ro in var_ns.removed_objects {
+        append(&ns_copy.removed_objects, ro)
+    }
+    for ao in var_ns.added_objects {
+        dc := make([]byte, len(ao.data))
+        copy(dc, ao.data)
+        append(&ns_copy.added_objects, Added_Object{
+            parent   = ao.parent,
+            local_id = ao.local_id,
+            data     = dc,
+        })
+    }
+    append(&sf.nested_scenes, ns_copy)
+    non_root_native_lids := make(map[Local_ID]bool, 0, context.temp_allocator)
+    for &ns in s.nested_scenes {
+        if ns.expand_parent != {} || nested_scene_is_root_variant(s, &ns) do continue
+        if nested_scene_resolve_host_handle(s, &ns) == {} do continue
+        nested_scene_sync_live_additions(s, &ns)
+        append(&sf.nested_scenes, _clone_nested_scene_owned(&ns, context.allocator))
+        non_root_native_lids[ns.local_id] = true
+    }
+    for _, bc in s.breadcrumb_data {
+        if bc.scene_instance == var_ns.local_id do continue
+        if non_root_native_lids[bc.scene_instance] {
+            append(&sf.breadcrumbs, bc)
+        } else if _, has_owner := scene_nested_scene_by_local_id(s, bc.scene_instance); !has_owner {
+            append(&sf.breadcrumbs, bc)
+        }
+    }
+
+    // Tear down old live transforms and scene bookkeeping in-place (preserving `s.path`, `s.asset_guid`, `s.dirty`).
+    if s.root.handle != {} && pool_valid(&w.transforms, s.root.handle) {
+        transform_destroy(Transform_Handle(s.root.handle))
+    }
+    strays := make([dynamic]Handle, context.temp_allocator)
+    it := pool_iterator(&w.transforms)
+    for t, h in pool_next(&it) {
+        if t.scene != s do continue
+        hh := h
+        hh.type_key = .Transform
+        append(&strays, hh)
+    }
+    for h in strays {
+        if pool_valid(&w.transforms, h) do transform_destroy(Transform_Handle(h))
+    }
+    s.root = {}
+    for &ns in s.nested_scenes {
+        nested_scene_free_owned(&ns)
+        delete(ns.source_of_inst)
+    }
+    clear(&s.nested_scenes)
+    for &uc in s.unknown_components {
+        delete(uc.tlv)
+    }
+    clear(&s.unknown_components)
+    node_clear_locks_for_scene(s)
+    cleanup_Bimap(&s.local_ids)
+    s.local_ids = {}
+    clear(&s.breadcrumb_data)
+
+    new_root_tH := _scene_load_as_child(&sf, {}, s)
+    is_variant_root := false
+    if new_root_tH == {} {
+        if root_ns := _scene_find_root_variant_ns(s); root_ns != nil {
+            new_root_tH = _variant_materialize_root(s, root_ns, sf.root)
+            is_variant_root = new_root_tH != {}
+        }
+    }
+    if new_root_tH != {} {
+        scene_set_root(s, new_root_tH)
+        if is_variant_root {
+            if rt := pool_get(&w.transforms, Handle(new_root_tH)); rt != nil {
+                children := make([]Ref, len(rt.children), context.temp_allocator)
+                copy(children, rt.children[:])
+                for child in children do _scene_resolve_nested_in_subtree(Transform_Handle(child.handle))
+            }
+            for &ns in s.nested_scenes {
+                if nested_scene_is_root_variant(s, &ns) {
+                    nested_scene_apply_deep_overrides_live(new_root_tH, &ns)
+                    break
+                }
+            }
+        } else {
+            _scene_resolve_nested_in_subtree(new_root_tH)
+        }
+        _scene_resolve_breadcrumb_targets(s)
+        return true
+    }
+    scene_ensure_root(s)
+    return false
 }
 
 _scene_load_additive :: proc(scene_file: ^SceneFile, scene_asset_guid: Asset_GUID = {}) -> ^Scene {
@@ -526,7 +902,6 @@ sm_shutdown :: proc() {
         scene_manager.count = 0
         scene_manager.active_scene = -1
     }
-    scene_migration_shutdown()
     navmesh_clear_active()
 }
 
@@ -550,11 +925,15 @@ scene_lib_shutdown :: proc() {
 // instantiate picks up the new content. Editor-side instantiation uses
 // scene_instantiate_guid_nested, which doesn't touch this cache.
 scene_lib_unpacked_invalidate :: proc(guid: Asset_GUID) {
+	// Any outer prefab or variant transitively referencing `guid` holds a baked
+	// unpacked snapshot containing `guid`'s old content; clear the cache so
+	// transitive dependents never serve stale bytes.
+	_ = guid
 	context.allocator = runtime.default_allocator()
-	if data, ok := scene_lib_unpacked_cache[guid]; ok {
+	for _, data in scene_lib_unpacked_cache {
 		delete(data)
-		delete_key(&scene_lib_unpacked_cache, guid)
 	}
+	clear(&scene_lib_unpacked_cache)
 }
 
 scene_lib_register :: proc(guid: Asset_GUID) -> bool {
@@ -690,8 +1069,9 @@ _prefab_inherits_from :: proc(guid: Asset_GUID, needle: Asset_GUID, depth := 0) 
 
 @(private)
 _prefab_raw_root_scale_rotation :: proc(guid: Asset_GUID) -> (scale: [3]f32, rotation: [4]f32, ok: bool) {
-    raw, has := scene_lib[guid]
-    if !has do return {1, 1, 1}, QUAT_IDENTITY, false
+    raw, owned := _prefab_resolved_bytes(guid)
+    if raw == nil do return {1, 1, 1}, QUAT_IDENTITY, false
+    defer if owned do delete(raw)
     sf: SceneFile
     if err := scene_file_unmarshal(raw, &sf); err != nil do return {1, 1, 1}, QUAT_IDENTITY, false
     defer scene_file_destroy(&sf)

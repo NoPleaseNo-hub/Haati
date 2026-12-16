@@ -198,6 +198,55 @@ set_custom_accent :: proc(enabled: bool, color: [4]f32 = {0.478, 0.659, 0.973, 1
 }
 
 @(private = "file")
+_ui_scale: f32 = 1.0
+
+// Sets the global editor UI scale factor (0.6..2.5) and re-applies ImGuiStyle
+// atomically via Style_ScaleAllSizes + FontScaleMain (idempotent, zero drift).
+set_ui_scale :: proc(scale: f32) {
+	clamped := clamp(scale, f32(0.6), f32(2.5))
+	changed := abs(clamped - _ui_scale) > 0.002
+	_ui_scale = clamped
+	if im.GetCurrentContext() != nil {
+		if changed || abs(im.GetStyle().FontScaleMain - clamped) > 0.002 {
+			apply()
+		}
+	}
+}
+
+get_ui_scale :: proc() -> f32 {
+	return _ui_scale
+}
+
+// Live UI scale factor inside the current ImGui window/font scope
+// (tracks global FontScaleMain * DPI * per-window PushFontFloat).
+ui_scale :: #force_inline proc() -> f32 {
+	if im.GetCurrentContext() != nil {
+		fs := im.GetFontSize()
+		if fs > 1.0 do return max(fs / 15.0, 0.5)
+	}
+	return _ui_scale
+}
+
+// Scales a 1.0x design-pixel dimension to current live UI pixels.
+px :: #force_inline proc(design_px: f32) -> f32 {
+	return math.round(design_px * ui_scale())
+}
+
+// Returns `n` ems at the current live font size.
+em :: #force_inline proc(n: f32) -> f32 {
+	if im.GetCurrentContext() != nil {
+		return n * im.GetFontSize()
+	}
+	return n * 15.0 * _ui_scale
+}
+
+// Single-row frame height plus optional scaled extra padding.
+row_h :: #force_inline proc(extra_pad: f32 = 0) -> f32 {
+	base := im.GetFrameHeight() if im.GetCurrentContext() != nil else px(25.0)
+	return base + (px(extra_pad) if extra_pad > 0 else 0)
+}
+
+@(private = "file")
 _rebuild_palette :: proc() {
 	p := preset_palette(_active_theme)
 	if _use_custom_accent {
@@ -251,7 +300,7 @@ apply :: proc() {
 	c[im.Col.FrameBgActive]             = p.bg_active
 
 	c[im.Col.TitleBg]                   = p.bg_canvas
-	c[im.Col.TitleBgActive]             = p.bg_canvas
+	c[im.Col.TitleBgActive]             = lerp_col(p.bg_canvas, p.bg_elevated, 0.65)
 	c[im.Col.TitleBgCollapsed]          = p.bg_canvas
 	c[im.Col.MenuBarBg]                 = p.bg_canvas
 
@@ -289,8 +338,8 @@ apply :: proc() {
 	c[im.Col.TabSelected]               = p.bg_panel
 	c[im.Col.TabSelectedOverline]       = p.accent
 	c[im.Col.TabDimmed]                 = p.bg_canvas
-	c[im.Col.TabDimmedSelected]         = p.bg_panel
-	c[im.Col.TabDimmedSelectedOverline] = with_alpha(p.accent, 0.45)
+	c[im.Col.TabDimmedSelected]         = lerp_col(p.bg_canvas, p.bg_panel, 0.55)
+	c[im.Col.TabDimmedSelectedOverline] = with_alpha(p.accent, 0.40)
 
 	c[im.Col.DockingPreview]            = with_alpha(p.accent, 0.38)
 	c[im.Col.DockingEmptyBg]            = p.bg_canvas
@@ -382,4 +431,14 @@ apply :: proc() {
 	s.ColorButtonPosition      = .Right
 	s.WindowMenuButtonPosition = .None
 	s.DockingNodeHasCloseButton = false
+
+	if abs(_ui_scale - 1.0) > 0.002 {
+		im.Style_ScaleAllSizes(s, _ui_scale)
+		s.WindowBorderSize   = max(s.WindowBorderSize, 1.0)
+		s.ChildBorderSize    = max(s.ChildBorderSize, 1.0)
+		s.PopupBorderSize    = max(s.PopupBorderSize, 1.0)
+		s.FrameBorderSize    = max(s.FrameBorderSize, 1.0)
+		s.TabBarOverlineSize = max(s.TabBarOverlineSize, 2.0)
+	}
+	s.FontScaleMain = _ui_scale
 }

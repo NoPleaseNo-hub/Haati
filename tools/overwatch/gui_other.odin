@@ -8,9 +8,11 @@ package overwatch_app
 // SteamOS Desktop Mode (Vulkan) while automatically staying headless inside
 // SteamOS Gaming Mode's single-window Gamescope compositor or headless SSH/CI.
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:thread"
 import "core:time"
 import sdl "vendor:sdl3"
 import im "haati:external/odin-imgui"
@@ -60,14 +62,27 @@ _is_gamescope_single_window_env :: proc() -> bool {
 }
 
 @(private = "file")
+_open_file_external_worker :: proc(path_owned: string) {
+	defer delete(path_owned, runtime.default_allocator())
+	when ODIN_OS == .Darwin {
+		_, stdout, stderr, _ := os.process_exec({command = {"/usr/bin/open", path_owned}}, runtime.default_allocator())
+		delete(stdout, runtime.default_allocator())
+		delete(stderr, runtime.default_allocator())
+	} else when ODIN_OS == .Linux {
+		_, stdout, stderr, _ := os.process_exec({command = {"xdg-open", path_owned}}, runtime.default_allocator())
+		delete(stdout, runtime.default_allocator())
+		delete(stderr, runtime.default_allocator())
+	}
+}
+
+@(private = "file")
 _open_file_external :: proc(path: string) {
 	if path == "" || !os.exists(path) do return
-	when ODIN_OS == .Darwin {
-		p, err := os.process_start({command = {"/usr/bin/open", path}})
-		if err == nil do _ = os.process_close(p)
-	} else when ODIN_OS == .Linux {
-		p, err := os.process_start({command = {"xdg-open", path}})
-		if err == nil do _ = os.process_close(p)
+	when ODIN_OS == .Darwin || ODIN_OS == .Linux {
+		owned := strings.clone(path, runtime.default_allocator())
+		if t := thread.create_and_start_with_poly_data(owned, _open_file_external_worker, self_cleanup = true); t == nil {
+			delete(owned, runtime.default_allocator())
+		}
 	}
 }
 
@@ -224,9 +239,9 @@ _draw_overwatch_cockpit :: proc(s: ^Recorder_Session) {
 		status_col = im.Vec4{0.62, 0.68, 0.76, 1.0}
 	}
 
-	im.TextColored(status_col, "%s", fmt.ctprintf("[%s]", status_txt))
+	im.TextColoredUnformatted(status_col, fmt.ctprintf("[%s]", status_txt))
 	im.SameLine()
-	im.Text("PID %d  |  %s", s.engine_pid, fmt.ctprintf("%s", bn_label))
+	im.TextUnformatted(fmt.ctprintf("PID %d  |  %s", s.engine_pid, bn_label))
 	im.SameLine()
 	if im.SmallButton(s.paused_display ? "Resume" : "Pause") {
 		s.paused_display = !s.paused_display
@@ -279,8 +294,8 @@ _draw_overwatch_cockpit :: proc(s: ^Recorder_Session) {
 	if s.ui_cfg.show_frame {
 		im.SeparatorText(fmt.ctprintf("Frame Pacing — %.2f ms (%.0f FPS) | Max %.1f ms | Spikes: %d (%d severe)",
 			lat.dt_ms, lat.fps, sp_max_dt, sp_spikes, sp_severe))
-		im.TextDisabled("Sim: %.2f ms  |  UI: %.2f ms  |  Render: %.2f ms  |  Present: %.2f ms  |  Culprit: %s",
-			lat.sim_ms, lat.ui_ms, lat.render_ms, lat.present_ms, fmt.ctprintf("%s", ow.phase_name(lat.culprit_phase)))
+		im.TextDisabledUnformatted(fmt.ctprintf("Sim: %.2f ms  |  UI: %.2f ms  |  Render: %.2f ms  |  Present: %.2f ms  |  Culprit: %s",
+			lat.sim_ms, lat.ui_ms, lat.render_ms, lat.present_ms, ow.phase_name(lat.culprit_phase)))
 
 		avail_w := max(im.GetContentRegionAvail().x, 120.0)
 		bar_h   := f32(72.0)
@@ -314,10 +329,10 @@ _draw_overwatch_cockpit :: proc(s: ^Recorder_Session) {
 				im.DrawList_AddRectFilled(dl, im.Vec2{x0, y0}, im.Vec2{x1, p0.y + bar_h}, im.GetColorU32ImVec4(col))
 				if hovered && mp.x >= x0 && mp.x <= x1 + 1.0 {
 					if im.BeginTooltip() {
-						im.Text("Frame #%d — %.2f ms (%.1f FPS)", samp.frame_number, samp.dt_ms, samp.fps)
-						im.Text("Culprit: %s", fmt.ctprintf("%s", ow.phase_name(samp.culprit_phase)))
-						im.Text("Sim %.2f | UI %.2f | Render %.2f | Present %.2f ms",
-							samp.sim_ms, samp.ui_ms, samp.render_ms, samp.present_ms)
+						im.TextUnformatted(fmt.ctprintf("Frame #%d — %.2f ms (%.1f FPS)", samp.frame_number, samp.dt_ms, samp.fps))
+						im.TextUnformatted(fmt.ctprintf("Culprit: %s", ow.phase_name(samp.culprit_phase)))
+						im.TextUnformatted(fmt.ctprintf("Sim %.2f | UI %.2f | Render %.2f | Present %.2f ms",
+							samp.sim_ms, samp.ui_ms, samp.render_ms, samp.present_ms))
 						im.EndTooltip()
 					}
 					if im.IsMouseClicked(.Left) {
@@ -330,9 +345,9 @@ _draw_overwatch_cockpit :: proc(s: ^Recorder_Session) {
 
 		if _gui.inspected_valid {
 			ins := _gui.inspected_frame
-			im.TextColored({0.98, 0.80, 0.32, 1.0}, "Pinned Frame #%d: %.2f ms | Culprit: %s (Sim %.2f / UI %.2f / Render %.2f / Present %.2f)",
-				ins.frame_number, ins.dt_ms, fmt.ctprintf("%s", ow.phase_name(ins.culprit_phase)),
-				ins.sim_ms, ins.ui_ms, ins.render_ms, ins.present_ms)
+			im.TextColoredUnformatted({0.98, 0.80, 0.32, 1.0}, fmt.ctprintf("Pinned Frame #%d: %.2f ms | Culprit: %s (Sim %.2f / UI %.2f / Render %.2f / Present %.2f)",
+				ins.frame_number, ins.dt_ms, ow.phase_name(ins.culprit_phase),
+				ins.sim_ms, ins.ui_ms, ins.render_ms, ins.present_ms))
 		}
 	}
 
@@ -380,10 +395,9 @@ _draw_overwatch_cockpit :: proc(s: ^Recorder_Session) {
 				case .Hot_Reload:    col = {0.72, 0.56, 1.00, 1.0}
 				case .Bookmark:      col = {0.36, 0.82, 1.00, 1.0}
 				}
-				im.TextColored(col, "[%6.1fs #%d] %-7s %s",
+				im.TextColoredUnformatted(col, fmt.ctprintf("[%6.1fs #%d] %-7s %s",
 					ev.elapsed_ms / 1000.0, ev.frame_number,
-					fmt.ctprintf("%s", ow.event_kind_name(ev.kind)),
-					fmt.ctprintf("%s", det))
+					ow.event_kind_name(ev.kind), det))
 			}
 		}
 		im.EndChild()
@@ -396,6 +410,10 @@ overwatch_gui_pump_frame :: proc(s: ^Recorder_Session) {
 	for sdl.PollEvent(&ev) {
 		im_sdl.ProcessEvent(&ev)
 		if ev.type == .QUIT || ev.type == .WINDOW_CLOSE_REQUESTED {
+			if s != nil {
+				session_request_stop(s)
+				session_finalize(s)
+			}
 			overwatch_gui_close_window()
 			return
 		}

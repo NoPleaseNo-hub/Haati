@@ -53,6 +53,12 @@ find :: proc(ext: string) -> (Provider, bool) {
 	return p, ok
 }
 
+@(phase={key=engine.Phase.EditorShutdown, mode=Editor})
+_subassets_shutdown :: proc() {
+	delete(_providers)
+	_providers = nil
+}
+
 // --- Model clips ------------------------------------------------------------------
 
 // Poses the node hierarchy under `root` by the clip asset `clip` at `t`
@@ -61,5 +67,7 @@ find :: proc(ext: string) -> (Provider, bool) {
 // package installs it at EditorInit. nil: a model's clips have no preview and
 // no thumbnail.
 Clip_Sampler :: proc(root: engine.Transform_Handle, clip: engine.Asset_GUID, t: f32) -> (length: f32, ok: bool)
+Clip_Opener  :: proc(clip: engine.Asset_GUID)
 
 clip_sampler: Clip_Sampler
+clip_open:    Clip_Opener

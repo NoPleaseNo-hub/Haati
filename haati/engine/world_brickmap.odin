@@ -39,6 +39,7 @@ _world_bm: struct {
 	last_cut_count:     int,
 	last_obb_count:     int,
 	last_hull_count:    int,
+	last_geom_hash:     u64,
 	cpu_build_ms:       f64,
 	active_super_cells: int,
 	rebuild_count:      u64,
@@ -64,6 +65,14 @@ _bm_ensure_alloc :: proc() {
 	_world_bm.allocated  = true
 }
 
+world_brickmap_shutdown :: proc() {
+	if _world_bm.allocated && _world_bm.slab != nil {
+		mem.free_bytes(_world_bm.slab, runtime.default_allocator())
+	}
+	_world_bm = {}
+	gfx.brickmap_reset_gpu_state()
+}
+
 world_brickmap_reset :: proc() {
 	if _world_bm.allocated {
 		runtime.mem_zero(raw_data(_world_bm.super_grid), len(_world_bm.super_grid) * size_of(u64))
@@ -76,6 +85,7 @@ world_brickmap_reset :: proc() {
 	_world_bm.last_cut_count = 0
 	_world_bm.last_obb_count = 0
 	_world_bm.last_hull_count = 0
+	_world_bm.last_geom_hash = 0
 	_world_bm.cpu_build_ms = 0
 	_world_bm.active_super_cells = 0
 	_world_bm.rebuild_count = 0
@@ -115,19 +125,20 @@ _bm_aabb_brick_mask :: #force_inline proc(wx_b, wy_b, wz_b: f32, bmin, bmax: [3]
 
 @(private = "file")
 _BM_Decoded_OBB :: struct {
-	bx0, bx1: int,
-	by0, by1: int,
-	bz0, bz1: int,
-	is_aabb:  bool,
-	bmin:     [3]f32,
-	bmax:     [3]f32,
-	c:        [3]f32,
-	ax:       [3]f32,
-	ay:       [3]f32,
-	az:       [3]f32,
-	hx, hy, hz: f32,
-	albedo:   [4]f32,
-	emissive: [4]f32,
+	bx0, bx1:     int,
+	by0, by1:     int,
+	bz0, bz1:     int,
+	is_aabb:      bool,
+	is_ellipsoid: bool,
+	bmin:         [3]f32,
+	bmax:         [3]f32,
+	c:            [3]f32,
+	ax:           [3]f32,
+	ay:           [3]f32,
+	az:           [3]f32,
+	hx, hy, hz:   f32,
+	albedo:       [4]f32,
+	emissive:     [4]f32,
 }
 
 @(private = "file")
@@ -185,7 +196,7 @@ _bm_or_brick_worker :: #force_inline proc(ctx: ^_BM_Build_Ctx, bx, by, bz: int, 
 		ctx.bricks[slot] = gfx.Brick_Geom{
 			occ_lo       = u32(mask & 0xFFFFFFFF),
 			occ_hi       = u32(mask >> 32),
-			coord_xy     = u32(bx & 0xFFFF) | (u32(by & 0xFFFF) << 16),
+			coord_xy     = {bx = u16(bx), by = u16(by)},
 			coord_z      = u32(bz),
 			albedo_rough = albedo,
 			emissive_pad = emissive,
@@ -296,27 +307,53 @@ _bm_rebuild_sz_worker :: proc(start_sz, end_sz: int, user_data: rawptr) {
 						   dz > b.hz + brick_rad_bound {
 							continue
 						}
-						if dx <= b.hx - brick_rad_bound &&
+						if !b.is_ellipsoid &&
+						   dx <= b.hx - brick_rad_bound &&
 						   dy <= b.hy - brick_rad_bound &&
 						   dz <= b.hz - brick_rad_bound {
 							_bm_or_brick_worker(ctx, bx, by, bz, ~u64(0), b.albedo, b.emissive)
 							continue
 						}
 						mask: u64 = 0
-						for vz in 0 ..< 4 {
-							pz := wz_b + (f32(vz) + 0.5) * vx - b.c.z
-							for vy in 0 ..< 4 {
-								py := wy_b + (f32(vy) + 0.5) * vx - b.c.y
-								row_bit := (vz << 4) | (vy << 2)
-								for vx_i in 0 ..< 4 {
-									px := wx_b + (f32(vx_i) + 0.5) * vx - b.c.x
-									qx := px * b.ax.x + py * b.ax.y + pz * b.ax.z
-									if abs(qx) > b.hx do continue
-									qy := px * b.ay.x + py * b.ay.y + pz * b.ay.z
-									if abs(qy) > b.hy do continue
-									qz := px * b.az.x + py * b.az.y + pz * b.az.z
-									if abs(qz) <= b.hz {
-										mask |= (u64(1) << u64(row_bit | vx_i))
+						if b.is_ellipsoid {
+							inv_hx := f32(1.0) / max(b.hx, f32(0.02))
+							inv_hy := f32(1.0) / max(b.hy, f32(0.02))
+							inv_hz := f32(1.0) / max(b.hz, f32(0.02))
+							for vz in 0 ..< 4 {
+								pz := wz_b + (f32(vz) + 0.5) * vx - b.c.z
+								for vy in 0 ..< 4 {
+									py := wy_b + (f32(vy) + 0.5) * vx - b.c.y
+									row_bit := (vz << 4) | (vy << 2)
+									for vx_i in 0 ..< 4 {
+										px := wx_b + (f32(vx_i) + 0.5) * vx - b.c.x
+										qx := (px * b.ax.x + py * b.ax.y + pz * b.ax.z) * inv_hx
+										if abs(qx) > 1.0 do continue
+										qy := (px * b.ay.x + py * b.ay.y + pz * b.ay.z) * inv_hy
+										qxy2 := qx * qx + qy * qy
+										if qxy2 > 1.0 do continue
+										qz := (px * b.az.x + py * b.az.y + pz * b.az.z) * inv_hz
+										if qxy2 + qz * qz <= 1.0 {
+											mask |= (u64(1) << u64(row_bit | vx_i))
+										}
+									}
+								}
+							}
+						} else {
+							for vz in 0 ..< 4 {
+								pz := wz_b + (f32(vz) + 0.5) * vx - b.c.z
+								for vy in 0 ..< 4 {
+									py := wy_b + (f32(vy) + 0.5) * vx - b.c.y
+									row_bit := (vz << 4) | (vy << 2)
+									for vx_i in 0 ..< 4 {
+										px := wx_b + (f32(vx_i) + 0.5) * vx - b.c.x
+										qx := px * b.ax.x + py * b.ax.y + pz * b.ax.z
+										if abs(qx) > b.hx do continue
+										qy := px * b.ay.x + py * b.ay.y + pz * b.ay.z
+										if abs(qy) > b.hy do continue
+										qz := px * b.az.x + py * b.az.y + pz * b.az.z
+										if abs(qz) <= b.hz {
+											mask |= (u64(1) << u64(row_bit | vx_i))
+										}
 									}
 								}
 							}
@@ -517,6 +554,7 @@ world_brickmap_rebuild :: proc(
 ) {
 	t0 := time.tick_now()
 	_bm_ensure_alloc()
+	if !_world_bm.allocated do return
 
 	_world_bm.origin = origin
 	_world_bm.has_origin = true
@@ -566,13 +604,15 @@ world_brickmap_rebuild :: proc(
 			       (abs(v.x) + abs(v.z)) * mh <= 0.005 ||
 			       (abs(v.x) + abs(v.y)) * mh <= 0.005
 		}
-		is_aabb := axis_aligned(ax, max_h) && axis_aligned(ay, max_h) && axis_aligned(az, max_h)
+		is_ellipsoid := b.center_pad.w > 0.5
+		is_aabb := !is_ellipsoid && axis_aligned(ax, max_h) && axis_aligned(ay, max_h) && axis_aligned(az, max_h)
 
 		append(&dec_obbs, _BM_Decoded_OBB{
-			bx0      = bx0, bx1 = bx1,
-			by0      = by0, by1 = by1,
-			bz0      = bz0, bz1 = bz1,
-			is_aabb  = is_aabb,
+			bx0          = bx0, bx1 = bx1,
+			by0          = by0, by1 = by1,
+			bz0          = bz0, bz1 = bz1,
+			is_aabb      = is_aabb,
+			is_ellipsoid = is_ellipsoid,
 			bmin     = bmin,
 			bmax     = bmax,
 			c        = c,
@@ -839,8 +879,9 @@ world_brickmap_update :: proc(
 
 	if !_world_bm.has_origin || geom_changed || scroll_moved {
 		if len(_world_sdf.obbs) + len(_world_sdf.hulls) > 0 {
-			// Fast path: when only new CSG cut spheres were added in-bounds, carve incrementally.
+			// Fast path: only carve incrementally when static geometry hash is unchanged AND cuts strictly grew.
 			cuts_only_grew := _world_bm.has_origin && _world_bm.allocated && !scroll_moved &&
+				_world_bm.last_geom_hash == _world_sdf.last_geom_hash &&
 				len(_world_sdf.obbs) == _world_bm.last_obb_count &&
 				len(_world_sdf.hulls) == _world_bm.last_hull_count &&
 				len(_world_sdf.cuts) > _world_bm.last_cut_count &&
@@ -850,6 +891,7 @@ world_brickmap_update :: proc(
 				_world_bm.last_cut_count = len(_world_sdf.cuts)
 			} else {
 				world_brickmap_rebuild(target_org, _world_sdf.obbs[:], _world_sdf.hulls[:], _world_sdf.planes[:], _world_sdf.cuts[:])
+				_world_bm.last_geom_hash = _world_sdf.last_geom_hash
 			}
 			_world_bm.last_rebuild_gen = _world_sdf.rebuild_gen
 			if geom_changed {

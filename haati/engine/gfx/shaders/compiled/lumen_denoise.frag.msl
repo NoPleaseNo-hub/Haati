@@ -23,121 +23,159 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float3 view_pos_fast(thread const float2& tex_uv, thread const float& raw_d, constant LumenDenoiseUBO& v_46)
+float3 view_pos_fast(thread const float2& tex_uv, thread const float& raw_d, constant LumenDenoiseUBO& v_58)
 {
     float2 ndc_xy = float2((tex_uv.x * 2.0) - 1.0, 1.0 - (tex_uv.y * 2.0));
-    float w_den = (v_46.u_inv_proj[2].w * raw_d) + v_46.u_inv_proj[3].w;
+    float w_den = (v_58.u_inv_proj[2].w * raw_d) + v_58.u_inv_proj[3].w;
     float inv_w = 1.0 / ((abs(w_den) > 9.9999999747524270787835121154785e-07) ? w_den : 9.9999999747524270787835121154785e-07);
-    float vx = (((v_46.u_inv_proj[0].x * ndc_xy.x) + (v_46.u_inv_proj[2].x * raw_d)) + v_46.u_inv_proj[3].x) * inv_w;
-    float vy = (((v_46.u_inv_proj[1].y * ndc_xy.y) + (v_46.u_inv_proj[2].y * raw_d)) + v_46.u_inv_proj[3].y) * inv_w;
-    float vz = ((v_46.u_inv_proj[2].z * raw_d) + v_46.u_inv_proj[3].z) * inv_w;
-    return float3(vx, vy, vz);
+    return float3((((v_58.u_inv_proj[0].x * ndc_xy.x) + (v_58.u_inv_proj[2].x * raw_d)) + v_58.u_inv_proj[3].x) * inv_w, (((v_58.u_inv_proj[1].y * ndc_xy.y) + (v_58.u_inv_proj[2].y * raw_d)) + v_58.u_inv_proj[3].y) * inv_w, ((v_58.u_inv_proj[2].z * raw_d) + v_58.u_inv_proj[3].z) * inv_w);
 }
 
 static inline __attribute__((always_inline))
-float3 view_pos_at_px(thread const float2& px_i, thread float& raw_d, constant LumenDenoiseUBO& v_46, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+float3 view_pos_at_px(thread const float2& px_i, thread float& raw_d, constant LumenDenoiseUBO& v_58, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
 {
-    float2 max_px = fast::max(v_46.full_size.xy - float2(1.0), float2(0.0));
-    float2 clamped = fast::clamp(px_i, float2(0.0), max_px);
-    float2 tex_uv = (clamped + float2(0.5)) * v_46.full_size.zw;
+    float2 dim = v_58.full_size.xy;
+    float2 clamped = fast::clamp(px_i, float2(0.0), fast::max(dim - float2(1.0), float2(0.0)));
+    float2 tex_uv = (clamped + float2(0.5)) * v_58.full_size.zw;
     raw_d = u_depth.sample(u_depthSmplr, tex_uv).x;
     float2 param = tex_uv;
     float param_1 = raw_d;
-    return view_pos_fast(param, param_1, v_46);
+    return view_pos_fast(param, param_1, v_58);
 }
 
 static inline __attribute__((always_inline))
-float3 reconstruct_view_normal(thread const float2& center_px, thread const float3& P, constant LumenDenoiseUBO& v_46, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+float3 reconstruct_view_normal_ex(thread const float2& center_px, thread const float3& P, thread bool& silhouette_edge, constant LumenDenoiseUBO& v_58, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
 {
+    float2 dim = v_58.full_size.xy;
     float2 param = center_px + float2(1.0, 0.0);
     float param_1;
-    float3 _164 = view_pos_at_px(param, param_1, v_46, u_depth, u_depthSmplr);
+    float3 _173 = view_pos_at_px(param, param_1, v_58, u_depth, u_depthSmplr);
     float dr = param_1;
-    float3 Pr = _164;
+    float3 Pr = _173;
     float2 param_2 = center_px + float2(-1.0, 0.0);
     float param_3;
-    float3 _174 = view_pos_at_px(param_2, param_3, v_46, u_depth, u_depthSmplr);
+    float3 _183 = view_pos_at_px(param_2, param_3, v_58, u_depth, u_depthSmplr);
     float dl = param_3;
-    float3 Pl = _174;
+    float3 Pl = _183;
     float2 param_4 = center_px + float2(0.0, -1.0);
     float param_5;
-    float3 _183 = view_pos_at_px(param_4, param_5, v_46, u_depth, u_depthSmplr);
+    float3 _192 = view_pos_at_px(param_4, param_5, v_58, u_depth, u_depthSmplr);
     float dt = param_5;
-    float3 Pt = _183;
+    float3 Pt = _192;
     float2 param_6 = center_px + float2(0.0, 1.0);
     float param_7;
-    float3 _192 = view_pos_at_px(param_6, param_7, v_46, u_depth, u_depthSmplr);
+    float3 _201 = view_pos_at_px(param_6, param_7, v_58, u_depth, u_depthSmplr);
     float db = param_7;
-    float3 Pb = _192;
-    float3 _198;
+    float3 Pb = _201;
+    float _207;
     if (center_px.x <= 0.5)
     {
-        _198 = Pr - P;
+        _207 = abs(Pr.z - P.z);
     }
     else
     {
-        float3 _212;
-        if (center_px.x >= (v_46.full_size.x - 1.5))
+        float _224;
+        if (center_px.x >= (dim.x - 1.5))
         {
-            _212 = P - Pl;
+            _224 = abs(P.z - Pl.z);
         }
         else
         {
-            float3 _232;
-            if (abs(Pr.z - P.z) < abs(P.z - Pl.z))
-            {
-                _232 = Pr - P;
-            }
-            else
-            {
-                _232 = P - Pl;
-            }
-            _212 = _232;
+            _224 = fast::min(abs(Pr.z - P.z), abs(P.z - Pl.z));
         }
-        _198 = _212;
+        _207 = _224;
     }
-    float3 dx = _198;
-    float3 _249;
+    float dz_x = _207;
+    float _253;
     if (center_px.y <= 0.5)
     {
-        _249 = Pb - P;
+        _253 = abs(Pb.z - P.z);
     }
     else
     {
-        float3 _262;
-        if (center_px.y >= (v_46.full_size.y - 1.5))
+        float _269;
+        if (center_px.y >= (dim.y - 1.5))
         {
-            _262 = P - Pt;
+            _269 = abs(P.z - Pt.z);
         }
         else
         {
-            float3 _282;
-            if (abs(Pb.z - P.z) < abs(P.z - Pt.z))
+            _269 = fast::min(abs(Pb.z - P.z), abs(P.z - Pt.z));
+        }
+        _253 = _269;
+    }
+    float dz_y = _253;
+    float sil_thresh = fast::max(0.07999999821186065673828125, abs(P.z) * 0.02500000037252902984619140625);
+    silhouette_edge = (dz_x > sil_thresh) || (dz_y > sil_thresh);
+    float3 _313;
+    if (center_px.x <= 0.5)
+    {
+        _313 = Pr - P;
+    }
+    else
+    {
+        float3 _326;
+        if (center_px.x >= (dim.x - 1.5))
+        {
+            _326 = P - Pl;
+        }
+        else
+        {
+            float3 _346;
+            if (abs(Pr.z - P.z) < abs(P.z - Pl.z))
             {
-                _282 = Pb - P;
+                _346 = Pr - P;
             }
             else
             {
-                _282 = P - Pt;
+                _346 = P - Pl;
             }
-            _262 = _282;
+            _326 = _346;
         }
-        _249 = _262;
+        _313 = _326;
     }
-    float3 dy = _249;
+    float3 dx = _313;
+    float3 _363;
+    if (center_px.y <= 0.5)
+    {
+        _363 = Pb - P;
+    }
+    else
+    {
+        float3 _376;
+        if (center_px.y >= (dim.y - 1.5))
+        {
+            _376 = P - Pt;
+        }
+        else
+        {
+            float3 _396;
+            if (abs(Pb.z - P.z) < abs(P.z - Pt.z))
+            {
+                _396 = Pb - P;
+            }
+            else
+            {
+                _396 = P - Pt;
+            }
+            _376 = _396;
+        }
+        _363 = _376;
+    }
+    float3 dy = _363;
     float lx2 = dot(dx, dx);
     float ly2 = dot(dy, dy);
     float p2 = dot(P, P);
-    float3 _311;
+    float3 _425;
     if (p2 > 9.9999999600419720025001879548654e-13)
     {
-        _311 = (-P) * rsqrt(p2);
+        _425 = (-P) * rsqrt(p2);
     }
     else
     {
-        _311 = float3(0.0, 0.0, 1.0);
+        _425 = float3(0.0, 0.0, 1.0);
     }
-    float3 fallback_n = _311;
+    float3 fallback_n = _425;
     if ((lx2 <= 1.0000000031710768509710513471353e-28) || (ly2 <= 1.0000000031710768509710513471353e-28))
     {
         return fallback_n;
@@ -156,16 +194,137 @@ float3 reconstruct_view_normal(thread const float2& center_px, thread const floa
     return n;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant LumenDenoiseUBO& v_46 [[buffer(0)]], texture2d<float> u_lumen_in [[texture(0)]], texture2d<float> u_depth [[texture(1)]], sampler u_lumen_inSmplr [[sampler(0)]], sampler u_depthSmplr [[sampler(1)]])
+static inline __attribute__((always_inline))
+float3 reconstruct_view_normal(thread const float2& center_px, thread const float3& P, constant LumenDenoiseUBO& v_58, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    float2 param = center_px;
+    float3 param_1 = P;
+    bool param_2;
+    float3 _488 = reconstruct_view_normal_ex(param, param_1, param_2, v_58, u_depth, u_depthSmplr);
+    bool _unused_sil = param_2;
+    return _488;
+}
+
+static inline __attribute__((always_inline))
+float3 reconstruct_tap_normal(thread const float2& tap_px, thread const float3& P, constant LumenDenoiseUBO& v_58, thread texture2d<float> u_depth, thread const sampler u_depthSmplr)
+{
+    float2 param = tap_px + float2(1.0, 0.0);
+    float param_1;
+    float3 _498 = view_pos_at_px(param, param_1, v_58, u_depth, u_depthSmplr);
+    float dr = param_1;
+    float3 Pr = _498;
+    float3 dx = Pr - P;
+    bool _509 = tap_px.x >= (v_58.full_size.x - 1.5);
+    bool _526;
+    if (!_509)
+    {
+        _526 = abs(Pr.z - P.z) > fast::max(abs(P.z) * 0.02500000037252902984619140625, 0.0599999986588954925537109375);
+    }
+    else
+    {
+        _526 = _509;
+    }
+    if (_526)
+    {
+        float2 param_2 = tap_px + float2(-1.0, 0.0);
+        float param_3;
+        float3 _535 = view_pos_at_px(param_2, param_3, v_58, u_depth, u_depthSmplr);
+        float dl = param_3;
+        float3 Pl = _535;
+        bool _542 = tap_px.x >= (v_58.full_size.x - 1.5);
+        bool _559;
+        if (!_542)
+        {
+            _559 = abs(P.z - Pl.z) < abs(Pr.z - P.z);
+        }
+        else
+        {
+            _559 = _542;
+        }
+        if (_559)
+        {
+            dx = P - Pl;
+        }
+    }
+    float2 param_4 = tap_px + float2(0.0, 1.0);
+    float param_5;
+    float3 _571 = view_pos_at_px(param_4, param_5, v_58, u_depth, u_depthSmplr);
+    float db = param_5;
+    float3 Pb = _571;
+    float3 dy = Pb - P;
+    bool _582 = tap_px.y >= (v_58.full_size.y - 1.5);
+    bool _598;
+    if (!_582)
+    {
+        _598 = abs(Pb.z - P.z) > fast::max(abs(P.z) * 0.02500000037252902984619140625, 0.0599999986588954925537109375);
+    }
+    else
+    {
+        _598 = _582;
+    }
+    if (_598)
+    {
+        float2 param_6 = tap_px + float2(0.0, -1.0);
+        float param_7;
+        float3 _607 = view_pos_at_px(param_6, param_7, v_58, u_depth, u_depthSmplr);
+        float dt = param_7;
+        float3 Pt = _607;
+        bool _614 = tap_px.y >= (v_58.full_size.y - 1.5);
+        bool _631;
+        if (!_614)
+        {
+            _631 = abs(P.z - Pt.z) < abs(Pb.z - P.z);
+        }
+        else
+        {
+            _631 = _614;
+        }
+        if (_631)
+        {
+            dy = P - Pt;
+        }
+    }
+    float lx2 = dot(dx, dx);
+    float ly2 = dot(dy, dy);
+    float p2 = dot(P, P);
+    float3 _652;
+    if (p2 > 9.9999999600419720025001879548654e-13)
+    {
+        _652 = (-P) * rsqrt(p2);
+    }
+    else
+    {
+        _652 = float3(0.0, 0.0, 1.0);
+    }
+    float3 fallback_n = _652;
+    if ((lx2 <= 1.0000000031710768509710513471353e-28) || (ly2 <= 1.0000000031710768509710513471353e-28))
+    {
+        return fallback_n;
+    }
+    float3 n = cross(dx * rsqrt(lx2), dy * rsqrt(ly2));
+    float len2 = dot(n, n);
+    if (len2 <= 9.9999999392252902907785028219223e-09)
+    {
+        return fallback_n;
+    }
+    n *= rsqrt(len2);
+    if (dot(n, P) > 0.0)
+    {
+        n = -n;
+    }
+    return n;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant LumenDenoiseUBO& v_58 [[buffer(0)]], texture2d<float> u_lumen_in [[texture(0)]], texture2d<float> u_depth [[texture(1)]], sampler u_lumen_inSmplr [[sampler(0)]], sampler u_depthSmplr [[sampler(1)]])
 {
     main0_out out = {};
     float4 c_center = u_lumen_in.sample(u_lumen_inSmplr, in.frag_uv);
-    float2 center_px = fast::clamp(floor(in.frag_uv * v_46.full_size.xy), float2(0.0), fast::max(v_46.full_size.xy - float2(1.0), float2(0.0)));
+    float2 center_px = fast::clamp(floor(in.frag_uv * v_58.full_size.xy), float2(0.0), fast::max(v_58.full_size.xy - float2(1.0), float2(0.0)));
     float2 param = center_px;
     float param_1;
-    float3 _394 = view_pos_at_px(param, param_1, v_46, u_depth, u_depthSmplr);
+    float3 _732 = view_pos_at_px(param, param_1, v_58, u_depth, u_depthSmplr);
     float d_center = param_1;
-    float3 P_center = _394;
+    float3 P_center = _732;
     if (d_center >= 0.99989998340606689453125)
     {
         out.out_color = float4(0.0, 0.0, 0.0, 1.0);
@@ -173,16 +332,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LumenDenoiseUBO& v_4
     }
     float2 param_2 = center_px;
     float3 param_3 = P_center;
-    float3 N_center = reconstruct_view_normal(param_2, param_3, v_46, u_depth, u_depthSmplr);
+    float3 N_center = reconstruct_view_normal(param_2, param_3, v_58, u_depth, u_depthSmplr);
     float center_key = c_center.w;
-    float2 step_uv = v_46.params.xy * fast::max(v_46.params.z, 1.0);
+    float2 step_uv = v_58.params.xy * fast::max(v_58.params.z, 1.0);
     float facing_z = fast::clamp(abs(N_center.z), 0.0, 1.0);
-    float depth_sig = fast::max(v_46.params.w, 10.0) * mix(0.0599999986588954925537109375, 1.0, facing_z);
+    float depth_sig = fast::max(v_58.params.w, 10.0) * mix(0.0599999986588954925537109375, 1.0, facing_z);
     float plane_sigma = fast::max(abs(P_center.z) * 0.0320000015199184417724609375, 0.04500000178813934326171875);
     float inv_plane_sig2 = 1.0 / (plane_sigma * plane_sigma);
     float3 center_rgb = fast::max(c_center.xyz, float3(0.0));
     float center_luma = dot(center_rgb, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
-    float center_w = mix(0.85000002384185791015625, 1.5, smoothstep(0.0030000000260770320892333984375, 0.04500000178813934326171875, center_luma));
+    float center_w = mix(0.699999988079071044921875, 1.35000002384185791015625, smoothstep(0.0040000001899898052215576171875, 0.054999999701976776123046875, center_luma));
     float3 rgb_acc = center_rgb * center_w;
     float w_acc = center_w;
     for (int oy = -1; oy <= 1; oy++)
@@ -194,21 +353,28 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LumenDenoiseUBO& v_4
                 continue;
             }
             float2 suv = fast::clamp(in.frag_uv + (float2(float(ox), float(oy)) * step_uv), float2(0.001000000047497451305389404296875), float2(0.999000012874603271484375));
-            float d_tap = u_depth.sample(u_depthSmplr, suv).x;
+            float d_tap = u_depth.sample(u_depthSmplr, suv, level(0.0)).x;
             if (d_tap >= 0.99989998340606689453125)
             {
                 continue;
             }
-            float4 sc = u_lumen_in.sample(u_lumen_inSmplr, suv);
+            float4 sc = u_lumen_in.sample(u_lumen_inSmplr, suv, level(0.0));
             float2 param_4 = suv;
             float param_5 = d_tap;
-            float3 P_tap = view_pos_fast(param_4, param_5, v_46);
-            float plane_dist = abs(dot(P_tap - P_center, N_center));
+            float3 P_tap = view_pos_fast(param_4, param_5, v_58);
+            float2 tap_px = fast::clamp(floor(suv * v_58.full_size.xy), float2(0.0), fast::max(v_58.full_size.xy - float2(1.0), float2(0.0)));
+            float2 param_6 = tap_px;
+            float3 param_7 = P_tap;
+            float3 N_tap = reconstruct_tap_normal(param_6, param_7, v_58, u_depth, u_depthSmplr);
+            float plane_dist = fast::max(abs(dot(P_tap - P_center, N_center)), abs(dot(P_center - P_tap, N_tap)));
             float w_plane = exp((-(plane_dist * plane_dist)) * inv_plane_sig2);
+            float nd = fast::max(dot(N_tap, N_center), 0.0);
+            float nd2 = nd * nd;
+            float w_norm = ((nd2 * nd2) * nd2) * nd2;
             float rel_dz = abs(sc.w - center_key) / fast::max(center_key, 0.014999999664723873138427734375);
             float w_z = exp(((-rel_dz) * rel_dz) * depth_sig);
             float w_k = ((ox != 0) && (oy != 0)) ? 0.5 : 0.75;
-            float w = (w_k * w_plane) * w_z;
+            float w = ((w_k * w_plane) * w_norm) * w_z;
             rgb_acc += (fast::max(sc.xyz, float3(0.0)) * w);
             w_acc += w;
         }

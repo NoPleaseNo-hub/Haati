@@ -24,14 +24,14 @@ set_theme :: proc(t: Theme) {
 quit_requested := false
 
 // Window menu, Unity's layout: General holds the everyday views in Unity's
-// order, domain submenus (Animation) follow. The undo History view lives
-// under Edit, right below Undo/Redo (Unity's Edit > Undo History).
+// order, plugin submenus follow. The undo History view lives under Edit, right
+// below Undo/Redo (Unity's Edit > Undo History).
 //
 // Entries are OPEN commands, not toggles (Unity): selecting one shows the
 // view and fronts its dock tab. Windows close from the tab's X button,
 // which writes the same show_* flag through Begin's p_open pointer.
-// Shortcuts match Unity (Ctrl+1..6 = Cmd+1..6 on macOS): Scene, Game,
-// Inspector, Hierarchy, Project, Animation, and Cmd+Shift+C for Console.
+// Shortcuts match Unity (Ctrl+1..5 = Cmd+1..5 on macOS): Scene, Game,
+// Inspector, Hierarchy, File Explorer, and Cmd+Shift+C for Console.
 
 show_scene := true
 show_scene_2d := true
@@ -39,8 +39,6 @@ show_game := true
 show_console := true
 show_output := true
 show_history := false
-show_animation := false
-show_playable_graph := false
 
 @(private = "file")
 _open_window :: proc(show: ^bool, title: cstring) {
@@ -59,8 +57,6 @@ view_show_flag :: proc(title: cstring) -> ^bool {
 	case icons.TITLE_CONSOLE:           return &show_console
 	case icons.TITLE_OUTPUT:            return &show_output
 	case icons.TITLE_HISTORY:           return &show_history
-	case icons.TITLE_ANIMATION:         return &show_animation
-	case icons.TITLE_PLAYABLE_GRAPH:    return &show_playable_graph
 	}
 	return nil
 }
@@ -93,17 +89,18 @@ window_menu_output :: proc() { _open_window(&show_output, icons.TITLE_OUTPUT) }
 @(menu_item={path="Edit/Undo History", order=-98, shortcut=""})
 window_menu_history :: proc() { _open_window(&show_history, icons.TITLE_HISTORY) }
 
-@(menu_item={path="Window/Animation/Animation", order=0, shortcut="Ctrl+6"})
-window_menu_animation :: proc() { _open_window(&show_animation, icons.TITLE_ANIMATION) }
-
-@(menu_item={path="Window/Animation/Playable Graph", order=1, shortcut=""})
-window_menu_playable_graph :: proc() { _open_window(&show_playable_graph, icons.TITLE_PLAYABLE_GRAPH) }
+// Installed by `haati/editor` so File/Save (Ctrl+S) routes to the focused
+// surface (Code Studio, Blueprint Studio, Material Studio, Motion Studio, or
+// Scene + Inspector Docs with Play-Mode protection and Save-As for untitled scenes).
+on_file_save: proc()
 
 @(menu_item={path="File/Save", order=0, shortcut="Ctrl+S"})
 file_save_menu :: proc() {
-	// Everything pending: the open document, every other dirty asset
-	// document, and every loaded scene edited since its last save. One
-	// shortcut, no per-view Save buttons.
+	if on_file_save != nil {
+		on_file_save()
+		return
+	}
+	// Fallback for headless tests when no editor dispatcher is installed.
 	inspector.save_to_file()
 	sm := engine.ctx_scene_manager()
 	if sm == nil do return
@@ -144,15 +141,15 @@ show_input_debug := false
 // Window / Theme Radio Group (Antigravity Clean Studio Presets)
 // ─────────────────────────────────────────────────────────────────────────────
 
-@(menu_item={path="Window/Theme/Antigravity Dark (Default)", order=-20, shortcut="", checked=theme_is_antigravity_dark})
+@(menu_item={path="Window/Theme/Haati Dark (Default)", order=-20, shortcut="", checked=theme_is_antigravity_dark})
 menu_item_view_theme_antigravity_dark :: proc() { set_theme(.Antigravity_Dark) }
 theme_is_antigravity_dark :: proc() -> bool { return thm.active() == .Antigravity_Dark }
 
-@(menu_item={path="Window/Theme/Antigravity Light", order=-19, shortcut="", checked=theme_is_antigravity_light})
+@(menu_item={path="Window/Theme/Haati Light", order=-19, shortcut="", checked=theme_is_antigravity_light})
 menu_item_view_theme_antigravity_light :: proc() { set_theme(.Antigravity_Light) }
 theme_is_antigravity_light :: proc() -> bool { return thm.active() == .Antigravity_Light }
 
-@(menu_item={path="Window/Theme/Antigravity Midnight (OLED)", order=-18, shortcut="", checked=theme_is_antigravity_midnight})
+@(menu_item={path="Window/Theme/Haati Midnight (OLED)", order=-18, shortcut="", checked=theme_is_antigravity_midnight})
 menu_item_view_theme_antigravity_midnight :: proc() { set_theme(.Antigravity_Midnight) }
 theme_is_antigravity_midnight :: proc() -> bool { return thm.active() == .Antigravity_Midnight }
 

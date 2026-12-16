@@ -51,19 +51,24 @@ _Rt_Target :: struct {
 
 @(private = "file") _rt_targets: [dynamic]_Rt_Target // rebuilt every frame
 @(private = "file") _rt_edit: undo.Edit_Session
-@(private = "file") _rt_edit_targets: [dynamic]_Rt_Target // the session's objects and their start values
-@(private = "file") _rt_path_prefix: string
+
+@(phase={key=engine.Phase.EditorShutdown, mode=Editor})
+_rt_inspector_shutdown :: proc() {
+	undo.edit_session_abort(&_rt_edit)
+	delete(_rt_targets)
+	_rt_targets = nil
+}
 
 @(private = "file")
 _rect_transform_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 	rt := cast(^engine.RectTransform)ctx.ptr
 	if !_rt_collect(rt) {
+		if _rt_edit.active do _rt_session_end()
 		inspector.draw(ctx)
 		return
 	}
 	// A gesture that ended without the row noticing (selection change).
 	if _rt_edit.active && !im.IsAnyItemActive() do _rt_session_end()
-	_rt_path_prefix = ctx.path_prefix
 
 	// A LayoutGroup owns a laid-out child's position and size: Unity greys
 	// them and says so.
@@ -107,7 +112,6 @@ _rt_multi :: proc() -> bool {
 _rt_session_begin :: proc(label: string) {
 	if _rt_edit.active do return
 	targets := make([dynamic]undo.Edit_Target, 0, len(_rt_targets) * 6, context.temp_allocator)
-	clear(&_rt_edit_targets)
 	for &t in _rt_targets {
 		append(&targets, undo.edit_target_pooled(t.handle, &t.rt.anchor_min, typeid_of([2]f32)))
 		append(&targets, undo.edit_target_pooled(t.handle, &t.rt.anchor_max, typeid_of([2]f32)))
@@ -115,8 +119,6 @@ _rt_session_begin :: proc(label: string) {
 		append(&targets, undo.edit_target_pooled(t.handle, &t.rt.anchored_position, typeid_of([3]f32)))
 		append(&targets, undo.edit_target_pooled(t.handle, &t.rt.size_delta, typeid_of([2]f32)))
 		append(&targets, undo.edit_target_pooled(t.handle, &t.rt.z_index, typeid_of(i32)))
-		t.start = t.rt^
-		append(&_rt_edit_targets, t)
 	}
 	_rt_edit = undo.edit_session_begin(targets[:], label)
 }
@@ -124,29 +126,8 @@ _rt_session_begin :: proc(label: string) {
 @(private = "file")
 _rt_session_end :: proc() {
 	if !_rt_edit.active do return
+	// edit_session_end already records nested-prefab overrides atomically inside the same undo group.
 	undo.edit_session_end(&_rt_edit)
-	// Prefab overrides for the fields the gesture changed, on each object's
-	// own instance.
-	for t in _rt_edit_targets {
-		_rt_record(t, &t.rt.anchor_min, typeid_of([2]f32), "anchor_min", t.rt.anchor_min != t.start.anchor_min)
-		_rt_record(t, &t.rt.anchor_max, typeid_of([2]f32), "anchor_max", t.rt.anchor_max != t.start.anchor_max)
-		_rt_record(t, &t.rt.pivot, typeid_of([2]f32), "pivot", t.rt.pivot != t.start.pivot)
-		_rt_record(t, &t.rt.anchored_position, typeid_of([3]f32), "anchored_position", t.rt.anchored_position != t.start.anchored_position)
-		_rt_record(t, &t.rt.size_delta, typeid_of([2]f32), "size_delta", t.rt.size_delta != t.start.size_delta)
-		_rt_record(t, &t.rt.z_index, typeid_of(i32), "z_index", t.rt.z_index != t.start.z_index)
-	}
-	clear(&_rt_edit_targets)
-}
-
-@(private = "file")
-_rt_record :: proc(t: _Rt_Target, ptr: rawptr, tid: typeid, name: string, changed: bool) {
-	if !changed do return
-	path := fmt.tprintf("%s%s", _rt_path_prefix, name)
-	if t.peer.base == nil {
-		inspector.record_nested_override(ptr, tid, path, true)
-	} else {
-		inspector.record_peer_override(t.peer, ptr, tid, path)
-	}
 }
 
 // A block of drag fields drew inside an imgui group and the group just

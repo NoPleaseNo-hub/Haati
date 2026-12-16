@@ -16,37 +16,29 @@ layout(set = 3, binding = 0) uniform LumenDenoiseUBO {
 
 layout(location = 0) out vec4 out_color;
 
-vec3 view_pos_fast(vec2 tex_uv, float raw_d) {
-    vec2 ndc_xy = vec2(tex_uv.x * 2.0 - 1.0, 1.0 - tex_uv.y * 2.0);
-    float w_den = u_inv_proj[2][3] * raw_d + u_inv_proj[3][3];
-    float inv_w = 1.0 / (abs(w_den) > 1e-6 ? w_den : 1e-6);
-    float vx = (u_inv_proj[0][0] * ndc_xy.x + u_inv_proj[2][0] * raw_d + u_inv_proj[3][0]) * inv_w;
-    float vy = (u_inv_proj[1][1] * ndc_xy.y + u_inv_proj[2][1] * raw_d + u_inv_proj[3][1]) * inv_w;
-    float vz = (u_inv_proj[2][2] * raw_d + u_inv_proj[3][2]) * inv_w;
-    return vec3(vx, vy, vz);
-}
+#include "screen_common.glsl"
 
-vec3 view_pos_at_px(vec2 px_i, out float raw_d) {
-    vec2 max_px = max(full_size.xy - vec2(1.0), vec2(0.0));
-    vec2 clamped = clamp(px_i, vec2(0.0), max_px);
-    vec2 tex_uv = (clamped + vec2(0.5)) * full_size.zw;
-    raw_d = texture(u_depth, tex_uv).r;
-    return view_pos_fast(tex_uv, raw_d);
-}
-
-vec3 reconstruct_view_normal(vec2 center_px, vec3 P) {
-    float dr, dl, dt, db;
-    vec3 Pr = view_pos_at_px(center_px + vec2( 1.0,  0.0), dr);
-    vec3 Pl = view_pos_at_px(center_px + vec2(-1.0,  0.0), dl);
-    vec3 Pt = view_pos_at_px(center_px + vec2( 0.0, -1.0), dt);
-    vec3 Pb = view_pos_at_px(center_px + vec2( 0.0,  1.0), db);
-
-    vec3 dx = (center_px.x <= 0.5) ? (Pr - P)
-            : ((center_px.x >= full_size.x - 1.5) ? (P - Pl)
-            : ((abs(Pr.z - P.z) < abs(P.z - Pl.z)) ? (Pr - P) : (P - Pl)));
-    vec3 dy = (center_px.y <= 0.5) ? (Pb - P)
-            : ((center_px.y >= full_size.y - 1.5) ? (P - Pt)
-            : ((abs(Pb.z - P.z) < abs(P.z - Pt.z)) ? (Pb - P) : (P - Pt)));
+// Fast 2-tap normal reconstruction for A-Trous neighbor taps (falls back to opposite side on depth cliff).
+vec3 reconstruct_tap_normal(vec2 tap_px, vec3 P) {
+    float dr, db;
+    vec3 Pr = view_pos_at_px(tap_px + vec2(1.0, 0.0), dr);
+    vec3 dx = Pr - P;
+    if (tap_px.x >= full_size.x - 1.5 || abs(Pr.z - P.z) > max(abs(P.z) * 0.025, 0.06)) {
+        float dl;
+        vec3 Pl = view_pos_at_px(tap_px + vec2(-1.0, 0.0), dl);
+        if (tap_px.x >= full_size.x - 1.5 || abs(P.z - Pl.z) < abs(Pr.z - P.z)) {
+            dx = P - Pl;
+        }
+    }
+    vec3 Pb = view_pos_at_px(tap_px + vec2(0.0, 1.0), db);
+    vec3 dy = Pb - P;
+    if (tap_px.y >= full_size.y - 1.5 || abs(Pb.z - P.z) > max(abs(P.z) * 0.025, 0.06)) {
+        float dt;
+        vec3 Pt = view_pos_at_px(tap_px + vec2(0.0, -1.0), dt);
+        if (tap_px.y >= full_size.y - 1.5 || abs(P.z - Pt.z) < abs(Pb.z - P.z)) {
+            dy = P - Pt;
+        }
+    }
     float lx2 = dot(dx, dx);
     float ly2 = dot(dy, dy);
     float p2  = dot(P, P);
@@ -80,8 +72,8 @@ void main() {
 
     vec3 center_rgb = max(c_center.rgb, vec3(0.0));
     float center_luma = dot(center_rgb, vec3(0.2126, 0.7152, 0.0722));
-    // Stronger spatial smoothing on flat dark walls (center_w 0.85) while keeping crisp detail in lit bounce (1.5).
-    float center_w = mix(0.85, 1.5, smoothstep(0.003, 0.045, center_luma));
+    // Stronger spatial smoothing on flat dark walls (center_w 0.70) while keeping crisp detail in lit bounce (1.35).
+    float center_w = mix(0.70, 1.35, smoothstep(0.004, 0.055, center_luma));
     vec3 rgb_acc = center_rgb * center_w;
     float w_acc  = center_w;
 
@@ -89,20 +81,27 @@ void main() {
         for (int ox = -1; ox <= 1; ++ox) {
             if (ox == 0 && oy == 0) continue;
             vec2 suv = clamp(frag_uv + vec2(float(ox), float(oy)) * step_uv, vec2(0.001), vec2(0.999));
-            float d_tap = texture(u_depth, suv).r;
+            float d_tap = textureLod(u_depth, suv, 0.0).r;
             if (d_tap >= 0.9999) continue;
 
-            vec4 sc = texture(u_lumen_in, suv);
+            vec4 sc = textureLod(u_lumen_in, suv, 0.0);
             vec3 P_tap = view_pos_fast(suv, d_tap);
+            vec2 tap_px = clamp(floor(suv * full_size.xy), vec2(0.0), max(full_size.xy - vec2(1.0), vec2(0.0)));
+            vec3 N_tap = reconstruct_tap_normal(tap_px, P_tap);
 
-            float plane_dist = abs(dot(P_tap - P_center, N_center));
+            // Symmetric plane distance + normal dot stops 90-deg corner & floor-to-wall bleed even at stride 4.
+            float plane_dist = max(abs(dot(P_tap - P_center, N_center)), abs(dot(P_center - P_tap, N_tap)));
             float w_plane = exp(-(plane_dist * plane_dist) * inv_plane_sig2);
+
+            float nd = max(dot(N_tap, N_center), 0.0);
+            float nd2 = nd * nd;
+            float w_norm = nd2 * nd2 * nd2 * nd2; // pow(nd, 8)
 
             float rel_dz = abs(sc.a - center_key) / max(center_key, 0.015);
             float w_z = exp(-rel_dz * rel_dz * depth_sig);
 
             float w_k = (ox != 0 && oy != 0) ? 0.5 : 0.75;
-            float w = w_k * w_plane * w_z;
+            float w = w_k * w_plane * w_norm * w_z;
             rgb_acc += max(sc.rgb, vec3(0.0)) * w;
             w_acc   += w;
         }

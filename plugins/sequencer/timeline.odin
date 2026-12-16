@@ -168,7 +168,9 @@ _track_registry: map[engine.TypeKey]Track_Desc
 // Process-global registry: never borrows the caller's allocator (same rule
 // as every registry — a test's tracking allocator would dangle).
 track_register :: proc(desc: Track_Desc) {
+	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
 	if _track_registry == nil do _track_registry = make(map[engine.TypeKey]Track_Desc)
 	_track_registry[desc.track_key] = desc
 }
@@ -203,12 +205,13 @@ _Activation_State :: struct {
 
 @(private = "file")
 _activation_track_build :: proc(ctx: ^Track_Ctx) -> rawptr {
-	return new(_Activation_State)
+	_ = ctx
+	return new(_Activation_State, runtime.default_allocator())
 }
 
 @(private = "file")
 _activation_track_destroy :: proc(state: rawptr) {
-	free(state)
+	if state != nil do free(state, runtime.default_allocator())
 }
 
 @(private = "file")
@@ -326,4 +329,15 @@ register_builtin_tracks :: proc() {
 @(phase={key=ImportersInit, order=3})
 sequencer_package_init :: proc() {
 	register_builtin_tracks()
+}
+
+@(phase={key=Shutdown})
+sequencer_package_shutdown :: proc() {
+	prev_alloc := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev_alloc
+	delete(_track_registry)
+	_track_registry = nil
+	_builtin_tracks_registered = false
+	_director_drive_checks_shutdown()
 }

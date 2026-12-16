@@ -3,7 +3,6 @@ package editor
 import "base:runtime"
 import "core:c"
 import "core:fmt"
-import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -51,13 +50,25 @@ _Hub_Workspace_Entry :: struct {
 }
 
 @(private = "file")
-_picker: struct {
-	mu:      sync.Mutex,
-	open:    bool,
-	ready:   bool,
-	purpose: _Picker_Purpose,
-	path:    string,
+_Hub_Proj_Meta :: struct {
+	exists:        bool,
+	has_odin:      bool,
+	needs_rebuild: bool,
+	main_scene:    string,
 }
+
+@(private = "package")
+_Async_Folder_Picker :: struct {
+	mu:    sync.Mutex,
+	open:  bool,
+	ready: bool,
+	path:  string,
+}
+
+@(private = "file")
+_picker: _Async_Folder_Picker
+@(private = "file")
+_picker_purpose: _Picker_Purpose
 
 @(private = "file")
 _hub: struct {
@@ -84,6 +95,8 @@ _hub: struct {
 	launcher_cfg:       engine.Launcher_Config,
 	workspace_scanned:  bool,
 	workspace_projects: [dynamic]_Hub_Workspace_Entry,
+	proj_meta:          map[string]_Hub_Proj_Meta,
+	pending_refresh:    bool,
 
 	// Persisted user-resizable layout proportions & scale (default 1.00 = 100%)
 	zoom:               f32,
@@ -95,21 +108,13 @@ _hub: struct {
 }
 
 @(private = "file")
-_set_buf :: proc(buf: []u8, text: string) {
-	mem.zero(raw_data(buf), len(buf))
-	if text == "" || len(buf) <= 1 do return
-	n := min(len(text), len(buf) - 1)
-	copy(buf[:n], text[:n])
-}
-
-@(private = "file")
 _buf_str :: proc(buf: []u8) -> string {
-	return strings.trim_space(string(cstring(raw_data(buf))))
+	return strings.trim_space(widgets.buf_str(buf))
 }
 
 @(private = "file")
 _set_status :: proc(msg: string, is_error: bool) {
-	_set_buf(_hub.status_msg[:], msg)
+	widgets.buf_set(_hub.status_msg[:], msg)
 	_hub.status_is_error = is_error
 }
 
@@ -136,72 +141,121 @@ _save_hub_prefs :: proc(update_ws := false) {
 }
 
 @(private = "file")
-_store_picked_folder :: proc(raw_s: string) {
-	sync.mutex_lock(&_picker.mu)
-	defer sync.mutex_unlock(&_picker.mu)
-	_picker.open = false
+_SDL_Folder_Picker_UD :: struct {
+	picker: ^_Async_Folder_Picker,
+	loc:    cstring,
+}
+
+@(private = "package")
+_async_folder_picker_store :: proc(p: ^_Async_Folder_Picker, raw_s: string) {
+	if p == nil do return
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	p.open = false
 	if raw_s != "" {
-		if _picker.path != "" {
-			delete(_picker.path, runtime.default_allocator())
-			_picker.path = ""
+		if p.path != "" {
+			delete(p.path, runtime.default_allocator())
+			p.path = ""
 		}
 		trimmed := strings.trim_right(raw_s, "/\\")
 		norm, was_alloc := strings.replace_all(trimmed, "\\", "/", runtime.default_allocator())
 		if !was_alloc {
 			norm = strings.clone(trimmed, runtime.default_allocator())
 		}
-		_picker.path = norm
-		_picker.ready = true
+		p.path = norm
+		p.ready = true
 	}
 }
 
 @(private = "file")
-_folder_dialog_cb :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: c.int) {
+_shared_folder_dialog_cb :: proc "c" (userdata: rawptr, filelist: [^]cstring, filter: c.int) {
 	_ = filter
 	context = runtime.default_context()
-	if userdata != nil {
-		delete(string(cstring(userdata)), runtime.default_allocator())
+	ud := (^_SDL_Folder_Picker_UD)(userdata)
+	p: ^_Async_Folder_Picker
+	if ud != nil {
+		p = ud.picker
+		if ud.loc != nil do delete(ud.loc, runtime.default_allocator())
+		free(ud, runtime.default_allocator())
 	}
 	raw_s := ""
 	if filelist != nil && filelist[0] != nil {
 		raw_s = string(filelist[0])
 	}
-	_store_picked_folder(raw_s)
+	_async_folder_picker_store(p, raw_s)
 }
 
 @(private = "file")
-_native_folder_dialog_cb :: proc(userdata: rawptr, selected_dir: string) {
-	_ = userdata
-	_store_picked_folder(selected_dir)
+_shared_native_folder_dialog_cb :: proc(userdata: rawptr, selected_dir: string) {
+	_async_folder_picker_store((^_Async_Folder_Picker)(userdata), selected_dir)
 }
 
-@(private = "file")
-_open_folder_picker :: proc(purpose: _Picker_Purpose, default_dir: string) {
-	sync.mutex_lock(&_picker.mu)
-	already_open := _picker.open
+@(private = "package")
+_async_folder_picker_open :: proc(p: ^_Async_Folder_Picker, default_dir: string, title: string) -> bool {
+	if p == nil do return false
+	sync.mutex_lock(&p.mu)
+	already_open := p.open
 	if !already_open {
-		_picker.open    = true
-		_picker.ready   = false
-		_picker.purpose = purpose
+		p.open  = true
+		p.ready = false
 	}
-	sync.mutex_unlock(&_picker.mu)
-	if already_open do return
+	sync.mutex_unlock(&p.mu)
+	if already_open do return false
 
 	when ODIN_OS == .Windows {
 		hwnd := sdl.GetPointerProperty(sdl.GetWindowProperties(gfx.window()), sdl.PROP_WINDOW_WIN32_HWND_POINTER, nil)
-		title := "Select Folder"
-		switch purpose {
-		case .Open_Project:        title = "Select Haati Project Folder"
-		case .New_Project_Parent:  title = "Select Parent Folder for New Project"
-		case .Workspace_Scan_Root: title = "Select Workspace Folder to Scan for Projects"
-		}
-		engine.os_pick_folder_async(hwnd, default_dir, title, _native_folder_dialog_cb, nil)
+		engine.os_pick_folder_async(hwnd, default_dir, title, _shared_native_folder_dialog_cb, p)
 	} else {
 		loc: cstring = nil
 		if default_dir != "" && os.is_dir(default_dir) {
 			loc = strings.clone_to_cstring(default_dir, runtime.default_allocator())
 		}
-		sdl.ShowOpenFolderDialog(_folder_dialog_cb, rawptr(loc), gfx.window(), loc, false)
+		ud := new(_SDL_Folder_Picker_UD, runtime.default_allocator())
+		ud^ = _SDL_Folder_Picker_UD{picker = p, loc = loc}
+		sdl.ShowOpenFolderDialog(_shared_folder_dialog_cb, ud, gfx.window(), loc, false)
+	}
+	return true
+}
+
+@(private = "package")
+_async_folder_picker_take :: proc(p: ^_Async_Folder_Picker, allocator := context.allocator) -> (string, bool) {
+	if p == nil do return "", false
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	if !p.ready do return "", false
+	picked := p.path
+	p.path = ""
+	p.ready = false
+	if picked == "" do return "", false
+	if allocator == runtime.default_allocator() do return picked, true
+	out := strings.clone(picked, allocator)
+	delete(picked, runtime.default_allocator())
+	return out, true
+}
+
+@(private = "package")
+_async_folder_picker_clear :: proc(p: ^_Async_Folder_Picker) {
+	if p == nil do return
+	sync.mutex_lock(&p.mu)
+	if p.path != "" {
+		delete(p.path, runtime.default_allocator())
+		p.path = ""
+	}
+	p.open  = false
+	p.ready = false
+	sync.mutex_unlock(&p.mu)
+}
+
+@(private = "file")
+_open_folder_picker :: proc(purpose: _Picker_Purpose, default_dir: string) {
+	title := "Select Folder"
+	switch purpose {
+	case .Open_Project:        title = "Select Haati Project Folder"
+	case .New_Project_Parent:  title = "Select Parent Folder for New Project"
+	case .Workspace_Scan_Root: title = "Select Workspace Folder to Scan for Projects"
+	}
+	if _async_folder_picker_open(&_picker, default_dir, title) {
+		_picker_purpose = purpose
 	}
 }
 
@@ -209,13 +263,9 @@ _open_folder_picker :: proc(purpose: _Picker_Purpose, default_dir: string) {
 _default_umbrella_dir :: proc(allocator := context.temp_allocator) -> string {
 	eng := engine.engine_root(context.temp_allocator)
 	if eng == "" do return ""
-	parent: string
-	{
-		context.allocator = context.temp_allocator
-		parent = filepath.dir(eng)
-	}
-	norm, _ := strings.replace_all(parent, "\\", "/", allocator)
-	return strings.trim_right(norm, "/")
+	parent := filepath.dir(eng)
+	norm, _ := strings.replace_all(parent, "\\", "/", context.temp_allocator)
+	return strings.clone(strings.trim_right(norm, "/"), allocator)
 }
 
 @(private = "file")
@@ -231,6 +281,40 @@ _effective_workspace_dir :: proc(allocator := context.temp_allocator) -> string 
 }
 
 @(private = "file")
+_clear_proj_meta :: proc() {
+	alloc := runtime.default_allocator()
+	for k, v in _hub.proj_meta {
+		delete(k, alloc)
+		if v.main_scene != "" do delete(v.main_scene, alloc)
+	}
+	clear(&_hub.proj_meta)
+}
+
+@(private = "file")
+_hub_get_proj_meta :: proc(path: string) -> _Hub_Proj_Meta {
+	if path == "" do return {}
+	if meta, ok := _hub.proj_meta[path]; ok {
+		return meta
+	}
+	alloc := runtime.default_allocator()
+	if _hub.proj_meta == nil {
+		_hub.proj_meta = make(map[string]_Hub_Proj_Meta, 16, alloc)
+	}
+	exists := os.is_dir(path)
+	meta := _Hub_Proj_Meta{
+		exists        = exists,
+		has_odin      = exists && engine.project_dir_has_odin_code(path),
+		needs_rebuild = exists && relaunch_needs_project_rebuild(path),
+	}
+	if exists {
+		ms := engine.project_read_main_scene(path, context.temp_allocator)
+		if ms != "" do meta.main_scene = strings.clone(ms, alloc)
+	}
+	_hub.proj_meta[strings.clone(path, alloc)] = meta
+	return meta
+}
+
+@(private = "file")
 _clear_workspace_projects :: proc() {
 	alloc := runtime.default_allocator()
 	for e in _hub.workspace_projects {
@@ -243,8 +327,8 @@ _clear_workspace_projects :: proc() {
 
 @(private = "file")
 _select_project :: proc(name, path: string) {
-	_set_buf(_hub.selected_proj_name[:], name)
-	_set_buf(_hub.selected_proj_path[:], path)
+	widgets.buf_set(_hub.selected_proj_name[:], name)
+	widgets.buf_set(_hub.selected_proj_path[:], path)
 }
 
 @(private = "file")
@@ -255,12 +339,13 @@ _refresh_launcher_and_workspace :: proc() {
 	_hub.launcher_loaded = true
 
 	if _hub.launcher_cfg.custom_workspace_dir != "" && _buf_str(_hub.workspace_dir_buf[:]) == "" {
-		_set_buf(_hub.workspace_dir_buf[:], _hub.launcher_cfg.custom_workspace_dir)
+		widgets.buf_set(_hub.workspace_dir_buf[:], _hub.launcher_cfg.custom_workspace_dir)
 	} else if _buf_str(_hub.workspace_dir_buf[:]) == "" {
-		_set_buf(_hub.workspace_dir_buf[:], _default_umbrella_dir(context.temp_allocator))
+		widgets.buf_set(_hub.workspace_dir_buf[:], _default_umbrella_dir(context.temp_allocator))
 	}
 
 	_clear_workspace_projects()
+	_clear_proj_meta()
 	_hub.workspace_scanned = true
 
 	umbrella := _effective_workspace_dir(context.temp_allocator)
@@ -328,10 +413,10 @@ _ensure_hub_init :: proc() {
 		_hub.lists_ratio        = 0.54
 		_hub.right_top_ratio    = 0.44
 		_hub.workspace_projects = make([dynamic]_Hub_Workspace_Entry, runtime.default_allocator())
-		_set_buf(_hub.new_name_buf[:], "MyHaatiGame")
+		widgets.buf_set(_hub.new_name_buf[:], "MyHaatiGame")
 		if umb := _default_umbrella_dir(context.temp_allocator); umb != "" {
-			_set_buf(_hub.new_parent_buf[:], umb)
-			_set_buf(_hub.workspace_dir_buf[:], umb)
+			widgets.buf_set(_hub.new_parent_buf[:], umb)
+			widgets.buf_set(_hub.workspace_dir_buf[:], umb)
 		}
 	}
 	if !_hub.launcher_loaded || !_hub.workspace_scanned {
@@ -365,32 +450,36 @@ _try_open_project :: proc(dir: string) {
 	}
 }
 
+project_hub_notify_relaunch_failed :: proc(headline: string) {
+	if !_hub.initialized do return
+	if headline != "" {
+		_set_status(fmt.tprintf("Build failed: %s", headline), true)
+	} else {
+		_set_status("Project build failed. Fix compile errors and try opening again.", true)
+	}
+}
+
 @(private = "file")
 _poll_folder_picker :: proc() {
-	picked := ""
-	purpose: _Picker_Purpose
-	sync.mutex_lock(&_picker.mu)
-	if _picker.ready {
-		picked  = strings.clone(_picker.path, context.temp_allocator)
-		purpose = _picker.purpose
-		_picker.ready = false
-	}
-	sync.mutex_unlock(&_picker.mu)
-	if picked == "" do return
+	picked, ok := _async_folder_picker_take(&_picker, context.temp_allocator)
+	if !ok do return
+	purpose := _picker_purpose
 
 	switch purpose {
 	case .Open_Project:
-		_set_buf(_hub.browse_path_buf[:], picked)
-		if engine.project_is_valid_dir(picked) {
+		widgets.buf_set(_hub.browse_path_buf[:], picked)
+		if engine.path_overlaps_engine_root(picked) {
+			_set_status("Cannot open the Haati Engine directory (or a subfolder of it) as a user project.", true)
+		} else if engine.project_is_valid_dir(picked) {
 			_try_open_project(picked)
 		} else {
 			_set_status("Selected folder has no haati.project or assets/ yet — click 'Open Folder' anyway if intentional.", false)
 		}
 	case .New_Project_Parent:
-		_set_buf(_hub.new_parent_buf[:], picked)
-		_set_buf(_hub.status_msg[:], "")
+		widgets.buf_set(_hub.new_parent_buf[:], picked)
+		widgets.buf_set(_hub.status_msg[:], "")
 	case .Workspace_Scan_Root:
-		_set_buf(_hub.workspace_dir_buf[:], picked)
+		widgets.buf_set(_hub.workspace_dir_buf[:], picked)
 		_save_hub_prefs(update_ws = true)
 		_refresh_launcher_and_workspace()
 	}
@@ -399,12 +488,12 @@ _poll_folder_picker :: proc() {
 project_hub_open_modal :: proc() {
 	_ensure_hub_init()
 	_refresh_launcher_and_workspace()
-	_set_buf(_hub.status_msg[:], "")
+	widgets.buf_set(_hub.status_msg[:], "")
 	_hub.modal_open         = true
 	_hub.modal_open_pending = true
 }
 
-@(menu_item={path="File/Project Hub (New & Open)...", order=-100, shortcut="Ctrl+Shift+O"})
+@(menu_item={path="File/Project Hub (New & Open)...", order=-100, shortcut="Ctrl+Alt+P"})
 file_project_hub_menu :: proc() {
 	project_hub_open_modal()
 }
@@ -521,7 +610,8 @@ _draw_project_card :: proc(
 ) {
 	p             := thm.palette()
 	st            := im.GetStyle()
-	needs_rebuild := exists_on_disk && relaunch_needs_project_rebuild(path)
+	meta          := _hub_get_proj_meta(path)
+	needs_rebuild := exists_on_disk && meta.needs_rebuild
 	sel_path      := _buf_str(_hub.selected_proj_path[:])
 	is_selected   := sel_path != "" && engine.paths_equal(sel_path, path)
 
@@ -632,7 +722,7 @@ _draw_project_card :: proc(
 				if engine.paths_equal(_buf_str(_hub.selected_proj_path[:]), path) {
 					_select_project("", "")
 				}
-				_refresh_launcher_and_workspace()
+				_hub.pending_refresh = true
 			}
 			widgets.tooltip("Remove from Recent Projects list (does not delete files on disk)")
 		}
@@ -669,11 +759,12 @@ _draw_selected_or_open_panel :: proc() {
 	cur_proj := engine.active_project_root()
 
 	if sel_path != "" {
-		exists     := os.is_dir(sel_path)
+		meta       := _hub_get_proj_meta(sel_path)
+		exists     := meta.exists
 		is_active  := cur_proj != "" && engine.paths_equal(cur_proj, sel_path)
-		main_scn   := exists ? engine.project_read_main_scene(sel_path, context.temp_allocator) : ""
-		has_odin   := exists && engine.project_dir_has_odin_code(sel_path)
-		slug       := engine.project_slug_from_name(sel_name != "" ? sel_name : filepath.base(sel_path), context.temp_allocator)
+		main_scn   := meta.main_scene
+		has_odin   := meta.has_odin
+		slug       := engine.project_slug_from_name(filepath.base(sel_path), context.temp_allocator)
 
 		widgets.text_coloredf(p.accent, "%s  Selected Project: %s", icons.ICON_MD_LAYERS, sel_name != "" ? sel_name : filepath.base(sel_path))
 		widgets.text_wrappedf("Path: %s", sel_path)
@@ -686,7 +777,7 @@ _draw_selected_or_open_panel :: proc() {
 
 		im.Spacing()
 		im.BeginDisabled(!exists || is_active)
-		needs_rb := exists && relaunch_needs_project_rebuild(sel_path)
+		needs_rb := exists && meta.needs_rebuild
 		act_lbl: cstring = is_active ? "Currently Active" : (needs_rb ? "Build & Launch Selected" : "Open Selected Project")
 		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.status_success, 0.28))
 		im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(p.status_success, 0.44))
@@ -749,18 +840,16 @@ _draw_new_project_studio :: proc(spacious: bool) {
 	im.PopStyleColor(1)
 	im.Spacing()
 
-	// Starter Template Selector (2x2 responsive grid when wide, stacked list when narrow!)
+	// Starter Template Selector: 2 honest, built-out options (side-by-side when wide, stacked when narrow)
 	Template_Info :: struct {
 		kind:  engine.Project_Template_Kind,
 		icon:  string,
 		title: string,
 		desc:  string,
 	}
-	templates := [4]Template_Info{
-		{.Standard_3D,         icons.ICON_MD_VIEW_IN_AR,     "3D Standard",         "Perspective camera, sun light & clean 3D scene."},
-		{.Destructible_CSG_3D, icons.ICON_MD_LAYERS,         "3D Destructible CSG", "Pre-wired for CAD/CSG blockout & SDF physics."},
-		{.Starter_2D,          icons.ICON_MD_GRID_4X4,       "2D Orthographic",     "Orthographic camera & Scene 2D workspace."},
-		{.Odin_Gameplay_3D,    icons.ICON_MD_CODE,           "Odin Gameplay 3D",    "Includes starter @component script & plugin deps."},
+	templates := [2]Template_Info{
+		{.Blank_Project,       icons.ICON_MD_VIEW_IN_AR, "Blank Project",       "Clean empty 3D scene (camera, sun light) and standard assets/ folders."},
+		{.Engine_Test_Sandbox, icons.ICON_MD_LAYERS,     "Engine Test Sandbox", "Lightweight test scene: CSG floor, test block, 2 PBR materials & starter script."},
 	}
 
 	widgets.text_disabled("Starter Template:")
@@ -951,6 +1040,7 @@ _draw_project_browser_pane :: proc() {
 
 		// Top Resizable List: Recent Projects
 		if im.BeginChild("##hub_recent_scroll", {0, top_h}, {.Borders}) {
+			widgets.apply_pending_scroll_zoom_if_hovered()
 			widgets.text_coloredf(p.text_primary, "%s  Recent Projects (%d)", icons.ICON_MD_HISTORY, len(rec_filtered))
 			im.Separator()
 			if len(rec_filtered) == 0 {
@@ -959,9 +1049,9 @@ _draw_project_browser_pane :: proc() {
 				im.PopStyleColor(1)
 			} else {
 				for r in rec_filtered {
-					exists := os.is_dir(r.path)
+					meta   := _hub_get_proj_meta(r.path)
 					is_act := cur_proj != "" && engine.paths_equal(cur_proj, r.path)
-					_draw_project_card("rec", r.name, r.path, r.ts, exists, is_act, can_remove = true)
+					_draw_project_card("rec", r.name, r.path, r.ts, meta.exists, is_act, can_remove = true)
 				}
 			}
 		}
@@ -973,6 +1063,7 @@ _draw_project_browser_pane :: proc() {
 
 		// Bottom Resizable List: Workspace Folder Sibling Projects
 		if im.BeginChild("##hub_ws_scroll", {0, 0}, {.Borders}) {
+			widgets.apply_pending_scroll_zoom_if_hovered()
 			im.PushTextWrapPos(0.0)
 			widgets.text_coloredf(p.text_primary, "%s  Workspace Projects (%d) — %s", icons.ICON_MD_FOLDER, len(ws_filtered), ws_dir_str)
 			im.PopTextWrapPos()
@@ -991,13 +1082,14 @@ _draw_project_browser_pane :: proc() {
 		im.EndChild()
 	} else {
 		if im.BeginChild("##hub_unified_scroll", {0, 0}, {.Borders}) {
+			widgets.apply_pending_scroll_zoom_if_hovered()
 			if _hub.list_filter != .Workspace_Only {
 				widgets.text_coloredf(p.text_primary, "%s  Recent Projects (%d)", icons.ICON_MD_HISTORY, len(rec_filtered))
 				im.Separator()
 				for r in rec_filtered {
-					exists := os.is_dir(r.path)
+					meta   := _hub_get_proj_meta(r.path)
 					is_act := cur_proj != "" && engine.paths_equal(cur_proj, r.path)
-					_draw_project_card("rec", r.name, r.path, r.ts, exists, is_act, can_remove = true)
+					_draw_project_card("rec", r.name, r.path, r.ts, meta.exists, is_act, can_remove = true)
 				}
 				if len(rec_filtered) == 0 {
 					widgets.text_wrapped("No matching recent projects.")
@@ -1023,6 +1115,10 @@ _draw_project_browser_pane :: proc() {
 		}
 		im.EndChild()
 	}
+	if _hub.pending_refresh {
+		_hub.pending_refresh = false
+		_refresh_launcher_and_workspace()
+	}
 }
 
 // =============================================================================
@@ -1042,13 +1138,19 @@ _draw_project_hub_contents :: proc(is_modal: bool) {
 	// Global-consistent `Ctrl + MouseWheel` (`75%..160%`) + `Ctrl + 0` reset to `100%`!
 	hov_any := im.IsWindowHovered(im.HoveredFlags_RootAndChildWindows | im.HoveredFlags_AllowWhenBlockedByActiveItem)
 	foc_any := im.IsWindowFocused(im.FocusedFlags_RootAndChildWindows)
+	hub_z_old := _hub.zoom
+	hub_z_new := hub_z_old
 	if z_delta, z_reset := wnd.consume_ctrl_wheel(hov_any, foc_any, 0.08); z_reset || z_delta != 0 {
 		next_z := z_reset ? f32(1.00) : clamp(_hub.zoom + z_delta, 0.75, 1.65)
 		if abs(next_z - _hub.zoom) > 0.004 {
 			_hub.zoom = next_z
+			hub_z_new = next_z
 			_save_hub_prefs()
+			widgets.apply_mouse_anchored_scroll_zoom(hub_z_old, hub_z_new)
 		}
 	}
+	hub_zoom_scope := widgets.scroll_zoom_push_step(hub_z_old, hub_z_new)
+	defer widgets.scroll_zoom_pop_step(hub_zoom_scope)
 
 	st := im.GetStyle()
 	im.PushFontFloat(nil, st.FontSizeBase * _hub.zoom)
@@ -1312,7 +1414,7 @@ _draw_project_hub_contents :: proc(is_modal: bool) {
 			}
 			im.SameLine(0, 8.0)
 			if im.Button("Reset to Default Parent Folder") {
-				_set_buf(_hub.workspace_dir_buf[:], _default_umbrella_dir(context.temp_allocator))
+				widgets.buf_set(_hub.workspace_dir_buf[:], _default_umbrella_dir(context.temp_allocator))
 				_save_hub_prefs(update_ws = true)
 				_refresh_launcher_and_workspace()
 			}
@@ -1332,6 +1434,10 @@ _draw_project_hub_contents :: proc(is_modal: bool) {
 		}
 		im.EndChild()
 	}
+	if _hub.pending_refresh {
+		_hub.pending_refresh = false
+		_refresh_launcher_and_workspace()
+	}
 }
 
 project_hub_draw_startup_screen :: proc() {
@@ -1348,7 +1454,7 @@ project_hub_draw_startup_screen :: proc() {
 }
 
 project_hub_draw_modal :: proc() {
-	if !_hub.modal_open do return
+	if !_hub.modal_open || widgets.dialog_is_open() || wnd.is_rename_dialog_open() do return
 	_ensure_hub_init()
 	if _hub.modal_open_pending || !im.IsPopupOpen("Project Hub##modal", {}) {
 		im.OpenPopup("Project Hub##modal", {})
@@ -1381,15 +1487,10 @@ project_hub_shutdown :: proc() {
 		engine.launcher_free_config(&_hub.launcher_cfg, runtime.default_allocator())
 		_clear_workspace_projects()
 		delete(_hub.workspace_projects)
+		_clear_proj_meta()
+		delete(_hub.proj_meta)
 	}
 	_hub = {}
 
-	sync.mutex_lock(&_picker.mu)
-	if _picker.path != "" {
-		delete(_picker.path, runtime.default_allocator())
-		_picker.path = ""
-	}
-	_picker.open  = false
-	_picker.ready = false
-	sync.mutex_unlock(&_picker.mu)
+	_async_folder_picker_clear(&_picker)
 }

@@ -9,7 +9,6 @@ package editor
 // instance from its prefab, would drop it.
 
 import "core:fmt"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import engine "../engine"
 import "undo"
@@ -56,10 +55,9 @@ component_add_to_selected :: proc(key: engine.TypeKey) {
 	if _, ok := engine.nested_scene_record_component_added(
 		t.scene, host_tH, t.local_id, comp_lid, type_guid, ptr, comp_tid,
 	); ok {
-		payload, merr := json.marshal(any{ptr, comp_tid}, {spec = .JSON}, context.temp_allocator)
-		if merr == nil {
+		if payload, tok := engine.tlv_encode_any(ptr, comp_tid, context.temp_allocator, engine.EXT_TYPE_KEY, type_guid); tok {
 			undo.record_component_added_on_instance(
-				t.scene, host_tH, t.local_id, comp_lid, type_guid, string(payload),
+				t.scene, host_tH, t.local_id, comp_lid, type_guid, payload,
 			)
 		}
 	}

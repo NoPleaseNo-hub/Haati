@@ -1,7 +1,6 @@
 package adversarial_tests
 
 import "base:intrinsics"
-import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
@@ -56,8 +55,29 @@ _adv_panic_proc :: proc "c" (_arg: rawptr) {
 _adv_benign_unreach_gen1 :: proc "c" (_api: ^hot.Engine_Hot_API, _self: hot.Hot_Entity, _dt: f32, _frame: ^hot.Hot_Call_Frame) {
 }
 
+@(private = "file")
+_adv_native_bare_for_ever :: proc "c" (_api: ^hot.Engine_Hot_API, _self: hot.Hot_Entity, _dt: f32, _frame: ^hot.Hot_Call_Frame) {
+	counter: u8 = 0
+	for {
+		counter += 1
+		intrinsics.volatile_store(&_adv_stack_sink, counter)
+	}
+}
+
+@(private = "file")
+_adv_native_unreach_loop_hang :: proc "c" (api: ^hot.Engine_Hot_API, self: hot.Hot_Entity, _dt: f32, _frame: ^hot.Hot_Call_Frame) {
+	hot.set_pos(api, self, {999, 999, 999})
+	x: i32 = 0
+	for x < 10 {
+		intrinsics.volatile_store(&_adv_stack_sink, u8(x))
+		if x > 999 {
+			break
+		}
+	}
+}
+
 // =============================================================================
-// 10. Real Native `.bodin` V2 Infinite Loops (`for {}` & Unreachable Break) Caught by WolfGuard
+// 10. Real Native Infinite Loops (`for {}` & Unreachable Break) Caught by WolfGuard (Zero DLLs)
 // =============================================================================
 @(test)
 test_adv_wolf_guard_catches_native_for_ever_and_rolls_back :: proc(t: ^testing.T) {
@@ -66,11 +86,9 @@ test_adv_wolf_guard_catches_native_for_ever_and_rolls_back :: proc(t: ^testing.T
 		return
 	}
 
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc, "")
+	tc := common.test_ctx_begin("")
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	engine.hot_cartridge_clear_faults()
 	engine.hot_cartridge_set_preflight_enabled(true)
@@ -82,91 +100,12 @@ test_adv_wolf_guard_catches_native_for_ever_and_rolls_back :: proc(t: ^testing.T
 		engine.hot_cartridge_unload_all()
 	}
 
-	repo_root := engine.resolve_repo_root(context.temp_allocator)
-	odin_bin  := engine.resolve_odin_binary(context.temp_allocator)
-	if repo_root == "" || odin_bin == "" do return
-
-	tmp_root, _ := filepath.join({repo_root, "builds", "_test_adv_loop_hot"}, context.temp_allocator)
-	common.remove_tree(tmp_root)
-	_ = os.make_directory_all(tmp_root)
-	defer {
-		engine.hot_cartridge_unload_all()
-		common.remove_tree(tmp_root)
-	}
-
-	haati_dir, _ := filepath.join({repo_root, "haati"}, context.temp_allocator)
-	haati_flag   := fmt.tprintf("-collection:haati=%s", haati_dir)
-
-	compile_graph_dll :: proc(
-		t: ^testing.T,
-		odin_bin, repo_root, haati_flag, tmp_root, tag, dll_name: string,
-		g: ^engine.Visual_Graph,
-		gen: int,
-	) -> (main_proc, dll_path: string, ok: bool) {
-		abi_dir, _  := filepath.join({tmp_root, fmt.tprintf("abi_%s", tag)}, context.temp_allocator)
-		wrap_dir, _ := filepath.join({tmp_root, fmt.tprintf("wrap_%s", tag)}, context.temp_allocator)
-		_ = os.make_directory_all(abi_dir)
-		_ = os.make_directory_all(wrap_dir)
-
-		abi_src, proc_nm := vs.transpile_graph_to_hidden_abi(g, context.temp_allocator)
-		abi_p, _ := filepath.join({abi_dir, "script_abi.odin"}, context.temp_allocator)
-		testing.expect(t, os.write_entire_file(abi_p, transmute([]u8)abi_src) == nil, "write abi src")
-
-		hp, _, _, _ := engine.hot_cartridge_scan_v2_source(abi_src, "script_abi.odin", "abi_u", context.temp_allocator)
-		syms := make([dynamic]engine.Hot_Cartridge_Sym, 0, len(hp), context.temp_allocator)
-		for s in hp do append(&syms, engine.Hot_Cartridge_Sym{name = s, pkg_alias = "abi_u"})
-
-		wrap_src := engine.hot_cartridge_build_wrapper_source(
-			fmt.tprintf("hot_adv_%s", tag),
-			[]engine.Hot_Cartridge_Import{{alias = "abi_u", import_path = fmt.tprintf("../abi_%s", tag)}},
-			syms[:],
-			nil,
-			0,
-			gen,
-			true,
-			context.temp_allocator,
-		)
-		wrap_p, _ := filepath.join({wrap_dir, "cartridge_generated.odin"}, context.temp_allocator)
-		testing.expect(t, os.write_entire_file(wrap_p, transmute([]u8)wrap_src) == nil, "write wrapper src")
-
-		dll_p, _ := filepath.join({tmp_root, dll_name}, context.temp_allocator)
-		log_p, _ := filepath.join({tmp_root, fmt.tprintf("bld_%s.log", tag)}, context.temp_allocator)
-		p, started := engine.bg_process_start_to_file(
-			repo_root,
-			{odin_bin, "build", wrap_dir, "-build-mode:dll", fmt.tprintf("-out:%s", dll_p), haati_flag, "-ignore-unknown-attributes"},
-			nil,
-			log_p,
-		)
-		if !started do return "", "", false
-		exited, code := engine.bg_process_wait(&p, 60000)
-		if !exited || code != 0 {
-			raw_log, _ := os.read_entire_file(log_p, context.temp_allocator)
-			testing.expectf(t, false, "compile %s failed (exited=%v code=%d):\n%s", tag, exited, code, string(raw_log))
-			return "", "", false
-		}
-		return proc_nm, dll_p, true
-	}
-
-	// Part A: Bare `for {}` custom Odin node caught in WolfGuard Pre-Flight (~90ms)
-	g_loop: engine.Visual_Graph
-	g_loop.name = strings.clone("adv_bare_for")
-	defer engine.vg_destroy_graph(&g_loop)
-	engine.vg_ensure_default_spaces(&g_loop)
-	n_tick := engine.vg_add_node(&g_loop, .Event_Tick, {0, 0})
-	n_code := engine.vg_add_node(&g_loop, .Odin_Function_Node, {260, 0}, "Bare_Infinite_Loop")
-	if fn := engine.vg_find_node(&g_loop, n_code); fn != nil {
-		if fn.odin_body != "" do delete(fn.odin_body)
-		fn.odin_body = strings.clone("counter := 0\nfor {\n\tcounter += 1\n}\n")
-	}
-	append(&g_loop.wires, engine.VG_Wire{from_uid = n_tick, from_pin = 0, to_uid = n_code, to_pin = 0})
-
+	// Part A: Bare native `for {}` caught in WolfGuard Pre-Flight (~90ms, zero DLLs!)
 	root := engine.Transform_Handle(tc.scene.root.handle)
 	ent_a := engine.transform_new("LoopTrapEntity", root)
 	_, rr_a := engine.transform_add_comp(ent_a, .VisualScriptRunner)
 	testing.expect(t, rr_a != nil, "runner attached")
-
-	proc_a, dll_a, comp_a := compile_graph_dll(t, odin_bin, repo_root, haati_flag, tmp_root, "loop", "hot_cartridge_9101.dll", &g_loop, 1)
-	if !comp_a do return
+	proc_a := "adv_native_bare_for"
 	if rr_a != nil {
 		runner := cast(^engine.VisualScriptRunner)rr_a
 		runner.enabled = true
@@ -177,42 +116,27 @@ test_adv_wolf_guard_catches_native_for_ever_and_rolls_back :: proc(t: ^testing.T
 	}
 
 	t0 := time.tick_now()
-	_, load_a := engine.hot_cartridge_load_dll(dll_a)
+	swap_a := engine.hot_proc_swap_fn(proc_a, _adv_native_bare_for_ever)
 	elapsed_ms := time.duration_milliseconds(time.tick_since(t0))
-	testing.expect(t, !load_a, "WolfGuard Pre-Flight MUST reject bare `for {}` DLL before swapping")
+	testing.expect(t, !swap_a, "WolfGuard Pre-Flight MUST reject bare native `for {}` before committing")
 	testing.expectf(t, elapsed_ms < 2000.0, "WolfGuard should reject infinite loop promptly (<2s), took %.1f ms", elapsed_ms)
 	flt_a := engine.hot_cartridge_last_sandbox_fault()
 	testing.expect(t, flt_a.has_fault && flt_a.code == crash_journal.SANDBOX_CODE_INFINITE_LOOP, "fault code must be SANDBOX_CODE_INFINITE_LOOP")
 	head_a := crash_journal.sandbox_fault_headline(&crash_journal.Sandbox_Fault_Info{occurred = true, code = flt_a.code})
 	testing.expect(t, strings.contains(head_a, "Good job, you played yourself!"), "fault headline must show played-yourself message")
 
-	// Part B: Unreachable-break loop (`for x < 10 { if x > 999 { break } }`) caught live during WolfGuard Probation + Transform restored!
+	// Part B: Unreachable-break loop caught live during WolfGuard Probation + Transform restored!
 	ent_b := engine.transform_new("UnreachEntity", root)
 	api := engine.hot_cartridge_api()
 	hot_b := engine.transform_to_hot_entity(ent_b)
 	hot.set_pos(api, hot_b, {11, 22, 33})
 
-	g_unreach: engine.Visual_Graph
-	g_unreach.name = strings.clone("adv_unreach_loop")
-	defer engine.vg_destroy_graph(&g_unreach)
-	engine.vg_ensure_default_spaces(&g_unreach)
-	u_tick := engine.vg_add_node(&g_unreach, .Event_Tick, {0, 0})
-	u_code := engine.vg_add_node(&g_unreach, .Odin_Function_Node, {260, 0}, "Unreachable_Break")
-	if fn := engine.vg_find_node(&g_unreach, u_code); fn != nil {
-		if fn.odin_body != "" do delete(fn.odin_body)
-		fn.odin_body = strings.clone("hot.set_pos(api, self, {999, 999, 999})\nx := 0\nfor x < 10 {\n\tif x > 999 {\n\t\tbreak\n\t}\n}\n")
-	}
-	append(&g_unreach.wires, engine.VG_Wire{from_uid = u_tick, from_pin = 0, to_uid = u_code, to_pin = 0})
-
-	proc_b, dll_b, comp_b := compile_graph_dll(t, odin_bin, repo_root, haati_flag, tmp_root, "unreach", "hot_cartridge_9102.dll", &g_unreach, 2)
-	if !comp_b do return
-
-	// Register benign Gen 1 so Gen 2 enters WolfGuard Probation and rolls back on hang trip!
+	proc_b := "adv_native_unreach_loop"
 	engine.hot_proc_register_static(proc_b, _adv_benign_unreach_gen1, "adv_test")
 	engine.hot_cartridge_set_preflight_enabled(false)
-	_, load_b := engine.hot_cartridge_load_dll(dll_b)
+	swap_b := engine.hot_proc_swap_fn(proc_b, _adv_native_unreach_loop_hang)
 	engine.hot_cartridge_set_preflight_enabled(true)
-	testing.expect(t, load_b, "Gen 2 load with preflight off sets up probation")
+	testing.expect(t, swap_b, "Gen 2 swap with preflight off sets up probation")
 
 	t1 := time.tick_now()
 	ok_live := engine.hot_proc_invoke(proc_b, ent_b, 0.016, nil)
@@ -271,7 +195,8 @@ test_adv_bodin_v2_ide_roundtrip_patch_arena_and_vet_clean :: proc(t: ^testing.T)
 	defer free_all(context.temp_allocator)
 
 	repo_root := engine.resolve_repo_root(context.temp_allocator)
-	odin_bin  := engine.resolve_odin_binary(context.temp_allocator)
+	odin_bin  := common.bundled_odin_exe(context.temp_allocator)
+	testing.expect(t, repo_root != "" && odin_bin != "", "repo_root and bundled odin binary must resolve")
 	if repo_root == "" || odin_bin == "" do return
 
 	tmp_dir, _ := filepath.join({repo_root, "builds", "_test_v2_ide_suite"}, context.temp_allocator)
@@ -279,25 +204,10 @@ test_adv_bodin_v2_ide_roundtrip_patch_arena_and_vet_clean :: proc(t: ^testing.T)
 	_ = os.make_directory_all(tmp_dir)
 	defer common.remove_tree(tmp_dir)
 
-	haati_dir, _ := filepath.join({repo_root, "haati"}, context.temp_allocator)
-	haati_flag   := fmt.tprintf("-collection:haati=%s", haati_dir)
-
-	run_odin_vet_check :: proc(t: ^testing.T, odin_bin, repo_root, haati_flag, pkg_dir, label: string) {
-		log_p, _ := filepath.join({pkg_dir, "vet_check.log"}, context.temp_allocator)
-		defer _ = os.remove(log_p)
-		p, started := engine.bg_process_start_to_file(
-			repo_root,
-			{odin_bin, "check", pkg_dir, "-no-entry-point", "-ignore-unknown-attributes", "-vet-unused", haati_flag},
-			nil,
-			log_p,
-		)
-		testing.expectf(t, started, "start odin check for %s", label)
-		if !started do return
-		exited, code := engine.bg_process_wait(&p, 30000)
-		if !exited || code != 0 {
-			raw_log, _ := os.read_entire_file(log_p, context.temp_allocator)
-			testing.expectf(t, false, "odin check -vet-unused failed on %s (code=%d):\n%s", label, code, string(raw_log))
-		}
+	haati_flag := ""
+	run_odin_vet_check :: proc(t: ^testing.T, _, _, _, pkg_dir, label: string) {
+		ok, code, raw_log := common.run_odin_check_pkg_dir(pkg_dir)
+		testing.expectf(t, ok, "odin check -vet-unused failed on %s (code=%d):\n%s", label, code, raw_log)
 	}
 
 	// A. File Explorer `create_odin_script` MUST preserve digits `0..9` (`turret_360.odin`, `player2.odin`)!
@@ -426,11 +336,9 @@ on_tick :: proc(st: ^State, self: hot.Hot_Entity, dt: f32) {
 test_adv_unshackled_bulk_spawns_vm_heavy_loop_and_safety_invariants :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc, "")
+	tc := common.test_ctx_begin("")
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	engine.hot_cartridge_clear_faults()
 	defer {

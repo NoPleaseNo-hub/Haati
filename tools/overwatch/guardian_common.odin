@@ -15,10 +15,24 @@ import "core:time"
 import ow "haati:engine/overwatch_ipc"
 
 // Writes `crash_autopsy_latest.md` + timestamped `crash_autopsy_<ms>.md` from RAM Vault black-box rings.
+// Extracts `--project=<path>` from Guardian restart_args (returns "" in `--no-project` mode).
+guardian_extract_project_root :: proc(cfg: Guardian_Config) -> string {
+	for ai := 0; ai < len(cfg.restart_args); ai += 1 {
+		a := cfg.restart_args[ai]
+		if strings.has_prefix(a, "--project=") {
+			return strings.trim_space(a[len("--project="):])
+		} else if a == "--project" && ai + 1 < len(cfg.restart_args) {
+			return strings.trim_space(cfg.restart_args[ai + 1])
+		}
+	}
+	return ""
+}
+
 write_blackbox_crash_autopsy :: proc(
 	hdr:           ^ow.Wolf_Guard_Vault_Header,
 	cfg:           Guardian_Config,
 	logs_base_dir: string,
+	project_root:  string,
 	exit_code:     u32,
 	hang_killed:   bool,
 	stall_ms:      f64,
@@ -30,16 +44,22 @@ write_blackbox_crash_autopsy :: proc(
 
 	scene_path := "(none)"
 	for _ in 0 ..< 8 {
-		mseq1 := intrinsics.atomic_load(&hdr.meta_seq)
+		mseq1 := intrinsics.atomic_load_explicit(&hdr.meta_seq, .Acquire)
 		if (mseq1 & 1) != 0 {
 			intrinsics.cpu_relax()
 			continue
 		}
 		plen := clamp(int(hdr.scene_path_len), 0, len(hdr.scene_path_buf))
+		cand_path := "(none)"
 		if plen > 0 {
-			scene_path = strings.clone(string(hdr.scene_path_buf[:plen]), context.temp_allocator)
+			cand_path = strings.clone(string(hdr.scene_path_buf[:plen]), context.temp_allocator)
 		}
-		if mseq1 == intrinsics.atomic_load(&hdr.meta_seq) do break
+		intrinsics.atomic_thread_fence(.Acquire)
+		if mseq1 == intrinsics.atomic_load_explicit(&hdr.meta_seq, .Acquire) {
+			scene_path = cand_path
+			break
+		}
+		intrinsics.cpu_relax()
 	}
 
 	stuck_phase := ow.Overwatch_Phase(intrinsics.atomic_load_explicit(&hdr.inflight_phase, .Acquire))
@@ -54,13 +74,13 @@ write_blackbox_crash_autopsy :: proc(
 		fmt.sbprintfln(&b, "- **Termination Reason:** Unexpected Engine Exit / Crash (Exit Code: `0x%08X` / `%d`)", exit_code, exit_code)
 	}
 	fmt.sbprintfln(&b, "- **Engine PID:** `%d` | **Guardian PID:** `%d`", cfg.editor_pid, os.get_pid())
-	fmt.sbprintfln(&b, "- **Active Scene:** `%s`", scene_path)
+	fmt.sbprintfln(&b, "- **Active Scene:** `%s`", ow.redact_report_path(scene_path, cfg.repo_root, project_root, context.temp_allocator))
 	fmt.sbprintfln(&b, "- **Last In-Flight Phase:** `%s` (`%s`)", ow.phase_name(stuck_phase), stuck_label != "" ? stuck_label : "-")
 	if spill.spilled {
 		fmt.sbprintfln(&b, "- **Emergency Disk Spill:** scene=`%s` (%d B), tabs=`%s` (%d B)",
-			spill.scene_file != "" ? spill.scene_file : "-",
+			spill.scene_file != "" ? ow.redact_report_path(spill.scene_file, cfg.repo_root, project_root, context.temp_allocator) : "-",
 			spill.scene_bytes_len,
-			spill.tabs_file != "" ? spill.tabs_file : "-",
+			spill.tabs_file != "" ? ow.redact_report_path(spill.tabs_file, cfg.repo_root, project_root, context.temp_allocator) : "-",
 			spill.tabs_bytes_len,
 		)
 	}
@@ -79,7 +99,7 @@ write_blackbox_crash_autopsy :: proc(
 		for i in 0 ..< ev_n {
 			ev := &ev_buf[i]
 			cat := ow.read_fixed_str(ev.category[:])
-			det := ow.read_fixed_str(ev.detail[:])
+			det := ow.redact_report_text(ow.read_fixed_str(ev.detail[:]), cfg.repo_root, project_root, context.temp_allocator)
 			fmt.sbprintfln(&b, "| `%.2fs` | `#%d` | `%s` | %s | %s |",
 				ev.elapsed_ms / 1000.0,
 				ev.frame_number,
@@ -150,7 +170,7 @@ write_blackbox_crash_autopsy :: proc(
 		fmt.sbprintln(&b, "## 3. Captured Stack / Fault Log")
 		fmt.sbprintln(&b)
 		fmt.sbprintln(&b, "```text")
-		fmt.sbprintln(&b, strings.trim_right_space(attached_log))
+		fmt.sbprintln(&b, strings.trim_right_space(ow.redact_report_text(attached_log, cfg.repo_root, project_root, context.temp_allocator)))
 		fmt.sbprintln(&b, "```")
 	}
 
@@ -175,10 +195,11 @@ guardian_handle_crash_and_resurrect :: proc(
 	if m == nil || m.header == nil do return
 	hdr := m.header
 
+	crashed_proj := guardian_extract_project_root(cfg)
 	rec_dir, _ := filepath.join({logs_base_dir, "logs", "recovery"}, context.temp_allocator)
 	reason_tag := was_hang_kill ? "hang" : "crash"
-	spill := ow.spill_vault_recovery_to_disk(m.view, rec_dir, reason_tag, 3, context.temp_allocator)
-	write_blackbox_crash_autopsy(hdr, cfg, logs_base_dir, exit_code, was_hang_kill, hang_stall_ms, hang_excerpt, spill)
+	spill := ow.spill_vault_recovery_to_disk(m.view, rec_dir, reason_tag, 3, context.temp_allocator, crashed_proj, cfg.repo_root)
+	write_blackbox_crash_autopsy(hdr, cfg, logs_base_dir, crashed_proj, exit_code, was_hang_kill, hang_stall_ms, hang_excerpt, spill)
 
 	if cfg.restart_exe == "" {
 		ow.raw_shm_unlink(cfg.vault_name)
@@ -209,17 +230,21 @@ guardian_handle_crash_and_resurrect :: proc(
 	next_streak  := in_window ? (prev_streak + 1) : 1
 
 	env := make([dynamic]string, context.temp_allocator)
+	_has_prefix_ci :: proc(kv, pref: string) -> bool {
+		return len(kv) >= len(pref) && strings.equal_fold(kv[:len(pref)], pref)
+	}
 	if cur, err := os.environ(context.temp_allocator); err == nil {
 		for kv in cur {
-			if strings.has_prefix(kv, "MH_RELAUNCH_PID=") ||
-			   strings.has_prefix(kv, "MH_RELAUNCH_SEQ=") ||
-			   strings.has_prefix(kv, "MH_SHM_NAME=") ||
-			   strings.has_prefix(kv, "MH_SHM_HANDOFF=") ||
-			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_VAULT=") ||
-			   strings.has_prefix(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") ||
-			   strings.has_prefix(kv, "HAATI_WD_COOLDOWN_EPOCH=") ||
-			   strings.has_prefix(kv, "HAATI_WD_CRASH_STREAK=") ||
-			   strings.has_prefix(kv, "HAATI_WD_SAFE_HUB=") {
+			if _has_prefix_ci(kv, "MH_RELAUNCH_PID=") ||
+			   _has_prefix_ci(kv, "MH_RELAUNCH_SEQ=") ||
+			   _has_prefix_ci(kv, "MH_SHM_NAME=") ||
+			   _has_prefix_ci(kv, "MH_SHM_HANDOFF=") ||
+			   _has_prefix_ci(kv, "MH_PROJECT_REBUILT=") ||
+			   _has_prefix_ci(kv, "HAATI_WOLF_GUARD_VAULT=") ||
+			   _has_prefix_ci(kv, "HAATI_WOLF_GUARD_EXIT_CODE=") ||
+			   _has_prefix_ci(kv, "HAATI_WD_COOLDOWN_EPOCH=") ||
+			   _has_prefix_ci(kv, "HAATI_WD_CRASH_STREAK=") ||
+			   _has_prefix_ci(kv, "HAATI_WD_SAFE_HUB=") {
 				continue
 			}
 			append(&env, kv)
@@ -249,10 +274,17 @@ guardian_handle_crash_and_resurrect :: proc(
 	}
 
 	intrinsics.atomic_store(&hdr.consumed, 0)
+	res_workdir := cfg.repo_root
+	if res_workdir == "" {
+		prev_alloc := context.allocator
+		context.allocator = context.temp_allocator
+		res_workdir = filepath.dir(cfg.restart_exe)
+		context.allocator = prev_alloc
+	}
 	p_res, serr := os.process_start({
 		command     = cmd[:],
 		env         = env[:],
-		working_dir = filepath.dir(cfg.restart_exe),
+		working_dir = res_workdir,
 	})
 	if serr != nil {
 		ow.raw_shm_unlink(cfg.vault_name)

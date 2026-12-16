@@ -31,18 +31,18 @@ _type_owns_heap :: proc(ti: ^runtime.Type_Info, depth := 0) -> bool {
 	base := runtime.type_info_base(ti)
 
 	#partial switch v in base.variant {
-	case runtime.Type_Info_Dynamic_Array:
+	case ^runtime.Type_Info_Dynamic_Array:
 		return true
-	case runtime.Type_Info_Map:
+	case ^runtime.Type_Info_Map:
 		return true
-	case runtime.Type_Info_String:
+	case ^runtime.Type_Info_String:
 		return true
-	case runtime.Type_Info_Slice:
+	case ^runtime.Type_Info_Slice:
 		// A slice may point at borrowed storage, so it is not owning by itself.
 		return false
-	case runtime.Type_Info_Array:
+	case ^runtime.Type_Info_Array:
 		return _type_owns_heap(v.elem, depth + 1)
-	case runtime.Type_Info_Struct:
+	case ^runtime.Type_Info_Struct:
 		for i in 0 ..< int(v.field_count) {
 			// Runtime-only fields are still owned, so they are NOT skipped here:
 			// json:"-" means "not serialized", not "not allocated".
@@ -55,11 +55,9 @@ _type_owns_heap :: proc(ti: ^runtime.Type_Info, depth := 0) -> bool {
 
 @(test)
 test_every_owning_type_has_cleanup :: proc(t: ^testing.T) {
-	tc_mem := new(TestCtx)
-	defer free(tc_mem)
-	setup(tc_mem, "")
+	tc_mem := test_ctx_begin("")
 	context.user_ptr = &tc_mem.uc
-	defer teardown(tc_mem)
+	defer test_ctx_end(tc_mem)
 
 	missing := make([dynamic]string, context.temp_allocator)
 
@@ -94,11 +92,9 @@ test_every_owning_type_has_cleanup :: proc(t: ^testing.T) {
 // than once with no intervening allocation.
 @(test)
 test_cleanup_is_idempotent :: proc(t: ^testing.T) {
-	tc_mem := new(TestCtx)
-	defer free(tc_mem)
-	setup(tc_mem, "")
+	tc_mem := test_ctx_begin("")
 	context.user_ptr = &tc_mem.uc
-	defer teardown(tc_mem)
+	defer test_ctx_end(tc_mem)
 
 	tH := engine.transform_new("A")
 	_, ptr := engine.transform_add_comp(tH, .MeshRenderer)

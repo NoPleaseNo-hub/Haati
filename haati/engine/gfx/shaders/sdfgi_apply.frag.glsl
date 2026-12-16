@@ -11,24 +11,15 @@ layout(set = 2, binding = 2) uniform sampler2D u_sdfgi_vis;
 layout(set = 2, binding = 3) uniform sampler2D u_sdfgi_meta;
 layout(set = 2, binding = 4) uniform sampler3D u_world_sdf_near;
 layout(set = 2, binding = 5) uniform sampler3D u_world_sdf_far;
+layout(set = 2, binding = 6) uniform sampler2D u_bent_norm;
 
-struct BrickGeom {
-    uvec4 occ_coord;
-    vec4  albedo_rough;
-    vec4  emissive_pad;
-};
-struct BrickRad {
-    vec4  face_rad[6];
-};
-layout(std430, set = 2, binding = 6) readonly buffer SuperGrid    { uvec2     bm_super[]; };
-layout(std430, set = 2, binding = 7) readonly buffer BrickGrid    { uint      bm_grid[];  };
-layout(std430, set = 2, binding = 8) readonly buffer BrickGeomBuf { BrickGeom bm_geom[];  };
-layout(std430, set = 2, binding = 9) readonly buffer BrickRadBuf  { BrickRad  bm_rad[];   };
+#include "gi_common.glsl"
+#include "brickmap_common.glsl"
 
-struct LumenEmitter {
-    vec4 pos_radius;
-    vec4 rad_kind;
-};
+layout(std430, set = 2, binding = 7)  readonly buffer SuperGrid    { uvec2     bm_super[]; };
+layout(std430, set = 2, binding = 8)  readonly buffer BrickGrid    { uint      bm_grid[];  };
+layout(std430, set = 2, binding = 9)  readonly buffer BrickGeomBuf { BrickGeom bm_geom[];  };
+layout(std430, set = 2, binding = 10) readonly buffer BrickRadBuf  { BrickRad  bm_rad[];   };
 
 layout(set = 3, binding = 0) uniform SDFGIApplyUBO {
     mat4  u_inv_proj;
@@ -42,78 +33,14 @@ layout(set = 3, binding = 0) uniform SDFGIApplyUBO {
     vec4  sdf_far_origin_step;  // xyz = far origin, w = far step
     vec4  bm_origin_voxel;      // xyz = brickmap min origin, w = voxel size
     vec4  bm_info;              // x = active (>0.5), y = brick_count, z = inv_voxel, w = unused
-    vec4  gi_params;            // x = emitter_count, y = normal_bias, z = view_bias, w = frame_idx
+    vec4  gi_params;            // x = emitter_count, y = normal_bias, z = view_bias, w = has_bent_norm (>0.5)
     vec4  cam_pos;
     LumenEmitter emitters[32];
 };
 
 layout(location = 0) out vec4 out_color;
 
-int pos_mod(int a, int n) {
-    int m = a % n;
-    return m < 0 ? (m + n) : m;
-}
-
-vec2 oct_sign_nz(vec2 v) {
-    return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
-}
-
-vec2 oct_encode(vec3 n) {
-    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
-    vec2 p = n.xy / max(l1, 1e-6);
-    if (n.z < 0.0) {
-        p = (vec2(1.0) - abs(p.yx)) * oct_sign_nz(p);
-    }
-    return p;
-}
-
-vec3 view_pos_fast(vec2 tex_uv, float raw_d) {
-    vec2 ndc_xy = vec2(tex_uv.x * 2.0 - 1.0, 1.0 - tex_uv.y * 2.0);
-    float w_den = u_inv_proj[2][3] * raw_d + u_inv_proj[3][3];
-    float inv_w = 1.0 / (abs(w_den) > 1e-6 ? w_den : 1e-6);
-    return vec3(
-        (u_inv_proj[0][0] * ndc_xy.x + u_inv_proj[2][0] * raw_d + u_inv_proj[3][0]) * inv_w,
-        (u_inv_proj[1][1] * ndc_xy.y + u_inv_proj[2][1] * raw_d + u_inv_proj[3][1]) * inv_w,
-        (u_inv_proj[2][2] * raw_d + u_inv_proj[3][2]) * inv_w
-    );
-}
-
-vec3 view_pos_at_px(vec2 px_i, out float raw_d) {
-    vec2 clamped = clamp(px_i, vec2(0.0), max(full_size.xy - vec2(1.0), vec2(0.0)));
-    vec2 tex_uv = (clamped + vec2(0.5)) * full_size.zw;
-    raw_d = texture(u_depth, tex_uv).r;
-    return view_pos_fast(tex_uv, raw_d);
-}
-
-vec3 reconstruct_view_normal(vec2 center_px, vec3 P) {
-    float dr, dl, dt, db;
-    vec3 Pr = view_pos_at_px(center_px + vec2( 1.0,  0.0), dr);
-    vec3 Pl = view_pos_at_px(center_px + vec2(-1.0,  0.0), dl);
-    vec3 Pt = view_pos_at_px(center_px + vec2( 0.0, -1.0), dt);
-    vec3 Pb = view_pos_at_px(center_px + vec2( 0.0,  1.0), db);
-    vec3 dx = (center_px.x <= 0.5) ? (Pr - P)
-            : ((center_px.x >= full_size.x - 1.5) ? (P - Pl)
-            : ((abs(Pr.z - P.z) < abs(P.z - Pl.z)) ? (Pr - P) : (P - Pl)));
-    vec3 dy = (center_px.y <= 0.5) ? (Pb - P)
-            : ((center_px.y >= full_size.y - 1.5) ? (P - Pt)
-            : ((abs(Pb.z - P.z) < abs(P.z - Pt.z)) ? (Pb - P) : (P - Pt)));
-    float lx2 = dot(dx, dx);
-    float ly2 = dot(dy, dy);
-    float p2  = dot(P, P);
-    vec3 fallback_n = (p2 > 1e-12) ? (-P * inversesqrt(p2)) : vec3(0.0, 0.0, 1.0);
-    if (lx2 <= 1e-28 || ly2 <= 1e-28) return fallback_n;
-    vec3 n = cross(dx * inversesqrt(lx2), dy * inversesqrt(ly2));
-    float l2 = dot(n, n);
-    if (l2 <= 1e-8) return fallback_n;
-    n *= inversesqrt(l2);
-    if (dot(n, P) > 0.0) n = -n;
-    return n;
-}
-
-float view_z_from_depth(float d) {
-    float w_den = u_inv_proj[2][3] * d + u_inv_proj[3][3];
-    return (u_inv_proj[2][2] * d + u_inv_proj[3][2]) / (abs(w_den) > 1e-6 ? w_den : 1e-6);
-}
+#include "screen_common.glsl"
 
 float sample_sdf_dist_only(vec3 wp) {
     if (sdf_info.x <= 0.5) return 100.0;
@@ -128,59 +55,8 @@ float sample_sdf_dist_only(vec3 wp) {
     return 100.0;
 }
 
-const ivec3 BM_VOX_DIM   = ivec3(512, 256, 512);
-const ivec3 BM_BRICK_DIM = ivec3(128, 64, 128);
-const ivec3 BM_SUPER_DIM = ivec3(32, 16, 32);
-
-bool brick_bit_is_set(uvec2 occ, int bit) {
-    return (bit < 32) ? (((occ.x >> uint(bit)) & 1u) != 0u) : (((occ.y >> uint(bit - 32)) & 1u) != 0u);
-}
-
-float slab_exit_t_axis(vec3 ro_v, vec3 rd, vec3 inv_rd, ivec3 iv, int cell_sz, out int out_axis) {
-    ivec3 cmin = (iv / cell_sz) * cell_sz;
-    vec3 bnd = vec3(cmin) + vec3(
-        rd.x >= 0.0 ? float(cell_sz) : 0.0,
-        rd.y >= 0.0 ? float(cell_sz) : 0.0,
-        rd.z >= 0.0 ? float(cell_sz) : 0.0
-    );
-    float tx = abs(rd.x) > 1e-6 ? (bnd.x - ro_v.x) * inv_rd.x : 1e30;
-    float ty = abs(rd.y) > 1e-6 ? (bnd.y - ro_v.y) * inv_rd.y : 1e30;
-    float tz = abs(rd.z) > 1e-6 ? (bnd.z - ro_v.z) * inv_rd.z : 1e30;
-    if (tx <= ty && tx <= tz) { out_axis = 0; return max(tx, 0.0); }
-    if (ty <= tz) { out_axis = 1; return max(ty, 0.0); }
-    out_axis = 2;
-    return max(tz, 0.0);
-}
-
-bool bm_point_is_solid(vec3 wp) {
-    if (bm_info.x <= 0.5) return false;
-    ivec3 iv = ivec3(floor((wp - bm_origin_voxel.xyz) * bm_info.z));
-    if (any(lessThan(iv, ivec3(0))) || any(greaterThanEqual(iv, BM_VOX_DIM))) return false;
-    ivec3 bc = iv >> 2;
-    ivec3 sc = bc >> 2;
-    int s_idx = (sc.z * BM_SUPER_DIM.y + sc.y) * BM_SUPER_DIM.x + sc.x;
-    uvec2 sm = bm_super[s_idx];
-    int s_bit = ((bc.z & 3) << 4) | ((bc.y & 3) << 2) | (bc.x & 3);
-    if (!brick_bit_is_set(sm, s_bit)) return false;
-    uint bm_gi = uint((bc.z * BM_BRICK_DIM.y + bc.y) * BM_BRICK_DIM.x + bc.x);
-    uint bi1 = (bm_grid[bm_gi >> 1u] >> ((bm_gi & 1u) * 16u)) & 0xFFFFu;
-    if (bi1 == 0u) return false;
-    int vbit = ((iv.z & 3) << 4) | ((iv.y & 3) << 2) | (iv.x & 3);
-    return brick_bit_is_set(bm_geom[bi1 - 1u].occ_coord.xy, vbit);
-}
-
-vec3 bm_safe_ray_origin(vec3 P, vec3 N, vec3 V, float bias, out bool out_in_air) {
-    vec3 c0 = P + N * bias;
-    if (!bm_point_is_solid(c0)) { out_in_air = true; return c0; }
-    vec3 c1 = P + N * 0.08 + V * 0.14;
-    if (!bm_point_is_solid(c1)) { out_in_air = true; return c1; }
-    vec3 c2 = P + N * 0.04 + V * 0.24;
-    if (!bm_point_is_solid(c2)) { out_in_air = true; return c2; }
-    vec3 c3 = P + V * 0.30;
-    if (!bm_point_is_solid(c3)) { out_in_air = true; return c3; }
-    out_in_air = false;
-    return c1;
-}
+#define BM_INCLUDE_TRACE_HELPERS
+#include "brickmap_common.glsl"
 
 bool trace_brickmap_local_contact(vec3 ro_world, vec3 rd, float max_dist_m, out vec3 out_rad) {
     out_rad = vec3(0.0);
@@ -217,7 +93,7 @@ bool trace_brickmap_local_contact(vec3 ro_world, vec3 rd, float max_dist_m, out 
             } else {
                 uint bm_gi = uint((bc.z * BM_BRICK_DIM.y + bc.y) * BM_BRICK_DIM.x + bc.x);
                 uint bi1 = (bm_grid[bm_gi >> 1u] >> ((bm_gi & 1u) * 16u)) & 0xFFFFu;
-                if (bi1 == 0u) {
+                if (bi1 == 0u || bi1 > uint(max(bm_info.y, 0.0))) {
                     step_sz = 4;
                 } else {
                     uint bi = bi1 - 1u;
@@ -229,7 +105,7 @@ bool trace_brickmap_local_contact(vec3 ro_world, vec3 rd, float max_dist_m, out 
                             return true;
                         }
                         int face = enter_axis * 2 + (rd[enter_axis] > 0.0 ? 1 : 0);
-                        vec4 fr = bm_rad[bi].face_rad[face];
+                        vec4 fr = unpack_face_rad(bm_rad[bi].face_rad[face]);
                         // Never borrow sunlit exterior faces onto an unexposed interior corner seam.
                         vec3 hit_r = (fr.a >= 0.5) ? (max(fr.rgb, vec3(0.0)) * 0.55) : vec3(0.0);
                         out_rad = hit_r / (vec3(1.0) + hit_r * 0.25);
@@ -240,79 +116,11 @@ bool trace_brickmap_local_contact(vec3 ro_world, vec3 rd, float max_dist_m, out 
             }
         }
         int next_axis = 0;
-        float t_exit = slab_exit_t_axis(ro_v, rd, inv_rd, iv, step_sz, next_axis);
+        float t_exit = bm_slab_exit_t(ro_v, rd, inv_rd, iv, step_sz, next_axis);
         t_cur = max(t_exit + 1e-3, t_cur + 0.03);
         enter_axis = next_axis;
     }
     return false;
-}
-
-float slab_exit_t(vec3 ro_v, vec3 rd, vec3 inv_rd, ivec3 iv, int cell_sz) {
-    ivec3 cmin = (iv / cell_sz) * cell_sz;
-    vec3 bnd = vec3(cmin) + vec3(
-        rd.x >= 0.0 ? float(cell_sz) : 0.0,
-        rd.y >= 0.0 ? float(cell_sz) : 0.0,
-        rd.z >= 0.0 ? float(cell_sz) : 0.0
-    );
-    float tx = abs(rd.x) > 1e-6 ? (bnd.x - ro_v.x) * inv_rd.x : 1e30;
-    float ty = abs(rd.y) > 1e-6 ? (bnd.y - ro_v.y) * inv_rd.y : 1e30;
-    float tz = abs(rd.z) > 1e-6 ? (bnd.z - ro_v.z) * inv_rd.z : 1e30;
-    return max(min(tx, min(ty, tz)), 0.0);
-}
-
-float segment_brickmap_visible(vec3 p_surf, vec3 p_probe, bool skip_emissive) {
-    vec3 seg = p_probe - p_surf;
-    float seg_len = length(seg);
-    if (seg_len <= 0.04) return 1.0;
-    vec3 rd = seg / seg_len;
-    float inv_vx = bm_info.z;
-    vec3 ro_v = (p_surf - bm_origin_voxel.xyz) * inv_vx;
-    float t_cur = 0.02;
-    float t_end = max(seg_len - 0.04, 0.0) * inv_vx;
-    if (t_end <= t_cur) return 1.0;
-
-    vec3 inv_rd = vec3(
-        abs(rd.x) > 1e-6 ? (1.0 / rd.x) : 1e30,
-        abs(rd.y) > 1e-6 ? (1.0 / rd.y) : 1e30,
-        abs(rd.z) > 1e-6 ? (1.0 / rd.z) : 1e30
-    );
-
-    for (int step = 0; step < 48; ++step) {
-        if (t_cur >= t_end) break;
-        vec3 p = ro_v + rd * t_cur;
-        ivec3 iv = ivec3(floor(p));
-        if (any(lessThan(iv, ivec3(0))) || any(greaterThanEqual(iv, BM_VOX_DIM))) break;
-        ivec3 bc = iv >> 2;
-        ivec3 sc = bc >> 2;
-        int s_idx = (sc.z * BM_SUPER_DIM.y + sc.y) * BM_SUPER_DIM.x + sc.x;
-        uvec2 sm = bm_super[s_idx];
-        int step_sz = 1;
-        if ((sm.x | sm.y) == 0u) {
-            step_sz = 16;
-        } else {
-            int s_bit = ((bc.z & 3) << 4) | ((bc.y & 3) << 2) | (bc.x & 3);
-            if (!brick_bit_is_set(sm, s_bit)) {
-                step_sz = 4;
-            } else {
-                uint bm_gi = uint((bc.z * BM_BRICK_DIM.y + bc.y) * BM_BRICK_DIM.x + bc.x);
-                uint bi1 = (bm_grid[bm_gi >> 1u] >> ((bm_gi & 1u) * 16u)) & 0xFFFFu;
-                if (bi1 == 0u) {
-                    step_sz = 4;
-                } else {
-                    if (!skip_emissive || bm_geom[bi1 - 1u].emissive_pad.w < 0.5) {
-                        uvec2 occ = bm_geom[bi1 - 1u].occ_coord.xy;
-                        int vbit = ((iv.z & 3) << 4) | ((iv.y & 3) << 2) | (iv.x & 3);
-                        if (brick_bit_is_set(occ, vbit)) {
-                            return 0.0;
-                        }
-                    }
-                    step_sz = 1;
-                }
-            }
-        }
-        t_cur = max(slab_exit_t(ro_v, rd, inv_rd, iv, step_sz) + 1e-3, t_cur + 0.05);
-    }
-    return 1.0;
 }
 
 float segment_wall_visibility(vec3 p_surf, vec3 p_probe) {
@@ -335,7 +143,7 @@ float segment_wall_visibility(vec3 p_surf, vec3 p_probe) {
     return smoothstep(0.0, 0.10, min_d);
 }
 
-vec3 sample_sdfgi_cascade(int cascade, vec3 P_world, vec3 N_world, vec3 V_world, out float out_alpha) {
+vec3 sample_sdfgi_cascade(int cascade, vec3 P_world, vec3 N_world, vec3 N_lookup, vec3 V_world, out float out_alpha) {
     out_alpha = 0.0;
     float sp = (cascade == 0) ? spacings.x : spacings.y;
     ivec3 org = origin_cell[cascade].xyz;
@@ -361,7 +169,7 @@ vec3 sample_sdfgi_cascade(int cascade, vec3 P_world, vec3 N_world, vec3 V_world,
     vec3 vis_start = (bm_info.x > 0.5)
         ? bm_safe_ray_origin(P_world, N_world, V_world, 0.14, vis_air)
         : (P_world + N_world * 0.14 + V_world * 0.06);
-    vec2 n_oct = oct_encode(N_world) * 0.5 + 0.5;
+    vec2 n_oct = oct_encode(N_lookup) * 0.5 + 0.5;
 
     vec3 sum_irr = vec3(0.0);
     float sum_w = 0.0;
@@ -430,8 +238,11 @@ vec3 sample_sdfgi_cascade(int cascade, vec3 P_world, vec3 N_world, vec3 V_world,
         }
     }
 
+    if (sum_w <= 1e-4) {
+        out_alpha = 0.0;
+        return vec3(0.0);
+    }
     out_alpha = border_fade;
-    if (sum_w <= 1e-4) return vec3(0.0);
     vec3 avg_sqrt = sum_irr / sum_w;
     return avg_sqrt * avg_sqrt;
 }
@@ -455,16 +266,19 @@ float trace_screen_shadow(vec3 ro_world, vec3 L_dir, float max_dist) {
     return 1.0;
 }
 
-vec3 eval_dynamic_emitters(vec3 P_world, vec3 N_world, int n_emit) {
+vec3 eval_dynamic_emitters(vec3 P_world, vec3 N_world, vec3 V_world, int n_emit) {
     float near_step = max(sdf_near_origin_step.w, 0.1);
     vec3 sh_origin_sdf = P_world + N_world * max(near_step * 0.85, 0.22);
     vec3 sh_origin_ss  = P_world + N_world * 0.05;
     float sh_min_step  = max(near_step * 0.45, 0.10);
     float slab_margin  = near_step * 0.30;
+    bool em_in_air = true;
+    vec3 p_start = (bm_info.x > 0.5) ? bm_safe_ray_origin(P_world, N_world, V_world, 0.14, em_in_air) : (P_world + N_world * 0.14);
     vec3 emit_gi = vec3(0.0);
 
     for (int ei = 0; ei < n_emit; ++ei) {
-        vec3 to_light = emitters[ei].pos_radius.xyz - P_world;
+        vec3 em_pos = emitters[ei].pos_radius.xyz;
+        vec3 to_light = em_pos - P_world;
         float radius = max(emitters[ei].pos_radius.w, 0.35);
         float d2 = dot(to_light, to_light);
         if (d2 >= radius * radius) continue;
@@ -487,8 +301,29 @@ vec3 eval_dynamic_emitters(vec3 P_world, vec3 N_world, int n_emit) {
         }
         if (vis > 0.01 && dist > src_r + 0.15) {
             if (bm_info.x > 0.5) {
-                vec3 end_pt = emitters[ei].pos_radius.xyz - L * max(src_r * 1.45, 0.45);
-                vis = min(vis, segment_brickmap_visible(P_world + N_world * 0.16, end_pt, true));
+                vec3 to_e = em_pos - p_start;
+                float dist_e = length(to_e);
+                float trace_len = dist_e - max(src_r * 1.15, 0.35);
+                if (em_in_air) {
+                    if (trace_len > 0.15 && dot(to_e, L) > 0.0) {
+                        vec3 end_pt = p_start + (to_e / max(dist_e, 1e-4)) * trace_len;
+                        vis = min(vis, segment_brickmap_visible(p_start, end_pt, true));
+                    }
+                } else if (sdf_info.x > 0.5) {
+                    float sh_end = max(dist - max(src_r * 1.10, 0.32), 0.12);
+                    float t_s = max(near_step * 0.55, 0.14);
+                    for (int s = 0; s < 12; ++s) {
+                        if (t_s >= sh_end) break;
+                        float sd = sample_sdf_dist_only(sh_origin_sdf + L * t_s);
+                        float sd_eff = sd - slab_margin;
+                        if (sd_eff <= 0.0) { vis = 0.0; break; }
+                        vis = min(vis, clamp(4.2 * sd_eff / max(t_s, 0.15), 0.0, 1.0));
+                        if (vis <= 0.01) break;
+                        t_s += max(sd * 0.85, sh_min_step);
+                    }
+                } else {
+                    vis = 0.0;
+                }
             } else if (sdf_info.x > 0.5) {
                 float sh_end = max(dist - max(src_r * 1.10, 0.32), 0.12);
                 float t_s = max(near_step * 0.55, 0.14);
@@ -523,51 +358,82 @@ void main() {
     float depth_key = clamp(max(-P_view.z, 0.15) / 100.0, 0.0, 1.0);
     vec3 N_view = reconstruct_view_normal(center_px, P_view);
     vec3 P_world = (u_inv_view * vec4(P_view, 1.0)).xyz;
-    vec3 N_world = normalize((u_inv_view * vec4(N_view, 0.0)).xyz);
-    vec3 V_world = normalize(cam_pos.xyz - P_world);
+    vec3 nw_raw = (u_inv_view * vec4(N_view, 0.0)).xyz;
+    float nw_l2 = dot(nw_raw, nw_raw);
+    vec3 N_world = (nw_l2 > 1e-10) ? (nw_raw * inversesqrt(nw_l2)) : vec3(0.0, 1.0, 0.0);
+    vec3 vw_raw = cam_pos.xyz - P_world;
+    float vw_l2 = dot(vw_raw, vw_raw);
+    vec3 V_world = (vw_l2 > 1e-10) ? (vw_raw * inversesqrt(vw_l2)) : vec3(0.0, 0.0, 1.0);
+
+    // Steer octahedral irradiance lookup with GTAO bent normal for crisp crevice directionality
+    // while keeping geometric N_world for bias & front-plane anti-leak gating.
+    vec3 N_lookup = N_world;
+    if (gi_params.w > 0.5) {
+        vec3 bn_vs = textureLod(u_bent_norm, frag_uv, 0.0).xyz;
+        if (dot(bn_vs, bn_vs) > 1e-4) {
+            vec3 nb_raw = (u_inv_view * vec4(bn_vs, 0.0)).xyz;
+            float nb_l2 = dot(nb_raw, nb_raw);
+            if (nb_l2 > 1e-10) {
+                vec3 N_bent_w = nb_raw * inversesqrt(nb_l2);
+                if (dot(N_bent_w, N_world) > 0.05) {
+                    vec3 m_lk = mix(N_world, N_bent_w, 0.55);
+                    float m_l2 = dot(m_lk, m_lk);
+                    if (m_l2 > 1e-10) N_lookup = m_lk * inversesqrt(m_l2);
+                }
+            }
+        }
+    }
 
     float a0 = 0.0;
-    vec3 c0 = sample_sdfgi_cascade(0, P_world, N_world, V_world, a0);
+    vec3 c0 = sample_sdfgi_cascade(0, P_world, N_world, N_lookup, V_world, a0);
     vec3 gi = c0;
     if (a0 < 0.99) {
         float a1 = 0.0;
-        vec3 c1 = sample_sdfgi_cascade(1, P_world, N_world, V_world, a1);
+        vec3 c1 = sample_sdfgi_cascade(1, P_world, N_world, N_lookup, V_world, a1);
         gi = (a1 > 1e-4) ? mix(c1, c0, a0) : c0;
     }
 
-    // 100% World-Space Locked 6-Ray Contact Gather: zero screen-pixel jitter (`center_px` / `frame_idx`)
-    // so camera panning/rotation causes zero shadow or GI ripples.
+    // 100% World-Space Locked 8-Ray 2-Ring Contact Gather: smooth world-space azimuth phase breaks
+    // up hexagonal spoke banding and avoids the 25.8 deg up_ref flip while causing zero camera-motion shimmer.
     if (bm_info.x > 0.5) {
-        vec3 up_ref = abs(N_world.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-        vec3 T = normalize(cross(up_ref, N_world));
-        vec3 B = cross(N_world, T);
+        float s_onb = (N_world.z >= 0.0) ? 1.0 : -1.0;
+        float a_onb = -1.0 / (s_onb + N_world.z);
+        float b_onb = N_world.x * N_world.y * a_onb;
+        vec3 T = vec3(1.0 + s_onb * N_world.x * N_world.x * a_onb, s_onb * b_onb, -s_onb * N_world.x);
+        vec3 B = vec3(b_onb, s_onb + N_world.y * N_world.y * a_onb, -N_world.y);
         bool c_in_air = true;
         vec3 ro_c = bm_safe_ray_origin(P_world, N_world, V_world, 0.22, c_in_air);
         vec3 local_acc = vec3(0.0);
-        const float U1[6] = float[6](0.22, 0.34, 0.46, 0.58, 0.68, 0.78);
-        for (int r = 0; r < 6; ++r) {
+        // High-frequency world-space-locked hash (~8 cells/m) eliminates diagonal plane-wave ripples
+        // while remaining 100% camera-motion invariant and melting cleanly under 3-pass normal-aware A-Trous.
+        ivec3 wc_h = ivec3(floor(P_world * 8.0));
+        uint hw = uint(wc_h.x) * 73856093u ^ uint(wc_h.y) * 19349663u ^ uint(wc_h.z) * 83492791u;
+        hw ^= hw >> 16u; hw *= 0x7FEB352Du; hw ^= hw >> 15u; hw *= 0x846CA68Bu; hw ^= hw >> 16u;
+        float world_phase = float(hw & 0xFFFFu) * (6.2831853 / 65535.0);
+        const float U1[8] = float[8](0.18, 0.26, 0.36, 0.46, 0.56, 0.66, 0.74, 0.82);
+        for (int r = 0; r < 8; ++r) {
             float u1 = U1[r];
-            float phi = float(r) * (6.2831853 / 6.0) + 0.35;
+            float phi = float(r) * 2.39996323 + world_phase;
             float st = sqrt(u1);
             float ct = sqrt(max(1.0 - u1, 0.0));
             vec3 rd = normalize(T * (cos(phi) * st) + B * (sin(phi) * st) + N_world * ct);
             vec3 hit_r;
             if (!c_in_air) {
-                local_acc += vec3(0.0);
+                local_acc += gi * 0.65;
             } else if (trace_brickmap_local_contact(ro_c, rd, 3.4, hit_r)) {
                 local_acc += hit_r;
             } else {
                 local_acc += gi;
             }
         }
-        vec3 local_avg = local_acc / 6.0;
+        vec3 local_avg = local_acc * 0.125;
         float rad_luma = max(dot(gi, vec3(0.2126, 0.7152, 0.0722)), dot(local_avg, vec3(0.2126, 0.7152, 0.0722)));
-        gi = mix(gi, local_avg, 0.30 * smoothstep(0.004, 0.045, rad_luma));
+        gi = mix(gi, local_avg, 0.36 * smoothstep(0.003, 0.040, rad_luma));
     }
 
     int n_emit = min(int(gi_params.x + 0.5), 32);
     if (n_emit > 0) {
-        gi += eval_dynamic_emitters(P_world, N_world, n_emit);
+        gi += eval_dynamic_emitters(P_world, N_world, V_world, n_emit);
     }
 
     out_color = vec4(max(gi, vec3(0.0)), depth_key);

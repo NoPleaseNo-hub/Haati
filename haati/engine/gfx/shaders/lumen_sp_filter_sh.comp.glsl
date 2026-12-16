@@ -23,24 +23,7 @@ shared vec3  s_rad[64];
 shared vec3  s_dir[64];
 shared float s_cos_w[64];
 
-vec2 hemi_oct_encode(vec3 v) {
-    vec3 p = v / max(abs(v.x) + abs(v.y) + abs(v.z), 1e-6);
-    return vec2(p.x + p.y, p.x - p.y);
-}
-
-vec3 hemi_oct_decode(vec2 e) {
-    vec2 t = vec2(e.x + e.y, e.x - e.y) * 0.5;
-    vec3 v = vec3(t.x, t.y, 1.0 - abs(t.x) - abs(t.y));
-    return normalize(v);
-}
-
-void build_onb(vec3 n, out vec3 b1, out vec3 b2) {
-    float s = (n.z >= 0.0) ? 1.0 : -1.0;
-    float a = -1.0 / (s + n.z);
-    float b = n.x * n.y * a;
-    b1 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
-    b2 = vec3(b, s + n.y * n.y * a, -n.y);
-}
+#include "gi_common.glsl"
 
 void main() {
     ivec2 probe_xy = ivec2(gl_WorkGroupID.xy);
@@ -57,7 +40,8 @@ void main() {
         vec4 p4 = texelFetch(u_sp_pos, probe_xy, 0);
         vec4 n4 = texelFetch(u_sp_norm, probe_xy, 0);
         s_p_self = p4.xyz;
-        s_n_self = (n4.w > 0.5) ? normalize(n4.xyz) : vec3(0.0, 1.0, 0.0);
+        float n4_l2 = dot(n4.xyz, n4.xyz);
+        s_n_self = (n4.w > 0.5 && n4_l2 > 1e-8) ? (n4.xyz * inversesqrt(n4_l2)) : vec3(0.0, 1.0, 0.0);
         s_valid_self = (p4.w >= 0.0 && n4.w > 0.5) ? 1.0 : 0.0;
         s_depth_m = max(abs(p4.w) * 100.0, 0.25);
         build_onb(s_n_self, s_T_self, s_B_self);
@@ -76,13 +60,14 @@ void main() {
     vec3 rd_world = normalize(s_T_self * rd_loc.x + s_B_self * rd_loc.y + s_n_self * rd_loc.z);
 
     vec4 self_r = texelFetch(u_sp_rad, probe_xy * 8 + local_xy, 0);
-    bool self_ok = self_r.a > 1e-3;
-    vec3 acc = self_ok ? max(self_r.rgb, vec3(0.0)) : vec3(0.0);
+    bool self_ok = self_r.a > 1e-3 && !isnan(self_r.a) && !isinf(self_r.a);
+    vec3 self_rgb = (any(isnan(self_r.rgb)) || any(isinf(self_r.rgb))) ? vec3(0.0) : max(self_r.rgb, vec3(0.0));
+    vec3 acc = self_ok ? self_rgb : vec3(0.0);
     float w_sum = self_ok ? 1.0 : 0.0;
     float self_dist = self_ok ? self_r.a : 4.0;
     vec3 H_self = s_p_self + rd_world * max(self_dist, 0.20);
 
-    float max_plane_d = max(s_depth_m * 0.05, 0.20);
+    float max_plane_d = clamp(s_depth_m * 0.05, 0.12, 0.20);
 
     // 3x3 Hit-Distance Parallax-Corrected Probe Spatial Filter (UE5 ScreenProbeFilter)
     for (int oy = -1; oy <= 1; ++oy) {
@@ -104,7 +89,9 @@ void main() {
                 if (cp4.w < 0.0 || cn4.w < 0.5) continue;
                 float cpd = abs(dot(cp4.xyz - s_p_self, s_n_self));
                 if (cpd >= max_plane_d) continue;
-                float cnd = dot(normalize(cn4.xyz), s_n_self);
+                float cn4_l2 = dot(cn4.xyz, cn4.xyz);
+                if (cn4_l2 <= 1e-8) continue;
+                float cnd = dot(cn4.xyz * inversesqrt(cn4_l2), s_n_self);
                 if (cnd < 0.78) continue;
                 nb_probe = cand_rc;
                 np4 = cp4;
@@ -120,10 +107,12 @@ void main() {
             float d_nb = length(to_h);
             vec3 dir_nb = (d_nb > 1e-4) ? (to_h / d_nb) : rd_world;
             float cos_par = dot(dir_nb, rd_world);
-            float w_par = smoothstep(0.76, 0.96, cos_par);
+            float w_par = smoothstep(0.68, 0.78, cos_par) * mix(0.20, 1.0, smoothstep(0.78, 0.96, cos_par));
             if (w_par <= 1e-3) continue;
 
-            vec3 nb_N = normalize(nn4.xyz);
+            float nn4_l2 = dot(nn4.xyz, nn4.xyz);
+            if (nn4_l2 <= 1e-8) continue;
+            vec3 nb_N = nn4.xyz * inversesqrt(nn4_l2);
             vec3 nb_T, nb_B;
             build_onb(nb_N, nb_T, nb_B);
             vec3 dloc_nb = vec3(dot(dir_nb, nb_T), dot(dir_nb, nb_B), dot(dir_nb, nb_N));
@@ -139,8 +128,9 @@ void main() {
             // instead of isolating into streaky 16x16 probe islands!
             float w_hd = max(exp(-dist_diff * dist_diff), 0.24);
             float w_sp = (ox != 0 && oy != 0) ? 0.50 : 0.78;
-            float w = w_sp * (1.0 - pd / max_plane_d) * nd * max(w_par, 0.25) * w_hd;
-            acc += max(nr.rgb, vec3(0.0)) * w;
+            float w = w_sp * (1.0 - pd / max_plane_d) * nd * w_par * w_hd;
+            vec3 nr_rgb = (any(isnan(nr.rgb)) || any(isinf(nr.rgb))) ? vec3(0.0) : max(nr.rgb, vec3(0.0));
+            acc += nr_rgb * w;
             w_sum += w;
         }
     }

@@ -34,13 +34,12 @@ _DX10_MISC_CUBE   :: u32(0x4)
 @(private = "file")
 _dds_dxgi_to_gpu :: proc(dxgi: u32) -> (fmt: sdl.GPUTextureFormat, block_bytes: u32, ok: bool) {
 	switch dxgi {
-	case 71: return .BC1_RGBA_UNORM, 8, true
-	case 72: return .BC1_RGBA_UNORM_SRGB, 8, true
-	case 77: return .BC3_RGBA_UNORM, 16, true
-	case 78: return .BC3_RGBA_UNORM_SRGB, 16, true
-	case 83: return .BC5_RG_UNORM, 16, true
-	case 98: return .BC7_RGBA_UNORM, 16, true
-	case 99: return .BC7_RGBA_UNORM_SRGB, 16, true
+	// Keep UNORM (non-hardware-SRGB) so `lit.frag.glsl` / `world.frag.glsl` apply sRGB->linear
+	// once consistently across PNG and DDS textures (avoiding double-gamma pow(x, ~4.4)).
+	case 71, 72: return .BC1_RGBA_UNORM, 8, true
+	case 77, 78: return .BC3_RGBA_UNORM, 16, true
+	case 83:     return .BC5_RG_UNORM, 16, true
+	case 98, 99: return .BC7_RGBA_UNORM, 16, true
 	}
 	return .INVALID, 0, false
 }
@@ -61,7 +60,7 @@ dds_parse :: proc(data: []u8) -> (info: DDS_Info, ok: bool) {
 	fourcc := endian.unchecked_get_u32le(data[84:])
 	caps2 := endian.unchecked_get_u32le(data[112:])
 
-	if width == 0 || height == 0 || depth > 1 || (caps2 & _DDSCAPS2_CUBEMAP) != 0 do return {}, false
+	if width == 0 || height == 0 || width > 16384 || height > 16384 || depth > 1 || (caps2 & _DDSCAPS2_CUBEMAP) != 0 do return {}, false
 	if (ddspf_flags & _DDPF_FOURCC) == 0 do return {}, false
 
 	payload_offset := 128
@@ -90,9 +89,13 @@ dds_parse :: proc(data: []u8) -> (info: DDS_Info, ok: bool) {
 		return {}, false
 	}
 
+	max_valid_mips := u32(1)
+	for dim := max(width, height); dim > 1; dim >>= 1 {
+		max_valid_mips += 1
+	}
 	declared_mips := u32(1)
 	if (flags & _DDSD_MIPMAPCOUNT) != 0 || mip_raw > 1 {
-		if mip_raw == 0 do return {}, false
+		if mip_raw == 0 || mip_raw > max_valid_mips do return {}, false
 		declared_mips = min(mip_raw, u32(len(info.mips)))
 	}
 

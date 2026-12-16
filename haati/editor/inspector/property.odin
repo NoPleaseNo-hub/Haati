@@ -10,6 +10,7 @@ package inspector
 // proc here that draws.
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:reflect"
 import "core:strconv"
@@ -75,8 +76,12 @@ inspect_transform :: proc(tH: engine.Transform_Handle) -> (p: Property, ok: bool
     p.base = o.base_ptr
     p.ptr = o.base_ptr
     p.tid = typeid_of(engine.Transform)
-    is_host := engine.scene_find_nested_scene_for_host(t.scene, tH) != nil
-    if t.nested_owned || is_host {
+    ns := engine.scene_find_nested_scene_for_host(t.scene, tH)
+    is_host := ns != nil
+    if is_host {
+        p.nested_host = tH
+        p.nested_lid = ns.source_root_id != 0 ? ns.source_root_id : t.local_id
+    } else if t.nested_owned {
         p.nested_host = engine.transform_immediate_nested_host(tH)
         p.nested_lid = t.local_id
     }
@@ -153,7 +158,7 @@ _resolve_field :: proc(p: ^Property, name: string) -> Resolve_Error {
     ptr := p.ptr
     for {
         ti := runtime.type_info_base(type_info_of(tid))
-        pi, is_ptr := ti.variant.(runtime.Type_Info_Pointer)
+        pi, is_ptr := ti.variant.(^runtime.Type_Info_Pointer)
         if !is_ptr do break
         if pi.elem == nil do return .Not_A_Struct
         ptr = (cast(^rawptr)ptr)^
@@ -161,7 +166,7 @@ _resolve_field :: proc(p: ^Property, name: string) -> Resolve_Error {
         tid = pi.elem.id
     }
     ti := runtime.type_info_base(type_info_of(tid))
-    if _, is_struct := ti.variant.(runtime.Type_Info_Struct); !is_struct do return .Not_A_Struct
+    if _, is_struct := ti.variant.(^runtime.Type_Info_Struct); !is_struct do return .Not_A_Struct
     f := reflect.struct_field_by_name(tid, name)
     if f.name == "" do return .No_Such_Field
     p.ptr = rawptr(uintptr(ptr) + f.offset)
@@ -178,11 +183,11 @@ _resolve_index :: proc(p: ^Property, idx: int) -> Resolve_Error {
     count: int
     elem: ^runtime.Type_Info
     #partial switch v in ti.variant {
-    case runtime.Type_Info_Array:
+    case ^runtime.Type_Info_Array:
         data = p.ptr
         count = v.count
         elem = v.elem
-    case runtime.Type_Info_Dynamic_Array:
+    case ^runtime.Type_Info_Dynamic_Array:
         da := cast(^runtime.Raw_Dynamic_Array)p.ptr
         data = da.data
         count = da.len
@@ -208,9 +213,12 @@ _join_path :: proc(prefix, name: string) -> string {
 // The wire consumer: an MCP property write reaches the field with undo and the
 // prefab override recorded exactly as a row commit would, and draws nothing.
 
-// The field's current value as JSON. Caller owns the bytes.
+// The field's current value as JSON (wire format for MCP). Caller owns the bytes.
 property_get_json :: proc(p: Property) -> []byte {
-    return undo.capture_json(p.ptr, p.tid)
+    if p.ptr == nil || p.tid == nil do return nil
+    data, err := json.marshal(any{p.ptr, p.tid}, {spec = .JSON, pretty = false}, context.allocator)
+    if err != nil do return nil
+    return data
 }
 
 // Assigns `json_bytes` to the field as ONE undo step labelled `label`, and
@@ -229,14 +237,14 @@ property_set_json :: proc(p: Property, json_bytes: []byte, label: string) -> (ok
 
     sess := undo.edit_session_begin({undo.edit_target_pooled(p.owner.handle, p.ptr, p.tid)}, label)
     if !undo.write_json_value(p.ptr, p.tid, json_bytes, scene, quiet = true) {
-        undo.edit_session_abandon(&sess)
+        undo.edit_session_abort(&sess)
         return false, fmt.tprintf("does not decode into %v", p.tid)
     }
     if reason, admitted := _reference_admitted(p); !admitted {
         // Put the old value back before dropping the session: the write went
         // through, only the rule rejects it.
         undo.write_json_value(p.ptr, p.tid, before, scene, quiet = true)
-        undo.edit_session_abandon(&sess)
+        undo.edit_session_abort(&sess)
         return false, reason
     }
     undo.edit_session_end(&sess)

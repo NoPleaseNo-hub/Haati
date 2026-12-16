@@ -4,6 +4,7 @@ package crash_journal
 // POSIX Crash Journal: async-signal-safe alternate stack, signal handler,
 // and libc `backtrace_symbols_fd` flushing over `crash_journal_common.odin`.
 
+import "base:intrinsics"
 import "core:c"
 import "core:c/libc"
 import posix "core:sys/posix"
@@ -31,11 +32,16 @@ _Posix_Dl_Info :: struct {
 	dli_saddr: rawptr,
 }
 
-@(private = "file")
-_posix_alt_stack: [posix.SIGSTKSZ]byte
+_POSIX_ALT_STACK_BYTES :: 65536 when posix.SIGSTKSZ < 65536 else posix.SIGSTKSZ
+
+@(private = "file", thread_local)
+_posix_alt_stack: [_POSIX_ALT_STACK_BYTES]byte
+
+@(private = "file", thread_local)
+_posix_alt_stack_installed: bool
 
 @(private = "file")
-_posix_handlers_installed: bool
+_posix_handlers_installed: i32
 
 @(private = "file")
 _posix_term_hook: proc "contextless" ()
@@ -71,15 +77,25 @@ install_graceful_term_handler :: proc(fn: proc "contextless" ()) {
 
 @(private = "package")
 _ensure_sandbox_veh_installed :: proc() {
-	if _posix_handlers_installed do return
-	_posix_handlers_installed = true
-
-	alt := posix.stack_t{
-		ss_sp    = raw_data(_posix_alt_stack[:]),
-		ss_size  = c.size_t(len(_posix_alt_stack)),
-		ss_flags = {},
+	// Always install a thread-local alternate signal stack for the calling thread
+	// so concurrent faults on multiple threads never corrupt a shared alt-stack.
+	if !_posix_alt_stack_installed {
+		_posix_alt_stack_installed = true
+		alt := posix.stack_t{
+			ss_sp    = raw_data(_posix_alt_stack[:]),
+			ss_size  = c.size_t(len(_posix_alt_stack)),
+			ss_flags = {},
+		}
+		_ = posix.sigaltstack(&alt, nil)
 	}
-	_ = posix.sigaltstack(&alt, nil)
+
+	if _, won := intrinsics.atomic_compare_exchange_strong_explicit(&_posix_handlers_installed, 0, 1, .Acq_Rel, .Acquire); !won {
+		return
+	}
+
+	// Warm backtrace() outside signal context so glibc loads libgcc_s.so before any crash.
+	warm_frames: [4]rawptr
+	_ = backtrace(raw_data(warm_frames[:]), len(warm_frames))
 
 	act: posix.sigaction_t
 	act.sa_sigaction = _crash_signal_handler
@@ -91,8 +107,8 @@ _ensure_sandbox_veh_installed :: proc() {
 }
 
 // Installs signal handlers. Safe to call twice — the second call is a no-op.
-init :: proc(version := "") {
-	if _crash_common_init(version) do return
+init :: proc(version := "", log_dir := "") {
+	if _crash_common_init(version, log_dir) do return
 	_ensure_sandbox_veh_installed()
 }
 
@@ -118,13 +134,15 @@ SIGTRAP :: posix.Signal(5)
 _crash_signal_handler :: proc "c" (sig: posix.Signal, info: ^posix.siginfo_t, ctx: rawptr) {
 	// Live hot-cartridge script sandbox unwind (POSIX counterpart of Win64 VEH recovery).
 	if _sandbox_depth > 0 && !in_unrecoverable_zone() {
-		if sig == .SIGSEGV || sig == .SIGBUS || sig == .SIGILL || sig == .SIGFPE {
+		if sig == .SIGSEGV || sig == .SIGBUS || sig == .SIGILL || sig == .SIGFPE || sig == SIGTRAP || sig == .SIGABRT {
 			reason_str: cstring = "POSIX hardware signal"
 			#partial switch sig {
 			case .SIGSEGV: reason_str = "SIGSEGV (invalid memory access in script)"
 			case .SIGBUS:  reason_str = "SIGBUS (bus/alignment fault in script)"
 			case .SIGILL:  reason_str = "SIGILL (illegal instruction in script)"
 			case .SIGFPE:  reason_str = "SIGFPE (division by zero / float fault in script)"
+			case SIGTRAP:  reason_str = "SIGTRAP (runtime trap / bounds check / assertion in script)"
+			case .SIGABRT: reason_str = "SIGABRT (abort / assertion failure in script)"
 			}
 			pc, _ := _crash_fault_pc(ctx)
 			_sandbox_fault = {
@@ -136,19 +154,18 @@ _crash_signal_handler :: proc "c" (sig: posix.Signal, info: ^posix.siginfo_t, ct
 			unblock: posix.sigset_t
 			posix.sigemptyset(&unblock)
 			posix.sigaddset(&unblock, sig)
-			_ = posix.sigprocmask(.UNBLOCK, &unblock, nil)
+			_ = posix.pthread_sigmask(.UNBLOCK, &unblock, nil)
 			slot := _sandbox_depth - 1
 			_sandbox_depth = slot
 			libc.longjmp(&_sandbox_jmp_stack[slot], 1)
 		}
 	}
 
-	if _crash.in_handler {
+	if intrinsics.atomic_exchange_explicit(&_crash.in_handler, 1, .Acq_Rel) != 0 {
 		_crash_restore_default(sig)
 		posix.raise(sig)
 		return
 	}
-	_crash.in_handler = true
 
 	reason: string
 	#partial switch sig {
@@ -237,6 +254,9 @@ _os_flush_and_stack :: proc "contextless" (fault_pc: rawptr, fault_lr: rawptr) {
 }
 
 @(private = "package")
+_os_sync_crash_paths :: proc() {}
+
+@(private = "package")
 _os_post_sandbox_unwind :: proc(_f: ^Sandbox_Fault_Info) {}
 
 @(private = "package")
@@ -246,3 +266,6 @@ _os_wolf_guard_hang_arm :: proc(_timeout_ms: i32, _fault_ptr: ^Sandbox_Fault_Inf
 
 @(private = "package")
 _os_wolf_guard_hang_disarm :: proc(_tok: _OS_Wolf_Guard_Hang_Token) {}
+
+@(private = "package")
+_os_wolf_guard_hang_abort_current :: proc "contextless" () {}

@@ -1,5 +1,5 @@
 param(
-    [string]$InputPath = "assets/Haatiloggofull.jpg",
+    [string]$InputPath = "EditorIcon.png",
     [string]$OutPng    = "EditorIcon.png",
     [string]$OutIco    = "haati/editor/haati.ico"
 )
@@ -19,7 +19,11 @@ public static class HaatiIconBuilder
 {
     public static void Build(string inputPath, string outPngPath, string outIcoPath)
     {
-        using (var rawImg = new Bitmap(inputPath))
+        // Load image bytes into an in-memory MemoryStream so GDI+ never holds a file
+        // lock on inputPath (allowing default InputPath == OutPng in-place overwrite).
+        byte[] rawBytes = File.ReadAllBytes(inputPath);
+        using (var rawMs = new MemoryStream(rawBytes))
+        using (var rawImg = new Bitmap(rawMs))
         {
             int w = rawImg.Width;
             int h = rawImg.Height;

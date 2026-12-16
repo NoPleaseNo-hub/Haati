@@ -137,15 +137,17 @@ wd_push_blackbox_event :: proc(
 	if hdr == nil || kind == .Frame_Spike do return
 	next_seq := intrinsics.atomic_load_explicit(&hdr.bb_event_write_seq, .Relaxed) + 1
 	slot := &hdr.bb_events[next_seq & WD_BLACKBOX_EVENT_MASK]
-	ev: Wolf_Guard_Blackbox_Event
-	ev.frame_number = frame_number
-	ev.elapsed_ms   = elapsed_ms
-	ev.kind         = kind
-	ev.phase        = phase
-	ev.duration_ms  = duration_ms
-	write_fixed_str(ev.category[:], category)
-	write_fixed_str(ev.detail[:], detail)
-	slot^ = ev
+	// Invalidate slot sequence with Seq_Cst barrier before writing payload fields individually.
+	intrinsics.atomic_store_explicit(&slot.seq, 0, .Release)
+	intrinsics.atomic_thread_fence(.Seq_Cst)
+	slot.frame_number = frame_number
+	slot.elapsed_ms   = elapsed_ms
+	slot.kind         = kind
+	slot.phase        = phase
+	slot._pad         = {}
+	slot.duration_ms  = duration_ms
+	write_fixed_str(slot.category[:], category)
+	write_fixed_str(slot.detail[:], detail)
 	intrinsics.atomic_store_explicit(&slot.seq, next_seq, .Release)
 	intrinsics.atomic_store_explicit(&hdr.bb_event_write_seq, next_seq, .Release)
 }
@@ -161,12 +163,13 @@ wd_push_blackbox_frame :: proc(
 	if hdr == nil do return
 	next_seq := intrinsics.atomic_load_explicit(&hdr.bb_frame_write_seq, .Relaxed) + 1
 	slot := &hdr.bb_frames[next_seq % WD_BLACKBOX_FRAME_CAP]
-	s: Wolf_Guard_Blackbox_Frame
-	s.frame_number  = frame_number
-	s.dt_ms         = dt_ms
-	s.culprit_phase = culprit_phase
-	s.flags         = flags
-	slot^ = s
+	intrinsics.atomic_store_explicit(&slot.seq, 0, .Release)
+	intrinsics.atomic_thread_fence(.Seq_Cst)
+	slot.frame_number  = frame_number
+	slot.dt_ms         = dt_ms
+	slot.culprit_phase = culprit_phase
+	slot.flags         = flags
+	slot._pad          = {}
 	intrinsics.atomic_store_explicit(&slot.seq, next_seq, .Release)
 	intrinsics.atomic_store_explicit(&hdr.bb_frame_write_seq, next_seq, .Release)
 }
@@ -184,9 +187,13 @@ wd_read_blackbox_events :: proc(hdr: ^Wolf_Guard_Vault_Header, out: []Wolf_Guard
 	count := 0
 	for seq := start_seq; seq <= wseq && count < len(out); seq += 1 {
 		slot := &hdr.bb_events[seq & WD_BLACKBOX_EVENT_MASK]
-		sseq := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
-		if sseq == seq {
-			out[count] = slot^
+		sseq1 := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+		if sseq1 != seq do continue
+		cand := slot^
+		intrinsics.atomic_thread_fence(.Acquire)
+		sseq2 := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+		if sseq2 == seq {
+			out[count] = cand
 			count += 1
 		}
 	}
@@ -206,9 +213,13 @@ wd_read_blackbox_frames :: proc(hdr: ^Wolf_Guard_Vault_Header, out: []Wolf_Guard
 	count := 0
 	for seq := start_seq; seq <= wseq && count < len(out); seq += 1 {
 		slot := &hdr.bb_frames[seq % WD_BLACKBOX_FRAME_CAP]
-		sseq := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
-		if sseq == seq {
-			out[count] = slot^
+		sseq1 := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+		if sseq1 != seq do continue
+		cand := slot^
+		intrinsics.atomic_thread_fence(.Acquire)
+		sseq2 := intrinsics.atomic_load_explicit(&slot.seq, .Acquire)
+		if sseq2 == seq {
+			out[count] = cand
 			count += 1
 		}
 	}
@@ -249,12 +260,13 @@ wd_vault_read_scene_zone :: proc(view: rawptr, allocator := context.temp_allocat
 					src := rawptr(uintptr(view) + wd_vault_scene_slot_offset(slot))
 					mem.copy(raw_data(cand), src, slot_len)
 				}
+				intrinsics.atomic_thread_fence(.Acquire)
 				sseq2 := intrinsics.atomic_load_explicit(&hdr.scene_slot_seq[slot], .Acquire)
 				if sseq1 == sseq2 {
 					if !slot_has {
 						return nil, false, true
 					}
-					if cand != nil && (slot_crc == 0 || hash.crc32(cand) == slot_crc) {
+					if cand != nil && hash.crc32(cand) == slot_crc {
 						return cand, true, true
 					}
 					if cand != nil do delete(cand, allocator)
@@ -269,7 +281,7 @@ wd_vault_read_scene_zone :: proc(view: rawptr, allocator := context.temp_allocat
 
 	// Legacy V3 single-slot seqlock reader
 	for _ in 0 ..< 16 {
-		sseq1 := intrinsics.atomic_load(&hdr.scene_seq)
+		sseq1 := intrinsics.atomic_load_explicit(&hdr.scene_seq, .Acquire)
 		if sseq1 == 0 do break
 		if (sseq1 & 1) != 0 {
 			intrinsics.cpu_relax()
@@ -284,7 +296,8 @@ wd_vault_read_scene_zone :: proc(view: rawptr, allocator := context.temp_allocat
 			src := rawptr(uintptr(view) + uintptr(WD_VAULT_SCENE_ZONE_OFF))
 			mem.copy(raw_data(cand), src, bytes_sz)
 		}
-		sseq2 := intrinsics.atomic_load(&hdr.scene_seq)
+		intrinsics.atomic_thread_fence(.Acquire)
+		sseq2 := intrinsics.atomic_load_explicit(&hdr.scene_seq, .Acquire)
 		if sseq1 == sseq2 {
 			return cand, c_has, true
 		}

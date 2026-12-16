@@ -78,6 +78,7 @@ clear_time_scale_override :: proc() {
 begin_frame_time :: #force_inline proc(raw_dt: f32) {
 	if raw_dt > 0.0 {
 		_time_dilation.last_unscaled_dt = raw_dt
+		camera_tick_shake(raw_dt)
 	}
 }
 

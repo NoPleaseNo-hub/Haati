@@ -17,6 +17,7 @@ import im "haati:external/odin-imgui"
 import engine "haati:engine"
 import "haati:engine/gizmos"
 import "haati:editor/handles"
+import hooks "haati:editor/plugin_hooks"
 import undo "haati:editor/undo"
 import crig "haati:packages/control_rig"
 
@@ -508,8 +509,13 @@ _register_shape_contour_handles :: proc(
 
 @(private="file")
 _begin_free_contour_drag :: proc(rig: ^crig.ControlRig, actor_m: matrix[4, 4]f32, char_rot: quaternion128, base_delta: [3]f32, label: string) {
-	_free_drag.dragging   = true
-	_free_drag.base_delta = base_delta
+	auto_key := hooks.motion_is_auto_key_armed()
+	if !auto_key {
+		hooks.motion_notify_rig_edited()
+	}
+	_free_drag.dragging      = true
+	_free_drag.auto_key_drag = auto_key
+	_free_drag.base_delta    = base_delta
 	for c in Active_Rig_Control {
 		if c in selected_rig_controls {
 			_free_drag.start_wpos[c] = _get_control_world_pos(rig, c, actor_m, char_rot)
@@ -517,7 +523,7 @@ _begin_free_contour_drag :: proc(rig: ^crig.ControlRig, actor_m: matrix[4, 4]f32
 	}
 	_free_drag.start_l_toe_pitch = rig.left_toe_pitch
 	_free_drag.start_r_toe_pitch = rig.right_toe_pitch
-	if !_free_drag.undo_active {
+	if !auto_key && !_free_drag.undo_active {
 		owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 		_free_drag.undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, label)
 		_free_drag.undo_active = true
@@ -526,12 +532,22 @@ _begin_free_contour_drag :: proc(rig: ^crig.ControlRig, actor_m: matrix[4, 4]f32
 
 @(private="file")
 _end_free_contour_drag :: proc() {
-	_free_drag.dragging   = false
-	_free_drag.armed_ctrl = nil
-	_free_drag.base_delta = {}
+	was_dragging := _free_drag.dragging || _free_drag.undo_active
+	was_auto_key := _free_drag.auto_key_drag
+	_free_drag.dragging      = false
+	_free_drag.auto_key_drag = false
+	_free_drag.armed_ctrl    = nil
+	_free_drag.base_delta    = {}
 	if _free_drag.undo_active {
 		undo.edit_session_end(&_free_drag.undo_sess)
 		_free_drag.undo_active = false
+	}
+	if was_dragging && was_auto_key && selected_rig_owner != {} {
+		if w := engine.ctx_world(); w != nil && engine.pool_valid(&w.transforms, engine.Handle(selected_rig_owner)) {
+			if _, rig := engine.transform_get_comp(selected_rig_owner, crig.ControlRig); rig != nil {
+				_ = auto_key_rig_controls(rig, selected_rig_controls, include_pos = true, include_rot = false)
+			}
+		}
 	}
 }
 
@@ -553,9 +569,11 @@ _apply_free_contour_drag :: proc(rig: ^crig.ControlRig, raw_delta_w: [3]f32, inv
 			}
 		}
 	}
-	rig.active = true
-	if _, s := engine.transform_get_comp(rig.owner, crig.HumanoidIkSolver); s != nil do s.active = true
-	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+	if !_free_drag.auto_key_drag {
+		rig.active = true
+		if _, s := engine.transform_get_comp(rig.owner, crig.HumanoidIkSolver); s != nil do s.active = true
+		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+	}
 }
 
 @(private="file")
@@ -780,23 +798,59 @@ _handle_toe_control :: proc(
 	}
 }
 
+control_rig_gizmo_is_dragging :: proc() -> bool {
+	return _drag_state.dragging || _free_drag.dragging
+}
+
+@(private = "file")
+_end_all_rig_gizmo_drags :: proc() {
+	if _free_drag.undo_active || _free_drag.dragging {
+		_end_free_contour_drag()
+	}
+	if _drag_undo_active {
+		undo.edit_session_end(&_drag_undo_sess)
+		_drag_undo_active = false
+	}
+	_drag_state.dragging = false
+	_drag_state.auto_key_drag = false
+}
+
+@(phase={key=engine.Phase.ExitingEditMode, mode=Editor})
+_control_rig_gizmos_exiting_edit_mode :: proc() {
+	_end_all_rig_gizmo_drags()
+}
+
+@(phase={key=engine.Phase.Shutdown, mode=Editor})
+_control_rig_gizmos_shutdown :: proc() {
+	_end_all_rig_gizmo_drags()
+}
+
 @(on_draw_gizmos={component=ControlRig})
 control_rig_gizmos :: proc(rig: ^crig.ControlRig, ctx: handles.Gizmo_Context) {
 	// STRICT: Rig controls are ONLY drawn in Control Rig -> Rig_Controls mode and when toggled on!
 	if scene_viewport_mode != .Control_Rig || character_edit_mode != .Rig_Controls || !show_rig_controls {
-		if _free_drag.undo_active do _end_free_contour_drag()
+		_end_all_rig_gizmo_drags()
 		return
 	}
 
 	w := engine.ctx_world()
-	if w == nil do return
+	if w == nil {
+		_end_all_rig_gizmo_drags()
+		return
+	}
 
 	owner_h := engine.Transform_Handle(rig.owner)
-	if !engine.transform_active_in_hierarchy(owner_h) do return
+	if !engine.transform_active_in_hierarchy(owner_h) {
+		if selected_rig_owner == owner_h do _end_all_rig_gizmo_drags()
+		return
+	}
 
 	// ISOLATION: ONLY the active skeletal mesh draws rig controls and responds to selection!
 	active_owner := get_active_character_owner()
-	if active_owner != {} && owner_h != active_owner do return
+	if active_owner != {} && owner_h != active_owner {
+		if selected_rig_owner != active_owner do _end_all_rig_gizmo_drags()
+		return
+	}
 
 	// Auto-bind bones if not bound or invalid so edit mode has full skeletal awareness
 	if !rig.bones.bound || !crig.skeleton_bones_alive(&rig.bones) {
@@ -808,14 +862,11 @@ control_rig_gizmos :: proc(rig: ^crig.ControlRig, ctx: handles.Gizmo_Context) {
 
 	tw := engine.transform_world(owner_h)
 	actor_m := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
+	if abs(linalg.determinant(actor_m)) < 1e-8 do return
 	inv_actor_m := linalg.inverse(actor_m)
 	cam_pos := handles.frame().view.cam_pos
 	char_rot := engine.quat_to_native(tw.rotation)
 	ctrl_held := im.GetIO().KeyCtrl || im.GetIO().KeySuper || im.IsKeyDown(im.Key.LeftCtrl) || im.IsKeyDown(im.Key.RightCtrl)
-
-	if _free_drag.dragging && !handles.frame().input.down {
-		_end_free_contour_drag()
-	}
 
 	gizmos.in_world_space()
 	gizmos.with_depth_test(false)
@@ -884,11 +935,20 @@ control_rig_gizmos :: proc(rig: ^crig.ControlRig, ctx: handles.Gizmo_Context) {
 		gizmos.line_dashed(re_bone, re_pole_w, 0.05)
 	}
 
+	// End free-contour drag AFTER all contour handles have processed mouse-release updates
+	// so `_apply_free_contour_drag` writes the final pose BEFORE `auto_key_rig_controls` records it!
+	if _free_drag.dragging && !handles.frame().input.down {
+		_end_free_contour_drag()
+	}
+
 	// 10. Unified Selection Transform Gizmo (Translate / Picker, Rotate, Scale)
 	_handle_selection_transform(rig, actor_m, inv_actor_m, char_rot, cam_pos, ctx.tool)
 
-	// Immediately solve IK in Edit Mode when Rig Controls are active so 3D gizmo drags pose the character live
-	if rig.active {
+	// Immediately solve IK in Edit Mode when Rig Controls are active (or during Auto-Key gizmo drag),
+	// EXCEPT while Motion Studio preview is driving the character (unless a gizmo drag is active)
+	// so `humanoid_ik_solve` never clobbers `pose_soa_solver` + clip residuals.
+	if (rig.active || _drag_state.auto_key_drag || _free_drag.auto_key_drag) &&
+	   (!hooks.motion_is_preview_active() || _drag_state.dragging || _free_drag.dragging) {
 		bones := crig.control_rig_ensure_bones(rig)
 		if bones != nil && bones.bound {
 			look_max := f32(85.0)
@@ -898,6 +958,12 @@ control_rig_gizmos :: proc(rig: ^crig.ControlRig, ctx: handles.Gizmo_Context) {
 				wrist_twist = s.wrist_twist_ratio
 			}
 			crig.humanoid_ik_solve(bones, rig.owner, rig, look_max, wrist_twist)
+			if _drag_state.dragging || _free_drag.dragging {
+				crig.invalidate_character_smr_palettes(w, rig.owner)
+				if _, adm := engine.transform_get_comp(rig.owner, crig.ArmatureDeformedMesh); adm != nil {
+					adm.posed_frame = max(u64)
+				}
+			}
 		}
 	}
 }
@@ -906,6 +972,7 @@ control_rig_gizmos :: proc(rig: ^crig.ControlRig, ctx: handles.Gizmo_Context) {
 Free_Contour_Drag_State :: struct {
 	dragging:          bool,
 	undo_active:       bool,
+	auto_key_drag:     bool,
 	armed_ctrl:        Maybe(Active_Rig_Control),
 	base_delta:        [3]f32,
 	undo_sess:         undo.Edit_Session,
@@ -920,6 +987,7 @@ _free_drag: Free_Contour_Drag_State
 @(private="file")
 Selection_Drag_State :: struct {
 	dragging:        bool,
+	auto_key_drag:   bool,
 	start_gizmo_pos: [3]f32,
 	cur_gizmo_pos:   [3]f32,
 	start_gizmo_rot: quaternion128,
@@ -1018,9 +1086,16 @@ _set_control_world_pos :: proc(rig: ^crig.ControlRig, ctrl: Active_Rig_Control, 
 	if ctrl == .Eye_Level_Socket {
 		head_pos, right, up, fwd := crig.control_rig_get_head_face_basis(rig)
 		delta := wpos - head_pos
-		rig.eye_level_socket.position.x = linalg.dot(delta, right)
-		rig.eye_level_socket.position.y = linalg.dot(delta, up)
-		rig.eye_level_socket.position.z = linalg.dot(delta, fwd)
+		sx, sy, sz := f32(1.0), f32(1.0), f32(1.0)
+		if rig != nil && rig.owner != {} {
+			ts := engine.transform_world_scale(rig.owner)
+			if abs(ts.x) > 1e-4 do sx = abs(ts.x)
+			if abs(ts.y) > 1e-4 do sy = abs(ts.y)
+			if abs(ts.z) > 1e-4 do sz = abs(ts.z)
+		}
+		rig.eye_level_socket.position.x = linalg.dot(delta, right) / sx
+		rig.eye_level_socket.position.y = linalg.dot(delta, up) / sy
+		rig.eye_level_socket.position.z = linalg.dot(delta, fwd) / sz
 		return
 	}
 	local_pos := (inv_actor_m * [4]f32{wpos.x, wpos.y, wpos.z, 1}).xyz
@@ -1048,9 +1123,14 @@ _set_control_world_pos :: proc(rig: ^crig.ControlRig, ctrl: Active_Rig_Control, 
 @(private="file")
 _set_control_world_rot :: proc(rig: ^crig.ControlRig, ctrl: Active_Rig_Control, wrot: quaternion128, char_rot: quaternion128) {
 	if ctrl == .Eye_Level_Socket {
-		_, base_rot := crig.control_rig_get_eye_level_world_transform(rig)
-		inv_base := linalg.quaternion_inverse(base_rot)
-		local_rot := linalg.quaternion_normalize(inv_base * wrot)
+		_, right, up, fwd := crig.control_rig_get_head_face_basis(rig)
+		m := matrix[3, 3]f32{
+			right.x, up.x, fwd.x,
+			right.y, up.y, fwd.y,
+			right.z, up.z, fwd.z,
+		}
+		face_rot := crig.safe_quat_native(linalg.quaternion_from_matrix3(m))
+		local_rot := crig.safe_quat_native(linalg.quaternion_inverse(face_rot) * wrot)
 		rig.eye_level_socket.rotation = engine.quat_from_native(local_rot)
 		return
 	}
@@ -1108,20 +1188,35 @@ _handle_selection_transform :: proc(
 		}
 	}
 
-	gizmo_pos: [3]f32
-	if handles.is_pivot_center() && sel_count > 1 {
-		sum: [3]f32
-		n: f32 = 0
-		for c in Active_Rig_Control {
-			if c in selected_rig_controls {
-				sum += _get_control_world_pos(rig, c, actor_m, char_rot)
-				n += 1.0
+	_compute_gizmo_pivot :: proc(
+		rig:          ^crig.ControlRig,
+		actor_m:      matrix[4, 4]f32,
+		char_rot:     quaternion128,
+		sel_count:    int,
+		primary_ctrl: Active_Rig_Control,
+	) -> (gpos: [3]f32, grot: quaternion128) {
+		if handles.is_pivot_center() && sel_count > 1 {
+			sum := [3]f32{0, 0, 0}
+			n: f32 = 0
+			for c in Active_Rig_Control {
+				if c in selected_rig_controls {
+					sum += _get_control_world_pos(rig, c, actor_m, char_rot)
+					n += 1.0
+				}
 			}
+			gpos = sum / max(n, f32(1.0))
+		} else {
+			gpos = _get_control_world_pos(rig, primary_ctrl, actor_m, char_rot)
 		}
-		gizmo_pos = sum / n
-	} else {
-		gizmo_pos = _get_control_world_pos(rig, primary_ctrl, actor_m, char_rot)
+		if handles.is_local_space() || (sel_count == 1 && (primary_ctrl == .Left_Toe || primary_ctrl == .Right_Toe)) {
+			grot = _get_control_world_rot(rig, primary_ctrl, char_rot)
+		} else {
+			grot = quaternion128(1)
+		}
+		return
 	}
+
+	gizmo_pos, gizmo_rot := _compute_gizmo_pivot(rig, actor_m, char_rot, sel_count, primary_ctrl)
 
 	// Toe controls cannot translate independently of their foot; when a toe is the sole selection,
 	// default Translate/Picker gizmos to Rotate so the ball-of-foot hinge rolls naturally!
@@ -1133,13 +1228,6 @@ _handle_selection_transform :: proc(
 		effective_tool = .Rotate
 	}
 
-	gizmo_rot: quaternion128
-	if handles.is_local_space() || (sel_count == 1 && (primary_ctrl == .Left_Toe || primary_ctrl == .Right_Toe)) {
-		gizmo_rot = _get_control_world_rot(rig, primary_ctrl, char_rot)
-	} else {
-		gizmo_rot = quaternion128(1)
-	}
-
 	v := handles.frame().view
 	dist: f32
 	if abs(v.proj[3, 3]) > 0.5 && abs(v.proj[1, 1]) > 1e-6 {
@@ -1148,7 +1236,10 @@ _handle_selection_transform :: proc(
 	} else {
 		cam_fwd := [3]f32{-v.view[2, 0], -v.view[2, 1], -v.view[2, 2]}
 		cam_depth := linalg.dot(gizmo_pos - cam_pos, cam_fwd)
-		if cam_depth <= 0.01 do return
+		if cam_depth <= 0.01 {
+			_end_all_rig_gizmo_drags()
+			return
+		}
 		if abs(v.proj[1, 1]) > 1e-6 {
 			half_h := cam_depth / abs(v.proj[1, 1])
 			dist = half_h / math.tan(math.to_radians(f32(45.0)) * 0.5)
@@ -1170,19 +1261,29 @@ _handle_selection_transform :: proc(
 
 	case .Translate:
 		pos := _drag_state.cur_gizmo_pos if _drag_state.dragging else gizmo_pos
+		grab_pos := pos
 		d := handles.position_handle(handles.id_of(rig.owner, 0x516_0001), &pos, gizmo_rot, size, prio = 10)
 		if d.started {
+			auto_key := hooks.motion_is_auto_key_armed()
+			if !auto_key {
+				hooks.motion_notify_rig_edited()
+			}
 			_drag_state.dragging = true
-			_drag_state.start_gizmo_pos = gizmo_pos
-			_drag_state.cur_gizmo_pos = gizmo_pos
+			_drag_state.auto_key_drag = auto_key
+			// Keep handle anchor in the frame handles.position_handle grabbed so restoring
+			// authored pose when Auto-Key is OFF never adds a (preview - authored) teleport!
+			_drag_state.start_gizmo_pos = grab_pos
+			_drag_state.cur_gizmo_pos = grab_pos
 			for c in Active_Rig_Control {
 				if c in selected_rig_controls {
 					_drag_state.start_wpos[c] = _get_control_world_pos(rig, c, actor_m, char_rot)
 				}
 			}
-			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
-			_drag_undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Translate Rig Control")
-			_drag_undo_active = true
+			if !auto_key {
+				owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
+				_drag_undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Translate Rig Control")
+				_drag_undo_active = true
+			}
 		}
 		if _drag_state.dragging && (d.dragging || d.released) {
 			_drag_state.cur_gizmo_pos = pos
@@ -1193,36 +1294,53 @@ _handle_selection_transform :: proc(
 					_set_control_world_pos(rig, c, new_wpos, inv_actor_m, char_rot)
 				}
 			}
-			rig.active = true
-			if _, s := engine.transform_get_comp(rig.owner, crig.HumanoidIkSolver); s != nil do s.active = true
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			if !_drag_state.auto_key_drag {
+				rig.active = true
+				if _, s := engine.transform_get_comp(rig.owner, crig.HumanoidIkSolver); s != nil do s.active = true
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
 		}
 		if d.released || (_drag_state.dragging && !d.dragging) {
+			was_auto_key := _drag_state.auto_key_drag
 			_drag_state.dragging = false
+			_drag_state.auto_key_drag = false
 			if _drag_undo_active {
 				undo.edit_session_end(&_drag_undo_sess)
 				_drag_undo_active = false
+			}
+			if was_auto_key {
+				_ = auto_key_rig_controls(rig, selected_rig_controls, include_pos = true, include_rot = false)
 			}
 		}
 
 	case .Rotate:
 		rot := _drag_state.cur_gizmo_rot if _drag_state.dragging else gizmo_rot
+		grab_rot := rot
 		use_local := handles.is_local_space() || (sel_count == 1 && (primary_ctrl == .Left_Toe || primary_ctrl == .Right_Toe))
 		d := handles.rotation_handle(handles.id_of(rig.owner, 0x516_0002), &rot, gizmo_pos, size, local = use_local, prio = 10)
 		if d.started {
+			auto_key := hooks.motion_is_auto_key_armed()
+			if !auto_key {
+				hooks.motion_notify_rig_edited()
+				gizmo_pos, _ = _compute_gizmo_pivot(rig, actor_m, char_rot, sel_count, primary_ctrl)
+			}
 			_drag_state.dragging = true
+			_drag_state.auto_key_drag = auto_key
 			_drag_state.start_gizmo_pos = gizmo_pos
-			_drag_state.start_gizmo_rot = gizmo_rot
-			_drag_state.cur_gizmo_rot = gizmo_rot
+			// Anchor rotation delta to the exact orientation handles.rotation_handle grabbed!
+			_drag_state.start_gizmo_rot = grab_rot
+			_drag_state.cur_gizmo_rot = grab_rot
 			for c in Active_Rig_Control {
 				if c in selected_rig_controls {
 					_drag_state.start_wpos[c] = _get_control_world_pos(rig, c, actor_m, char_rot)
 					_drag_state.start_wrot[c] = _get_control_world_rot(rig, c, char_rot)
 				}
 			}
-			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
-			_drag_undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Rotate Rig Control")
-			_drag_undo_active = true
+			if !auto_key {
+				owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
+				_drag_undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Rotate Rig Control")
+				_drag_undo_active = true
+			}
 		}
 		if _drag_state.dragging && (d.dragging || d.released) {
 			_drag_state.cur_gizmo_rot = rot
@@ -1238,15 +1356,22 @@ _handle_selection_transform :: proc(
 					}
 				}
 			}
-			rig.active = true
-			if _, s := engine.transform_get_comp(rig.owner, crig.HumanoidIkSolver); s != nil do s.active = true
-			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			if !_drag_state.auto_key_drag {
+				rig.active = true
+				if _, s := engine.transform_get_comp(rig.owner, crig.HumanoidIkSolver); s != nil do s.active = true
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
 		}
 		if d.released || (_drag_state.dragging && !d.dragging) {
+			was_auto_key := _drag_state.auto_key_drag
 			_drag_state.dragging = false
+			_drag_state.auto_key_drag = false
 			if _drag_undo_active {
 				undo.edit_session_end(&_drag_undo_sess)
 				_drag_undo_active = false
+			}
+			if was_auto_key {
+				_ = auto_key_rig_controls(rig, selected_rig_controls, include_pos = true, include_rot = true)
 			}
 		}
 
@@ -1254,7 +1379,9 @@ _handle_selection_transform :: proc(
 		scale_vec := [3]f32{1, 1, 1}
 		d := handles.scale_handle(handles.id_of(rig.owner, 0x516_0003), &scale_vec, gizmo_pos, gizmo_rot, size, prio = 10)
 		if d.started {
+			hooks.motion_notify_rig_edited()
 			_drag_state.dragging = true
+			_drag_state.auto_key_drag = false
 			for c in Active_Rig_Control {
 				if c in selected_rig_controls {
 					if rc := _get_rig_control(rig, c); rc != nil {

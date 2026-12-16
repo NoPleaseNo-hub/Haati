@@ -27,12 +27,15 @@ import im_sdl "haati:external/odin-imgui/imgui_impl_sdl3"
 import sdl "vendor:sdl3"
 import gfx "../engine/gfx"
 import input "../engine/input"
+import wnd "haati:editor/window"
 
 @(private = "file") _orig_platform_create_window:   proc "c" (vp: ^im.Viewport)
 @(private = "file") _orig_platform_update_window:   proc "c" (vp: ^im.Viewport)
+@(private = "file") _orig_platform_show_window:     proc "c" (vp: ^im.Viewport)
 @(private = "file") _orig_renderer_create_window:   proc "c" (vp: ^im.Viewport)
 @(private = "file") _orig_renderer_render_window:   proc "c" (vp: ^im.Viewport, render_arg: rawptr)
 @(private = "file") _orig_renderer_swap_buffers:    proc "c" (vp: ^im.Viewport, render_arg: rawptr)
+@(private = "file") _suppress_secondary_show:       bool
 
 @(private = "file") _mixed_hz_skip_main:    bool
 @(private = "file") _mixed_hz_drag_vp_id:   im.ID
@@ -137,9 +140,12 @@ _renderer_swap_buffers_hook :: proc "c" (vp: ^im.Viewport, render_arg: rawptr) {
 @(private = "file")
 _viewport_sdl_window :: proc "c" (vp: ^im.Viewport) -> ^sdl.Window {
 	if vp == nil || vp.PlatformHandle == nil do return nil
-	if w := sdl.GetWindowFromID(sdl.WindowID(uintptr(vp.PlatformHandle))); w != nil {
+	raw := uintptr(vp.PlatformHandle)
+	if w := sdl.GetWindowFromID(sdl.WindowID(raw)); w != nil {
 		return w
 	}
+	// Never cast a small integer `SDL_WindowID` (e.g. closed window ID `2`) to `^sdl.Window`.
+	if raw < 0x10000 do return nil
 	return (^sdl.Window)(vp.PlatformHandle)
 }
 
@@ -165,6 +171,36 @@ _platform_create_window_hook :: proc "c" (vp: ^im.Viewport) {
 _platform_update_window_hook :: proc "c" (vp: ^im.Viewport) {
 	if _orig_platform_update_window != nil do _orig_platform_update_window(vp)
 	_unparent_viewport_window(vp)
+}
+
+@(private = "file")
+_platform_show_window_hook :: proc "c" (vp: ^im.Viewport) {
+	if _suppress_secondary_show {
+		main_vp := im.GetMainViewport()
+		if main_vp == nil || vp == nil || vp.ID_ != main_vp.ID_ {
+			return
+		}
+	}
+	if _orig_platform_show_window != nil do _orig_platform_show_window(vp)
+}
+
+// Holds secondary OS pop-out windows hidden during Doppelganger Stage 1 warmup while
+// keeping `im.UpdatePlatformWindows()` active every frame (preventing Dear ImGui's
+// FrameCountPlatformEnded assert), then reveals all secondary windows together on Stage 2.
+viewport_platform_set_suppress_secondary_show :: proc(suppress: bool) {
+	if _suppress_secondary_show == suppress do return
+	_suppress_secondary_show = suppress
+	if !suppress && _orig_platform_show_window != nil {
+		pio := im.GetPlatformIO()
+		main_vp := im.GetMainViewport()
+		if pio != nil && pio.Viewports.Size > 1 && pio.Viewports.Data != nil {
+			vps := ([^]^im.Viewport)(pio.Viewports.Data)[:pio.Viewports.Size]
+			for vp in vps {
+				if vp == nil || (main_vp != nil && vp.ID_ == main_vp.ID_) do continue
+				_orig_platform_show_window(vp)
+			}
+		}
+	}
 }
 
 @(private = "file")
@@ -209,7 +245,8 @@ viewport_platform_process_sdl_event :: proc(e: ^sdl.Event) {
 	     .KEY_DOWN, .KEY_UP, .TEXT_INPUT, .TEXT_EDITING,
 	     .DROP_FILE, .DROP_TEXT, .DROP_BEGIN, .DROP_COMPLETE,
 	     .GAMEPAD_AXIS_MOTION, .GAMEPAD_BUTTON_DOWN, .GAMEPAD_BUTTON_UP,
-	     .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_MOVED, .WINDOW_EXPOSED, .WINDOW_FOCUS_GAINED:
+	     .WINDOW_RESIZED, .WINDOW_PIXEL_SIZE_CHANGED, .WINDOW_MOVED, .WINDOW_EXPOSED, .WINDOW_FOCUS_GAINED,
+	     .WINDOW_CLOSE_REQUESTED:
 		viewport_note_user_activity()
 	}
 	#partial switch e.type {
@@ -234,6 +271,17 @@ viewport_platform_process_sdl_event :: proc(e: ^sdl.Event) {
 		}
 	}
 	im_sdl.ProcessEvent(e)
+	if e.type == .WINDOW_CLOSE_REQUESTED {
+		if win := sdl.GetWindowFromID(e.window.windowID); win != nil && win != gfx.window() {
+			if vp := viewport_find_by_sdl_window(win); vp != nil {
+				main_vp := im.GetMainViewport()
+				if main_vp == nil || vp.ID_ != main_vp.ID_ {
+					vp.PlatformRequestClose = true
+					wnd.notify_viewport_close_requested(vp.ID_)
+				}
+			}
+		}
+	}
 }
 
 viewport_begin_mixed_hz_frame :: proc() -> bool {
@@ -397,9 +445,6 @@ viewport_main_covered_by_secondary :: proc() -> bool {
 	return false
 }
 
-@(private = "file")
-_prev_global_left_down: bool
-
 // Samples the hardware OS cursor right before `im.NewFrame()` during active
 // editor mouse drags so window dragging has minimal intra-frame latency inside
 // the main window and never drops motion/release events when crossing into or
@@ -414,7 +459,6 @@ viewport_platform_sync_drag_mouse :: proc() {
 	}
 	if input.is_mouse_relative() {
 		_editor_mouse_drag_active = false
-		_prev_global_left_down = false
 		gfx.skip_swapchain_wait_on_drag = false
 		gfx.skip_swapchain_wait_secondary = viewport_any_secondary_window()
 		gfx.skip_main_swapchain = viewport_main_covered_by_secondary()
@@ -424,7 +468,6 @@ viewport_platform_sync_drag_mouse :: proc() {
 	gx, gy: f32
 	btns := sdl.GetGlobalMouseState(&gx, &gy)
 	left_down := .LEFT in btns
-	_prev_global_left_down = left_down
 
 	mf := sdl.GetMouseFocus()
 	kf := sdl.GetKeyboardFocus()
@@ -476,12 +519,6 @@ viewport_platform_sync_drag_mouse :: proc() {
 	gfx.skip_main_swapchain = viewport_main_covered_by_secondary()
 }
 
-// Kept as a no-op hook point in imgui_present_platform_windows (previously toggled
-// SetGPUSwapchainParameters on the main window mid-drag, which triggered Vulkan
-// swapchain rebuild stalls; secondary windows already use MAILBOX/IMMEDIATE).
-viewport_platform_frame_tick :: proc() {
-}
-
 // After both imgui backends are initialized (they install the callbacks).
 viewport_platform_install :: proc() {
 	pio := im.GetPlatformIO()
@@ -492,6 +529,10 @@ viewport_platform_install :: proc() {
 	if pio.Platform_UpdateWindow != nil && pio.Platform_UpdateWindow != _platform_update_window_hook {
 		_orig_platform_update_window = pio.Platform_UpdateWindow
 		pio.Platform_UpdateWindow = _platform_update_window_hook
+	}
+	if pio.Platform_ShowWindow != nil && pio.Platform_ShowWindow != _platform_show_window_hook {
+		_orig_platform_show_window = pio.Platform_ShowWindow
+		pio.Platform_ShowWindow = _platform_show_window_hook
 	}
 	if pio.Renderer_CreateWindow != nil && pio.Renderer_CreateWindow != _renderer_create_window_hook {
 		_orig_renderer_create_window = pio.Renderer_CreateWindow

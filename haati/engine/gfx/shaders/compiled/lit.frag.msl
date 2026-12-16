@@ -52,6 +52,20 @@ struct GpuLight
     float4 params;
 };
 
+struct PBR_Surface_Input
+{
+    float3 albedo_linear;
+    float alpha;
+    float3 world_normal;
+    float3 geom_normal;
+    float3 world_pos;
+    float metallic;
+    float roughness;
+    float ao;
+    float3 emissive_linear;
+    bool enable_micro_detail;
+};
+
 struct GpuLight_1
 {
     float4 pos_type;
@@ -80,9 +94,6 @@ struct LightUBO
     float4 probe_sky_top;
     float4 probe_sky_horizon;
     GpuProbe probes[32];
-    float4 ddgi_info;
-    float4 ddgi_origin_step[3];
-    float4 ddgi_scroll_count[3];
     float4 sdf_info;
     float4 sdf_near_origin_step;
     float4 sdf_far_origin_step;
@@ -102,10 +113,11 @@ struct LitMaterialUBO
     float4 u_flags;
 };
 
-constant spvUnsafeArray<int, 4> _3350 = spvUnsafeArray<int, 4>({ -1, -1, -1, -1 });
-constant spvUnsafeArray<float, 4> _3354 = spvUnsafeArray<float, 4>({ 0.0, 0.0, 0.0, 0.0 });
-constant spvUnsafeArray<float, 4> _3933 = spvUnsafeArray<float, 4>({ 0.319999992847442626953125, 0.7200000286102294921875, 1.2999999523162841796875, 2.0499999523162841796875 });
-constant spvUnsafeArray<float, 4> _3956 = spvUnsafeArray<float, 4>({ 0.4000000059604644775390625, 0.2800000011920928955078125, 0.20000000298023223876953125, 0.119999997317790985107421875 });
+constant spvUnsafeArray<int, 4> _3075 = spvUnsafeArray<int, 4>({ -1, -1, -1, -1 });
+constant spvUnsafeArray<float, 4> _3079 = spvUnsafeArray<float, 4>({ 0.0, 0.0, 0.0, 0.0 });
+constant spvUnsafeArray<float, 4> _3727 = spvUnsafeArray<float, 4>({ 0.63999998569488525390625, 0.63999998569488525390625, 1.17999994754791259765625, 1.17999994754791259765625 });
+constant spvUnsafeArray<float, 4> _3754 = spvUnsafeArray<float, 4>({ 0.20999999344348907470703125, 0.20999999344348907470703125, 0.17000000178813934326171875, 0.17000000178813934326171875 });
+constant spvUnsafeArray<float3, 4> _4108 = spvUnsafeArray<float3, 4>({ float3(0.71899998188018798828125, 0.694999992847442626953125, 0.0), float3(-0.71899998188018798828125, 0.694999992847442626953125, 0.0), float3(0.0, 0.694999992847442626953125, 0.71899998188018798828125), float3(0.0, 0.694999992847442626953125, -0.71899998188018798828125) });
 
 struct main0_out
 {
@@ -120,6 +132,13 @@ struct main0_in
     float3 frag_normal [[user(locn2)]];
     float3 frag_world_pos [[user(locn3)]];
 };
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
 
 static inline __attribute__((always_inline))
 float4 sample_tex_crisp(thread const texture2d<float> smp, thread const sampler smpSmplr, thread const float2& uv)
@@ -194,11 +213,38 @@ float3 perturb_normal_cotangent(thread const float3& N, thread const float3& pos
     }
     float invmax = rsqrt(tb_max);
     float3 map_n = (tex_n * 2.0) - float3(1.0);
-    float3 _5089 = map_n;
-    float2 _5091 = _5089.xy * n_scale;
-    map_n.x = _5091.x;
-    map_n.y = _5091.y;
-    return normalize(float3x3(float3(T * invmax), float3(B * invmax), float3(N)) * map_n);
+    if (tex_n.z < 0.00999999977648258209228515625)
+    {
+        map_n.z = sqrt(fast::max(1.0 - dot(map_n.xy, map_n.xy), 0.0));
+    }
+    float3 _5155 = map_n;
+    float2 _5157 = _5155.xy * n_scale;
+    map_n.x = _5157.x;
+    map_n.y = _5157.y;
+    float3 pert_n = float3x3(float3(T * invmax), float3(B * invmax), float3(N)) * map_n;
+    float pnl2 = dot(pert_n, pert_n);
+    float3 _5192;
+    if (pnl2 > 1.0000000133514319600180897396058e-10)
+    {
+        _5192 = pert_n * rsqrt(pnl2);
+    }
+    else
+    {
+        _5192 = N;
+    }
+    return _5192;
+}
+
+static inline __attribute__((always_inline))
+int haati_debug_mode(constant LightUBO& v_251)
+{
+    return int(round(v_251.ambient_count.w));
+}
+
+static inline __attribute__((always_inline))
+float3 linear_to_srgb(thread const float3& c)
+{
+    return pow(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
 }
 
 static inline __attribute__((always_inline))
@@ -232,7 +278,7 @@ float3 micro_vnoise_grad(thread const float2& x)
 }
 
 static inline __attribute__((always_inline))
-void apply_world_micro_detail(thread const float3& world_pos, thread const float3& geom_n, thread const float& cam_dist, thread float3& albedo, thread float3& n, thread float& ao, thread float& rough)
+void apply_world_micro_detail(thread const float3& world_pos, thread const float3& geom_n, thread const float& cam_dist, thread const float& px_world, thread float3& albedo, thread float3& n, thread float& ao, thread float& rough)
 {
     float dist_fade = 1.0 - smoothstep(4.5, 16.0, cam_dist);
     float rough_gate = smoothstep(0.180000007152557373046875, 0.519999980926513671875, rough);
@@ -241,7 +287,6 @@ void apply_world_micro_detail(thread const float3& world_pos, thread const float
     {
         return;
     }
-    float px_world = fast::max(length(dfdx(world_pos)), length(dfdy(world_pos)));
     float oct1_w = 1.0 - smoothstep(0.008000000379979610443115234375, 0.0240000002086162567138671875, px_world);
     if (oct1_w <= 0.004999999888241291046142578125)
     {
@@ -257,124 +302,165 @@ void apply_world_micro_detail(thread const float3& world_pos, thread const float
     float3 g_xz = micro_vnoise_grad(param_1) * oct1_w;
     float2 param_2 = world_pos.xy * 26.0;
     float3 g_xy = micro_vnoise_grad(param_2) * oct1_w;
+    float3 _4816 = g_yz;
+    float2 _4818 = _4816.yz * 26.0;
+    g_yz.y = _4818.x;
+    g_yz.z = _4818.y;
+    float3 _4823 = g_xz;
+    float2 _4825 = _4823.yz * 26.0;
+    g_xz.y = _4825.x;
+    g_xz.z = _4825.y;
+    float3 _4830 = g_xy;
+    float2 _4832 = _4830.yz * 26.0;
+    g_xy.y = _4832.x;
+    g_xy.z = _4832.y;
     if (oct2_w > 0.004999999888241291046142578125)
     {
         float2 param_3 = (world_pos.yz * 78.0) + float2(13.69999980926513671875, 7.099999904632568359375);
-        g_yz += (micro_vnoise_grad(param_3) * (0.449999988079071044921875 * oct2_w));
+        float3 g2_yz = micro_vnoise_grad(param_3) * (0.449999988079071044921875 * oct2_w);
         float2 param_4 = (world_pos.xz * 78.0) + float2(5.30000019073486328125, 19.8999996185302734375);
-        g_xz += (micro_vnoise_grad(param_4) * (0.449999988079071044921875 * oct2_w));
+        float3 g2_xz = micro_vnoise_grad(param_4) * (0.449999988079071044921875 * oct2_w);
         float2 param_5 = (world_pos.xy * 78.0) + float2(23.1000003814697265625, 3.7000000476837158203125);
-        g_xy += (micro_vnoise_grad(param_5) * (0.449999988079071044921875 * oct2_w));
+        float3 g2_xy = micro_vnoise_grad(param_5) * (0.449999988079071044921875 * oct2_w);
+        float3 _4881 = g2_yz;
+        float2 _4883 = _4881.yz * 78.0;
+        g2_yz.y = _4883.x;
+        g2_yz.z = _4883.y;
+        float3 _4888 = g2_xz;
+        float2 _4890 = _4888.yz * 78.0;
+        g2_xz.y = _4890.x;
+        g2_xz.z = _4890.y;
+        float3 _4895 = g2_xy;
+        float2 _4897 = _4895.yz * 78.0;
+        g2_xy.y = _4897.x;
+        g2_xy.z = _4897.y;
+        g_yz += g2_yz;
+        g_xz += g2_xz;
+        g_xy += g2_xy;
     }
     float norm_w = 1.0 / (oct1_w + (0.449999988079071044921875 * oct2_w));
     float h_val = ((((g_yz.x * blend.x) + (g_xz.x * blend.y)) + (g_xy.x * blend.z)) * norm_w) - 0.5;
-    float3 d_world = float3((g_xz.y * blend.y) + (g_xy.y * blend.z), (g_yz.y * blend.x) + (g_xy.z * blend.z), (g_yz.z * blend.x) + (g_xz.z * blend.y)) * norm_w;
+    float3 d_world = float3((g_xz.y * blend.y) + (g_xy.y * blend.z), (g_yz.y * blend.x) + (g_xy.z * blend.z), (g_yz.z * blend.x) + (g_xz.z * blend.y)) * (norm_w / 26.0);
     float3 surf_grad = d_world - (geom_n * dot(d_world, geom_n));
-    n = normalize(n - (surf_grad * (0.0419999994337558746337890625 * strength)));
+    float3 n_pert = n - (surf_grad * (0.0419999994337558746337890625 * strength));
+    float npl2 = dot(n_pert, n_pert);
+    if (npl2 > 1.0000000133514319600180897396058e-10)
+    {
+        n = n_pert * rsqrt(npl2);
+    }
     ao *= fast::clamp(1.0 + (h_val * (0.07500000298023223876953125 * strength)), 0.920000016689300537109375, 1.03999996185302734375);
     albedo *= fast::clamp(1.0 + (h_val * (0.054999999701976776123046875 * strength)), 0.939999997615814208984375, 1.059999942779541015625);
     rough = fast::clamp(rough - (h_val * (0.0350000001490116119384765625 * strength)), 0.039999999105930328369140625, 1.0);
 }
 
 static inline __attribute__((always_inline))
-float sample_world_sdf(thread const float3& world_pos, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float sample_world_sdf(thread const float3& world_pos, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
-    if (v_473.sdf_info.x <= 0.5)
+    if (v_251.sdf_info.x <= 0.5)
     {
         return 100.0;
     }
-    float3 n_uvw = (world_pos - v_473.sdf_near_origin_step.xyz) * v_473.sdf_info.z;
-    bool _3774 = all(n_uvw > float3(0.0199999995529651641845703125));
-    bool _3781;
-    if (_3774)
+    float3 n_uvw = (world_pos - v_251.sdf_near_origin_step.xyz) * v_251.sdf_info.z;
+    bool _3503 = all(n_uvw > float3(0.0199999995529651641845703125));
+    bool _3510;
+    if (_3503)
     {
-        _3781 = all(n_uvw < float3(0.980000019073486328125));
+        _3510 = all(n_uvw < float3(0.980000019073486328125));
     }
     else
     {
-        _3781 = _3774;
+        _3510 = _3503;
     }
-    if (_3781)
+    if (_3510)
     {
-        float dn = u_world_sdf_near.sample(u_world_sdf_nearSmplr, n_uvw).x;
+        float dn = u_world_sdf_near.sample(u_world_sdf_nearSmplr, n_uvw, level(0.0)).x;
         float margin = fast::min(fast::min(n_uvw.x, 1.0 - n_uvw.x), fast::min(fast::min(n_uvw.y, 1.0 - n_uvw.y), fast::min(n_uvw.z, 1.0 - n_uvw.z)));
         if (margin >= 0.07999999821186065673828125)
         {
             return dn;
         }
-        float3 f_uvw = (world_pos - v_473.sdf_far_origin_step.xyz) * v_473.sdf_info.w;
-        bool _3833 = all(f_uvw > float3(0.00999999977648258209228515625));
-        bool _3841;
-        if (_3833)
+        float3 f_uvw = (world_pos - v_251.sdf_far_origin_step.xyz) * v_251.sdf_info.w;
+        bool _3563 = all(f_uvw > float3(0.00999999977648258209228515625));
+        bool _3570;
+        if (_3563)
         {
-            _3841 = all(f_uvw < float3(0.9900000095367431640625));
+            _3570 = all(f_uvw < float3(0.9900000095367431640625));
         }
         else
         {
-            _3841 = _3833;
+            _3570 = _3563;
         }
-        if (_3841)
+        if (_3570)
         {
-            float df = u_world_sdf_far.sample(u_world_sdf_farSmplr, f_uvw).x;
+            float df = u_world_sdf_far.sample(u_world_sdf_farSmplr, f_uvw, level(0.0)).x;
             return mix(df, dn, smoothstep(0.0199999995529651641845703125, 0.07999999821186065673828125, margin));
         }
         return dn;
     }
-    float3 f_uvw_1 = (world_pos - v_473.sdf_far_origin_step.xyz) * v_473.sdf_info.w;
-    bool _3869 = all(f_uvw_1 > float3(0.00999999977648258209228515625));
-    bool _3875;
-    if (_3869)
+    float3 f_uvw_1 = (world_pos - v_251.sdf_far_origin_step.xyz) * v_251.sdf_info.w;
+    bool _3598 = all(f_uvw_1 > float3(0.00999999977648258209228515625));
+    bool _3604;
+    if (_3598)
     {
-        _3875 = all(f_uvw_1 < float3(0.9900000095367431640625));
+        _3604 = all(f_uvw_1 < float3(0.9900000095367431640625));
     }
     else
     {
-        _3875 = _3869;
+        _3604 = _3598;
     }
-    if (_3875)
+    if (_3604)
     {
-        return u_world_sdf_far.sample(u_world_sdf_farSmplr, f_uvw_1).x;
+        return u_world_sdf_far.sample(u_world_sdf_farSmplr, f_uvw_1, level(0.0)).x;
     }
     return 100.0;
 }
 
 static inline __attribute__((always_inline))
-float eval_world_dfao(thread const float3& world_pos, thread const float3& n, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float eval_world_dfao(thread const float3& world_pos, thread const float3& n, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
-    bool _3887 = v_473.sdf_info.x <= 0.5;
-    bool _3894;
-    if (!_3887)
+    bool _3616 = v_251.sdf_info.x <= 0.5;
+    bool _3623;
+    if (!_3616)
     {
-        _3894 = v_473.sdf_info.y <= 9.9999997473787516355514526367188e-05;
+        _3623 = v_251.sdf_info.y <= 9.9999997473787516355514526367188e-05;
     }
     else
     {
-        _3894 = _3887;
+        _3623 = _3616;
     }
-    if (_3894)
+    if (_3623)
     {
         return 1.0;
     }
-    float3 base_p = world_pos + (n * 0.14000000059604644775390625);
+    float near_step = fast::max(v_251.sdf_near_origin_step.w, 0.180000007152557373046875);
+    float3 base_p = world_pos + (n * (near_step * 1.35000002384185791015625));
     float3 param = base_p;
-    float d0 = sample_world_sdf(param, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-    float3 param_1 = world_pos + (n * 0.0599999986588954925537109375);
-    float buried = 1.0 - smoothstep(-0.449999988079071044921875, -0.180000007152557373046875, sample_world_sdf(param_1, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr));
-    float occ = 0.0;
-    float w_tot = 0.0;
+    float d0 = sample_world_sdf(param, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    float3 param_1 = world_pos + (n * 0.07999999821186065673828125);
+    float buried = 1.0 - smoothstep(-0.449999988079071044921875, -0.180000007152557373046875, sample_world_sdf(param_1, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr));
+    float3 up_ref = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(n.y) < 0.89999997615814208984375));
+    float3 t_ax = normalize(cross(up_ref, n));
+    float3 b_ax = cross(n, t_ax);
+    float3 param_2 = base_p + (n * 0.300000011920928955078125);
+    float d_c = sample_world_sdf(param_2, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    float occ = (1.0 - fast::clamp((d_c + 0.07999999821186065673828125) / 0.540000021457672119140625, 0.0, 1.0)) * 0.23999999463558197021484375;
+    float w_tot = 0.23999999463558197021484375;
+    spvUnsafeArray<float3, 4> _3715 = spvUnsafeArray<float3, 4>({ normalize((n * 0.699999988079071044921875) + (t_ax * 0.7139999866485595703125)), normalize((n * 0.699999988079071044921875) - (t_ax * 0.7139999866485595703125)), normalize((n * 0.699999988079071044921875) + (b_ax * 0.7139999866485595703125)), normalize((n * 0.699999988079071044921875) - (b_ax * 0.7139999866485595703125)) });
+    spvUnsafeArray<float3, 4> cone_dirs;
+    cone_dirs = _3715;
     for (int i = 0; i < 4; i++)
     {
-        float t = _3933[i];
-        float3 param_2 = base_p + (n * t);
-        float d = sample_world_sdf(param_2, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-        float ratio = fast::clamp((d + 0.0599999986588954925537109375) / fast::max(t + 0.20000000298023223876953125, 0.20000000298023223876953125), 0.0, 1.0);
-        occ += ((1.0 - ratio) * _3956[i]);
-        w_tot += _3956[i];
+        float t = _3727[i];
+        float3 param_3 = base_p + (cone_dirs[i] * t);
+        float d = sample_world_sdf(param_3, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        float ratio = fast::clamp((d + 0.07999999821186065673828125) / fast::max(t + 0.23999999463558197021484375, 0.23999999463558197021484375), 0.0, 1.0);
+        occ += ((1.0 - ratio) * _3754[i]);
+        w_tot += _3754[i];
     }
-    float crease_occ = 1.0 - smoothstep(-0.100000001490116119384765625, 0.14000000059604644775390625, d0);
-    float occ_norm = fast::clamp(smoothstep(0.180000007152557373046875, 0.819999992847442626953125, occ / fast::max(w_tot, 9.9999997473787516355514526367188e-05)) + (crease_occ * 0.2800000011920928955078125), 0.0, 1.0);
-    float ao_raw = fast::clamp(1.0 - ((occ_norm * fast::clamp(v_473.sdf_info.y, 0.0, 1.25)) * 0.550000011920928955078125), 0.62000000476837158203125, 1.0);
-    return mix(ao_raw, fast::max(ao_raw, 0.86000001430511474609375), buried * 0.5);
+    float crease_occ = 1.0 - smoothstep(-0.07999999821186065673828125, 0.2599999904632568359375, d0);
+    float occ_norm = fast::clamp(smoothstep(0.23999999463558197021484375, 0.86000001430511474609375, occ / fast::max(w_tot, 9.9999997473787516355514526367188e-05)) + (crease_occ * 0.1599999964237213134765625), 0.0, 1.0);
+    float ao_raw = fast::clamp(1.0 - ((occ_norm * fast::clamp(v_251.sdf_info.y, 0.0, 1.25)) * 0.4199999868869781494140625), 0.7200000286102294921875, 1.0);
+    return mix(ao_raw, fast::max(ao_raw, 0.87999999523162841796875), buried * 0.5);
 }
 
 static inline __attribute__((always_inline))
@@ -383,108 +469,282 @@ void decode_probe_slot_flags(thread const float& w_raw, thread int& slot, thread
     int _packed = max(int(round(w_raw)), 0);
     int lo = _packed & 255;
     int hi = _packed >> 8;
-    box_proj = lo >= 100;
-    slot = clamp(lo - (box_proj ? 128 : 0), 0, 63);
-    float _3072;
+    box_proj = (lo & 128) != 0;
+    slot = clamp(lo & 63, 0, 63);
+    float _2764;
     if (hi > 0)
     {
-        _3072 = float(hi - 1) * 0.015625;
+        _2764 = float(hi - 1) * 0.015625;
     }
     else
     {
-        _3072 = 1.0;
+        _2764 = 1.0;
     }
-    amb_mul = _3072;
+    amb_mul = _2764;
 }
 
 static inline __attribute__((always_inline))
-float eval_ambient_enclosure(thread const float3& world_pos, thread const float3& n, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float eval_sdf_segment_vis(thread const float3& p0, thread const float3& p1, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
-    bool _4193 = v_473.ambient_count.y <= 0.5;
-    bool _4200;
-    if (!_4193)
+    if (v_251.sdf_info.x <= 0.5)
     {
-        _4200 = v_473.ddgi_scroll_count[0].w > 0.5;
+        return 1.0;
     }
-    else
+    float3 seg = p1 - p0;
+    float len = length(seg);
+    if (len <= 0.25)
     {
-        _4200 = _4193;
+        return 1.0;
     }
-    if (_4200)
+    float3 dir = seg / float3(len);
+    float near_step = fast::max(v_251.sdf_near_origin_step.w, 0.14000000059604644775390625);
+    float t = fast::max(near_step * 0.699999988079071044921875, 0.14000000059604644775390625);
+    float t_end = len - 0.180000007152557373046875;
+    float min_d = 100.0;
+    for (int s = 0; s < 12; s++)
+    {
+        if (t >= t_end)
+        {
+            break;
+        }
+        float3 param = p0 + (dir * t);
+        float d = sample_world_sdf(param, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        min_d = fast::min(min_d, d);
+        if (d <= (-0.0500000007450580596923828125))
+        {
+            return 0.0;
+        }
+        t += fast::clamp(d * 0.85000002384185791015625, 0.14000000059604644775390625, 1.2000000476837158203125);
+    }
+    return smoothstep(-0.039999999105930328369140625, 0.0599999986588954925537109375, min_d);
+}
+
+static inline __attribute__((always_inline))
+float eval_probe_sdf_vis(thread const float3& world_pos, thread const float3& n, thread const float3& V_cam, thread const float& cam_dist, thread const float3& probe_pos, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+{
+    float cam_step = fast::min(cam_dist * 0.449999988079071044921875, 0.3499999940395355224609375);
+    float3 p_cam = world_pos + (V_cam * cam_step);
+    float3 p_air = p_cam + (n * 0.0599999986588954925537109375);
+    float3 param = p_air;
+    float3 param_1 = p_cam;
+    if (sample_world_sdf(param, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr) < sample_world_sdf(param_1, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr))
+    {
+        p_air = p_cam;
+    }
+    float3 param_2 = p_air;
+    float3 param_3 = probe_pos;
+    float direct_vis = eval_sdf_segment_vis(param_2, param_3, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    float bypass_blend = smoothstep(0.949999988079071044921875, 0.449999988079071044921875, direct_vis);
+    if (bypass_blend <= 0.001000000047497451305389404296875)
+    {
+        return direct_vis;
+    }
+    float3 to_p = probe_pos - p_air;
+    float dist = length(to_p);
+    if (dist <= 0.25)
+    {
+        return 1.0;
+    }
+    float3 dir = to_p / float3(dist);
+    float3 up_ref = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(dir.y) < 0.89999997615814208984375));
+    float3 t_horiz = normalize(cross(dir, up_ref));
+    float3 t_vert = normalize(cross(t_horiz, dir));
+    if (t_vert.y < 0.0)
+    {
+        t_vert = -t_vert;
+    }
+    float extra_cam = fast::min(cam_dist * 0.449999988079071044921875, 0.60000002384185791015625);
+    spvUnsafeArray<float3, 5> _2972 = spvUnsafeArray<float3, 5>({ p_air + float3(0.0, 0.949999988079071044921875, 0.0), p_air + (t_horiz * 0.949999988079071044921875), p_air - (t_horiz * 0.949999988079071044921875), p_air + (t_vert * 1.35000002384185791015625), (p_air + (V_cam * extra_cam)) + float3(0.0, 0.85000002384185791015625, 0.0) });
+    spvUnsafeArray<float3, 5> cand;
+    cand = _2972;
+    float bypass_vis = direct_vis;
+    for (int k = 0; k < 5; k++)
+    {
+        float3 param_4 = cand[k];
+        float cand_air = smoothstep(-0.0199999995529651641845703125, 0.14000000059604644775390625, sample_world_sdf(param_4, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr));
+        if (cand_air > 0.0500000007450580596923828125)
+        {
+            float3 param_5 = p_air;
+            float3 param_6 = cand[k];
+            float v_leg1 = eval_sdf_segment_vis(param_5, param_6, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            if (v_leg1 > 0.0500000007450580596923828125)
+            {
+                float3 param_7 = cand[k];
+                float3 param_8 = probe_pos;
+                float v_leg2 = eval_sdf_segment_vis(param_7, param_8, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                bypass_vis = fast::max(bypass_vis, fast::min(cand_air, fast::min(v_leg1, v_leg2)));
+                if (bypass_vis >= 0.949999988079071044921875)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    return mix(direct_vis, bypass_vis, bypass_blend);
+}
+
+static inline __attribute__((always_inline))
+float eval_ambient_enclosure(thread const float3& world_pos, thread const float3& n, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+{
+    if (v_251.ambient_count.y <= 0.5)
     {
         return 1.0;
     }
     float sky_scale = 1.0;
-    if (v_473.sdf_info.x > 0.5)
+    bool _4002 = v_251.sdf_info.x > 0.5;
+    bool _4008;
+    if (_4002)
     {
-        float3 ro = world_pos + (n * 0.23999999463558197021484375);
-        float3 dir_zenith = normalize(float3(0.0, 0.87999999523162841796875, 0.0) + (n * 0.2800000011920928955078125));
-        float3 dir_hemi = normalize((n * 0.7799999713897705078125) + float3(0.0, 0.4199999868869781494140625, 0.0));
-        float open_z = 1.0;
-        float tz = 0.25;
-        for (int i = 0; i < 8; i++)
+        _4008 = v_251.probe_sky_horizon.w > 0.5;
+    }
+    else
+    {
+        _4008 = _4002;
+    }
+    if (_4008)
+    {
+        float near_step = fast::max(v_251.sdf_near_origin_step.w, 0.180000007152557373046875);
+        float3 ro = world_pos + (n * (near_step * 1.4500000476837158203125));
+        float3 dir_up = normalize(float3(0.0, 1.0, 0.0) + (n * 0.100000001490116119384765625));
+        float open_up = 1.0;
+        float tu = 0.180000007152557373046875;
+        for (int i = 0; i < 12; i++)
         {
-            float3 param = ro + (dir_zenith * tz);
-            float dz = sample_world_sdf(param, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-            open_z = fast::min(open_z, fast::clamp((dz + 0.119999997317790985107421875) / (tz * 0.550000011920928955078125), 0.0, 1.0));
-            if ((open_z <= 0.0199999995529651641845703125) || (tz > 8.5))
+            float3 param = ro + (dir_up * tu);
+            float du = sample_world_sdf(param, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            if (du <= (-0.0199999995529651641845703125))
+            {
+                open_up = 0.0;
+                break;
+            }
+            open_up = fast::min(open_up, smoothstep(-0.0199999995529651641845703125, (tu * 0.1500000059604644775390625) + 0.0500000007450580596923828125, du));
+            if ((open_up <= 0.00999999977648258209228515625) || (tu > 6.5))
             {
                 break;
             }
-            tz += fast::clamp(dz * 0.85000002384185791015625, 0.180000007152557373046875, 1.14999997615814208984375);
+            tu += fast::clamp(du * 0.85000002384185791015625, 0.14000000059604644775390625, 0.85000002384185791015625);
         }
-        float open_h = 1.0;
-        float th = 0.25;
-        for (int i_1 = 0; i_1 < 8; i_1++)
+        float sky_vis = open_up;
+        if (n.y > 0.550000011920928955078125)
         {
-            float3 param_1 = ro + (dir_hemi * th);
-            float dh = sample_world_sdf(param_1, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-            open_h = fast::min(open_h, fast::clamp((dh + 0.119999997317790985107421875) / (th * 0.550000011920928955078125), 0.0, 1.0));
-            if ((open_h <= 0.0199999995529651641845703125) || (th > 8.5))
+            float open_diag = 0.0;
+            for (int k = 0; k < 4; k++)
             {
-                break;
+                float od = 1.0;
+                float td = 0.20000000298023223876953125;
+                for (int i_1 = 0; i_1 < 10; i_1++)
+                {
+                    float3 param_1 = ro + (_4108[k] * td);
+                    float dd = sample_world_sdf(param_1, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                    if (dd <= (-0.0199999995529651641845703125))
+                    {
+                        od = 0.0;
+                        break;
+                    }
+                    od = fast::min(od, smoothstep(-0.0199999995529651641845703125, (td * 0.180000007152557373046875) + 0.0599999986588954925537109375, dd));
+                    if ((od <= 0.00999999977648258209228515625) || (td > 5.5))
+                    {
+                        break;
+                    }
+                    td += fast::clamp(dd * 0.85000002384185791015625, 0.1599999964237213134765625, 0.85000002384185791015625);
+                }
+                open_diag += od;
             }
-            th += fast::clamp(dh * 0.85000002384185791015625, 0.180000007152557373046875, 1.14999997615814208984375);
+            open_diag *= 0.25;
+            sky_vis = fast::clamp((open_up * 0.1599999964237213134765625) + (open_diag * 0.839999973773956298828125), 0.0, 1.0);
         }
-        float sky_vis = fast::clamp(fast::max(open_z * 0.85000002384185791015625, open_h * 0.64999997615814208984375) + ((0.25 * open_z) * open_h), 0.0, 1.0);
-        sky_scale = mix(0.2199999988079071044921875, 1.0, smoothstep(0.0500000007450580596923828125, 0.75, sky_vis));
+        else
+        {
+            float3 _4165;
+            if (n.y < (-0.550000011920928955078125))
+            {
+                _4165 = normalize(float3(n.x, 0.1500000059604644775390625, n.z) + float3(0.0, 0.0500000007450580596923828125, 0.0));
+            }
+            else
+            {
+                _4165 = normalize(n);
+            }
+            float3 dir_n = _4165;
+            float open_n = 1.0;
+            float tn = 0.180000007152557373046875;
+            for (int i_2 = 0; i_2 < 10; i_2++)
+            {
+                float3 param_2 = ro + (dir_n * tn);
+                float dn = sample_world_sdf(param_2, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                if (dn <= (-0.0199999995529651641845703125))
+                {
+                    open_n = 0.0;
+                    break;
+                }
+                open_n = fast::min(open_n, smoothstep(-0.0199999995529651641845703125, (tn * 0.2199999988079071044921875) + 0.070000000298023223876953125, dn));
+                if ((open_n <= 0.00999999977648258209228515625) || (tn > 5.5))
+                {
+                    break;
+                }
+                tn += fast::clamp(dn * 0.85000002384185791015625, 0.1599999964237213134765625, 0.85000002384185791015625);
+            }
+            float3 dir_sky = normalize((n * 0.64999997615814208984375) + float3(0.0, 0.7599999904632568359375, 0.0));
+            float open_sky = 1.0;
+            float ts = 0.180000007152557373046875;
+            for (int i_3 = 0; i_3 < 10; i_3++)
+            {
+                float3 param_3 = ro + (dir_sky * ts);
+                float ds = sample_world_sdf(param_3, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                if (ds <= (-0.0199999995529651641845703125))
+                {
+                    open_sky = 0.0;
+                    break;
+                }
+                open_sky = fast::min(open_sky, smoothstep(-0.0199999995529651641845703125, (ts * 0.2199999988079071044921875) + 0.070000000298023223876953125, ds));
+                if ((open_sky <= 0.00999999977648258209228515625) || (ts > 5.5))
+                {
+                    break;
+                }
+                ts += fast::clamp(ds * 0.85000002384185791015625, 0.1599999964237213134765625, 0.85000002384185791015625);
+            }
+            sky_vis = fast::clamp(fast::max(open_up, fast::max(open_n * 0.7200000286102294921875, open_sky * 0.819999992847442626953125)), 0.0, 1.0);
+        }
+        sky_scale = mix(0.0, 1.0, smoothstep(0.039999999105930328369140625, 0.680000007152557373046875, sky_vis));
     }
     float probe_scale = 1.0;
-    if (v_473.probe_info.w > 0.5)
+    if (v_251.probe_info.w > 0.5)
     {
-        int n_probes = clamp(int(round(v_473.probe_info.x)), 0, 32);
+        float3 to_cam_e = v_251.cam_pos.xyz - world_pos;
+        float cam_dist_e = length(to_cam_e);
+        float3 V_cam_e = to_cam_e / float3(fast::max(cam_dist_e, 9.9999999747524270787835121154785e-07));
+        int n_probes = clamp(int(round(v_251.probe_info.x)), 0, 32);
         float w_sum = 0.0;
         float mul_acc = 0.0;
         GpuProbe_1 pr;
-        int param_3;
-        bool param_4;
-        float param_5;
-        for (int i_2 = 0; i_2 < n_probes; i_2++)
+        int param_5;
+        bool param_6;
+        float param_7;
+        for (int i_4 = 0; i_4 < n_probes; i_4++)
         {
-            pr.pos_radius = v_473.probes[i_2].pos_radius;
-            pr.box_min_int = v_473.probes[i_2].box_min_int;
-            pr.box_max_slot = v_473.probes[i_2].box_max_slot;
+            pr.pos_radius = v_251.probes[i_4].pos_radius;
+            pr.box_min_int = v_251.probes[i_4].box_min_int;
+            pr.box_max_slot = v_251.probes[i_4].box_max_slot;
             float rad = pr.pos_radius.w;
             if (rad <= 0.001000000047497451305389404296875)
             {
                 continue;
             }
-            float param_2 = pr.box_max_slot.w;
-            decode_probe_slot_flags(param_2, param_3, param_4, param_5);
-            int slot_i = param_3;
-            bool bp_i = param_4;
-            float amb_m = param_5;
-            bool _4383 = abs(amb_m - 1.0) <= 0.001000000047497451305389404296875;
-            bool _4389;
-            if (_4383)
+            float param_4 = pr.box_max_slot.w;
+            decode_probe_slot_flags(param_4, param_5, param_6, param_7);
+            int slot_i = param_5;
+            bool bp_i = param_6;
+            float amb_m = param_7;
+            bool _4362 = abs(amb_m - 1.0) <= 0.001000000047497451305389404296875;
+            bool _4368;
+            if (_4362)
             {
-                _4389 = pr.box_min_int.w <= 9.9999997473787516355514526367188e-05;
+                _4368 = pr.box_min_int.w <= 9.9999997473787516355514526367188e-05;
             }
             else
             {
-                _4389 = _4383;
+                _4368 = _4362;
             }
-            if (_4389)
+            if (_4368)
             {
                 continue;
             }
@@ -510,6 +770,16 @@ float eval_ambient_enclosure(thread const float3& world_pos, thread const float3
             {
                 continue;
             }
+            float3 param_8 = world_pos;
+            float3 param_9 = n;
+            float3 param_10 = V_cam_e;
+            float param_11 = cam_dist_e;
+            float3 param_12 = pr.pos_radius.xyz;
+            w *= eval_probe_sdf_vis(param_8, param_9, param_10, param_11, param_12, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            if (w <= 9.9999997473787516355514526367188e-05)
+            {
+                continue;
+            }
             w_sum += w;
             mul_acc += (fast::clamp(amb_m, 0.0, 2.0) * w);
         }
@@ -523,387 +793,47 @@ float eval_ambient_enclosure(thread const float3& world_pos, thread const float3
 }
 
 static inline __attribute__((always_inline))
-int ddgi_probe_global_idx(thread const int& cascade, thread const int3& cell)
-{
-    int3 dims = select(int3(8, 4, 8), int3(12, 4, 12), bool3(cascade == 0));
-    int3 wrapped = ((cell % dims) + dims) % dims;
-    int _2417;
-    if (cascade == 0)
-    {
-        _2417 = 0;
-    }
-    else
-    {
-        _2417 = (cascade == 1) ? 576 : 832;
-    }
-    int base_idx = _2417;
-    return ((base_idx + (wrapped.y * (dims.x * dims.z))) + (wrapped.z * dims.x)) + wrapped.x;
-}
-
-static inline __attribute__((always_inline))
-float3 ddgi_probe_offset(thread const int& cascade, thread const int3& cell, thread texture2d<float> u_ddgi_irradiance, thread const sampler u_ddgi_irradianceSmplr)
-{
-    int param = cascade;
-    int3 param_1 = cell;
-    int gidx = ddgi_probe_global_idx(param, param_1);
-    float4 m = u_ddgi_irradiance.read(uint2(int2(gidx % 32, 342 + (gidx / 32))), 0);
-    return fast::clamp(m.xyz, float3(-2.5), float3(2.5));
-}
-
-static inline __attribute__((always_inline))
-float2 ddgi_oct_encode(thread float3& n)
-{
-    float l1 = (abs(n.x) + abs(n.y)) + abs(n.z);
-    n /= float3(fast::max(l1, 9.9999999747524270787835121154785e-07));
-    if (n.y < 0.0)
-    {
-        float2 sgn = float2((n.x >= 0.0) ? 1.0 : (-1.0), (n.z >= 0.0) ? 1.0 : (-1.0));
-        float2 w = (float2(1.0) - abs(n.zx)) * sgn;
-        n.x = w.x;
-        n.z = w.y;
-    }
-    return (n.xz * 0.5) + float2(0.5);
-}
-
-static inline __attribute__((always_inline))
-float2 ddgi_atlas_uv(thread const int& cascade, thread const int3& cell, thread const float3& dir, thread const float& tile_px, thread const float& inner_px, thread const float& atlas_w, thread const float& atlas_h)
-{
-    int param = cascade;
-    int3 param_1 = cell;
-    int global_idx = ddgi_probe_global_idx(param, param_1);
-    int col = global_idx % 32;
-    int row = global_idx / 32;
-    float3 param_2 = normalize(dir);
-    float2 _2493 = ddgi_oct_encode(param_2);
-    float2 oct_uv = fast::clamp(_2493, float2(0.0), float2(1.0));
-    float2 tile_px_pos = float2(1.0) + (oct_uv * inner_px);
-    return float2(((float(col) * tile_px) + tile_px_pos.x) / atlas_w, ((float(row) * tile_px) + tile_px_pos.y) / atlas_h);
-}
-
-static inline __attribute__((always_inline))
-float3 eval_ddgi_cascade(thread const int& c, thread const float3& world_pos, thread const float3& n, thread const float3& V, thread float& cascade_cov, constant LightUBO& v_473, thread texture2d<float> u_ddgi_irradiance, thread const sampler u_ddgi_irradianceSmplr, thread texture2d<float> u_ddgi_depth, thread const sampler u_ddgi_depthSmplr)
-{
-    cascade_cov = 0.0;
-    float3 origin = v_473.ddgi_origin_step[c].xyz;
-    float spacing = v_473.ddgi_origin_step[c].w;
-    if (spacing <= 0.00999999977648258209228515625)
-    {
-        return float3(0.0);
-    }
-    int3 dims = select(int3(8, 4, 8), int3(12, 4, 12), bool3(c == 0));
-    float bias_dist = fast::min(spacing * 0.119999997317790985107421875, 0.4000000059604644775390625) * fast::max(v_473.ddgi_info.z, 0.0);
-    float3 bias_vec = ((n * 0.7200000286102294921875) + (V * 0.2800000011920928955078125)) * bias_dist;
-    float3 biased_pos = world_pos + bias_vec;
-    float3 grid_coord = (biased_pos - origin) / float3(spacing);
-    float3 grid_max = float3(dims - int3(1));
-    bool _2582 = any(grid_coord < float3(-0.949999988079071044921875));
-    bool _2593;
-    if (!_2582)
-    {
-        _2593 = any(grid_coord > (grid_max + float3(0.949999988079071044921875)));
-    }
-    else
-    {
-        _2593 = _2582;
-    }
-    if (_2593)
-    {
-        return float3(0.0);
-    }
-    float margin_x = fast::min(grid_coord.x, grid_max.x - grid_coord.x);
-    float margin_y = fast::min(grid_coord.y + 0.3499999940395355224609375, grid_max.y - grid_coord.y);
-    float margin_z = fast::min(grid_coord.z, grid_max.z - grid_coord.z);
-    float min_margin = fast::min(fast::min(margin_x, margin_y), margin_z);
-    float _2634;
-    if (c == 2)
-    {
-        _2634 = smoothstep(-0.85000002384185791015625, 0.1500000059604644775390625, min_margin);
-    }
-    else
-    {
-        _2634 = smoothstep(-0.25, 0.449999988079071044921875, min_margin);
-    }
-    float edge_w = _2634;
-    if (edge_w <= 9.9999997473787516355514526367188e-05)
-    {
-        return float3(0.0);
-    }
-    int3 scroll = int3(round(v_473.ddgi_scroll_count[c].xyz));
-    int3 base_cell = int3(fast::clamp(floor(grid_coord), float3(0.0), float3(dims - int3(2))));
-    float3 alpha = fast::clamp(grid_coord - float3(base_cell), float3(0.0), float3(1.0));
-    float3 irr_sum = float3(0.0);
-    float w_sum = 0.0;
-    float vis_tri_sum = 0.0;
-    int valid_corners = 0;
-    float _2689;
-    float _2710;
-    float _2731;
-    float3 _2781;
-    for (int dz = 0; dz <= 1; dz++)
-    {
-        if (dz == 0)
-        {
-            _2689 = 1.0 - alpha.z;
-        }
-        else
-        {
-            _2689 = alpha.z;
-        }
-        float wz = _2689;
-        for (int dy = 0; dy <= 1; dy++)
-        {
-            if (dy == 0)
-            {
-                _2710 = 1.0 - alpha.y;
-            }
-            else
-            {
-                _2710 = alpha.y;
-            }
-            float wy = _2710;
-            for (int dx = 0; dx <= 1; dx++)
-            {
-                if (dx == 0)
-                {
-                    _2731 = 1.0 - alpha.x;
-                }
-                else
-                {
-                    _2731 = alpha.x;
-                }
-                float wx = _2731;
-                float tri_raw = (wx * wy) * wz;
-                int3 local_cell = base_cell + int3(dx, dy, dz);
-                int3 world_cell = scroll + local_cell;
-                int param = c;
-                int3 param_1 = world_cell;
-                float3 probe_pos = (origin + (float3(local_cell) * spacing)) + ddgi_probe_offset(param, param_1, u_ddgi_irradiance, u_ddgi_irradianceSmplr);
-                float3 bdelta = biased_pos - probe_pos;
-                float bdist = length(bdelta);
-                if (bdist > 9.9999997473787516355514526367188e-05)
-                {
-                    _2781 = bdelta / float3(bdist);
-                }
-                else
-                {
-                    _2781 = float3(0.0, 1.0, 0.0);
-                }
-                float3 probe_to_pt = _2781;
-                int param_2 = c;
-                int3 param_3 = world_cell;
-                float3 param_4 = probe_to_pt;
-                float param_5 = 34.0;
-                float param_6 = 32.0;
-                float param_7 = 1088.0;
-                float param_8 = 1156.0;
-                float4 d_sample = u_ddgi_depth.sample(u_ddgi_depthSmplr, ddgi_atlas_uv(param_2, param_3, param_4, param_5, param_6, param_7, param_8));
-                float w_valid = smoothstep(0.1500000059604644775390625, 0.85000002384185791015625, d_sample.z);
-                if (w_valid <= 9.9999997473787516355514526367188e-05)
-                {
-                    continue;
-                }
-                valid_corners++;
-                float3 raw_dir = normalize(probe_pos - world_pos);
-                float ndp = dot(raw_dir, n);
-                float wrap = 0.5 * (ndp + 1.0);
-                float w_back = fast::max(0.039999999105930328369140625, ((wrap * wrap) * 0.85000002384185791015625) + (smoothstep(-0.07999999821186065673828125, 0.25, ndp) * 0.1500000059604644775390625));
-                float w_cheb = 1.0;
-                float d_ref = d_sample.x;
-                if (bdist > d_ref)
-                {
-                    float raw_var = abs(d_sample.y - (d_sample.x * d_sample.x));
-                    float max_var = fast::max((0.2800000011920928955078125 * d_ref) * d_ref, 0.1500000059604644775390625 * spacing);
-                    float min_var = mix(0.04500000178813934326171875, 0.014999999664723873138427734375, abs(dot(probe_to_pt, n))) * spacing;
-                    float variance = fast::clamp(raw_var, min_var, max_var);
-                    float d_diff = bdist - d_ref;
-                    w_cheb = variance / (variance + (d_diff * d_diff));
-                    w_cheb = pow(fast::clamp(w_cheb, 0.0, 1.0), 1.5);
-                }
-                vis_tri_sum += ((tri_raw * w_valid) * smoothstep(0.0, 0.180000007152557373046875, w_cheb));
-                float w = ((tri_raw * w_valid) * w_back) * w_cheb;
-                if (w <= 9.9999999747524270787835121154785e-07)
-                {
-                    continue;
-                }
-                int param_9 = c;
-                int3 param_10 = world_cell;
-                float3 param_11 = n;
-                float param_12 = 10.0;
-                float param_13 = 8.0;
-                float param_14 = 320.0;
-                float param_15 = 376.0;
-                float3 irr = fast::max(u_ddgi_irradiance.sample(u_ddgi_irradianceSmplr, ddgi_atlas_uv(param_9, param_10, param_11, param_12, param_13, param_14, param_15)).xyz, float3(0.0));
-                irr_sum += (irr * w);
-                w_sum += w;
-            }
-        }
-    }
-    if ((valid_corners == 0) || (w_sum <= 9.9999999747524270787835121154785e-07))
-    {
-        return float3(0.0);
-    }
-    cascade_cov = edge_w * smoothstep(0.004999999888241291046142578125, 0.07999999821186065673828125, vis_tri_sum);
-    return fast::max(irr_sum / float3(w_sum), float3(0.0));
-}
-
-static inline __attribute__((always_inline))
-float3 eval_ddgi_irradiance(thread const float3& world_pos, thread const float3& n, thread const float3& V, thread float& out_cov, constant LightUBO& v_473, thread texture2d<float> u_ddgi_irradiance, thread const sampler u_ddgi_irradianceSmplr, thread texture2d<float> u_ddgi_depth, thread const sampler u_ddgi_depthSmplr)
-{
-    out_cov = 0.0;
-    if (v_473.ddgi_info.x <= 0.5)
-    {
-        return float3(0.0);
-    }
-    float3 acc = float3(0.0);
-    float rem = 1.0;
-    float param_4;
-    for (int c = 0; c < 3; c++)
-    {
-        int param = c;
-        float3 param_1 = world_pos;
-        float3 param_2 = n;
-        float3 param_3 = V;
-        float3 _3004 = eval_ddgi_cascade(param, param_1, param_2, param_3, param_4, v_473, u_ddgi_irradiance, u_ddgi_irradianceSmplr, u_ddgi_depth, u_ddgi_depthSmplr);
-        float c_cov = param_4;
-        float3 c_irr = _3004;
-        if (c_cov > 9.9999997473787516355514526367188e-05)
-        {
-            float contrib = c_cov * rem;
-            acc += (c_irr * contrib);
-            rem *= (1.0 - c_cov);
-            if (rem <= 0.001000000047497451305389404296875)
-            {
-                break;
-            }
-        }
-    }
-    out_cov = fast::clamp(1.0 - rem, 0.0, 1.0);
-    if (out_cov <= 9.9999997473787516355514526367188e-05)
-    {
-        return float3(0.0);
-    }
-    return (acc / float3(out_cov)) * fast::max(v_473.ddgi_info.y, 0.0);
-}
-
-static inline __attribute__((always_inline))
-float eval_sdf_segment_vis(thread const float3& p0, thread const float3& p1, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
-{
-    if (v_473.sdf_info.x <= 0.5)
-    {
-        return 1.0;
-    }
-    float3 seg = p1 - p0;
-    float len = length(seg);
-    if (len <= 0.25)
-    {
-        return 1.0;
-    }
-    float3 dir = seg / float3(len);
-    float near_step = fast::max(v_473.sdf_near_origin_step.w, 0.14000000059604644775390625);
-    float t = fast::max(near_step * 0.699999988079071044921875, 0.14000000059604644775390625);
-    float t_end = len - 0.180000007152557373046875;
-    float min_d = 100.0;
-    for (int s = 0; s < 10; s++)
-    {
-        if (t >= t_end)
-        {
-            break;
-        }
-        float3 param = p0 + (dir * t);
-        float d = sample_world_sdf(param, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-        min_d = fast::min(min_d, d);
-        if (d <= 0.02999999932944774627685546875)
-        {
-            return 0.0;
-        }
-        t += fast::clamp(d * 0.85000002384185791015625, 0.14000000059604644775390625, 1.2000000476837158203125);
-    }
-    return smoothstep(0.02999999932944774627685546875, 0.14000000059604644775390625, min_d);
-}
-
-static inline __attribute__((always_inline))
-float eval_probe_sdf_vis(thread const float3& world_pos, thread const float3& n, thread const float3& V_cam, thread const float3& probe_pos, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
-{
-    float3 vis_origin = (world_pos + (n * 0.07999999821186065673828125)) + (V_cam * 0.119999997317790985107421875);
-    float3 param = vis_origin;
-    float3 param_1 = probe_pos;
-    float direct_vis = eval_sdf_segment_vis(param, param_1, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-    if (direct_vis >= 0.85000002384185791015625)
-    {
-        return direct_vis;
-    }
-    float3 to_p = probe_pos - world_pos;
-    float dist = length(to_p);
-    if (dist <= 0.25)
-    {
-        return 1.0;
-    }
-    float3 dir = to_p / float3(dist);
-    if (dot(n, dir) < 0.3499999940395355224609375)
-    {
-        float3 p_start = (world_pos + (n * 0.20000000298023223876953125)) + (V_cam * 0.14000000059604644775390625);
-        float3 up_ref = select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(dir.y) < 0.89999997615814208984375));
-        float3 t_horiz = normalize(cross(dir, up_ref));
-        spvUnsafeArray<float3, 3> _3242 = spvUnsafeArray<float3, 3>({ p_start + float3(0.0, 0.85000002384185791015625, 0.0), p_start + (t_horiz * 0.85000002384185791015625), p_start - (t_horiz * 0.85000002384185791015625) });
-        spvUnsafeArray<float3, 3> cand;
-        cand = _3242;
-        for (int k = 0; k < 3; k++)
-        {
-            float3 param_2 = cand[k];
-            if (sample_world_sdf(param_2, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr) > 0.119999997317790985107421875)
-            {
-                float3 param_3 = p_start;
-                float3 param_4 = cand[k];
-                float v_leg1 = eval_sdf_segment_vis(param_3, param_4, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-                if (v_leg1 > 0.5)
-                {
-                    float3 param_5 = cand[k];
-                    float3 param_6 = probe_pos;
-                    float v_leg2 = eval_sdf_segment_vis(param_5, param_6, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-                    direct_vis = fast::max(direct_vis, fast::min(v_leg1, v_leg2));
-                    if (direct_vis >= 0.89999997615814208984375)
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    return direct_vis;
-}
-
-static inline __attribute__((always_inline))
 float3 parallax_correct_dir(thread const float3& world_pos, thread const float3& r_dir, thread const float3& probe_pos, thread const float3& box_min, thread const float3& box_max)
 {
-    float3 rd = normalize(r_dir);
-    float _2146;
+    float rd_l2 = dot(r_dir, r_dir);
+    float3 _2482;
+    if (rd_l2 > 1.0000000133514319600180897396058e-10)
+    {
+        _2482 = r_dir * rsqrt(rd_l2);
+    }
+    else
+    {
+        _2482 = float3(0.0, 1.0, 0.0);
+    }
+    float3 rd = _2482;
+    float _2497;
     if (abs(rd.x) > 9.9999997473787516355514526367188e-06)
     {
-        _2146 = 1.0 / rd.x;
+        _2497 = 1.0 / rd.x;
     }
     else
     {
-        _2146 = 100000.0;
+        _2497 = 100000.0;
     }
-    float _2159;
+    float _2510;
     if (abs(rd.y) > 9.9999997473787516355514526367188e-06)
     {
-        _2159 = 1.0 / rd.y;
+        _2510 = 1.0 / rd.y;
     }
     else
     {
-        _2159 = 100000.0;
+        _2510 = 100000.0;
     }
-    float _2171;
+    float _2522;
     if (abs(rd.z) > 9.9999997473787516355514526367188e-06)
     {
-        _2171 = 1.0 / rd.z;
+        _2522 = 1.0 / rd.z;
     }
     else
     {
-        _2171 = 100000.0;
+        _2522 = 100000.0;
     }
-    float3 inv_r = float3(_2146, _2159, _2171);
+    float3 inv_r = float3(_2497, _2510, _2522);
     float3 t0 = (box_max - world_pos) * inv_r;
     float3 t1 = (box_min - world_pos) * inv_r;
     float3 t_far = fast::max(t0, t1);
@@ -913,17 +843,39 @@ float3 parallax_correct_dir(thread const float3& world_pos, thread const float3&
         return rd;
     }
     float3 hit_pos = world_pos + (rd * dist);
-    float3 corr = normalize(hit_pos - probe_pos);
+    float3 corr_v = hit_pos - probe_pos;
+    float corr_l2 = dot(corr_v, corr_v);
+    float3 _2581;
+    if (corr_l2 > 9.9999999392252902907785028219223e-09)
+    {
+        _2581 = corr_v * rsqrt(corr_l2);
+    }
+    else
+    {
+        _2581 = rd;
+    }
+    float3 corr = _2581;
     float3 ctr = (box_min + box_max) * 0.5;
     float3 ext = fast::max((box_max - box_min) * 0.5, float3(0.0500000007450580596923828125));
     float3 q = abs(world_pos - ctr) / ext;
     float q_max = fast::max(q.x, fast::max(q.y, q.z));
     float box_blend = 1.0 - smoothstep(0.699999988079071044921875, 1.0, q_max);
-    return normalize(mix(rd, corr, float3(box_blend)));
+    float3 blended = mix(rd, corr, float3(box_blend));
+    float bl2 = dot(blended, blended);
+    float3 _2636;
+    if (bl2 > 9.9999999392252902907785028219223e-09)
+    {
+        _2636 = blended * rsqrt(bl2);
+    }
+    else
+    {
+        _2636 = rd;
+    }
+    return _2636;
 }
 
 static inline __attribute__((always_inline))
-float2 probe_atlas_uv(thread const int& slot, thread const int& mip, thread const float3& dir, constant LightUBO& v_473)
+float2 probe_atlas_uv(thread const int& slot, thread const int& mip, thread const float3& dir, constant LightUBO& v_251)
 {
     float ax = abs(dir.x);
     float ay = abs(dir.y);
@@ -972,16 +924,16 @@ float2 probe_atlas_uv(thread const int& slot, thread const int& mip, thread cons
             }
         }
     }
-    float _2066;
+    float _2403;
     if (mip == 0)
     {
-        _2066 = 64.0;
+        _2403 = 64.0;
     }
     else
     {
-        _2066 = (mip == 1) ? 32.0 : 16.0;
+        _2403 = (mip == 1) ? 32.0 : 16.0;
     }
-    float face_px = _2066;
+    float face_px = _2403;
     float pad = 0.5 / face_px;
     fuv = fast::clamp(fuv, float2(pad), float2(1.0 - pad));
     int col = ((slot % 4) * 6) + face;
@@ -998,21 +950,21 @@ float2 probe_atlas_uv(thread const int& slot, thread const int& mip, thread cons
             org = float2(768.0, 1024.0);
         }
     }
-    float _2114;
-    if (v_473.probe_sky_top.w > 0.0)
+    float _2451;
+    if (v_251.probe_sky_top.w > 0.0)
     {
-        _2114 = v_473.probe_sky_top.w;
+        _2451 = v_251.probe_sky_top.w;
     }
     else
     {
-        _2114 = 0.00048828125;
+        _2451 = 0.00048828125;
     }
-    float inv_dim = _2114;
+    float inv_dim = _2451;
     return (org + ((float2(float(col), float(row)) + fuv) * face_px)) * inv_dim;
 }
 
 static inline __attribute__((always_inline))
-float3 sample_probe_specular(thread const int& slot, thread const float3& dir, thread const float& rough, constant LightUBO& v_473, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr)
+float3 sample_probe_specular(thread const int& slot, thread const float3& dir, thread const float& rough, constant LightUBO& v_251, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr)
 {
     float r = fast::clamp(rough, 0.0, 1.0);
     float lod = pow(r, 0.64999997615814208984375) * 2.0;
@@ -1021,98 +973,83 @@ float3 sample_probe_specular(thread const int& slot, thread const float3& dir, t
         int param = slot;
         int param_1 = 0;
         float3 param_2 = dir;
-        float3 c0 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param, param_1, param_2, v_473)).xyz;
+        float3 c0 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param, param_1, param_2, v_251), level(0.0)).xyz;
         int param_3 = slot;
         int param_4 = 1;
         float3 param_5 = dir;
-        float3 c1 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param_3, param_4, param_5, v_473)).xyz;
+        float3 c1 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param_3, param_4, param_5, v_251), level(0.0)).xyz;
         return mix(c0, c1, float3(lod));
     }
     int param_6 = slot;
     int param_7 = 1;
     float3 param_8 = dir;
-    float3 c1_1 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param_6, param_7, param_8, v_473)).xyz;
+    float3 c1_1 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param_6, param_7, param_8, v_251), level(0.0)).xyz;
     int param_9 = slot;
     int param_10 = 2;
     float3 param_11 = dir;
-    float3 c2 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param_9, param_10, param_11, v_473)).xyz;
+    float3 c2 = u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param_9, param_10, param_11, v_251), level(0.0)).xyz;
     return mix(c1_1, c2, float3(fast::clamp(lod - 1.0, 0.0, 1.0)));
 }
 
 static inline __attribute__((always_inline))
-float3 sample_probe_irradiance(thread const int& slot, thread const float3& n, constant LightUBO& v_473, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr)
+float3 sample_probe_irradiance(thread const int& slot, thread const float3& n, constant LightUBO& v_251, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr)
 {
+    float n_l2 = dot(n, n);
+    float3 _2722;
+    if (n_l2 > 1.0000000133514319600180897396058e-10)
+    {
+        _2722 = n * rsqrt(n_l2);
+    }
+    else
+    {
+        _2722 = float3(0.0, 1.0, 0.0);
+    }
+    float3 nn = _2722;
     int param = slot;
     int param_1 = 2;
-    float3 param_2 = normalize(n);
-    return u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param, param_1, param_2, v_473)).xyz;
+    float3 param_2 = nn;
+    return u_probe_atlas.sample(u_probe_atlasSmplr, probe_atlas_uv(param, param_1, param_2, v_251), level(0.0)).xyz;
 }
 
 static inline __attribute__((always_inline))
-float eval_reflection_probes_ex(thread const float3& world_pos, thread const float3& n, thread const float3& r, thread const float& rough, thread float3& out_spec, thread float3& out_diff, thread float& out_spec_cov, constant LightUBO& v_473, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr, thread texture2d<float> u_ddgi_irradiance, thread const sampler u_ddgi_irradianceSmplr, thread texture2d<float> u_ddgi_depth, thread const sampler u_ddgi_depthSmplr, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float eval_reflection_probes_ex(thread const float3& world_pos, thread const float3& n, thread const float3& r, thread const float& rough, thread float3& out_spec, thread float3& out_diff, thread float& out_spec_cov, constant LightUBO& v_251, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
     out_spec = float3(0.0);
     out_diff = float3(0.0);
     out_spec_cov = 0.0;
-    float3 V_cam = normalize(v_473.cam_pos.xyz - world_pos);
-    float ddgi_cov = 0.0;
-    float3 param = world_pos;
-    float3 param_1 = n;
-    float3 param_2 = V_cam;
-    float param_3;
-    float3 _3310 = eval_ddgi_irradiance(param, param_1, param_2, param_3, v_473, u_ddgi_irradiance, u_ddgi_irradianceSmplr, u_ddgi_depth, u_ddgi_depthSmplr);
-    ddgi_cov = param_3;
-    float3 ddgi_diff = _3310;
+    float3 to_cam_p = v_251.cam_pos.xyz - world_pos;
+    float cam_dist_p = length(to_cam_p);
+    float3 V_cam = to_cam_p / float3(fast::max(cam_dist_p, 9.9999999747524270787835121154785e-07));
     float spec_cov = 0.0;
     float3 fallback_diff = float3(0.0);
-    bool use_ddgi = v_473.ddgi_info.x > 0.5;
-    bool _3321 = v_473.probe_info.w > 0.5;
-    bool _3332;
-    if (_3321)
+    if (v_251.probe_info.w > 0.5)
     {
-        bool _3330;
-        if (use_ddgi)
-        {
-            _3330 = v_473.probe_info.y <= 9.9999997473787516355514526367188e-05;
-        }
-        else
-        {
-            _3330 = use_ddgi;
-        }
-        _3332 = !_3330;
-    }
-    else
-    {
-        _3332 = _3321;
-    }
-    if (_3332)
-    {
-        int n_probes = clamp(int(round(v_473.probe_info.x)), 0, 32);
+        int n_probes = clamp(int(round(v_251.probe_info.x)), 0, 32);
         if (n_probes > 0)
         {
             spvUnsafeArray<int, 4> idx = spvUnsafeArray<int, 4>({ -1, -1, -1, -1 });
             spvUnsafeArray<float, 4> wts = spvUnsafeArray<float, 4>({ 0.0, 0.0, 0.0, 0.0 });
             GpuProbe_1 pr;
-            int param_5;
-            bool param_6;
-            float param_7;
+            int param_1;
+            bool param_2;
+            float param_3;
             for (int i = 0; i < n_probes; i++)
             {
-                pr.pos_radius = v_473.probes[i].pos_radius;
-                pr.box_min_int = v_473.probes[i].box_min_int;
-                pr.box_max_slot = v_473.probes[i].box_max_slot;
+                pr.pos_radius = v_251.probes[i].pos_radius;
+                pr.box_min_int = v_251.probes[i].box_min_int;
+                pr.box_max_slot = v_251.probes[i].box_max_slot;
                 float rad = pr.pos_radius.w;
-                bool _3381 = rad <= 0.001000000047497451305389404296875;
-                bool _3388;
-                if (!_3381)
+                bool _3106 = rad <= 0.001000000047497451305389404296875;
+                bool _3113;
+                if (!_3106)
                 {
-                    _3388 = pr.box_min_int.w <= 9.9999997473787516355514526367188e-05;
+                    _3113 = pr.box_min_int.w <= 9.9999997473787516355514526367188e-05;
                 }
                 else
                 {
-                    _3388 = _3381;
+                    _3113 = _3106;
                 }
-                if (_3388)
+                if (_3113)
                 {
                     continue;
                 }
@@ -1123,11 +1060,11 @@ float eval_reflection_probes_ex(thread const float3& world_pos, thread const flo
                     continue;
                 }
                 float w = 1.0 - smoothstep(0.25, 1.0499999523162841796875, d_norm);
-                float param_4 = pr.box_max_slot.w;
-                decode_probe_slot_flags(param_4, param_5, param_6, param_7);
-                int slot_i = param_5;
-                bool box_proj = param_6;
-                float amb_m_i = param_7;
+                float param = pr.box_max_slot.w;
+                decode_probe_slot_flags(param, param_1, param_2, param_3);
+                int slot_i = param_1;
+                bool box_proj = param_2;
+                float amb_m_i = param_3;
                 if (box_proj)
                 {
                     float3 bmin = pr.box_min_int.xyz;
@@ -1143,11 +1080,12 @@ float eval_reflection_probes_ex(thread const float3& world_pos, thread const flo
                 {
                     continue;
                 }
-                float3 param_8 = world_pos;
-                float3 param_9 = n;
-                float3 param_10 = V_cam;
-                float3 param_11 = pr.pos_radius.xyz;
-                float wall_vis = eval_probe_sdf_vis(param_8, param_9, param_10, param_11, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                float3 param_4 = world_pos;
+                float3 param_5 = n;
+                float3 param_6 = V_cam;
+                float param_7 = cam_dist_p;
+                float3 param_8 = pr.pos_radius.xyz;
+                float wall_vis = eval_probe_sdf_vis(param_4, param_5, param_6, param_7, param_8, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
                 w *= wall_vis;
                 if (w <= 9.9999997473787516355514526367188e-05)
                 {
@@ -1195,86 +1133,87 @@ float eval_reflection_probes_ex(thread const float3& world_pos, thread const flo
                     }
                 }
             }
-            bool _3583 = idx[0] >= 0;
-            bool _3589;
-            if (_3583)
+            bool _3311 = idx[0] >= 0;
+            bool _3317;
+            if (_3311)
             {
-                _3589 = wts[0] > 9.9999997473787516355514526367188e-05;
+                _3317 = wts[0] > 9.9999997473787516355514526367188e-05;
             }
             else
             {
-                _3589 = _3583;
+                _3317 = _3311;
             }
-            if (_3589)
+            if (_3317)
             {
                 float w_sum = ((wts[0] + wts[1]) + wts[2]) + wts[3];
                 spec_cov = fast::clamp(w_sum, 0.0, 1.0);
                 float3 spec_acc = float3(0.0);
                 float3 diff_acc = float3(0.0);
                 GpuProbe_1 pk;
-                int param_13;
-                bool param_14;
-                float param_15;
-                float3 _3664;
+                int param_10;
+                bool param_11;
+                float param_12;
+                float3 _3397;
+                float3 _3408;
                 for (int k = 0; k < 4; k++)
                 {
-                    bool _3619 = idx[k] < 0;
-                    bool _3627;
-                    if (!_3619)
+                    bool _3347 = idx[k] < 0;
+                    bool _3355;
+                    if (!_3347)
                     {
-                        _3627 = wts[k] <= 9.9999997473787516355514526367188e-05;
+                        _3355 = wts[k] <= 9.9999997473787516355514526367188e-05;
                     }
                     else
                     {
-                        _3627 = _3619;
+                        _3355 = _3347;
                     }
-                    if (_3627)
+                    if (_3355)
                     {
                         continue;
                     }
                     float bk = wts[k] / w_sum;
-                    pk.pos_radius = v_473.probes[idx[k]].pos_radius;
-                    pk.box_min_int = v_473.probes[idx[k]].box_min_int;
-                    pk.box_max_slot = v_473.probes[idx[k]].box_max_slot;
-                    float param_12 = pk.box_max_slot.w;
-                    decode_probe_slot_flags(param_12, param_13, param_14, param_15);
-                    int slot = param_13;
-                    bool bp = param_14;
-                    float amb_mk = param_15;
+                    pk.pos_radius = v_251.probes[idx[k]].pos_radius;
+                    pk.box_min_int = v_251.probes[idx[k]].box_min_int;
+                    pk.box_max_slot = v_251.probes[idx[k]].box_max_slot;
+                    float param_9 = pk.box_max_slot.w;
+                    decode_probe_slot_flags(param_9, param_10, param_11, param_12);
+                    int slot = param_10;
+                    bool bp = param_11;
+                    float amb_mk = param_12;
+                    float r_l2 = dot(r, r);
+                    if (r_l2 > 1.0000000133514319600180897396058e-10)
+                    {
+                        _3397 = r * rsqrt(r_l2);
+                    }
+                    else
+                    {
+                        _3397 = float3(0.0, 1.0, 0.0);
+                    }
+                    float3 r_unit = _3397;
                     if (bp)
                     {
-                        float3 param_16 = world_pos;
-                        float3 param_17 = r;
-                        float3 param_18 = pk.pos_radius.xyz;
-                        float3 param_19 = pk.box_min_int.xyz;
-                        float3 param_20 = pk.box_max_slot.xyz;
-                        _3664 = parallax_correct_dir(param_16, param_17, param_18, param_19, param_20);
+                        float3 param_13 = world_pos;
+                        float3 param_14 = r_unit;
+                        float3 param_15 = pk.pos_radius.xyz;
+                        float3 param_16 = pk.box_min_int.xyz;
+                        float3 param_17 = pk.box_max_slot.xyz;
+                        _3408 = parallax_correct_dir(param_13, param_14, param_15, param_16, param_17);
                     }
                     else
                     {
-                        _3664 = normalize(r);
+                        _3408 = r_unit;
                     }
-                    float3 rk = _3664;
+                    float3 rk = _3408;
                     float intk = pk.box_min_int.w;
-                    int param_21 = slot;
-                    float3 param_22 = rk;
-                    float param_23 = rough;
-                    spec_acc += ((sample_probe_specular(param_21, param_22, param_23, v_473, u_probe_atlas, u_probe_atlasSmplr) * intk) * bk);
-                    bool _3705 = !use_ddgi;
-                    bool _3711;
-                    if (_3705)
+                    int param_18 = slot;
+                    float3 param_19 = rk;
+                    float param_20 = rough;
+                    spec_acc += ((sample_probe_specular(param_18, param_19, param_20, v_251, u_probe_atlas, u_probe_atlasSmplr) * intk) * bk);
+                    if (v_251.probe_info.z > 9.9999997473787516355514526367188e-05)
                     {
-                        _3711 = v_473.probe_info.z > 9.9999997473787516355514526367188e-05;
-                    }
-                    else
-                    {
-                        _3711 = _3705;
-                    }
-                    if (_3711)
-                    {
-                        int param_24 = slot;
-                        float3 param_25 = n;
-                        diff_acc += (sample_probe_irradiance(param_24, param_25, v_473, u_probe_atlas, u_probe_atlasSmplr) * ((intk * amb_mk) * bk));
+                        int param_21 = slot;
+                        float3 param_22 = n;
+                        diff_acc += (sample_probe_irradiance(param_21, param_22, v_251, u_probe_atlas, u_probe_atlasSmplr) * ((intk * amb_mk) * bk));
                     }
                 }
                 out_spec = fast::max(spec_acc * spec_cov, float3(0.0));
@@ -1282,34 +1221,27 @@ float eval_reflection_probes_ex(thread const float3& world_pos, thread const flo
             }
         }
     }
-    if (use_ddgi)
-    {
-        out_diff = ddgi_diff * ddgi_cov;
-    }
-    else
-    {
-        out_diff = fallback_diff * fast::max(v_473.probe_info.z, 0.0);
-    }
+    out_diff = fallback_diff * fast::max(v_251.probe_info.z, 0.0);
     out_spec_cov = spec_cov;
-    return fast::max(spec_cov, ddgi_cov);
+    return spec_cov;
 }
 
 static inline __attribute__((always_inline))
-float3 eval_analytic_sky_spec(thread const float3& world_pos, thread const float3& n, thread const float3& r, thread const float& rough, thread const float3& sun_dir, thread const float3& sun_col, thread const bool& has_sun, thread const float& ambient, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float3 eval_analytic_sky_spec(thread const float3& world_pos, thread const float3& n, thread const float3& r, thread const float& rough, thread const float3& sun_dir, thread const float3& sun_col, thread const bool& has_sun, thread const float& ambient, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
     if ((!has_sun) && (ambient <= 0.004999999888241291046142578125))
     {
         return float3(0.0);
     }
     float open_r = 1.0;
-    if (v_473.sdf_info.x > 0.5)
+    if (v_251.sdf_info.x > 0.5)
     {
         float3 ro = world_pos + (n * 0.14000000059604644775390625);
         float t = 0.20000000298023223876953125;
         for (int i = 0; i < 8; i++)
         {
             float3 param = ro + (r * t);
-            float d = sample_world_sdf(param, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            float d = sample_world_sdf(param, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
             if (d <= 0.0199999995529651641845703125)
             {
                 open_r = 0.0;
@@ -1327,20 +1259,20 @@ float3 eval_analytic_sky_spec(thread const float3& world_pos, thread const float
     {
         return float3(0.0);
     }
-    float3 zenith = fast::max(v_473.probe_sky_top.xyz, float3(0.23999999463558197021484375, 0.439999997615814208984375, 0.7799999713897705078125));
-    float3 horizon = fast::max(v_473.probe_sky_horizon.xyz, float3(0.680000007152557373046875, 0.7599999904632568359375, 0.86000001430511474609375));
+    float3 zenith = fast::max(v_251.probe_sky_top.xyz, float3(0.23999999463558197021484375, 0.439999997615814208984375, 0.7799999713897705078125));
+    float3 horizon = fast::max(v_251.probe_sky_horizon.xyz, float3(0.680000007152557373046875, 0.7599999904632568359375, 0.86000001430511474609375));
     float3 ground = float3(0.180000007152557373046875, 0.1599999964237213134765625, 0.14000000059604644775390625);
     float ry = fast::clamp(r.y, -1.0, 1.0);
-    float3 _4101;
+    float3 _3903;
     if (ry >= 0.0)
     {
-        _4101 = mix(horizon, zenith, float3(pow(ry, mix(0.64999997615814208984375, 1.35000002384185791015625, rough))));
+        _3903 = mix(horizon, zenith, float3(pow(ry, mix(0.64999997615814208984375, 1.35000002384185791015625, rough))));
     }
     else
     {
-        _4101 = mix(horizon, ground, float3(smoothstep(0.0, 0.449999988079071044921875, -ry)));
+        _3903 = mix(horizon, ground, float3(smoothstep(0.0, 0.449999988079071044921875, -ry)));
     }
-    float3 sky_col = _4101;
+    float3 sky_col = _3903;
     float3 hemi_avg = mix(horizon, (zenith + ground) * 0.5, float3(0.449999988079071044921875));
     float3 dome = mix(sky_col, hemi_avg, float3(fast::clamp(rough * 0.64999997615814208984375, 0.0, 0.699999988079071044921875)));
     if (has_sun)
@@ -1350,16 +1282,16 @@ float3 eval_analytic_sky_spec(thread const float3& world_pos, thread const float
         dome += ((sun_col * pow(cos_sun, sun_exp)) * mix(0.3499999940395355224609375, 0.07999999821186065673828125, rough));
     }
     float sun_luma = dot(sun_col, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
-    float _4172;
+    float _3973;
     if (has_sun)
     {
-        _4172 = fast::clamp(sun_luma * 0.319999992847442626953125, 0.14000000059604644775390625, 0.75);
+        _3973 = fast::clamp(sun_luma * 0.319999992847442626953125, 0.14000000059604644775390625, 0.75);
     }
     else
     {
-        _4172 = fast::clamp(ambient * 1.2000000476837158203125, 0.0, 0.449999988079071044921875);
+        _3973 = fast::clamp(ambient * 1.2000000476837158203125, 0.0, 0.449999988079071044921875);
     }
-    float env_scale = _4172;
+    float env_scale = _3973;
     return fast::max(dome * (open_r * env_scale), float3(0.0));
 }
 
@@ -1385,66 +1317,68 @@ float light_attenuation(thread const GpuLight& l, thread const float3& to_frag, 
 }
 
 static inline __attribute__((always_inline))
-bool project_shadow_tile(thread const int& tile, thread const float3& world_pos, thread const float3& n, thread const float3& L, thread const float& texel_world, thread const float& bias_mul, thread float2& tile_uv, thread float& proj_z, constant LightUBO& v_473)
+bool project_shadow_tile_ex(thread const int& tile, thread const float3& world_pos, thread const float3& n, thread const float3& L, thread const float& texel_world, thread const float& bias_mul, thread float2& tile_uv, thread float& proj_z, thread float4& out_clip, thread float3& out_proj, constant LightUBO& v_251)
 {
     float ndotl = fast::clamp(dot(n, -L), 0.0, 1.0);
     float slope = sqrt(fast::max(1.0 - (ndotl * ndotl), 0.0));
-    float normal_offset = fast::min((texel_world * (0.4199999868869781494140625 + (0.85000002384185791015625 * slope))) * bias_mul, fast::max(texel_world * 1.64999997615814208984375, 0.0280000008642673492431640625));
+    float normal_offset = fast::min((texel_world * (0.4000000059604644775390625 + ((1.35000002384185791015625 * slope) * slope))) * bias_mul, fast::min(texel_world * 2.2000000476837158203125, 0.14000000059604644775390625));
     float3 biased_pos = world_pos + (n * normal_offset);
-    float4 clip = v_473.shadow_mats[tile] * float4(biased_pos, 1.0);
+    float4 clip = v_251.shadow_mats[tile] * float4(biased_pos, 1.0);
     if (clip.w <= 9.9999999747524270787835121154785e-07)
     {
         return false;
     }
     float3 proj = clip.xyz / float3(clip.w);
     tile_uv = float2((proj.x * 0.5) + 0.5, 0.5 - (proj.y * 0.5));
-    bool _511 = tile_uv.x <= 0.0040000001899898052215576171875;
-    bool _519;
-    if (!_511)
+    bool _507 = tile_uv.x <= 0.0040000001899898052215576171875;
+    bool _515;
+    if (!_507)
     {
-        _519 = tile_uv.x >= 0.995999991893768310546875;
+        _515 = tile_uv.x >= 0.995999991893768310546875;
     }
     else
     {
-        _519 = _511;
+        _515 = _507;
     }
-    bool _526;
-    if (!_519)
+    bool _522;
+    if (!_515)
     {
-        _526 = tile_uv.y <= 0.0040000001899898052215576171875;
+        _522 = tile_uv.y <= 0.0040000001899898052215576171875;
     }
     else
     {
-        _526 = _519;
+        _522 = _515;
     }
-    bool _533;
-    if (!_526)
+    bool _529;
+    if (!_522)
     {
-        _533 = tile_uv.y >= 0.995999991893768310546875;
+        _529 = tile_uv.y >= 0.995999991893768310546875;
     }
     else
     {
-        _533 = _526;
+        _529 = _522;
     }
-    if (_533)
+    if (_529)
     {
         return false;
     }
-    bool _539 = proj.z <= 0.0;
-    bool _546;
-    if (!_539)
+    bool _535 = proj.z <= 0.0;
+    bool _542;
+    if (!_535)
     {
-        _546 = proj.z >= 1.0;
+        _542 = proj.z >= 1.0;
     }
     else
     {
-        _546 = _539;
+        _542 = _535;
     }
-    if (_546)
+    if (_542)
     {
         return false;
     }
     proj_z = proj.z;
+    out_clip = clip;
+    out_proj = proj;
     return true;
 }
 
@@ -1477,13 +1411,32 @@ float3 shadow_tile_rect(thread const int& tile)
 }
 
 static inline __attribute__((always_inline))
-float2 compute_receiver_plane_depth_bias(thread const float2& atlas_uv, thread const float& proj_z)
+float2 compute_receiver_plane_depth_bias_analytic(thread const int& tile, thread const float4& clip, thread const float3& proj, thread const float& tile_scale, thread const float3& dP_dx, thread const float3& dP_dy, constant LightUBO& v_251)
 {
-    float3 uvz = float3(atlas_uv, proj_z);
-    float3 d_dx = dfdx(uvz);
-    float3 d_dy = dfdy(uvz);
+    bool _557 = dot(dP_dx, dP_dx) <= 1.000000016862383526387164645044e-16;
+    bool _564;
+    if (_557)
+    {
+        _564 = dot(dP_dy, dP_dy) <= 1.000000016862383526387164645044e-16;
+    }
+    else
+    {
+        _564 = _557;
+    }
+    if (_564)
+    {
+        return float2(0.0);
+    }
+    float4x4 M = v_251.shadow_mats[tile];
+    float4 dc_dx = M * float4(dP_dx, 0.0);
+    float4 dc_dy = M * float4(dP_dy, 0.0);
+    float inv_w = 1.0 / fast::max(clip.w, 9.9999999747524270787835121154785e-07);
+    float3 dp_dx = (dc_dx.xyz - (proj * dc_dx.w)) * inv_w;
+    float3 dp_dy = (dc_dy.xyz - (proj * dc_dy.w)) * inv_w;
+    float3 d_dx = float3((dp_dx.x * 0.5) * tile_scale, ((-dp_dx.y) * 0.5) * tile_scale, dp_dx.z);
+    float3 d_dy = float3((dp_dy.x * 0.5) * tile_scale, ((-dp_dy.y) * 0.5) * tile_scale, dp_dy.z);
     float det = (d_dx.x * d_dy.y) - (d_dx.y * d_dy.x);
-    if (abs(det) <= 1.0000000116860974230803549289703e-07)
+    if (abs(det) <= 9.9999997473787516355514526367188e-06)
     {
         return float2(0.0);
     }
@@ -1492,28 +1445,25 @@ float2 compute_receiver_plane_depth_bias(thread const float2& atlas_uv, thread c
 }
 
 static inline __attribute__((always_inline))
-float sample_shadow_tile_projected_lod(thread const int& tile, thread const float2& tile_uv, thread const float& proj_z, thread const float& depth_eps, thread const float& strength, thread const int& filter_lod, constant LightUBO& v_473, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr)
+float sample_shadow_tile_projected_lod_rpb(thread const int& tile, thread const float2& tile_uv, thread const float& proj_z, thread const float2& rpb, thread const float& depth_eps, thread const float& strength, thread const int& filter_lod, constant LightUBO& v_251, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr)
 {
-    bool single_probe_shadow = v_473.shadow_atlas_info.x > 0.0003000000142492353916168212890625;
-    float3 _628;
+    bool single_probe_shadow = v_251.shadow_atlas_info.w > 1.5;
+    float3 _703;
     if (single_probe_shadow)
     {
-        _628 = float3(0.0, 0.0, 1.0);
+        _703 = float3(0.0, 0.0, 1.0);
     }
     else
     {
         int param = tile;
-        _628 = shadow_tile_rect(param);
+        _703 = shadow_tile_rect(param);
     }
-    float3 tr = _628;
-    float texel = v_473.shadow_atlas_info.x;
+    float3 tr = _703;
+    float texel = v_251.shadow_atlas_info.x;
     float2 uv_min = tr.xy + float2(1.5 * texel);
     float2 uv_max = tr.xy + float2(tr.z - (1.5 * texel));
     float2 center_uv = tr.xy + (tile_uv * tr.z);
     float base_cmp = fast::clamp(proj_z - depth_eps, 0.0, 1.0);
-    float2 param_1 = center_uv;
-    float param_2 = proj_z;
-    float2 rpb = compute_receiver_plane_depth_bias(param_1, param_2);
     if (filter_lod >= 2)
     {
         float2 sample_uv = center_uv;
@@ -1523,8 +1473,8 @@ float sample_shadow_tile_projected_lod(thread const int& tile, thread const floa
             float ang = ign * 6.283185482025146484375;
             sample_uv += (float2(cos(ang), sin(ang)) * (0.4199999868869781494140625 * texel));
         }
-        float3 _726 = float3(fast::clamp(sample_uv, uv_min, uv_max), base_cmp);
-        float sh1 = u_shadow_map.sample_compare(u_shadow_mapSmplr, _726.xy, _726.z);
+        float3 _796 = float3(fast::clamp(sample_uv, uv_min, uv_max), base_cmp);
+        float sh1 = u_shadow_map.sample_compare(u_shadow_mapSmplr, _796.xy, _796.z);
         return mix(1.0, sh1, fast::clamp(strength, 0.0, 1.0));
     }
     float atlas_dim = 1.0 / fast::max(texel, 9.9999999747524270787835121154785e-07);
@@ -1549,14 +1499,14 @@ float sample_shadow_tile_projected_lod(thread const int& tile, thread const floa
         float2 p01 = fast::clamp(base_uv + float2(u0, v1), uv_min, uv_max);
         float2 p11 = fast::clamp(base_uv + float2(u1, v1), uv_min, uv_max);
         float sum3 = 0.0;
-        float3 _870 = float3(p00, fast::clamp(base_cmp + fast::clamp(dot(p00 - center_uv, rpb), -0.00025000001187436282634735107421875, 0.00025000001187436282634735107421875), 0.0, 1.0));
-        sum3 += ((uw0 * vw0) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _870.xy, _870.z));
-        float3 _892 = float3(p10, fast::clamp(base_cmp + fast::clamp(dot(p10 - center_uv, rpb), -0.00025000001187436282634735107421875, 0.00025000001187436282634735107421875), 0.0, 1.0));
-        sum3 += ((uw1 * vw0) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _892.xy, _892.z));
-        float3 _914 = float3(p01, fast::clamp(base_cmp + fast::clamp(dot(p01 - center_uv, rpb), -0.00025000001187436282634735107421875, 0.00025000001187436282634735107421875), 0.0, 1.0));
-        sum3 += ((uw0 * vw1) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _914.xy, _914.z));
-        float3 _936 = float3(p11, fast::clamp(base_cmp + fast::clamp(dot(p11 - center_uv, rpb), -0.00025000001187436282634735107421875, 0.00025000001187436282634735107421875), 0.0, 1.0));
-        sum3 += ((uw1 * vw1) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _936.xy, _936.z));
+        float3 _940 = float3(p00, fast::clamp(base_cmp + fast::clamp(dot(p00 - center_uv, rpb), -0.0006500000017695128917694091796875, 0.0006500000017695128917694091796875), 0.0, 1.0));
+        sum3 += ((uw0 * vw0) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _940.xy, _940.z));
+        float3 _962 = float3(p10, fast::clamp(base_cmp + fast::clamp(dot(p10 - center_uv, rpb), -0.0006500000017695128917694091796875, 0.0006500000017695128917694091796875), 0.0, 1.0));
+        sum3 += ((uw1 * vw0) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _962.xy, _962.z));
+        float3 _984 = float3(p01, fast::clamp(base_cmp + fast::clamp(dot(p01 - center_uv, rpb), -0.0006500000017695128917694091796875, 0.0006500000017695128917694091796875), 0.0, 1.0));
+        sum3 += ((uw0 * vw1) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _984.xy, _984.z));
+        float3 _1006 = float3(p11, fast::clamp(base_cmp + fast::clamp(dot(p11 - center_uv, rpb), -0.0006500000017695128917694091796875, 0.0006500000017695128917694091796875), 0.0, 1.0));
+        sum3 += ((uw1 * vw1) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _1006.xy, _1006.z));
         return mix(1.0, sum3 * 0.0625, fast::clamp(strength, 0.0, 1.0));
     }
     float uw0_1 = 4.0 - (3.0 * s);
@@ -1571,45 +1521,54 @@ float sample_shadow_tile_projected_lod(thread const int& tile, thread const floa
     float v0_1 = (((3.0 - (2.0 * t)) / vw0_1) - 2.0) * texel;
     float v1_1 = ((3.0 + t) / vw1_1) * texel;
     float v2 = ((t / vw2) + 2.0) * texel;
-    spvUnsafeArray<float, 3> _1021 = spvUnsafeArray<float, 3>({ u0_1, u1_1, u2 });
+    spvUnsafeArray<float, 3> _1091 = spvUnsafeArray<float, 3>({ u0_1, u1_1, u2 });
     spvUnsafeArray<float, 3> us;
-    us = _1021;
-    spvUnsafeArray<float, 3> _1026 = spvUnsafeArray<float, 3>({ uw0_1, uw1_1, uw2 });
+    us = _1091;
+    spvUnsafeArray<float, 3> _1096 = spvUnsafeArray<float, 3>({ uw0_1, uw1_1, uw2 });
     spvUnsafeArray<float, 3> uws;
-    uws = _1026;
-    spvUnsafeArray<float, 3> _1031 = spvUnsafeArray<float, 3>({ v0_1, v1_1, v2 });
+    uws = _1096;
+    spvUnsafeArray<float, 3> _1101 = spvUnsafeArray<float, 3>({ v0_1, v1_1, v2 });
     spvUnsafeArray<float, 3> vs;
-    vs = _1031;
-    spvUnsafeArray<float, 3> _1036 = spvUnsafeArray<float, 3>({ vw0_1, vw1_1, vw2 });
+    vs = _1101;
+    spvUnsafeArray<float, 3> _1106 = spvUnsafeArray<float, 3>({ vw0_1, vw1_1, vw2 });
     spvUnsafeArray<float, 3> vws;
-    vws = _1036;
+    vws = _1106;
     float sum = 0.0;
     for (int iy = 0; iy < 3; iy++)
     {
         for (int ix = 0; ix < 3; ix++)
         {
             float2 pt = fast::clamp(base_uv + float2(us[ix], vs[iy]), uv_min, uv_max);
-            float tap_cmp = fast::clamp(base_cmp + fast::clamp(dot(pt - center_uv, rpb), -0.00025000001187436282634735107421875, 0.00025000001187436282634735107421875), 0.0, 1.0);
-            float3 _1089 = float3(pt, tap_cmp);
-            sum += ((uws[ix] * vws[iy]) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _1089.xy, _1089.z));
+            float tap_cmp = fast::clamp(base_cmp + fast::clamp(dot(pt - center_uv, rpb), -0.0006500000017695128917694091796875, 0.0006500000017695128917694091796875), 0.0, 1.0);
+            float3 _1159 = float3(pt, tap_cmp);
+            sum += ((uws[ix] * vws[iy]) * u_shadow_map.sample_compare(u_shadow_mapSmplr, _1159.xy, _1159.z));
         }
     }
     return mix(1.0, sum * 0.0069444444961845874786376953125, fast::clamp(strength, 0.0, 1.0));
 }
 
 static inline __attribute__((always_inline))
-float eval_directional_shadow(thread const float3& world_pos, thread const float3& n, thread const float3& L, thread const float& base_bias, thread const float& strength, constant LightUBO& v_473, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr)
+float eval_directional_shadow_deriv(thread const float3& world_pos, thread const float3& n, thread const float3& L, thread const float& base_bias, thread const float& strength, thread const float3& dP_dx, thread const float3& dP_dy, constant LightUBO& v_251, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr)
 {
     float bias_mul = fast::clamp(base_bias / 0.00150000001303851604461669921875, 0.1500000059604644775390625, 4.0);
-    spvUnsafeArray<float, 3> _1120 = spvUnsafeArray<float, 3>({ v_473.cascade_splits.x, v_473.cascade_splits.y, v_473.cascade_splits.z });
+    spvUnsafeArray<float, 3> _1190 = spvUnsafeArray<float, 3>({ v_251.cascade_splits.x, v_251.cascade_splits.y, v_251.cascade_splits.z });
     spvUnsafeArray<float, 3> radii;
-    radii = _1120;
-    bool single_probe_shadow = v_473.shadow_atlas_info.x > 0.0003000000142492353916168212890625;
+    radii = _1190;
+    bool single_probe_shadow = v_251.shadow_atlas_info.w > 1.5;
     int max_casc = single_probe_shadow ? 1 : 3;
     float2 param_6;
     float param_7;
-    float2 param_20;
-    float param_21;
+    float4 param_8;
+    float3 param_9;
+    int _1266;
+    float _1277;
+    float2 _1300;
+    float2 param_30;
+    float param_31;
+    float4 param_32;
+    float3 param_33;
+    int _1396;
+    float2 _1409;
     for (int c = 0; c < max_casc; c++)
     {
         float tw = (2.0 * fast::max(radii[c], 1.0)) / 2048.0;
@@ -1619,54 +1578,119 @@ float eval_directional_shadow(thread const float3& world_pos, thread const float
         float3 param_3 = L;
         float param_4 = tw;
         float param_5 = bias_mul;
-        bool _1161 = project_shadow_tile(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, v_473);
+        bool _1235 = project_shadow_tile_ex(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, param_8, param_9, v_251);
         float2 uv_c = param_6;
         float pz_c = param_7;
-        if (!_1161)
+        float4 clip_c = param_8;
+        float3 proj_c = param_9;
+        if (!_1235)
         {
             continue;
         }
-        float depth_eps = (0.00011999999696854501962661743164063 * bias_mul) * (1.0 + (float(c) * 0.550000011920928955078125));
+        float depth_eps = (9.9999997473787516355514526367188e-05 * bias_mul) * (1.0 + (float(c) * 0.3499999940395355224609375));
         float edge_dist = fast::max(abs(uv_c.x - 0.5), abs(uv_c.y - 0.5)) * 2.0;
-        int lod_c = single_probe_shadow ? 2 : 1;
-        int param_8 = c;
-        float2 param_9 = uv_c;
-        float param_10 = pz_c;
-        float param_11 = depth_eps;
-        float param_12 = strength;
-        int param_13 = lod_c;
-        float sh_c = sample_shadow_tile_projected_lod(param_8, param_9, param_10, param_11, param_12, param_13, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
-        if (((!single_probe_shadow) && (c < 2)) && (edge_dist > 0.550000011920928955078125))
+        if (single_probe_shadow)
+        {
+            _1266 = 2;
+        }
+        else
+        {
+            _1266 = (c >= 2) ? 1 : c;
+        }
+        int lod_c = _1266;
+        if (single_probe_shadow)
+        {
+            _1277 = 1.0;
+        }
+        else
+        {
+            int param_10 = c;
+            _1277 = shadow_tile_rect(param_10).z;
+        }
+        float ts_c = _1277;
+        float rpb_fade = smoothstep(0.1500000059604644775390625, 0.4199999868869781494140625, fast::clamp(dot(n, -L), 0.0, 1.0));
+        if ((lod_c < 2) && (rpb_fade > 0.001000000047497451305389404296875))
+        {
+            int param_11 = c;
+            float4 param_12 = clip_c;
+            float3 param_13 = proj_c;
+            float param_14 = ts_c;
+            float3 param_15 = dP_dx;
+            float3 param_16 = dP_dy;
+            _1300 = compute_receiver_plane_depth_bias_analytic(param_11, param_12, param_13, param_14, param_15, param_16, v_251) * rpb_fade;
+        }
+        else
+        {
+            _1300 = float2(0.0);
+        }
+        float2 rpb_c = _1300;
+        int param_17 = c;
+        float2 param_18 = uv_c;
+        float param_19 = pz_c;
+        float2 param_20 = rpb_c;
+        float param_21 = depth_eps;
+        float param_22 = strength;
+        int param_23 = lod_c;
+        float sh_c = sample_shadow_tile_projected_lod_rpb(param_17, param_18, param_19, param_20, param_21, param_22, param_23, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+        if (((!single_probe_shadow) && (c < 2)) && (edge_dist > 0.839999973773956298828125))
         {
             float tw_next = (2.0 * fast::max(radii[c + 1], 1.0)) / 2048.0;
-            int param_14 = c + 1;
-            float3 param_15 = world_pos;
-            float3 param_16 = n;
-            float3 param_17 = L;
-            float param_18 = tw_next;
-            float param_19 = bias_mul;
-            bool _1241 = project_shadow_tile(param_14, param_15, param_16, param_17, param_18, param_19, param_20, param_21, v_473);
-            float2 uv_n = param_20;
-            float pz_n = param_21;
-            if (_1241)
+            int param_24 = c + 1;
+            float3 param_25 = world_pos;
+            float3 param_26 = n;
+            float3 param_27 = L;
+            float param_28 = tw_next;
+            float param_29 = bias_mul;
+            bool _1376 = project_shadow_tile_ex(param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32, param_33, v_251);
+            float2 uv_n = param_30;
+            float pz_n = param_31;
+            float4 clip_n = param_32;
+            float3 proj_n = param_33;
+            if (_1376)
             {
-                float eps_n = (0.00011999999696854501962661743164063 * bias_mul) * (1.0 + (float(c + 1) * 0.550000011920928955078125));
-                int param_22 = c + 1;
-                float2 param_23 = uv_n;
-                float param_24 = pz_n;
-                float param_25 = eps_n;
-                float param_26 = strength;
-                int param_27 = 1;
-                float sh_n = sample_shadow_tile_projected_lod(param_22, param_23, param_24, param_25, param_26, param_27, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
-                float blend = smoothstep(0.550000011920928955078125, 0.959999978542327880859375, edge_dist);
+                float eps_n = (9.9999997473787516355514526367188e-05 * bias_mul) * (1.0 + (float(c + 1) * 0.3499999940395355224609375));
+                if ((c + 1) >= 2)
+                {
+                    _1396 = 1;
+                }
+                else
+                {
+                    _1396 = c + 1;
+                }
+                int lod_n = _1396;
+                if ((lod_n < 2) && (rpb_fade > 0.001000000047497451305389404296875))
+                {
+                    int param_34 = c + 1;
+                    int param_35 = c + 1;
+                    float4 param_36 = clip_n;
+                    float3 param_37 = proj_n;
+                    float param_38 = shadow_tile_rect(param_34).z;
+                    float3 param_39 = dP_dx;
+                    float3 param_40 = dP_dy;
+                    _1409 = compute_receiver_plane_depth_bias_analytic(param_35, param_36, param_37, param_38, param_39, param_40, v_251) * rpb_fade;
+                }
+                else
+                {
+                    _1409 = float2(0.0);
+                }
+                float2 rpb_n = _1409;
+                int param_41 = c + 1;
+                float2 param_42 = uv_n;
+                float param_43 = pz_n;
+                float2 param_44 = rpb_n;
+                float param_45 = eps_n;
+                float param_46 = strength;
+                int param_47 = lod_n;
+                float sh_n = sample_shadow_tile_projected_lod_rpb(param_41, param_42, param_43, param_44, param_45, param_46, param_47, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+                float blend = smoothstep(0.839999973773956298828125, 0.980000019073486328125, edge_dist);
                 return mix(sh_c, sh_n, blend);
             }
         }
         else
         {
-            if ((single_probe_shadow || (c == 2)) && (edge_dist > 0.680000007152557373046875))
+            if ((single_probe_shadow || (c == 2)) && (edge_dist > 0.86000001430511474609375))
             {
-                return mix(sh_c, 1.0, smoothstep(0.680000007152557373046875, 0.980000019073486328125, edge_dist));
+                return mix(sh_c, 1.0, smoothstep(0.86000001430511474609375, 0.9900000095367431640625, edge_dist));
             }
         }
         return sh_c;
@@ -1675,53 +1699,57 @@ float eval_directional_shadow(thread const float3& world_pos, thread const float
 }
 
 static inline __attribute__((always_inline))
-float sample_shadow_tile_lod_smooth(thread const int& tile, thread const float2& uv, thread const float& pz, thread const float& eps, thread const float& strength, thread const float& dist, thread const float& d0, thread const float& d1, constant LightUBO& v_473, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr)
+float sample_shadow_tile_lod_smooth_rpb(thread const int& tile, thread const float2& uv, thread const float& pz, thread const float2& rpb, thread const float& eps, thread const float& strength, thread const float& dist, thread const float& d0, thread const float& d1, constant LightUBO& v_251, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr)
 {
     if (dist <= d0)
     {
         int param = tile;
         float2 param_1 = uv;
         float param_2 = pz;
-        float param_3 = eps;
-        float param_4 = strength;
-        int param_5 = 0;
-        return sample_shadow_tile_projected_lod(param, param_1, param_2, param_3, param_4, param_5, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+        float2 param_3 = rpb;
+        float param_4 = eps;
+        float param_5 = strength;
+        int param_6 = 0;
+        return sample_shadow_tile_projected_lod_rpb(param, param_1, param_2, param_3, param_4, param_5, param_6, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
     }
     if (dist >= d1)
     {
-        int param_6 = tile;
-        float2 param_7 = uv;
-        float param_8 = pz;
-        float param_9 = eps;
-        float param_10 = strength;
-        int param_11 = 1;
-        return sample_shadow_tile_projected_lod(param_6, param_7, param_8, param_9, param_10, param_11, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+        int param_7 = tile;
+        float2 param_8 = uv;
+        float param_9 = pz;
+        float2 param_10 = rpb;
+        float param_11 = eps;
+        float param_12 = strength;
+        int param_13 = 1;
+        return sample_shadow_tile_projected_lod_rpb(param_7, param_8, param_9, param_10, param_11, param_12, param_13, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
     }
-    int param_12 = tile;
-    float2 param_13 = uv;
-    float param_14 = pz;
-    float param_15 = eps;
-    float param_16 = strength;
-    int param_17 = 0;
-    float sh0 = sample_shadow_tile_projected_lod(param_12, param_13, param_14, param_15, param_16, param_17, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
-    int param_18 = tile;
-    float2 param_19 = uv;
-    float param_20 = pz;
-    float param_21 = eps;
-    float param_22 = strength;
-    int param_23 = 1;
-    float sh1 = sample_shadow_tile_projected_lod(param_18, param_19, param_20, param_21, param_22, param_23, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+    int param_14 = tile;
+    float2 param_15 = uv;
+    float param_16 = pz;
+    float2 param_17 = rpb;
+    float param_18 = eps;
+    float param_19 = strength;
+    int param_20 = 0;
+    float sh0 = sample_shadow_tile_projected_lod_rpb(param_14, param_15, param_16, param_17, param_18, param_19, param_20, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+    int param_21 = tile;
+    float2 param_22 = uv;
+    float param_23 = pz;
+    float2 param_24 = rpb;
+    float param_25 = eps;
+    float param_26 = strength;
+    int param_27 = 1;
+    float sh1 = sample_shadow_tile_projected_lod_rpb(param_21, param_22, param_23, param_24, param_25, param_26, param_27, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
     return mix(sh0, sh1, smoothstep(d0, d1, dist));
 }
 
 static inline __attribute__((always_inline))
-float eval_world_sdf_light_shadow(thread const float3& world_pos, thread const float3& n, thread const float3& light_pos, thread const float& dist, thread const float& strength, constant LightUBO& v_473, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float eval_world_sdf_light_shadow(thread const float3& world_pos, thread const float3& n, thread const float3& light_pos, thread const float& dist, thread const float& strength, constant LightUBO& v_251, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
-    if ((v_473.sdf_info.x <= 0.5) || (dist <= 0.25))
+    if ((v_251.sdf_info.x <= 0.5) || (dist <= 0.25))
     {
         return 1.0;
     }
-    float near_step = fast::max(v_473.sdf_near_origin_step.w, 0.119999997317790985107421875);
+    float near_step = fast::max(v_251.sdf_near_origin_step.w, 0.119999997317790985107421875);
     float3 L_dir = (light_pos - world_pos) / float3(dist);
     float3 ro = world_pos + (n * fast::max(near_step * 0.64999997615814208984375, 0.1599999964237213134765625));
     float sh_end = fast::max(dist - 0.2199999988079071044921875, 0.100000001490116119384765625);
@@ -1736,7 +1764,7 @@ float eval_world_sdf_light_shadow(thread const float3& world_pos, thread const f
             break;
         }
         float3 param = ro + (L_dir * t);
-        float sd = sample_world_sdf(param, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        float sd = sample_world_sdf(param, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
         float sd_eff = sd - slab_margin;
         if (sd_eff <= 0.0)
         {
@@ -1770,330 +1798,474 @@ int select_point_shadow_face(thread const float3& offset)
 }
 
 static inline __attribute__((always_inline))
-float eval_light_shadow(thread const int& light_idx, thread const GpuLight& l, thread const float3& world_pos, thread const float3& n, thread const float3& L, thread const float& diffuse, constant LightUBO& v_473, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
+float eval_light_shadow_deriv(thread const int& light_idx, thread const GpuLight& l, thread const float3& world_pos, thread const float3& n, thread const float3& L, thread const float& diffuse, thread const float3& dP_dx, thread const float3& dP_dy, constant LightUBO& v_251, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
-    bool _1487 = diffuse <= 0.0;
-    bool _1495;
-    if (!_1487)
+    bool _1678 = diffuse <= 0.0;
+    bool _1686;
+    if (!_1678)
     {
-        _1495 = l.params.y >= (-1.5);
+        _1686 = l.params.y >= (-1.5);
     }
     else
     {
-        _1495 = _1487;
+        _1686 = _1678;
     }
-    if (_1495)
+    if (_1686)
     {
         return 1.0;
     }
-    float _1503;
+    float _1694;
     if (l.params.w > 0.0)
     {
-        _1503 = l.params.w;
+        _1694 = l.params.w;
     }
     else
     {
-        _1503 = 0.00150000001303851604461669921875;
+        _1694 = 0.00150000001303851604461669921875;
     }
-    float bias0 = _1503;
+    float bias0 = _1694;
     if (l.pos_type.w < 0.5)
     {
-        bool _1517 = v_473.shadow_atlas_info.w > 0.5;
-        bool _1523;
-        if (_1517)
+        bool _1708 = v_251.shadow_atlas_info.w > 0.5;
+        bool _1714;
+        if (_1708)
         {
-            _1523 = v_473.shadow_atlas_info.y > 0.5;
+            _1714 = v_251.shadow_atlas_info.y > 0.5;
         }
         else
         {
-            _1523 = _1517;
+            _1714 = _1708;
         }
-        if (_1523)
+        if (_1714)
         {
             float3 param = world_pos;
             float3 param_1 = n;
             float3 param_2 = L;
             float param_3 = bias0;
             float param_4 = l.params.z;
-            return eval_directional_shadow(param, param_1, param_2, param_3, param_4, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+            float3 param_5 = dP_dx;
+            float3 param_6 = dP_dy;
+            return eval_directional_shadow_deriv(param, param_1, param_2, param_3, param_4, param_5, param_6, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
         }
         return 1.0;
     }
     float bias_mul = fast::clamp(bias0 / 0.00150000001303851604461669921875, 0.1500000059604644775390625, 4.0);
     float dist = length(world_pos - l.pos_type.xyz);
+    bool single_probe_shadow = v_251.shadow_atlas_info.w > 1.5;
+    float rpb_fade_l = smoothstep(0.1500000059604644775390625, 0.4199999868869781494140625, fast::clamp(dot(n, -L), 0.0, 1.0));
     if (l.pos_type.w > 1.5)
     {
-        int spot_caster = int(round(v_473.cascade_splits.w));
-        float spot_alpha = fast::clamp(v_473.shadow_atlas_info.z, 0.0, 1.0);
-        if (((v_473.shadow_atlas_info.w > 0.5) && (light_idx == spot_caster)) && (spot_alpha > 0.004999999888241291046142578125))
+        int spot_caster = int(round(v_251.cascade_splits.w));
+        float spot_alpha = fast::clamp(v_251.shadow_atlas_info.z, 0.0, 1.0);
+        if (((v_251.shadow_atlas_info.w > 0.5) && (light_idx == spot_caster)) && (spot_alpha > 0.004999999888241291046142578125))
         {
             float outer_cos = fast::clamp(l.color_outer.w, 0.0500000007450580596923828125, 0.999000012874603271484375);
             float half_tan = sqrt(fast::max(1.0 - (outer_cos * outer_cos), 0.001000000047497451305389404296875)) / outer_cos;
             float tw = fast::clamp(((2.0 * dist) * half_tan) / 1024.0, 0.00200000009499490261077880859375, 0.25);
-            int param_5 = 3;
-            float3 param_6 = world_pos;
-            float3 param_7 = n;
-            float3 param_8 = L;
-            float param_9 = tw;
-            float param_10 = bias_mul;
-            float2 param_11;
-            float param_12;
-            bool _1618 = project_shadow_tile(param_5, param_6, param_7, param_8, param_9, param_10, param_11, param_12, v_473);
-            float2 suv = param_11;
-            float spz = param_12;
-            if (_1618)
+            int param_7 = 3;
+            float3 param_8 = world_pos;
+            float3 param_9 = n;
+            float3 param_10 = L;
+            float param_11 = tw;
+            float param_12 = bias_mul;
+            float2 param_13;
+            float param_14;
+            float4 param_15;
+            float3 param_16;
+            bool _1827 = project_shadow_tile_ex(param_7, param_8, param_9, param_10, param_11, param_12, param_13, param_14, param_15, param_16, v_251);
+            float2 suv = param_13;
+            float spz = param_14;
+            float4 sclip = param_15;
+            float3 sproj = param_16;
+            if (_1827)
             {
-                int param_13 = 3;
-                float2 param_14 = suv;
-                float param_15 = spz;
-                float param_16 = 5.9999998484272509813308715820313e-05 * bias_mul;
-                float param_17 = l.params.z;
-                float param_18 = dist;
-                float param_19 = 15.0;
-                float param_20 = 23.0;
-                float sh_at = sample_shadow_tile_lod_smooth(param_13, param_14, param_15, param_16, param_17, param_18, param_19, param_20, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+                float _1836;
+                if (single_probe_shadow)
+                {
+                    _1836 = 1.0;
+                }
+                else
+                {
+                    int param_17 = 3;
+                    _1836 = shadow_tile_rect(param_17).z;
+                }
+                float ts3 = _1836;
+                float2 _1847;
+                if (rpb_fade_l > 0.001000000047497451305389404296875)
+                {
+                    int param_18 = 3;
+                    float4 param_19 = sclip;
+                    float3 param_20 = sproj;
+                    float param_21 = ts3;
+                    float3 param_22 = dP_dx;
+                    float3 param_23 = dP_dy;
+                    _1847 = compute_receiver_plane_depth_bias_analytic(param_18, param_19, param_20, param_21, param_22, param_23, v_251) * rpb_fade_l;
+                }
+                else
+                {
+                    _1847 = float2(0.0);
+                }
+                float2 rpb3 = _1847;
+                int param_24 = 3;
+                float2 param_25 = suv;
+                float param_26 = spz;
+                float2 param_27 = rpb3;
+                float param_28 = 5.9999998484272509813308715820313e-05 * bias_mul;
+                float param_29 = l.params.z;
+                float param_30 = dist;
+                float param_31 = 15.0;
+                float param_32 = 23.0;
+                float sh_at = sample_shadow_tile_lod_smooth_rpb(param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
                 float edge_s = fast::max(abs(suv.x - 0.5), abs(suv.y - 0.5)) * 2.0;
                 float w_at = spot_alpha * (1.0 - smoothstep(0.86000001430511474609375, 0.98500001430511474609375, edge_s));
                 if (w_at >= 0.999000012874603271484375)
                 {
                     return sh_at;
                 }
-                float3 param_21 = world_pos;
-                float3 param_22 = n;
-                float3 param_23 = l.pos_type.xyz;
-                float param_24 = dist;
-                float param_25 = l.params.z;
-                float sh_sdf = eval_world_sdf_light_shadow(param_21, param_22, param_23, param_24, param_25, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+                float3 param_33 = world_pos;
+                float3 param_34 = n;
+                float3 param_35 = l.pos_type.xyz;
+                float param_36 = dist;
+                float param_37 = l.params.z;
+                float sh_sdf = eval_world_sdf_light_shadow(param_33, param_34, param_35, param_36, param_37, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
                 return mix(sh_sdf, sh_at, w_at);
             }
         }
-        float3 param_26 = world_pos;
-        float3 param_27 = n;
-        float3 param_28 = l.pos_type.xyz;
-        float param_29 = dist;
-        float param_30 = l.params.z;
-        return eval_world_sdf_light_shadow(param_26, param_27, param_28, param_29, param_30, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        float3 param_38 = world_pos;
+        float3 param_39 = n;
+        float3 param_40 = l.pos_type.xyz;
+        float param_41 = dist;
+        float param_42 = l.params.z;
+        return eval_world_sdf_light_shadow(param_38, param_39, param_40, param_41, param_42, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
     }
-    float3 param_31 = world_pos - l.pos_type.xyz;
-    int face = select_point_shadow_face(param_31);
-    int p0 = int(round(v_473.point_shadow_info.x));
-    int p1 = int(round(v_473.point_shadow_info.y));
+    float3 param_43 = world_pos - l.pos_type.xyz;
+    int face = select_point_shadow_face(param_43);
+    int p0 = int(round(v_251.point_shadow_info.x));
+    int p1 = int(round(v_251.point_shadow_info.y));
     float tw_1 = fast::clamp(((2.0 * dist) * 1.0360000133514404296875) / 512.0, 0.0030000000260770320892333984375, 0.3499999940395355224609375);
-    float w_p0 = fast::clamp(v_473.point_shadow_info.z, 0.0, 1.0);
-    if (((v_473.shadow_atlas_info.w > 0.5) && (light_idx == p0)) && (w_p0 > 0.004999999888241291046142578125))
+    float w_p0 = fast::clamp(v_251.point_shadow_info.z, 0.0, 1.0);
+    if (((v_251.shadow_atlas_info.w > 0.5) && (light_idx == p0)) && (w_p0 > 0.004999999888241291046142578125))
     {
-        int param_32 = 4 + face;
-        float3 param_33 = world_pos;
-        float3 param_34 = n;
-        float3 param_35 = L;
-        float param_36 = tw_1;
-        float param_37 = bias_mul;
-        float2 param_38;
-        float param_39;
-        bool _1765 = project_shadow_tile(param_32, param_33, param_34, param_35, param_36, param_37, param_38, param_39, v_473);
-        float2 puv = param_38;
-        float ppz = param_39;
-        if (_1765)
+        int param_44 = 4 + face;
+        float3 param_45 = world_pos;
+        float3 param_46 = n;
+        float3 param_47 = L;
+        float param_48 = tw_1;
+        float param_49 = bias_mul;
+        float2 param_50;
+        float param_51;
+        float4 param_52;
+        float3 param_53;
+        bool _2012 = project_shadow_tile_ex(param_44, param_45, param_46, param_47, param_48, param_49, param_50, param_51, param_52, param_53, v_251);
+        float2 puv = param_50;
+        float ppz = param_51;
+        float4 pclip = param_52;
+        float3 pproj = param_53;
+        if (_2012)
         {
-            int param_40 = 4 + face;
-            float2 param_41 = puv;
-            float param_42 = ppz;
-            float param_43 = 7.999999797903001308441162109375e-05 * bias_mul;
-            float param_44 = l.params.z;
-            float param_45 = dist;
-            float param_46 = 6.5;
-            float param_47 = 10.5;
-            float sh_at_1 = sample_shadow_tile_lod_smooth(param_40, param_41, param_42, param_43, param_44, param_45, param_46, param_47, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+            float _2021;
+            if (single_probe_shadow)
+            {
+                _2021 = 1.0;
+            }
+            else
+            {
+                int param_54 = 4 + face;
+                _2021 = shadow_tile_rect(param_54).z;
+            }
+            float tsp = _2021;
+            float2 _2034;
+            if (rpb_fade_l > 0.001000000047497451305389404296875)
+            {
+                int param_55 = 4 + face;
+                float4 param_56 = pclip;
+                float3 param_57 = pproj;
+                float param_58 = tsp;
+                float3 param_59 = dP_dx;
+                float3 param_60 = dP_dy;
+                _2034 = compute_receiver_plane_depth_bias_analytic(param_55, param_56, param_57, param_58, param_59, param_60, v_251) * rpb_fade_l;
+            }
+            else
+            {
+                _2034 = float2(0.0);
+            }
+            float2 rpbp = _2034;
+            int param_61 = 4 + face;
+            float2 param_62 = puv;
+            float param_63 = ppz;
+            float2 param_64 = rpbp;
+            float param_65 = 7.999999797903001308441162109375e-05 * bias_mul;
+            float param_66 = l.params.z;
+            float param_67 = dist;
+            float param_68 = 6.5;
+            float param_69 = 10.5;
+            float sh_at_1 = sample_shadow_tile_lod_smooth_rpb(param_61, param_62, param_63, param_64, param_65, param_66, param_67, param_68, param_69, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
             if (w_p0 >= 0.999000012874603271484375)
             {
                 return sh_at_1;
             }
-            float3 param_48 = world_pos;
-            float3 param_49 = n;
-            float3 param_50 = l.pos_type.xyz;
-            float param_51 = dist;
-            float param_52 = l.params.z;
-            float sh_sdf_1 = eval_world_sdf_light_shadow(param_48, param_49, param_50, param_51, param_52, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            float3 param_70 = world_pos;
+            float3 param_71 = n;
+            float3 param_72 = l.pos_type.xyz;
+            float param_73 = dist;
+            float param_74 = l.params.z;
+            float sh_sdf_1 = eval_world_sdf_light_shadow(param_70, param_71, param_72, param_73, param_74, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
             return mix(sh_sdf_1, sh_at_1, w_p0);
         }
     }
-    float w_p1 = fast::clamp(v_473.point_shadow_info.w, 0.0, 1.0);
-    if (((v_473.shadow_atlas_info.w > 0.5) && (light_idx == p1)) && (w_p1 > 0.004999999888241291046142578125))
+    float w_p1 = fast::clamp(v_251.point_shadow_info.w, 0.0, 1.0);
+    if (((v_251.shadow_atlas_info.w > 0.5) && (light_idx == p1)) && (w_p1 > 0.004999999888241291046142578125))
     {
-        int param_53 = 10 + face;
-        float3 param_54 = world_pos;
-        float3 param_55 = n;
-        float3 param_56 = L;
-        float param_57 = tw_1;
-        float param_58 = bias_mul;
-        float2 param_59;
-        float param_60;
-        bool _1851 = project_shadow_tile(param_53, param_54, param_55, param_56, param_57, param_58, param_59, param_60, v_473);
-        float2 puv_1 = param_59;
-        float ppz_1 = param_60;
-        if (_1851)
+        int param_75 = 10 + face;
+        float3 param_76 = world_pos;
+        float3 param_77 = n;
+        float3 param_78 = L;
+        float param_79 = tw_1;
+        float param_80 = bias_mul;
+        float2 param_81;
+        float param_82;
+        float4 param_83;
+        float3 param_84;
+        bool _2142 = project_shadow_tile_ex(param_75, param_76, param_77, param_78, param_79, param_80, param_81, param_82, param_83, param_84, v_251);
+        float2 puv_1 = param_81;
+        float ppz_1 = param_82;
+        float4 pclip_1 = param_83;
+        float3 pproj_1 = param_84;
+        if (_2142)
         {
-            int param_61 = 10 + face;
-            float2 param_62 = puv_1;
-            float param_63 = ppz_1;
-            float param_64 = 7.999999797903001308441162109375e-05 * bias_mul;
-            float param_65 = l.params.z;
-            float param_66 = dist;
-            float param_67 = 6.5;
-            float param_68 = 10.5;
-            float sh_at_2 = sample_shadow_tile_lod_smooth(param_61, param_62, param_63, param_64, param_65, param_66, param_67, param_68, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
+            float _2151;
+            if (single_probe_shadow)
+            {
+                _2151 = 1.0;
+            }
+            else
+            {
+                int param_85 = 10 + face;
+                _2151 = shadow_tile_rect(param_85).z;
+            }
+            float tsp_1 = _2151;
+            float2 _2164;
+            if (rpb_fade_l > 0.001000000047497451305389404296875)
+            {
+                int param_86 = 10 + face;
+                float4 param_87 = pclip_1;
+                float3 param_88 = pproj_1;
+                float param_89 = tsp_1;
+                float3 param_90 = dP_dx;
+                float3 param_91 = dP_dy;
+                _2164 = compute_receiver_plane_depth_bias_analytic(param_86, param_87, param_88, param_89, param_90, param_91, v_251) * rpb_fade_l;
+            }
+            else
+            {
+                _2164 = float2(0.0);
+            }
+            float2 rpbp_1 = _2164;
+            int param_92 = 10 + face;
+            float2 param_93 = puv_1;
+            float param_94 = ppz_1;
+            float2 param_95 = rpbp_1;
+            float param_96 = 7.999999797903001308441162109375e-05 * bias_mul;
+            float param_97 = l.params.z;
+            float param_98 = dist;
+            float param_99 = 6.5;
+            float param_100 = 10.5;
+            float sh_at_2 = sample_shadow_tile_lod_smooth_rpb(param_92, param_93, param_94, param_95, param_96, param_97, param_98, param_99, param_100, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr);
             if (w_p1 >= 0.999000012874603271484375)
             {
                 return sh_at_2;
             }
-            float3 param_69 = world_pos;
-            float3 param_70 = n;
-            float3 param_71 = l.pos_type.xyz;
-            float param_72 = dist;
-            float param_73 = l.params.z;
-            float sh_sdf_2 = eval_world_sdf_light_shadow(param_69, param_70, param_71, param_72, param_73, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            float3 param_101 = world_pos;
+            float3 param_102 = n;
+            float3 param_103 = l.pos_type.xyz;
+            float param_104 = dist;
+            float param_105 = l.params.z;
+            float sh_sdf_2 = eval_world_sdf_light_shadow(param_101, param_102, param_103, param_104, param_105, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
             return mix(sh_sdf_2, sh_at_2, w_p1);
         }
     }
-    float3 param_74 = world_pos;
-    float3 param_75 = n;
-    float3 param_76 = l.pos_type.xyz;
-    float param_77 = dist;
-    float param_78 = l.params.z;
-    return eval_world_sdf_light_shadow(param_74, param_75, param_76, param_77, param_78, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    float3 param_106 = world_pos;
+    float3 param_107 = n;
+    float3 param_108 = l.pos_type.xyz;
+    float param_109 = dist;
+    float param_110 = l.params.z;
+    return eval_world_sdf_light_shadow(param_106, param_107, param_108, param_109, param_110, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant LightUBO& v_473 [[buffer(0)]], constant LitMaterialUBO& _5153 [[buffer(1)]], texture2d<float> tex [[texture(0)]], texture2d<float> u_normal_map [[texture(1)]], texture2d<float> u_orm_map [[texture(2)]], texture2d<float> u_emissive_map [[texture(3)]], texture2d<float> u_probe_atlas [[texture(6)]], depth2d<float> u_shadow_map [[texture(7)]], texture2d<float> u_ddgi_irradiance [[texture(8)]], texture2d<float> u_ddgi_depth [[texture(9)]], texture3d<float> u_world_sdf_near [[texture(10)]], texture3d<float> u_world_sdf_far [[texture(11)]], sampler texSmplr [[sampler(0)]], sampler u_normal_mapSmplr [[sampler(1)]], sampler u_orm_mapSmplr [[sampler(2)]], sampler u_emissive_mapSmplr [[sampler(3)]], sampler u_probe_atlasSmplr [[sampler(6)]], sampler u_shadow_mapSmplr [[sampler(7)]], sampler u_ddgi_irradianceSmplr [[sampler(8)]], sampler u_ddgi_depthSmplr [[sampler(9)]], sampler u_world_sdf_nearSmplr [[sampler(10)]], sampler u_world_sdf_farSmplr [[sampler(11)]], float4 gl_FragCoord [[position]], bool gl_FrontFacing [[front_facing]])
+static inline __attribute__((always_inline))
+void eval_pbr_surface(thread const PBR_Surface_Input& s, thread const float2& debug_uv, thread float4& out_col, thread float4& out_alb, constant LightUBO& v_251, thread float4& gl_FragCoord, thread depth2d<float> u_shadow_map, thread const sampler u_shadow_mapSmplr, thread texture2d<float> u_probe_atlas, thread const sampler u_probe_atlasSmplr, thread texture3d<float> u_world_sdf_near, thread const sampler u_world_sdf_nearSmplr, thread texture3d<float> u_world_sdf_far, thread const sampler u_world_sdf_farSmplr)
 {
-    main0_out out = {};
-    bool _5124 = v_473.ddgi_scroll_count[0].w > 0.5;
-    bool _5131;
-    if (_5124)
+    float3 albedo = fast::max(s.albedo_linear, float3(0.0));
+    float alpha = fast::clamp(s.alpha, 0.0, 1.0);
+    float gn_l2 = dot(s.geom_normal, s.geom_normal);
+    float3 _5221;
+    if (gn_l2 > 1.0000000133514319600180897396058e-10)
     {
-        _5131 = !gl_FrontFacing;
+        _5221 = s.geom_normal * rsqrt(gn_l2);
     }
     else
     {
-        _5131 = _5124;
+        _5221 = float3(0.0, 1.0, 0.0);
     }
-    if (_5131)
+    float3 geom_n = _5221;
+    float wn_l2 = dot(s.world_normal, s.world_normal);
+    float3 _5240;
+    if (wn_l2 > 1.0000000133514319600180897396058e-10)
     {
-        out.out_color = float4(-10.0, 0.0, 0.0, 1.0);
-        out.out_albedo = float4(0.0, 0.0, 0.0, 1.0);
-        return out;
-    }
-    float2 param = in.frag_uv;
-    float4 base = sample_tex_crisp(tex, texSmplr, param) * in.frag_color;
-    bool _5156 = _5153.u_flags.w > 0.001000000047497451305389404296875;
-    bool _5164;
-    if (_5156)
-    {
-        _5164 = base.w < _5153.u_flags.w;
+        _5240 = s.world_normal * rsqrt(wn_l2);
     }
     else
     {
-        _5164 = _5156;
+        _5240 = geom_n;
     }
-    if (_5164)
+    float3 n = _5240;
+    float metallic = fast::clamp(s.metallic, 0.0, 1.0);
+    float rough = fast::clamp(s.roughness, 0.039999999105930328369140625, 1.0);
+    float ao = fast::clamp(s.ao, 0.0, 1.0);
+    float3 emissive = fast::max(s.emissive_linear, float3(0.0));
+    float3 dP_dx = dfdx(s.world_pos);
+    float3 dP_dy = dfdy(s.world_pos);
+    float3 dn_dx = dfdx(geom_n);
+    float3 dn_dy = dfdy(geom_n);
+    float px_world = fast::max(length(dP_dx), length(dP_dy));
+    float world_fp = fast::max(length(abs(dP_dx) + abs(dP_dy)), 9.9999997473787516355514526367188e-05);
+    float world_curv = length(abs(dn_dx) + abs(dn_dy)) / world_fp;
+    int dbg = haati_debug_mode(v_251);
+    if (dbg > 0)
     {
-        discard_fragment();
-    }
-    float3 param_1 = base.xyz;
-    float3 albedo = srgb_to_linear(param_1);
-    float3 emissive = fast::max(_5153.u_emission.xyz, float3(0.0)) * 2.0;
-    if (_5153.u_flags.z > 0.5)
-    {
-        float2 param_2 = in.frag_uv;
-        float3 param_3 = sample_tex_crisp(u_emissive_map, u_emissive_mapSmplr, param_2).xyz;
-        float3 em_tex = srgb_to_linear(param_3);
-        float3 _5195;
-        if (_5153.u_emission.w > 9.9999997473787516355514526367188e-05)
+        float3 dc = albedo;
+        if (dbg == 1)
         {
-            _5195 = emissive * em_tex;
+            dc = albedo;
         }
         else
         {
-            _5195 = em_tex * 2.0;
+            if (dbg == 2)
+            {
+                float3 param = fast::clamp((n * 0.5) + float3(0.5), float3(0.0), float3(1.0));
+                dc = srgb_to_linear(param);
+            }
+            else
+            {
+                if (dbg == 3)
+                {
+                    float3 param_1 = float3(rough);
+                    dc = srgb_to_linear(param_1);
+                }
+                else
+                {
+                    if (dbg == 4)
+                    {
+                        float3 param_2 = float3(metallic);
+                        dc = srgb_to_linear(param_2);
+                    }
+                    else
+                    {
+                        if (dbg == 5)
+                        {
+                            float3 param_3 = float3(ao);
+                            dc = srgb_to_linear(param_3);
+                        }
+                        else
+                        {
+                            if (dbg == 6)
+                            {
+                                dc = emissive;
+                            }
+                            else
+                            {
+                                if (dbg == 7)
+                                {
+                                    float2 g = floor(debug_uv * 8.0);
+                                    float chk = mod(g.x + g.y, 2.0);
+                                    float3 param_4 = mix(float3(fract(debug_uv), 0.1500000059604644775390625), float3((fract(debug_uv) * 0.550000011920928955078125) + float2(0.449999988079071044921875), 0.3499999940395355224609375), float3(chk));
+                                    dc = srgb_to_linear(param_4);
+                                }
+                                else
+                                {
+                                    if (dbg == 8)
+                                    {
+                                        float3 param_5 = float3(alpha);
+                                        dc = srgb_to_linear(param_5);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        emissive = _5195;
+        out_col = float4(dc, 1.0);
+        float3 param_6 = dc;
+        out_alb = float4(fast::clamp(linear_to_srgb(param_6), float3(0.0), float3(1.0)), 1.0);
+        return;
     }
-    float ambient = v_473.ambient_count.x;
-    int count = int(v_473.ambient_count.y);
-    bool _5215 = v_473.probe_info.w > 0.5;
-    bool _5221;
-    if (_5215)
+    float3 param_7 = albedo;
+    float3 srgb_base = fast::clamp(linear_to_srgb(param_7), float3(0.0), float3(1.0));
+    float ambient = v_251.ambient_count.x;
+    int count = int(v_251.ambient_count.y);
+    bool _5436 = v_251.probe_info.w > 0.5;
+    bool _5442;
+    if (_5436)
     {
-        _5221 = v_473.probe_info.x > 0.5;
+        _5442 = v_251.probe_info.x > 0.5;
     }
     else
     {
-        _5221 = _5215;
+        _5442 = _5436;
     }
-    bool _5228;
-    if (!_5221)
-    {
-        _5228 = v_473.ddgi_info.x > 0.5;
-    }
-    else
-    {
-        _5228 = _5221;
-    }
-    bool probes_on = _5228;
+    bool probes_on = _5442;
     if ((count <= 0) && (ambient >= 0.999000012874603271484375))
     {
-        out.out_color = float4(albedo + emissive, base.w);
-        out.out_albedo = float4(fast::clamp(base.xyz, float3(0.0), float3(1.0)), 1.0);
-        return out;
+        out_col = float4(albedo + emissive, alpha);
+        out_alb = float4(srgb_base, 1.0);
+        return;
     }
     if (((count <= 0) && (ambient <= 9.9999997473787516355514526367188e-05)) && (!probes_on))
     {
-        out.out_color = float4(emissive, base.w);
-        out.out_albedo = float4(fast::clamp(base.xyz, float3(0.0), float3(1.0)), 1.0);
-        return out;
+        out_col = float4(emissive, alpha);
+        out_alb = float4(srgb_base, 1.0);
+        return;
     }
-    float3 geom_n = normalize(in.frag_normal);
-    float3 n = geom_n;
-    if (_5153.u_flags.x > 0.5)
-    {
-        float2 param_4 = in.frag_uv;
-        float3 n_tex = sample_tex_crisp(u_normal_map, u_normal_mapSmplr, param_4).xyz;
-        float3 param_5 = n;
-        float3 param_6 = in.frag_world_pos;
-        float2 param_7 = in.frag_uv;
-        float3 param_8 = n_tex;
-        float param_9 = fast::max(_5153.u_pbr.z, 0.0);
-        n = perturb_normal_cotangent(param_5, param_6, param_7, param_8, param_9);
-    }
-    float metallic = fast::clamp(_5153.u_pbr.x, 0.0, 1.0);
-    float rough = fast::clamp(_5153.u_pbr.y, 0.039999999105930328369140625, 1.0);
-    float ao = 1.0;
-    if (_5153.u_flags.y > 0.5)
-    {
-        float2 param_10 = in.frag_uv;
-        float3 orm = sample_tex_crisp(u_orm_map, u_orm_mapSmplr, param_10).xyz;
-        ao = mix(1.0, orm.x, fast::clamp(_5153.u_pbr.w, 0.0, 1.0));
-        rough = fast::clamp(rough * orm.y, 0.039999999105930328369140625, 1.0);
-        metallic = fast::clamp(fast::max(metallic, orm.z), 0.0, 1.0);
-    }
-    float3 to_cam = v_473.cam_pos.xyz - in.frag_world_pos;
+    float3 to_cam = v_251.cam_pos.xyz - s.world_pos;
     float cam_dist = length(to_cam);
-    float3 v = to_cam / float3(fast::max(cam_dist, 9.9999999747524270787835121154785e-07));
-    if (v_473.ddgi_scroll_count[0].w <= 0.5)
+    float3 _5499;
+    if (cam_dist > 9.9999999747524270787835121154785e-07)
     {
-        float3 param_11 = in.frag_world_pos;
-        float3 param_12 = geom_n;
-        float param_13 = cam_dist;
-        float3 param_14 = albedo;
-        float3 param_15 = n;
-        float param_16 = ao;
-        float param_17 = rough;
-        apply_world_micro_detail(param_11, param_12, param_13, param_14, param_15, param_16, param_17);
-        albedo = param_14;
-        n = param_15;
-        ao = param_16;
-        rough = param_17;
+        _5499 = to_cam / float3(cam_dist);
     }
-    float3 R = reflect(-v, n);
+    else
+    {
+        _5499 = n;
+    }
+    float3 v = _5499;
+    if (s.enable_micro_detail)
+    {
+        float3 param_8 = s.world_pos;
+        float3 param_9 = geom_n;
+        float param_10 = cam_dist;
+        float param_11 = px_world;
+        float3 param_12 = albedo;
+        float3 param_13 = n;
+        float param_14 = ao;
+        float param_15 = rough;
+        apply_world_micro_detail(param_8, param_9, param_10, param_11, param_12, param_13, param_14, param_15);
+        albedo = param_12;
+        n = param_13;
+        ao = param_14;
+        rough = param_15;
+    }
+    float3 R_raw = reflect(-v, n);
+    float R_len2 = dot(R_raw, R_raw);
+    float3 _5547;
+    if (R_len2 > 9.9999999392252902907785028219223e-09)
+    {
+        _5547 = R_raw * rsqrt(R_len2);
+    }
+    else
+    {
+        _5547 = n;
+    }
+    float3 R = _5547;
     float nov = fast::clamp(dot(n, v), 9.9999997473787516355514526367188e-05, 1.0);
     float3 f0 = mix(float3(0.039999999105930328369140625), albedo, float3(metallic));
     float3 diffuse_albedo = albedo * (1.0 - metallic);
@@ -2103,32 +2275,34 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LightUBO& v_473 [[bu
     bool has_dir_sun = false;
     float3 dir_sun_dir = float3(0.4199999868869781494140625, 0.839999973773956298828125, 0.3400000035762786865234375);
     float3 dir_sun_col = float3(0.0);
+    float3 _5620;
     for (int i = 0; i < count; i++)
     {
-        if (v_473.lights[i].pos_type.w < 0.5)
+        if (v_251.lights[i].pos_type.w < 0.5)
         {
             has_dir_sun = true;
-            dir_sun_dir = normalize(-v_473.lights[i].dir_range.xyz);
-            dir_sun_col = v_473.lights[i].color_outer.xyz;
+            float3 sd = -v_251.lights[i].dir_range.xyz;
+            float sd2 = dot(sd, sd);
+            if (sd2 > 9.9999999392252902907785028219223e-09)
+            {
+                _5620 = sd * rsqrt(sd2);
+            }
+            else
+            {
+                _5620 = float3(0.4199999868869781494140625, 0.839999973773956298828125, 0.3400000035762786865234375);
+            }
+            dir_sun_dir = _5620;
+            dir_sun_col = v_251.lights[i].color_outer.xyz;
             break;
         }
     }
     bool dir_shadow_used = false;
-    float _5460;
-    if (v_473.ddgi_scroll_count[0].w <= 0.5)
-    {
-        float3 param_18 = in.frag_world_pos;
-        float3 param_19 = n;
-        _5460 = eval_world_dfao(param_18, param_19, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-    }
-    else
-    {
-        _5460 = 1.0;
-    }
-    float dfao = _5460;
-    float3 param_20 = in.frag_world_pos;
-    float3 param_21 = n;
-    float amb_enclosure = eval_ambient_enclosure(param_20, param_21, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    float3 param_16 = s.world_pos;
+    float3 param_17 = geom_n;
+    float dfao = eval_world_dfao(param_16, param_17, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    float3 param_18 = s.world_pos;
+    float3 param_19 = geom_n;
+    float amb_enclosure = eval_ambient_enclosure(param_18, param_19, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
     float3 lo = (((diffuse_albedo * (ambient * amb_enclosure)) * ao) * dfao) + emissive;
     float om_nov = 1.0 - nov;
     float om_nov2 = om_nov * om_nov;
@@ -2140,46 +2314,47 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LightUBO& v_473 [[bu
     {
         float3 probe_spec = float3(0.0);
         float3 probe_diff = float3(0.0);
-        float3 param_22 = in.frag_world_pos;
-        float3 param_23 = n;
-        float3 param_24 = R;
-        float param_25 = rough;
-        float3 param_26;
-        float3 param_27;
-        float param_28;
-        float _5548 = eval_reflection_probes_ex(param_22, param_23, param_24, param_25, param_26, param_27, param_28, v_473, u_probe_atlas, u_probe_atlasSmplr, u_ddgi_irradiance, u_ddgi_irradianceSmplr, u_ddgi_depth, u_ddgi_depthSmplr, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-        probe_spec = param_26;
-        probe_diff = param_27;
-        spec_cov = param_28;
-        float cov = _5548;
+        float3 param_20 = s.world_pos;
+        float3 param_21 = n;
+        float3 param_22 = R;
+        float param_23 = rough;
+        float3 param_24;
+        float3 param_25;
+        float param_26;
+        float _5723 = eval_reflection_probes_ex(param_20, param_21, param_22, param_23, param_24, param_25, param_26, v_251, u_probe_atlas, u_probe_atlasSmplr, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        probe_spec = param_24;
+        probe_diff = param_25;
+        spec_cov = param_26;
+        float cov = _5723;
         if (cov > 9.9999997473787516355514526367188e-05)
         {
             lo += ((((probe_diff * diffuse_albedo) * (float3(1.0) - f_amb)) * ao) * dfao);
-            lo += ((((probe_spec * f_amb) * env_spec_energy) * v_473.probe_info.y) * ao);
+            lo += ((((probe_spec * f_amb) * env_spec_energy) * v_251.probe_info.y) * ao);
         }
     }
     if ((metallic > 0.00999999977648258209228515625) && (spec_cov < 0.999000012874603271484375))
     {
-        float3 param_29 = in.frag_world_pos;
-        float3 param_30 = n;
-        float3 param_31 = R;
-        float param_32 = rough;
-        float3 param_33 = dir_sun_dir;
-        float3 param_34 = dir_sun_col;
-        bool param_35 = has_dir_sun;
-        float param_36 = ambient;
-        float3 sky_spec = eval_analytic_sky_spec(param_29, param_30, param_31, param_32, param_33, param_34, param_35, param_36, v_473, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+        float3 param_27 = s.world_pos;
+        float3 param_28 = n;
+        float3 param_29 = R;
+        float param_30 = rough;
+        float3 param_31 = dir_sun_dir;
+        float3 param_32 = dir_sun_col;
+        bool param_33 = has_dir_sun;
+        float param_34 = ambient;
+        float3 sky_spec = eval_analytic_sky_spec(param_27, param_28, param_29, param_30, param_31, param_32, param_33, param_34, v_251, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
         lo += ((((((sky_spec * f_amb) * env_spec_energy) * (1.0 - spec_cov)) * metallic) * ao) * dfao);
     }
     GpuLight gl;
     float3 L_to_frag;
     float3 l;
+    float3 _5928;
     for (int i_1 = 0; i_1 < count; i_1++)
     {
-        gl.pos_type = v_473.lights[i_1].pos_type;
-        gl.dir_range = v_473.lights[i_1].dir_range;
-        gl.color_outer = v_473.lights[i_1].color_outer;
-        gl.params = v_473.lights[i_1].params;
+        gl.pos_type = v_251.lights[i_1].pos_type;
+        gl.dir_range = v_251.lights[i_1].dir_range;
+        gl.color_outer = v_251.lights[i_1].color_outer;
+        gl.params = v_251.lights[i_1].params;
         float dist = 0.0;
         if (gl.pos_type.w < 0.5)
         {
@@ -2188,46 +2363,59 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LightUBO& v_473 [[bu
         }
         else
         {
-            float3 d = gl.pos_type.xyz - in.frag_world_pos;
+            float3 d = gl.pos_type.xyz - s.world_pos;
             dist = length(d);
             l = d / float3(fast::max(dist, 9.9999999747524270787835121154785e-07));
             L_to_frag = -l;
         }
         float nol = fast::max(dot(n, l), 0.0);
-        GpuLight param_37 = gl;
-        float3 param_38 = L_to_frag;
-        float param_39 = dist;
-        float atten = light_attenuation(param_37, param_38, param_39);
-        if ((nol <= 0.0) || (atten <= 9.9999997473787516355514526367188e-05))
+        float geom_horizon = smoothstep(-0.0199999995529651641845703125, 0.07999999821186065673828125, dot(geom_n, l));
+        GpuLight param_35 = gl;
+        float3 param_36 = L_to_frag;
+        float param_37 = dist;
+        float atten = light_attenuation(param_35, param_36, param_37);
+        if (((nol <= 0.0) || (geom_horizon <= 0.0)) || (atten <= 9.9999997473787516355514526367188e-05))
         {
             continue;
         }
         float shadow = 1.0;
         if ((gl.pos_type.w >= 0.5) || (!dir_shadow_used))
         {
-            int param_40 = i_1;
-            GpuLight param_41 = gl;
-            float3 param_42 = in.frag_world_pos;
-            float3 param_43 = n;
-            float3 param_44 = L_to_frag;
-            float param_45 = nol;
-            shadow = eval_light_shadow(param_40, param_41, param_42, param_43, param_44, param_45, v_473, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
-            bool _5718 = gl.pos_type.w < 0.5;
-            bool _5724;
-            if (_5718)
+            int param_38 = i_1;
+            GpuLight param_39 = gl;
+            float3 param_40 = s.world_pos;
+            float3 param_41 = geom_n;
+            float3 param_42 = L_to_frag;
+            float param_43 = nol;
+            float3 param_44 = dP_dx;
+            float3 param_45 = dP_dy;
+            shadow = eval_light_shadow_deriv(param_38, param_39, param_40, param_41, param_42, param_43, param_44, param_45, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+            bool _5908 = gl.pos_type.w < 0.5;
+            bool _5914;
+            if (_5908)
             {
-                _5724 = gl.params.y < (-1.5);
+                _5914 = gl.params.y < (-1.5);
             }
             else
             {
-                _5724 = _5718;
+                _5914 = _5908;
             }
-            if (_5724)
+            if (_5914)
             {
                 dir_shadow_used = true;
             }
         }
-        float3 h = normalize(v + l);
+        float3 hv = v + l;
+        float hv2 = dot(hv, hv);
+        if (hv2 > 9.9999999392252902907785028219223e-09)
+        {
+            _5928 = hv * rsqrt(hv2);
+        }
+        else
+        {
+            _5928 = n;
+        }
+        float3 h = _5928;
         float noh = fast::max(dot(n, h), 0.0);
         float denom = ((noh * noh) * (a2 - 1.0)) + 1.0;
         float D = a2 / ((3.1415927410125732421875 * denom) * denom);
@@ -2236,24 +2424,146 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LightUBO& v_473 [[bu
         float om_hv2 = om_hv * om_hv;
         float3 F = f0 + ((float3(1.0) - f0) * ((om_hv2 * om_hv2) * om_hv));
         float3 spec = (F * (D * G)) / float3(fast::max((4.0 * nol) * nov, 9.9999997473787516355514526367188e-05));
-        float3 diffuse_brdf = (float3(1.0) - F) * diffuse_albedo;
-        lo += (((diffuse_brdf + spec) * gl.color_outer.xyz) * ((nol * atten) * shadow));
+        float3 diffuse_brdf = (float3(1.0) - F) * (diffuse_albedo / float3(3.1415927410125732421875));
+        lo += (((diffuse_brdf + spec) * gl.color_outer.xyz) * (((nol * geom_horizon) * atten) * shadow));
     }
-    float curved_mesh_gate = smoothstep(0.0007999999797903001308441162109375, 0.0040000001899898052215576171875, length(fwidth(geom_n)));
+    float curved_mesh_gate = smoothstep(0.07999999821186065673828125, 0.3499999940395355224609375, world_curv);
     float r_pack = fast::clamp(mix(rough, 0.959999978542327880859375, curved_mesh_gate), 0.039999999105930328369140625, 0.959999978542327880859375);
-    float _5842;
+    float _6050;
     if (metallic >= 0.5)
     {
-        _5842 = 0.0199999995529651641845703125 + (r_pack * 0.4600000083446502685546875);
+        _6050 = 0.0199999995529651641845703125 + (r_pack * 0.4600000083446502685546875);
     }
     else
     {
-        _5842 = 0.5 + (r_pack * 0.4799999892711639404296875);
+        _6050 = 0.5 + (r_pack * 0.4799999892711639404296875);
     }
-    float packed_mr = _5842;
-    float3 srgb_alb = fast::clamp(pow(fast::max(albedo, float3(0.0)), float3(0.4545454680919647216796875)), float3(0.0), float3(1.0));
-    out.out_color = float4(fast::max(lo, float3(0.0)), base.w);
-    out.out_albedo = float4(srgb_alb, packed_mr);
+    float packed_mr = _6050;
+    float3 param_46 = albedo;
+    float3 srgb_alb = fast::clamp(linear_to_srgb(param_46), float3(0.0), float3(1.0));
+    float3 safe_lo = fast::min(fast::max(lo, float3(0.0)), float3(65000.0));
+    bool _6076 = any(isnan(safe_lo));
+    bool _6083;
+    if (!_6076)
+    {
+        _6083 = any(isinf(safe_lo));
+    }
+    else
+    {
+        _6083 = _6076;
+    }
+    if (_6083)
+    {
+        safe_lo = float3(0.0);
+    }
+    out_col = float4(safe_lo, alpha);
+    out_alb = float4(srgb_alb, packed_mr);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant LightUBO& v_251 [[buffer(0)]], constant LitMaterialUBO& _6111 [[buffer(1)]], texture2d<float> tex [[texture(0)]], texture2d<float> u_normal_map [[texture(1)]], texture2d<float> u_orm_map [[texture(2)]], texture2d<float> u_emissive_map [[texture(3)]], texture2d<float> u_probe_atlas [[texture(10)]], depth2d<float> u_shadow_map [[texture(11)]], texture3d<float> u_world_sdf_near [[texture(14)]], texture3d<float> u_world_sdf_far [[texture(15)]], sampler texSmplr [[sampler(0)]], sampler u_normal_mapSmplr [[sampler(1)]], sampler u_orm_mapSmplr [[sampler(2)]], sampler u_emissive_mapSmplr [[sampler(3)]], sampler u_probe_atlasSmplr [[sampler(10)]], sampler u_shadow_mapSmplr [[sampler(11)]], sampler u_world_sdf_nearSmplr [[sampler(14)]], sampler u_world_sdf_farSmplr [[sampler(15)]], float4 gl_FragCoord [[position]], bool gl_FrontFacing [[front_facing]])
+{
+    main0_out out = {};
+    float2 param = in.frag_uv;
+    float4 base = sample_tex_crisp(tex, texSmplr, param) * in.frag_color;
+    bool _6114 = _6111.u_flags.w > 0.001000000047497451305389404296875;
+    bool _6122;
+    if (_6114)
+    {
+        _6122 = base.w < _6111.u_flags.w;
+    }
+    else
+    {
+        _6122 = _6114;
+    }
+    bool alpha_clipped = _6122;
+    float3 emissive = fast::max(_6111.u_emission.xyz, float3(0.0));
+    if (_6111.u_flags.z > 0.5)
+    {
+        float2 param_1 = in.frag_uv;
+        float3 param_2 = sample_tex_crisp(u_emissive_map, u_emissive_mapSmplr, param_1).xyz;
+        float3 em_tex = srgb_to_linear(param_2);
+        float3 _6144;
+        if (_6111.u_emission.w > 9.9999997473787516355514526367188e-05)
+        {
+            _6144 = emissive * em_tex;
+        }
+        else
+        {
+            _6144 = em_tex;
+        }
+        emissive = _6144;
+    }
+    float fn_l2 = dot(in.frag_normal, in.frag_normal);
+    float3 _6162;
+    if (fn_l2 > 1.0000000133514319600180897396058e-10)
+    {
+        _6162 = in.frag_normal * rsqrt(fn_l2);
+    }
+    else
+    {
+        _6162 = float3(0.0, 1.0, 0.0);
+    }
+    float3 geom_n = _6162;
+    bool _6174 = !gl_FrontFacing;
+    bool _6186;
+    if (_6174)
+    {
+        _6186 = dot(geom_n, v_251.cam_pos.xyz - in.frag_world_pos) < 0.0;
+    }
+    else
+    {
+        _6186 = _6174;
+    }
+    if (_6186)
+    {
+        geom_n = -geom_n;
+    }
+    float3 n = geom_n;
+    if (_6111.u_flags.x > 0.5)
+    {
+        float2 param_3 = in.frag_uv;
+        float3 n_tex = sample_tex_crisp(u_normal_map, u_normal_mapSmplr, param_3).xyz;
+        float3 param_4 = n;
+        float3 param_5 = in.frag_world_pos;
+        float2 param_6 = in.frag_uv;
+        float3 param_7 = n_tex;
+        float param_8 = fast::max(_6111.u_pbr.z, 0.0);
+        n = perturb_normal_cotangent(param_4, param_5, param_6, param_7, param_8);
+    }
+    float metallic = fast::clamp(_6111.u_pbr.x, 0.0, 1.0);
+    float rough = fast::clamp(_6111.u_pbr.y, 0.039999999105930328369140625, 1.0);
+    float ao = 1.0;
+    if (_6111.u_flags.y > 0.5)
+    {
+        float2 param_9 = in.frag_uv;
+        float3 orm = sample_tex_crisp(u_orm_map, u_orm_mapSmplr, param_9).xyz;
+        ao = mix(1.0, orm.x, fast::clamp(_6111.u_pbr.w, 0.0, 1.0));
+        rough = fast::clamp(rough * orm.y, 0.039999999105930328369140625, 1.0);
+        metallic = fast::clamp(metallic * orm.z, 0.0, 1.0);
+    }
+    float3 param_10 = base.xyz;
+    PBR_Surface_Input surf;
+    surf.albedo_linear = srgb_to_linear(param_10);
+    surf.alpha = base.w;
+    surf.world_normal = n;
+    surf.geom_normal = geom_n;
+    surf.world_pos = in.frag_world_pos;
+    surf.metallic = metallic;
+    surf.roughness = rough;
+    surf.ao = ao;
+    surf.emissive_linear = emissive;
+    surf.enable_micro_detail = true;
+    PBR_Surface_Input param_11 = surf;
+    float2 param_12 = in.frag_uv;
+    float4 param_13;
+    float4 param_14;
+    eval_pbr_surface(param_11, param_12, param_13, param_14, v_251, gl_FragCoord, u_shadow_map, u_shadow_mapSmplr, u_probe_atlas, u_probe_atlasSmplr, u_world_sdf_near, u_world_sdf_nearSmplr, u_world_sdf_far, u_world_sdf_farSmplr);
+    out.out_color = param_13;
+    out.out_albedo = param_14;
+    if (alpha_clipped)
+    {
+        discard_fragment();
+    }
     return out;
 }
 

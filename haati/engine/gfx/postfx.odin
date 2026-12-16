@@ -3,7 +3,9 @@
 // composite into sRGB display targets.
 package gfx
 
+import "core:math"
 import sdl "vendor:sdl3"
+import "../core"
 
 BLOOM_MIP_COUNT :: 5
 
@@ -15,13 +17,14 @@ Post_FX_Config :: struct {
 	exposure:             f32,
 	tonemap_enabled:      bool,
 	tonemap_mode:         u8, // 0=Crisp_Vulkan (UT punchy), 1=ACES_Filmic, 2=Neutral_Clamp
+	fxaa_enabled:         bool,
 	sharpen_strength:     f32,
 	ao_enabled:           bool,
 	sscs_enabled:         bool,
 	ao_intensity:         f32,
 	ao_radius:            f32,
 	ao_power:             f32,
-	lumen_mode:           u8, // 0=Off, 1=Screen_Probe_Lumen, 2=Cascaded_SDFGI, 3=Radiance_Cascades
+	lumen_mode:           u8, // 0=Off, 1=Screen_Probe_Lumen, 2=Cascaded_SDFGI
 	lumen_intensity:      f32,
 	lumen_max_trace_m:    f32,
 	lumen_temporal_blend: f32,
@@ -32,9 +35,17 @@ Post_FX_Config :: struct {
 	inv_view:             matrix[4, 4]f32,
 	has_world_xform:      bool,
 	cam_pos:              [3]f32,
+	skybox_enabled:       bool,
 	sky_top:              [3]f32,
 	sky_horizon:          [3]f32,
+	sky_ground:           [3]f32,
 	void_mode:            bool,
+	fog_enabled:          bool,
+	fog_color:            [3]f32,
+	fog_density:          f32,
+	fog_start:            f32,
+	fog_height_falloff:   f32,
+	fog_base_height:      f32,
 	emitters:             [LUMEN_MAX_EMITTERS]Lumen_Emitter,
 	emitter_count:        i32,
 	key_light_view_dir:   [3]f32,
@@ -49,6 +60,7 @@ POST_FX_DEFAULT :: Post_FX_Config{
 	exposure             = 1.0,
 	tonemap_enabled      = true,
 	tonemap_mode         = 0,
+	fxaa_enabled         = true,
 	sharpen_strength     = 0.35,
 	ao_enabled           = false,
 	sscs_enabled         = true,
@@ -59,8 +71,16 @@ POST_FX_DEFAULT :: Post_FX_Config{
 	lumen_intensity      = 1.0,
 	lumen_max_trace_m    = 20.0,
 	lumen_temporal_blend = 0.78,
-	sky_top              = {0.42, 0.56, 0.78},
-	sky_horizon          = {0.58, 0.65, 0.72},
+	skybox_enabled       = false,
+	sky_top              = {0.22, 0.42, 0.78},
+	sky_horizon          = {0.58, 0.70, 0.84},
+	sky_ground           = {0.14, 0.14, 0.16},
+	fog_enabled          = false,
+	fog_color            = {0.58, 0.68, 0.80},
+	fog_density          = 0.015,
+	fog_start            = 12.0,
+	fog_height_falloff   = 0.08,
+	fog_base_height      = 0.0,
 }
 
 POST_FX_2D_DEFAULT :: Post_FX_Config{
@@ -70,7 +90,10 @@ POST_FX_2D_DEFAULT :: Post_FX_Config{
 	bloom_scatter   = 0.72,
 	exposure        = 1.0,
 	tonemap_enabled = false,
+	fxaa_enabled    = false,
 	ao_enabled      = false,
+	skybox_enabled  = false,
+	fog_enabled     = false,
 }
 
 // Sets Post-FX parameters for the active (or upcoming) HDR render pass.
@@ -179,55 +202,36 @@ _Lumen_Temporal_UBO :: struct {
 	full_size:      [4]f32,
 }
 
-@(private = "file")
-_RC_Cascade_UBO :: struct {
-	inv_proj:             matrix[4, 4]f32,
-	inv_view:             matrix[4, 4]f32,
-	view_proj:            matrix[4, 4]f32,
-	grid_info:            [4]f32,
-	full_size:            [4]f32,
-	rc_params:            [4]f32,
-	sdf_info:             [4]f32,
-	sdf_near_origin_step: [4]f32,
-	sdf_far_origin_step:  [4]f32,
-	bm_origin_voxel:      [4]f32,
-	bm_info:              [4]f32,
-	sdfgi_origin_cell:    [2][4]i32,
-	sdfgi_spacings:       [4]f32,
-	sky_top:              [4]f32,
-	sky_horizon:          [4]f32,
-	cam_pos:              [4]f32,
-}
-
-@(private = "file")
-_RC_Resolve_UBO :: struct {
-	inv_proj:             matrix[4, 4]f32,
-	inv_view:             matrix[4, 4]f32,
-	view_proj:            matrix[4, 4]f32,
-	grid_info:            [4]f32,
-	full_size:            [4]f32,
-	sdf_info:             [4]f32,
-	sdf_near_origin_step: [4]f32,
-	sdf_far_origin_step:  [4]f32,
-	bm_origin_voxel:      [4]f32,
-	bm_info:              [4]f32,
-	sdfgi_origin_cell:    [2][4]i32,
-	sdfgi_spacings:       [4]f32,
-	gi_params:            [4]f32,
-	cam_pos:              [4]f32,
-	emitters:             [LUMEN_MAX_EMITTERS]Lumen_Emitter,
+// Extracts normalized linear RGB sun hue and clamped intensity from a directional
+// light's premultiplied linear `color * intensity` vector for procedural skybox rendering.
+postfx_pack_sun_color_intensity :: proc(linear_premult_rgb: [3]f32) -> (sun_rgb: [3]f32, intensity: f32) {
+	c := [3]f32{max(linear_premult_rgb.x, 0.0), max(linear_premult_rgb.y, 0.0), max(linear_premult_rgb.z, 0.0)}
+	peak := max(c.x, max(c.y, c.z))
+	if peak <= 1e-5 {
+		return {0, 0, 0}, 0.0
+	}
+	return c / peak, clamp(peak, 0.0, 4.0)
 }
 
 @(private = "file")
 _Composite_UBO :: struct {
 	inv_proj:        matrix[4, 4]f32,
 	proj:            matrix[4, 4]f32,
+	inv_view:        matrix[4, 4]f32,
 	params:          [4]f32, // x = exposure, y = bloom_intensity, z = tonemap_enabled (>0.5), w = bloom_enabled (>0.5)
 	ao_params:       [4]f32, // x = ao_enabled (>0.5), y = ao_intensity, z = ao_power, w = sscs_enabled (>0.5)
 	depth_params:    [4]f32, // x = 1/ao_w, y = 1/ao_h, z = ao_w, w = ao_h
-	ssgi_params:     [4]f32, // x = gi_enabled (>0.5), y = gi_intensity, z = ssr_enabled (>0.5), w = unused
+	ssgi_params:     [4]f32, // x = gi_enabled (>0.5), y = gi_intensity, z = ssr_enabled (>0.5), w = fluid_enabled (>0.5)
 	gi_depth_params: [4]f32, // x = 1/gi_w, y = 1/gi_h, z = gi_w, w = gi_h
 	sharp_params:    [4]f32, // x = 1/full_w, y = 1/full_h, z = sharpen_strength, w = tonemap_mode
+	aa_sky_params:   [4]f32, // x = fxaa_enabled (>0.5), y = skybox_enabled (>0.5), z = has_sun (>0.5), w = has_world_xform (>0.5)
+	sky_top_sun:     [4]f32, // rgb = linear zenith color, w = sun_intensity
+	sky_horizon:     [4]f32, // rgb = linear horizon color, w = unused
+	sky_ground:      [4]f32, // rgb = linear ground color, w = unused
+	sun_dir_ws:      [4]f32, // xyz = world-space unit dir TOWARD sun, w = unused
+	sun_color_ws:    [4]f32, // rgb = normalized linear sun color, w = sun_intensity
+	fog_params:      [4]f32, // x = fog_enabled (>0.5), y = density, z = start_dist, w = height_falloff
+	fog_color_base:  [4]f32, // rgb = linear fog color, w = base_height
 }
 
 @(private = "file")
@@ -243,37 +247,16 @@ _post_fx: struct {
 	lumen_sp_gather_pipe: ^sdl.GPUGraphicsPipeline,
 	lumen_temporal_pipe:  ^sdl.GPUGraphicsPipeline,
 	lumen_denoise_pipe:   ^sdl.GPUGraphicsPipeline,
-	rc_cascade_pipe:      ^sdl.GPUComputePipeline,
-	rc_resolve_pipe:      ^sdl.GPUGraphicsPipeline,
 	comp_pipe:            ^sdl.GPUGraphicsPipeline,
 }
 
 @(private = "file")
 _create_postfx_compute_pipeline :: proc(num_samplers, num_rw_tex, num_ubos: u32, spv, msl: []u8, num_ro_bufs: u32 = 0) -> ^sdl.GPUComputePipeline {
-	formats := sdl.GetGPUShaderFormats(_gfx.device)
-	info := sdl.GPUComputePipelineCreateInfo{
-		num_samplers                   = num_samplers,
-		num_readonly_storage_buffers   = num_ro_bufs,
-		num_readwrite_storage_textures = num_rw_tex,
-		num_uniform_buffers            = num_ubos,
-		threadcount_x                  = 8,
-		threadcount_y                  = 8,
-		threadcount_z                  = 1,
-	}
-	if .MSL in formats {
-		info.format     = {.MSL}
-		info.entrypoint = "main0"
-		info.code       = raw_data(msl)
-		info.code_size  = len(msl)
-	} else if .SPIRV in formats {
-		info.format     = {.SPIRV}
-		info.entrypoint = "main"
-		info.code       = raw_data(spv)
-		info.code_size  = len(spv)
-	} else {
-		return nil
-	}
-	return sdl.CreateGPUComputePipeline(_gfx.device, info)
+	return _create_compute_pipeline(
+		spv, msl,
+		num_samplers = num_samplers, num_ro_buffers = num_ro_bufs, num_rw_textures = num_rw_tex,
+		num_uniform_buffers = num_ubos, threadcount_x = 8, threadcount_y = 8,
+	)
 }
 
 @(private)
@@ -325,7 +308,7 @@ _create_fullscreen_pipeline :: proc(
 	return sdl.CreateGPUGraphicsPipeline(_gfx.device, info)
 }
 
-@(private = "file")
+@(private = "package")
 _post_fx_ensure_vert :: proc() -> ^sdl.GPUShader {
 	if _post_fx.vert_shader == nil && _gfx.device != nil {
 		_post_fx.vert_shader = _create_shader(.VERTEX, 0, 0, _POSTFX_VERT_SPV, _POSTFX_VERT_MSL)
@@ -338,7 +321,7 @@ _post_fx_ensure_tonemap :: proc() -> bool {
 	if _post_fx.comp_pipe != nil do return true
 	vert := _post_fx_ensure_vert()
 	if vert == nil do return false
-	_post_fx.comp_pipe = _create_fullscreen_pipeline(vert, 6, 1, _COMP_TONEMAP_SPV, _COMP_TONEMAP_MSL, _gfx.swapchain_format, false)
+	_post_fx.comp_pipe = _create_fullscreen_pipeline(vert, 7, 1, _COMP_TONEMAP_SPV, _COMP_TONEMAP_MSL, _gfx.swapchain_format, false)
 	return _post_fx.comp_pipe != nil
 }
 
@@ -405,24 +388,10 @@ _post_fx_ensure_sdfgi_apply :: proc() -> bool {
 	if _post_fx.sdfgi_apply_pipe == nil {
 		vert := _post_fx_ensure_vert()
 		if vert == nil do return false
-		_post_fx.sdfgi_apply_pipe = _create_fullscreen_pipeline(vert, 6, 1, _SDFGI_APPLY_FRAG_SPV, _SDFGI_APPLY_FRAG_MSL, _gfx.hdr_format, false, 1, 4)
+		_post_fx.sdfgi_apply_pipe = _create_fullscreen_pipeline(vert, 7, 1, _SDFGI_APPLY_FRAG_SPV, _SDFGI_APPLY_FRAG_MSL, _gfx.hdr_format, false, 1, 4)
 	}
 	_ = _post_fx_ensure_lumen_denoise()
 	return _post_fx.sdfgi_apply_pipe != nil
-}
-
-@(private = "file")
-_post_fx_ensure_rc :: proc() -> bool {
-	if _post_fx.rc_cascade_pipe == nil {
-		_post_fx.rc_cascade_pipe = _create_postfx_compute_pipeline(11, 1, 1, _RC_CASCADE_SPV, _RC_CASCADE_MSL, 4)
-	}
-	if _post_fx.rc_resolve_pipe == nil {
-		vert := _post_fx_ensure_vert()
-		if vert == nil do return false
-		_post_fx.rc_resolve_pipe = _create_fullscreen_pipeline(vert, 7, 1, _RC_RESOLVE_SPV, _RC_RESOLVE_MSL, _gfx.hdr_format, false, 1, 3)
-	}
-	_ = _post_fx_ensure_lumen_denoise()
-	return _post_fx.rc_cascade_pipe != nil && _post_fx.rc_resolve_pipe != nil
 }
 
 _post_fx_shutdown :: proc() {
@@ -438,8 +407,6 @@ _post_fx_shutdown :: proc() {
 		if _post_fx.lumen_sp_gather_pipe != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.lumen_sp_gather_pipe)
 		if _post_fx.lumen_temporal_pipe  != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.lumen_temporal_pipe)
 		if _post_fx.lumen_denoise_pipe   != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.lumen_denoise_pipe)
-		if _post_fx.rc_cascade_pipe      != nil do sdl.ReleaseGPUComputePipeline(_gfx.device, _post_fx.rc_cascade_pipe)
-		if _post_fx.rc_resolve_pipe      != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.rc_resolve_pipe)
 		if _post_fx.comp_pipe            != nil do sdl.ReleaseGPUGraphicsPipeline(_gfx.device, _post_fx.comp_pipe)
 	}
 	_post_fx = {}
@@ -490,8 +457,17 @@ _run_lumen_denoise :: proc(
 	inv_proj: matrix[4, 4]f32,
 	inv_w, inv_h, full_w, full_h: f32,
 	wide_rc: bool = false,
+	aux_tex: ^sdl.GPUTexture = nil,
 ) {
 	if _post_fx.lumen_denoise_pipe == nil || src_tex == nil || scratch_tex == nil || dst_tex == nil || depth_tex == nil do return
+	if wide_rc && aux_tex != nil {
+		// 3-pass coarse-to-fine A-Trous (stride 4 -> 2 -> 1): bridges the 8px C0 probe grid with
+		// zero grid ghosting while saving 25% of fullscreen denoise bandwidth vs the old 4-pass chain.
+		_run_lumen_denoise_step(cmd, src_tex,     scratch_tex, depth_tex, inv_proj, 4.0, inv_w, inv_h, full_w, full_h)
+		_run_lumen_denoise_step(cmd, scratch_tex, aux_tex,     depth_tex, inv_proj, 2.0, inv_w, inv_h, full_w, full_h)
+		_run_lumen_denoise_step(cmd, aux_tex,     dst_tex,     depth_tex, inv_proj, 1.0, inv_w, inv_h, full_w, full_h)
+		return
+	}
 	_run_lumen_denoise_step(cmd, src_tex, scratch_tex, depth_tex, inv_proj, 1.0, inv_w, inv_h, full_w, full_h)
 	_run_lumen_denoise_step(cmd, scratch_tex, dst_tex, depth_tex, inv_proj, 2.0, inv_w, inv_h, full_w, full_h)
 	if wide_rc {
@@ -506,11 +482,13 @@ _post_fx_resolve :: proc(
 	dst_color: ^sdl.GPUTexture,
 	dst_w, dst_h: u32,
 	cfg: Post_FX_Config,
+	light: _Light_Uniform = _LIGHT_DEFAULT,
 ) {
 	if cmd == nil || _gfx.device == nil || rt == nil || rt.hdr_color == nil || dst_color == nil || dst_w == 0 || dst_h == 0 {
 		return
 	}
 	if !_post_fx_ensure_tonemap() do return
+	lin_no_aniso := _gfx.sampler_linear_no_aniso != nil ? _gfx.sampler_linear_no_aniso : _gfx.sampler_linear
 
 	mip_count := 0
 	for i in 0 ..< BLOOM_MIP_COUNT {
@@ -541,7 +519,7 @@ _post_fx_resolve :: proc(
 			rp := sdl.BeginGPURenderPass(cmd, &ct, 1, nil)
 			if rp == nil do continue
 			sdl.BindGPUGraphicsPipeline(rp, _post_fx.down_pipe)
-			smp := sdl.GPUTextureSamplerBinding{texture = src_tex, sampler = _gfx.sampler_linear}
+			smp := sdl.GPUTextureSamplerBinding{texture = src_tex, sampler = lin_no_aniso}
 			sdl.BindGPUFragmentSamplers(rp, 0, &smp, 1)
 			ubo := _Bloom_Down_UBO{
 				params    = {1.0 / f32(max(src_w, 1)), 1.0 / f32(max(src_h, 1)), i == 0 ? 1.0 : 0.0, 0.0},
@@ -567,7 +545,7 @@ _post_fx_resolve :: proc(
 			rp := sdl.BeginGPURenderPass(cmd, &ct, 1, nil)
 			if rp == nil do continue
 			sdl.BindGPUGraphicsPipeline(rp, _post_fx.up_pipe)
-			smp := sdl.GPUTextureSamplerBinding{texture = src_tex, sampler = _gfx.sampler_linear}
+			smp := sdl.GPUTextureSamplerBinding{texture = src_tex, sampler = lin_no_aniso}
 			sdl.BindGPUFragmentSamplers(rp, 0, &smp, 1)
 			ubo := _Bloom_Up_UBO{
 				params = {1.0 / f32(max(src_w, 1)), 1.0 / f32(max(src_h, 1)), scatter, 0.0},
@@ -580,10 +558,8 @@ _post_fx_resolve :: proc(
 
 	// 2b. Half-res Horizon-Based GTAO + Bent Normal + 8-step SSCS + 2-Pass Separable Cross-Bilateral Blur
 	ao_wanted := cfg.ao_enabled && cfg.ao_intensity > 1e-4 && cfg.has_inv_proj &&
-		rt.depth != nil && rt.ao_tex != nil && rt.ao_blur_tex != nil &&
-		rt.bent_norm_tex != nil && rt.bent_norm_blur_tex != nil &&
-		rt.ao_w > 0 && rt.ao_h > 0 && _gfx.sampler_nearest != nil
-	ao_active := ao_wanted && _post_fx_ensure_gtao()
+		rt.depth != nil && rt.ao_w > 0 && rt.ao_h > 0 && _gfx.sampler_nearest != nil
+	ao_active := ao_wanted && _rt_ensure_ao_textures(rt) && _post_fx_ensure_gtao()
 	sscs_on := ao_active && cfg.sscs_enabled && cfg.has_key_light
 	if ao_active {
 		inv_ao_w := 1.0 / f32(rt.ao_w)
@@ -657,21 +633,22 @@ _post_fx_resolve :: proc(
 		}
 	}
 
-	// 2c. 3-Candidate Global Illumination Pipeline:
+	// 2c. Global Illumination Pipeline (2 active solvers; lazy-allocated RTs):
 	//   Mode 1 (Screen_Probe_Lumen): UE5 Screen-Probe (16x16 x 64 rays + L1 SH + SDFGI cache + responsive temporal + denoise)
 	//   Mode 2 (Cascaded_SDFGI):     Godot-style 360° rolling 3D clipmap + Chebyshev depth visibility (zero temporal smear)
-	//   Mode 3 (Radiance_Cascades):  2-Cascade deterministic screen-space + 3D SDF intervals + SDFGI fallback (zero smear/noise)
-	gi_wanted := cfg.lumen_mode >= 1 && cfg.lumen_mode <= 3 && cfg.lumen_intensity > 1e-4 &&
+	gi_wanted := cfg.lumen_mode >= 1 && cfg.lumen_mode <= 2 && cfg.lumen_intensity > 1e-4 &&
 		cfg.has_inv_proj && cfg.has_world_xform && rt.depth != nil &&
-		rt.ssgi_tex != nil && rt.ssgi_blur_tex != nil &&
-		_gfx.sampler_nearest != nil && _gfx.sampler_linear != nil
+		_gfx.sampler_nearest != nil && _gfx.sampler_linear != nil &&
+		_rt_ensure_gi_textures(rt)
 
 	gi_active := false
 	if gi_wanted {
 		switch cfg.lumen_mode {
-		case 1: _ = _post_fx_ensure_lumen_sp()
-		case 2: _ = _post_fx_ensure_sdfgi_apply()
-		case 3: _ = _post_fx_ensure_rc()
+		case 1:
+			_ = _rt_ensure_screen_probe_textures(rt)
+			_ = _post_fx_ensure_lumen_sp()
+		case 2:
+			_ = _post_fx_ensure_sdfgi_apply()
 		}
 		_sdf_ensure_fallback_initialized(cmd)
 		_brickmap_shade_step(cmd, cfg)
@@ -720,15 +697,15 @@ _post_fx_resolve :: proc(
 					if cp := sdl.BeginGPUComputePass(cmd, &out1[0], 3, nil, 0); cp != nil {
 						sdl.BindGPUComputePipeline(cp, _post_fx.lumen_sp_trace_pipe)
 						smps := [13]sdl.GPUTextureSamplerBinding{
-							{texture = rt.hdr_color, sampler = _gfx.sampler_linear},
+							{texture = rt.hdr_color, sampler = lin_no_aniso},
 							{texture = rt.depth,     sampler = _gfx.sampler_nearest},
-							{texture = sdf_near,     sampler = _gfx.sampler_linear},
-							{texture = sdf_far,      sampler = _gfx.sampler_linear},
-							{texture = rad_near,     sampler = _gfx.sampler_linear},
-							{texture = rad_far,      sampler = _gfx.sampler_linear},
-							{texture = norm_near,    sampler = _gfx.sampler_linear},
-							{texture = norm_far,     sampler = _gfx.sampler_linear},
-							{texture = sdfgi_rad,    sampler = _gfx.sampler_linear},
+							{texture = sdf_near,     sampler = lin_no_aniso},
+							{texture = sdf_far,      sampler = lin_no_aniso},
+							{texture = rad_near,     sampler = lin_no_aniso},
+							{texture = rad_far,      sampler = lin_no_aniso},
+							{texture = norm_near,    sampler = lin_no_aniso},
+							{texture = norm_far,     sampler = lin_no_aniso},
+							{texture = sdfgi_rad,    sampler = lin_no_aniso},
 							{texture = sdfgi_meta,   sampler = _gfx.sampler_nearest},
 							{texture = prev_pos_t,   sampler = _gfx.sampler_nearest},
 							{texture = prev_norm_t,  sampler = _gfx.sampler_nearest},
@@ -789,12 +766,12 @@ _post_fx_resolve :: proc(
 							{texture = rt.sp_pos_tex,  sampler = _gfx.sampler_nearest},
 							{texture = rt.sp_norm_tex, sampler = _gfx.sampler_nearest},
 							{texture = rt.sp_sh_tex,   sampler = _gfx.sampler_nearest},
-							{texture = sdfgi_rad,      sampler = _gfx.sampler_linear},
-							{texture = sdfgi_vis,      sampler = _gfx.sampler_linear},
+							{texture = sdfgi_rad,      sampler = lin_no_aniso},
+							{texture = sdfgi_vis,      sampler = lin_no_aniso},
 							{texture = sdfgi_meta,     sampler = _gfx.sampler_nearest},
-							{texture = sdf_near,       sampler = _gfx.sampler_linear},
-							{texture = sdf_far,        sampler = _gfx.sampler_linear},
-							{texture = bent_tex,       sampler = _gfx.sampler_linear},
+							{texture = sdf_near,       sampler = lin_no_aniso},
+							{texture = sdf_far,        sampler = lin_no_aniso},
+							{texture = bent_tex,       sampler = lin_no_aniso},
 						}
 						sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 10)
 						sdl.BindGPUFragmentStorageBuffers(rp, 0, &bm_ro3[0], 3)
@@ -820,14 +797,14 @@ _post_fx_resolve :: proc(
 						sdl.EndGPURenderPass(rp)
 					}
 
-					// Pass 4: Responsive temporal stabilization + variance clamp
+					// Pass 4: Responsive temporal stabilization + manual 2x2 depth-aware history fetch + variance clamp
 					ct_temp := sdl.GPUColorTargetInfo{texture = rt.lumen_hist_next_tex, load_op = .DONT_CARE, store_op = .STORE}
 					if rp := sdl.BeginGPURenderPass(cmd, &ct_temp, 1, nil); rp != nil {
 						sdl.BindGPUGraphicsPipeline(rp, _post_fx.lumen_temporal_pipe)
 						hist_tex := rt.lumen_has_history ? rt.lumen_hist_tex : fallback_white
 						smps := [3]sdl.GPUTextureSamplerBinding{
 							{texture = rt.ssgi_tex, sampler = _gfx.sampler_nearest},
-							{texture = hist_tex,    sampler = _gfx.sampler_linear},
+							{texture = hist_tex,    sampler = _gfx.sampler_nearest},
 							{texture = rt.depth,    sampler = _gfx.sampler_nearest},
 						}
 						sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 3)
@@ -835,7 +812,7 @@ _post_fx_resolve :: proc(
 							inv_proj       = cfg.inv_proj,
 							inv_view       = cfg.inv_view,
 							prev_view_proj = rt.lumen_prev_view_proj,
-							params         = {clamp(cfg.lumen_temporal_blend, 0.0, 0.85), rt.lumen_has_history ? 1.0 : 0.0, 1.0 / ao_w, 1.0 / ao_h},
+							params         = {clamp(cfg.lumen_temporal_blend, 0.0, 0.90), rt.lumen_has_history ? 1.0 : 0.0, 1.0 / ao_w, 1.0 / ao_h},
 							full_size      = {full_w, full_h, 1.0 / full_w, 1.0 / full_h},
 						}
 						sdl.PushGPUFragmentUniformData(cmd, 0, &t_ubo, size_of(_Lumen_Temporal_UBO))
@@ -843,7 +820,8 @@ _post_fx_resolve :: proc(
 						sdl.EndGPURenderPass(rp)
 					}
 					rt.lumen_hist_tex, rt.lumen_hist_next_tex = rt.lumen_hist_next_tex, rt.lumen_hist_tex
-					_run_lumen_denoise(cmd, rt.lumen_hist_tex, rt.ssgi_blur_tex, rt.ssgi_tex, rt.depth, cfg.inv_proj, 1.0 / ao_w, 1.0 / ao_h, full_w, full_h)
+					// 3-pass normal-aware A-Trous (stride 4 -> 2 -> 1) bridges 8x8 half-res screen probes without overwriting rt.lumen_hist_tex.
+					_run_lumen_denoise(cmd, rt.lumen_hist_tex, rt.ssgi_blur_tex, rt.ssgi_tex, rt.depth, cfg.inv_proj, 1.0 / ao_w, 1.0 / ao_h, full_w, full_h, wide_rc = true, aux_tex = rt.lumen_hist_next_tex)
 					rt.sp_pos_tex,  rt.sp_prev_pos_tex  = rt.sp_prev_pos_tex,  rt.sp_pos_tex
 					rt.sp_norm_tex, rt.sp_prev_norm_tex = rt.sp_prev_norm_tex, rt.sp_norm_tex
 					rt.sp_rad_tex,  rt.sp_prev_rad_tex  = rt.sp_prev_rad_tex,  rt.sp_rad_tex
@@ -854,20 +832,23 @@ _post_fx_resolve :: proc(
 					gi_active = true
 				}
 
-			case 2: // Godot-style Cascaded SDFGI (no temporal history -> 0 smear)
+			case 2: // Godot-style Cascaded SDFGI (no temporal history -> 0 smear, GTAO bent-normal crevices)
 				if _post_fx.sdfgi_apply_pipe != nil {
+					fallback_white := _gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color
+					bent_tex := ao_active ? rt.bent_norm_tex : fallback_white
 					ct_s := sdl.GPUColorTargetInfo{texture = rt.ssgi_tex, load_op = .DONT_CARE, store_op = .STORE}
 					if rp := sdl.BeginGPURenderPass(cmd, &ct_s, 1, nil); rp != nil {
 						sdl.BindGPUGraphicsPipeline(rp, _post_fx.sdfgi_apply_pipe)
-						smps := [6]sdl.GPUTextureSamplerBinding{
+						smps := [7]sdl.GPUTextureSamplerBinding{
 							{texture = rt.depth,     sampler = _gfx.sampler_nearest},
-							{texture = sdfgi_rad,    sampler = _gfx.sampler_linear},
-							{texture = sdfgi_vis,    sampler = _gfx.sampler_linear},
+							{texture = sdfgi_rad,    sampler = lin_no_aniso},
+							{texture = sdfgi_vis,    sampler = lin_no_aniso},
 							{texture = sdfgi_meta,   sampler = _gfx.sampler_nearest},
-							{texture = sdf_near,     sampler = _gfx.sampler_linear},
-							{texture = sdf_far,      sampler = _gfx.sampler_linear},
+							{texture = sdf_near,     sampler = lin_no_aniso},
+							{texture = sdf_far,      sampler = lin_no_aniso},
+							{texture = bent_tex,     sampler = lin_no_aniso},
 						}
-						sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 6)
+						sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 7)
 						sdl.BindGPUFragmentStorageBuffers(rp, 0, &bm_ro4[0], 4)
 						ubo_s := _SDFGI_Apply_UBO{
 							inv_proj             = cfg.inv_proj,
@@ -881,7 +862,7 @@ _post_fx_resolve :: proc(
 							sdf_far_origin_step  = sdf_u.sdf_far_origin_step,
 							bm_origin_voxel      = bm_u.bm_origin_voxel,
 							bm_info              = bm_u.bm_info,
-							gi_params            = {f32(n_emit), 0.11, 0.04, f32(rt.lumen_frame_idx & 255)},
+							gi_params            = {f32(n_emit), 0.11, 0.04, ao_active ? 1.0 : 0.0},
 							cam_pos              = {cfg.cam_pos.x, cfg.cam_pos.y, cfg.cam_pos.z, 0.0},
 							emitters             = cfg.emitters,
 						}
@@ -889,143 +870,8 @@ _post_fx_resolve :: proc(
 						sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)
 						sdl.EndGPURenderPass(rp)
 					}
-					_run_lumen_denoise(cmd, rt.ssgi_tex, rt.ssgi_blur_tex, rt.ssgi_tex, rt.depth, cfg.inv_proj, 1.0 / ao_w, 1.0 / ao_h, full_w, full_h)
-					rt.sp_has_prev = false
-					rt.lumen_has_history = false
-					rt.lumen_frame_idx += 1
-					gi_active = true
-				}
-
-			case 3: // Hybrid Screen-Space Radiance Cascades (zero smear/noise)
-				if rt.lumen_hist_tex != nil && rt.lumen_hist_next_tex != nil &&
-				   _post_fx.rc_cascade_pipe != nil && _post_fx.rc_resolve_pipe != nil {
-					white_gpu := _gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color
-
-					rc_gx := max((u32(ao_w) + 7) / 8, 1)
-					rc_gy := max((u32(ao_h) + 7) / 8, 1)
-
-					// Cascade 1: far interval [depth_split, max_trace] -> rt.lumen_hist_next_tex (8x8 compute)
-					c1_rw := sdl.GPUStorageTextureReadWriteBinding{texture = rt.lumen_hist_next_tex, cycle = true}
-					if cp := sdl.BeginGPUComputePass(cmd, &c1_rw, 1, nil, 0); cp != nil {
-						sdl.BindGPUComputePipeline(cp, _post_fx.rc_cascade_pipe)
-						smps := [11]sdl.GPUTextureSamplerBinding{
-							{texture = rt.hdr_color, sampler = _gfx.sampler_linear},
-							{texture = rt.depth,     sampler = _gfx.sampler_nearest},
-							{texture = white_gpu,    sampler = _gfx.sampler_nearest},
-							{texture = sdf_near,     sampler = _gfx.sampler_linear},
-							{texture = sdf_far,      sampler = _gfx.sampler_linear},
-							{texture = rad_near,     sampler = _gfx.sampler_linear},
-							{texture = rad_far,      sampler = _gfx.sampler_linear},
-							{texture = norm_near,    sampler = _gfx.sampler_linear},
-							{texture = norm_far,     sampler = _gfx.sampler_linear},
-							{texture = sdfgi_rad,    sampler = _gfx.sampler_linear},
-							{texture = sdfgi_meta,   sampler = _gfx.sampler_nearest},
-						}
-						sdl.BindGPUComputeSamplers(cp, 0, &smps[0], 11)
-						sdl.BindGPUComputeStorageBuffers(cp, 0, &bm_ro4[0], 4)
-						ubo_c1 := _RC_Cascade_UBO{
-							inv_proj             = cfg.inv_proj,
-							inv_view             = cfg.inv_view,
-							view_proj            = cfg.view_proj,
-							grid_info            = {ao_w, ao_h, 1.0 / ao_w, 1.0 / ao_h},
-							full_size            = {full_w, full_h, 1.0 / full_w, 1.0 / full_h},
-							rc_params            = {1.0, 8.0, 1.20, max_trace},
-							sdf_info             = sdf_u.sdf_info,
-							sdf_near_origin_step = sdf_u.sdf_near_origin_step,
-							sdf_far_origin_step  = sdf_u.sdf_far_origin_step,
-							bm_origin_voxel      = bm_u.bm_origin_voxel,
-							bm_info              = bm_u.bm_info,
-							sdfgi_origin_cell    = sdfgi_orgs,
-							sdfgi_spacings       = {sdfgi_sp[0], sdfgi_sp[1], 0.0, 0.0},
-							sky_top              = {cfg.sky_top.x, cfg.sky_top.y, cfg.sky_top.z, cfg.void_mode ? 1.0 : 0.0},
-							sky_horizon          = {cfg.sky_horizon.x, cfg.sky_horizon.y, cfg.sky_horizon.z, 0.0},
-							cam_pos              = {cfg.cam_pos.x, cfg.cam_pos.y, cfg.cam_pos.z, 0.0},
-						}
-						sdl.PushGPUComputeUniformData(cmd, 0, &ubo_c1, size_of(_RC_Cascade_UBO))
-						sdl.DispatchGPUCompute(cp, rc_gx, rc_gy, 1)
-						sdl.EndGPUComputePass(cp)
-					}
-
-					// Cascade 0: depth-scaled near interval -> rt.lumen_hist_tex (merges C1, 8x8 compute)
-					c0_rw := sdl.GPUStorageTextureReadWriteBinding{texture = rt.lumen_hist_tex, cycle = true}
-					if cp := sdl.BeginGPUComputePass(cmd, &c0_rw, 1, nil, 0); cp != nil {
-						sdl.BindGPUComputePipeline(cp, _post_fx.rc_cascade_pipe)
-						smps := [11]sdl.GPUTextureSamplerBinding{
-							{texture = rt.hdr_color,           sampler = _gfx.sampler_linear},
-							{texture = rt.depth,               sampler = _gfx.sampler_nearest},
-							{texture = rt.lumen_hist_next_tex, sampler = _gfx.sampler_nearest},
-							{texture = sdf_near,               sampler = _gfx.sampler_linear},
-							{texture = sdf_far,                sampler = _gfx.sampler_linear},
-							{texture = rad_near,               sampler = _gfx.sampler_linear},
-							{texture = rad_far,                sampler = _gfx.sampler_linear},
-							{texture = norm_near,              sampler = _gfx.sampler_linear},
-							{texture = norm_far,               sampler = _gfx.sampler_linear},
-							{texture = sdfgi_rad,              sampler = _gfx.sampler_linear},
-							{texture = sdfgi_meta,             sampler = _gfx.sampler_nearest},
-						}
-						sdl.BindGPUComputeSamplers(cp, 0, &smps[0], 11)
-						sdl.BindGPUComputeStorageBuffers(cp, 0, &bm_ro4[0], 4)
-						ubo_c0 := _RC_Cascade_UBO{
-							inv_proj             = cfg.inv_proj,
-							inv_view             = cfg.inv_view,
-							view_proj            = cfg.view_proj,
-							grid_info            = {ao_w, ao_h, 1.0 / ao_w, 1.0 / ao_h},
-							full_size            = {full_w, full_h, 1.0 / full_w, 1.0 / full_h},
-							rc_params            = {0.0, 4.0, 0.08, 1.20},
-							sdf_info             = sdf_u.sdf_info,
-							sdf_near_origin_step = sdf_u.sdf_near_origin_step,
-							sdf_far_origin_step  = sdf_u.sdf_far_origin_step,
-							bm_origin_voxel      = bm_u.bm_origin_voxel,
-							bm_info              = bm_u.bm_info,
-							sdfgi_origin_cell    = sdfgi_orgs,
-							sdfgi_spacings       = {sdfgi_sp[0], sdfgi_sp[1], 0.0, 0.0},
-							sky_top              = {cfg.sky_top.x, cfg.sky_top.y, cfg.sky_top.z, cfg.void_mode ? 1.0 : 0.0},
-							sky_horizon          = {cfg.sky_horizon.x, cfg.sky_horizon.y, cfg.sky_horizon.z, 0.0},
-							cam_pos              = {cfg.cam_pos.x, cfg.cam_pos.y, cfg.cam_pos.z, 0.0},
-						}
-						sdl.PushGPUComputeUniformData(cmd, 0, &ubo_c0, size_of(_RC_Cascade_UBO))
-						sdl.DispatchGPUCompute(cp, rc_gx, rc_gy, 1)
-						sdl.EndGPUComputePass(cp)
-					}
-
-					// Pass 3: Resolve Cascade 0 -> rt.ssgi_tex
-					ct_r := sdl.GPUColorTargetInfo{texture = rt.ssgi_tex, load_op = .DONT_CARE, store_op = .STORE}
-					if rp := sdl.BeginGPURenderPass(cmd, &ct_r, 1, nil); rp != nil {
-						sdl.BindGPUGraphicsPipeline(rp, _post_fx.rc_resolve_pipe)
-						smps := [7]sdl.GPUTextureSamplerBinding{
-							{texture = rt.depth,          sampler = _gfx.sampler_nearest},
-							{texture = rt.lumen_hist_tex, sampler = _gfx.sampler_nearest},
-							{texture = sdfgi_rad,         sampler = _gfx.sampler_linear},
-							{texture = sdfgi_vis,         sampler = _gfx.sampler_linear},
-							{texture = sdfgi_meta,        sampler = _gfx.sampler_nearest},
-							{texture = sdf_near,          sampler = _gfx.sampler_linear},
-							{texture = sdf_far,           sampler = _gfx.sampler_linear},
-						}
-						sdl.BindGPUFragmentSamplers(rp, 0, &smps[0], 7)
-						sdl.BindGPUFragmentStorageBuffers(rp, 0, &bm_ro3[0], 3)
-						ubo_r := _RC_Resolve_UBO{
-							inv_proj             = cfg.inv_proj,
-							inv_view             = cfg.inv_view,
-							view_proj            = cfg.view_proj,
-							grid_info            = {ao_w, ao_h, 1.0 / ao_w, 1.0 / ao_h},
-							full_size            = {full_w, full_h, 1.0 / full_w, 1.0 / full_h},
-							sdf_info             = sdf_u.sdf_info,
-							sdf_near_origin_step = sdf_u.sdf_near_origin_step,
-							sdf_far_origin_step  = sdf_u.sdf_far_origin_step,
-							bm_origin_voxel      = bm_u.bm_origin_voxel,
-							bm_info              = bm_u.bm_info,
-							sdfgi_origin_cell    = sdfgi_orgs,
-							sdfgi_spacings       = {sdfgi_sp[0], sdfgi_sp[1], 0.0, 0.0},
-							gi_params            = {f32(n_emit), 0.0, 0.0, 0.0},
-							cam_pos              = {cfg.cam_pos.x, cfg.cam_pos.y, cfg.cam_pos.z, 0.0},
-							emitters             = cfg.emitters,
-						}
-						sdl.PushGPUFragmentUniformData(cmd, 0, &ubo_r, size_of(_RC_Resolve_UBO))
-						sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)
-						sdl.EndGPURenderPass(rp)
-					}
-
-					_run_lumen_denoise(cmd, rt.ssgi_tex, rt.ssgi_blur_tex, rt.ssgi_tex, rt.depth, cfg.inv_proj, 1.0 / ao_w, 1.0 / ao_h, full_w, full_h, wide_rc = false)
+					// 3-pass normal-aware A-Trous (stride 4 -> 2 -> 1) melts world-locked contact gather micro-dither with zero smear.
+					_run_lumen_denoise(cmd, rt.ssgi_tex, rt.ssgi_blur_tex, rt.ssgi_tex, rt.depth, cfg.inv_proj, 1.0 / ao_w, 1.0 / ao_h, full_w, full_h, wide_rc = true, aux_tex = rt.lumen_hist_next_tex)
 					rt.sp_has_prev = false
 					rt.lumen_has_history = false
 					rt.lumen_frame_idx += 1
@@ -1038,7 +884,10 @@ _post_fx_resolve :: proc(
 		rt.lumen_has_history = false
 	}
 
-	// 3. Final composite + Normal+Depth-Bilateral AO/SSCS/GI Upsample + HDR Emissive Protect + Tonemap -> sRGB
+	// 2c. Screen-Space Fluid Rendering (SSFR) for `.Liquid` particles (zero cost when no liquid emitters exist!)
+	fluid_active := _vfx_fluid_render_passes(cmd, rt, cfg, light)
+
+	// 3. Final composite + Normal+Depth-Bilateral AO/SSCS/GI Upsample + SSFR Liquid + HDR Emissive Protect + Tonemap -> sRGB
 	ct := sdl.GPUColorTargetInfo{
 		texture  = dst_color,
 		load_op  = .DONT_CARE,
@@ -1050,7 +899,9 @@ _post_fx_resolve :: proc(
 	bloom_tex := bloom_active ? rt.bloom_mips[0] : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
 	ao_tex := ao_active ? rt.ao_tex : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
 	ssr_active := cfg.has_inv_proj && cfg.tonemap_enabled && rt.depth != nil && rt.albedo_tex != nil
-	depth_tex := ((ao_active || gi_active || ssr_active) && rt.depth != nil) ? rt.depth : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
+	sky_active := cfg.skybox_enabled && !cfg.void_mode && cfg.has_inv_proj && cfg.has_world_xform && rt.depth != nil
+	fog_active := cfg.fog_enabled && cfg.fog_density > 1e-5 && cfg.has_inv_proj && cfg.has_world_xform && rt.depth != nil
+	depth_tex := ((ao_active || gi_active || ssr_active || sky_active || fog_active) && rt.depth != nil) ? rt.depth : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
 	gi_tex := gi_active ? rt.ssgi_tex : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
 	gi_w := f32(max(rt.ao_w, 1))
 	gi_h := f32(max(rt.ao_h, 1))
@@ -1059,20 +910,44 @@ _post_fx_resolve :: proc(
 	depth_smp := _gfx.sampler_nearest != nil ? _gfx.sampler_nearest : _gfx.sampler_linear
 	gi_smp := gi_active ? _gfx.sampler_nearest : _gfx.sampler_linear
 	albedo_tex := rt.albedo_tex != nil ? rt.albedo_tex : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
-	bindings := [6]sdl.GPUTextureSamplerBinding{
-		{texture = rt.hdr_color, sampler = _gfx.sampler_linear},
-		{texture = bloom_tex, sampler = _gfx.sampler_linear},
+	fluid_tex := (fluid_active && rt.fluid_shaded != nil) ? rt.fluid_shaded : (_gfx.white_tex != nil ? _gfx.white_tex.gpu : rt.hdr_color)
+	bindings := [7]sdl.GPUTextureSamplerBinding{
+		{texture = rt.hdr_color, sampler = lin_no_aniso},
+		{texture = bloom_tex, sampler = lin_no_aniso},
 		{texture = ao_tex, sampler = ao_smp},
 		{texture = depth_tex, sampler = depth_smp},
 		{texture = gi_tex, sampler = gi_smp},
 		{texture = albedo_tex, sampler = depth_smp},
+		{texture = fluid_tex, sampler = lin_no_aniso},
 	}
-	sdl.BindGPUFragmentSamplers(rp, 0, &bindings[0], 6)
+	sdl.BindGPUFragmentSamplers(rp, 0, &bindings[0], 7)
 	ao_w := f32(max(rt.ao_w, 1))
 	ao_h := f32(max(rt.ao_h, 1))
+	sun_dir := [3]f32{0.42, 0.84, 0.34}
+	sun_rgb := [3]f32{1.0, 1.0, 1.0}
+	has_sun := false
+	sun_intensity := f32(1.0)
+	light_count := int(light.ambient_count.y + 0.5)
+	for li in 0 ..< min(light_count, MAX_LIGHTS) {
+		if light.lights[li].pos_type.w < 0.5 { // Directional
+			d := -light.lights[li].dir_range.xyz
+			l2 := d.x * d.x + d.y * d.y + d.z * d.z
+			if l2 > 1e-6 {
+				sun_dir = d / math.sqrt(l2)
+				sun_rgb, sun_intensity = postfx_pack_sun_color_intensity(light.lights[li].color_outer.xyz)
+				has_sun = sun_intensity > 0.0
+				break
+			}
+		}
+	}
+	sky_top_lin := core.srgb_to_linear_rgb(cfg.sky_top)
+	sky_hor_lin := core.srgb_to_linear_rgb(cfg.sky_horizon)
+	sky_gnd_lin := core.srgb_to_linear_rgb(cfg.sky_ground)
+	fog_col_lin := core.srgb_to_linear_rgb(cfg.fog_color)
 	comp_ubo := _Composite_UBO{
 		inv_proj = cfg.inv_proj,
 		proj     = cfg.proj,
+		inv_view = cfg.inv_view,
 		params = {
 			cfg.exposure > 0 ? cfg.exposure : 1.0,
 			max(cfg.bloom_intensity, f32(0.0)),
@@ -1095,7 +970,7 @@ _post_fx_resolve :: proc(
 			gi_active ? 1.0 : 0.0,
 			gi_int,
 			ssr_active ? 1.0 : 0.0,
-			0.0,
+			fluid_active ? 1.0 : 0.0,
 		},
 		gi_depth_params = {
 			1.0 / gi_w,
@@ -1109,6 +984,24 @@ _post_fx_resolve :: proc(
 			clamp(cfg.sharpen_strength, 0.0, 1.0),
 			f32(cfg.tonemap_mode),
 		},
+		aa_sky_params = {
+			cfg.fxaa_enabled ? 1.0 : 0.0,
+			sky_active ? 1.0 : 0.0,
+			has_sun ? 1.0 : 0.0,
+			(cfg.has_inv_proj && cfg.has_world_xform) ? 1.0 : 0.0,
+		},
+		sky_top_sun    = {sky_top_lin.x, sky_top_lin.y, sky_top_lin.z, sun_intensity},
+		sky_horizon    = {sky_hor_lin.x, sky_hor_lin.y, sky_hor_lin.z, 0.0},
+		sky_ground     = {sky_gnd_lin.x, sky_gnd_lin.y, sky_gnd_lin.z, 0.0},
+		sun_dir_ws     = {sun_dir.x, sun_dir.y, sun_dir.z, 0.0},
+		sun_color_ws   = {sun_rgb.x, sun_rgb.y, sun_rgb.z, sun_intensity},
+		fog_params     = {
+			fog_active ? 1.0 : 0.0,
+			max(cfg.fog_density, 0.0),
+			max(cfg.fog_start, 0.0),
+			max(cfg.fog_height_falloff, 0.0),
+		},
+		fog_color_base = {fog_col_lin.x, fog_col_lin.y, fog_col_lin.z, cfg.fog_base_height},
 	}
 	sdl.PushGPUFragmentUniformData(cmd, 0, &comp_ubo, size_of(_Composite_UBO))
 	sdl.DrawGPUPrimitives(rp, 3, 1, 0, 0)

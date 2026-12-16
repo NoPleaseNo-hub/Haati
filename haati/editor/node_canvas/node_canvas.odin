@@ -23,8 +23,10 @@ import "base:runtime"
 import "core:fmt"
 import "core:math"
 import im "haati:external/odin-imgui"
+import "haati:editor/icons"
 import thm "haati:editor/theme"
 import widgets "haati:editor/widgets"
+import "haati:engine"
 
 global_wire_style: Canvas_Wire_Style = .Electronic_45
 on_global_wire_style_changed: proc(style: Canvas_Wire_Style)
@@ -37,8 +39,8 @@ set_global_wire_style :: proc(style: Canvas_Wire_Style, notify := true) {
 }
 
 draw_wire_style_combo :: proc(id: cstring = "##nc_global_wire_style", width: f32 = 152.0) -> bool {
-	names := [4]cstring{"Wires: Smooth Bezier", "Wires: 45° Subway", "Wires: Electric", "Wires: 90° Orthogonal"}
-	cur := clamp(i32(global_wire_style), 0, 3)
+	names := [5]cstring{"Wires: Smooth Bezier", "Wires: 45° Electronic", "Wires: Electric", "Wires: 90° Orthogonal", "Wires: 75° Electronic"}
+	cur := clamp(i32(global_wire_style), 0, 4)
 	im.SetNextItemWidth(width)
 	changed := false
 	if im.BeginCombo(id, names[cur]) {
@@ -61,20 +63,36 @@ CANVAS_PAD :: f32(7) // body inset, all four sides
 CANVAS_PORT_R :: f32(4.5) // port dot radius
 CANVAS_GRID :: f32(28)
 CANVAS_GRID_MAJOR :: 4 // every Nth grid line draws brighter
-CANVAS_ZOOM_MIN :: f32(0.25)
-CANVAS_ZOOM_MAX :: f32(2.5)
+CANVAS_ZOOM_MIN :: f32(0.15)
+CANVAS_ZOOM_MAX :: f32(4.0)
+CANVAS_ZOOM_WHEEL_FACTOR :: f32(1.15)
+CANVAS_MAX_COMMENTS :: 32
 
 // Port hues by what flows through them, so an edge says what it carries
 // without following it to both ends.
 PORT_POSE :: im.Vec4{0.56, 0.78, 0.44, 1}
 PORT_VALUE :: im.Vec4{0.87, 0.44, 0.47, 1}
 
-// Shared wire routing style used by both Faker State Machine Graph and Void Material Graph Editor.
+// Shared wire routing style used by Gameplay Blueprint, AnimGraph, VFX, Material, and Audio canvases.
 Canvas_Wire_Style :: enum {
 	Smooth_Bezier,
 	Electronic_45,
 	Electric_Jagged,
 	Orthogonal_90,
+	Electronic_75,
+}
+
+// Screen-space (or canvas-space) node card AABB obstacle for 2D wire routing avoidance.
+Canvas_Obstacle_Rect :: struct {
+	min:     im.Vec2,
+	max:     im.Vec2,
+	node_id: int,
+}
+
+// Fixed-capacity routed wire polyline (zero heap allocations per wire).
+Canvas_Wire_Route :: struct {
+	pts:   [16]im.Vec2,
+	count: int,
 }
 
 // One body row. `value` is right-aligned in the value column, `label` left in
@@ -114,7 +132,7 @@ Node_Canvas :: struct {
 	default_collapsed:     bool, // bulk collapse default toggled by `canvas_set_all_collapsed`
 	collapsed_ids:         map[int]bool, // per-node collapse overrides (unbounded ids)
 	node_sizes:            map[int]im.Vec2, // live measured canvas-unit sizes (unbounded ids)
-	comments:              [8]Canvas_Comment_Box,
+	comments:              [CANVAS_MAX_COMMENTS]Canvas_Comment_Box,
 
 	// Per-frame, set by canvas_begin.
 	origin: im.Vec2, // screen top-left of the canvas rect
@@ -137,9 +155,6 @@ canvas_init :: proc(cv: ^Node_Canvas) {
 
 canvas_destroy :: proc(cv: ^Node_Canvas) {
 	if cv == nil do return
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev
 	delete(cv.selected_ids)
 	delete(cv.collapsed_ids)
 	delete(cv.node_sizes)
@@ -230,6 +245,8 @@ canvas_clear_selection :: proc(cv: ^Node_Canvas) {
 	clear(&cv.selected_ids)
 }
 
+CANVAS_COMMENT_ID_BASE :: 0x4000_0000
+
 canvas_selected_count :: proc(cv: ^Node_Canvas) -> int {
 	if cv == nil do return 0
 	cnt := 0
@@ -238,7 +255,7 @@ canvas_selected_count :: proc(cv: ^Node_Canvas) -> int {
 			if sel do cnt += 1
 		}
 	}
-	if cnt == 0 && cv.sel >= 0 && cv.sel < 9000 {
+	if cnt == 0 && cv.sel >= 0 && cv.sel < CANVAS_COMMENT_ID_BASE {
 		return 1
 	}
 	return cnt
@@ -344,25 +361,239 @@ canvas_draw_grid_surface :: proc(dl: ^im.DrawList, c_min, c_max, pan: im.Vec2, z
 	// Recessed canvas backdrop so elevated node cards lift cleanly in both dark and light themes.
 	im.DrawList_AddRectFilled(dl, c_min, c_max, im.GetColorU32ImVec4(p.bg_canvas))
 
-	// Grid, offset with the pan so it reads as a surface. Every CANVAS_GRID_MAJOR
-	// line draws brighter: a uniform grid gives the eye no scale, so panning far
-	// out looks like standing still.
-	minor := im.GetColorU32ImVec4(thm.with_alpha(p.border_subtle, p.is_light ? 0.55 : 0.42))
-	major := im.GetColorU32ImVec4(thm.with_alpha(p.border_strong, p.is_light ? 0.68 : 0.58))
+	// Grid, offset with the pan so it reads as a surface. Minor grid hairlines smoothly
+	// fade out across zoom in [0.35, 0.65] so zooming out stays crisp with zero moiré clutter.
+	minor_fade := clamp((zoom - 0.35) / 0.30, f32(0.0), f32(1.0))
+	draw_minor := minor_fade > 0.02
+	minor := im.GetColorU32ImVec4(thm.with_alpha(p.border_subtle, (p.is_light ? 0.52 : 0.38) * minor_fade))
+	major := im.GetColorU32ImVec4(thm.with_alpha(p.border_strong, p.is_light ? 0.65 : 0.52))
 	sp := CANVAS_GRID * max(zoom, 0.1)
 	for x := math.mod(pan.x * zoom, sp); x < sz.x; x += sp {
 		if x < 0 do continue
 		idx := int(math.round((x / zoom - pan.x) / CANVAS_GRID))
-		col := idx % CANVAS_GRID_MAJOR == 0 ? major : minor
+		is_maj := (idx % CANVAS_GRID_MAJOR) == 0
+		if !is_maj && !draw_minor do continue
+		col := is_maj ? major : minor
 		im.DrawList_AddLine(dl, im.Vec2{c_min.x + x, c_min.y}, im.Vec2{c_min.x + x, c_max.y}, col, 1)
 	}
 	for y := math.mod(pan.y * zoom, sp); y < sz.y; y += sp {
 		if y < 0 do continue
 		idx := int(math.round((y / zoom - pan.y) / CANVAS_GRID))
-		col := idx % CANVAS_GRID_MAJOR == 0 ? major : minor
+		is_maj := (idx % CANVAS_GRID_MAJOR) == 0
+		if !is_maj && !draw_minor do continue
+		col := is_maj ? major : minor
 		im.DrawList_AddLine(dl, im.Vec2{c_min.x, c_min.y + y}, im.Vec2{c_max.x, c_min.y + y}, col, 1)
 	}
 	im.DrawList_AddRect(dl, c_min, c_max, im.GetColorU32ImVec4(p.border_subtle), 0.0, 1.0)
+}
+
+Tunnel_Frame_Spec :: struct {
+	id:           i32,
+	title:        cstring,
+	signature:    cstring,
+	is_pure:      bool,
+	is_odin_body: bool,
+	is_read_only: bool,
+	show_pop_out: bool,
+	depth:        int,
+	has_tether:   bool,
+	tether_from:  im.Vec2, // Canvas-space origin point for Option B Free-Space Pocket tether wire
+	accent_color: im.Vec4,
+	entry_label:  cstring,
+	exit_label:   cstring,
+}
+
+Tunnel_Frame_Action :: struct {
+	collapse_clicked: bool,
+	code_clicked:     bool,
+	pop_out_clicked:  bool,
+	dragged_delta:    im.Vec2,
+}
+
+// Reusable Framed Scoped Tunnel Bubble Container (`haati/editor/node_canvas`).
+// Renders a recessed translucent bubble with docked Entry/Exit wall strips, a crisp
+// 1.5px accent border, pinned signature header bar (`[Collapse]`, `[Pop Out]`, `[Code]`,
+// `Pure/Exec`, `Odin/Visual`, `Read-Only`), optional Option B dashed free-space pocket tether,
+// nested depth visual hierarchy (`depth >= 1`), and atomic header dragging in canvas space.
+canvas_draw_tunnel_frame :: proc(
+	cv:    ^Node_Canvas,
+	c_min: im.Vec2,
+	c_max: im.Vec2,
+	spec:  Tunnel_Frame_Spec,
+) -> (act: Tunnel_Frame_Action) {
+	if cv == nil do return
+	dl := im.GetWindowDrawList()
+	if dl == nil do return
+	p  := thm.palette()
+	zm := clamp(cv.zoom, CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+	io := im.GetIO()
+
+	s_min := canvas_to_screen(cv, c_min)
+	s_max := canvas_to_screen(cv, c_max)
+	if s_max.x - s_min.x < 40.0 || s_max.y - s_min.y < 40.0 do return
+
+	hdr_h := 30.0 * zm
+	rnd   := max((10.0 - f32(min(spec.depth, 3)) * 1.5) * zm, 4.0)
+	acc   := spec.accent_color.w > 0.01 ? spec.accent_color : p.accent
+	if spec.depth > 0 {
+		// Subtle hue shift per nesting level so nested sub-bubbles visually separate from parent bubbles
+		nest_tint := (spec.depth % 2 == 1) ? p.status_info : p.status_success
+		acc = thm.lerp_col(acc, nest_tint, 0.38)
+	}
+
+	im.PushIDInt(spec.id)
+	defer im.PopID()
+
+	// 0. Optional Option B Free-Space Pocket dashed bezier tether wire connecting origin -> bubble
+	if spec.has_tether {
+		t_a := canvas_to_screen(cv, spec.tether_from)
+		// Attach to nearest horizontal side of the bubble
+		t_b := im.Vec2{s_min.x, (s_min.y + s_max.y) * 0.5}
+		dir := f32(1.0)
+		if t_a.x > s_max.x {
+			t_b.x = s_max.x
+			dir = -1.0
+		} else if t_a.x >= s_min.x && t_a.x <= s_max.x {
+			t_b = {(s_min.x + s_max.x) * 0.5, t_a.y < s_min.y ? s_min.y : s_max.y}
+		}
+		span := max(abs(t_b.x - t_a.x) * 0.45, 48.0 * zm)
+		cp1  := im.Vec2{t_a.x + span * dir, t_a.y}
+		cp2  := im.Vec2{t_b.x - span * dir, t_b.y}
+		tcol := im.GetColorU32ImVec4(thm.with_alpha(acc, 0.72))
+		STEPS :: 18
+		for si := 0; si < STEPS; si += 2 {
+			u0 := f32(si) / f32(STEPS)
+			u1 := f32(min(si + 1, STEPS)) / f32(STEPS)
+			_eval_cubic :: #force_inline proc(p0, p1, p2, p3: im.Vec2, t: f32) -> im.Vec2 {
+				u := 1.0 - t
+				return p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+			}
+			q0 := _eval_cubic(t_a, cp1, cp2, t_b, u0)
+			q1 := _eval_cubic(t_a, cp1, cp2, t_b, u1)
+			im.DrawList_AddLine(dl, q0, q1, tcol, max(2.0 * zm, 1.25))
+		}
+		im.DrawList_AddCircleFilled(dl, t_a, max(4.0 * zm, 2.5), tcol)
+		im.DrawList_AddCircleFilled(dl, t_b, max(4.0 * zm, 2.5), tcol)
+	}
+
+	// 1. Soft 2-layer drop shadow + recessed translucent interior fill (slightly deeper per nesting level)
+	base_fill := spec.depth > 0 ? thm.lerp_col(p.bg_recessed, p.bg_canvas, p.is_light ? 0.14 : 0.28) : p.bg_recessed
+	fill_alpha := spec.depth > 0 ? f32(p.is_light ? 0.92 : 0.88) : f32(p.is_light ? 0.88 : 0.84)
+	im.DrawList_AddRectFilled(dl, s_min + {-3 * zm, 6 * zm}, s_max + {3 * zm, 10 * zm}, im.GetColorU32ImVec4({0, 0, 0, p.is_light ? 0.08 : 0.22}), rnd + 3 * zm)
+	im.DrawList_AddRectFilled(dl, s_min, s_max, im.GetColorU32ImVec4(thm.with_alpha(base_fill, fill_alpha)), rnd)
+
+	// 2. Subtle docked Entry (left) and Exit (right) inner wall rail strips
+	rail_w := min(26.0 * zm, (s_max.x - s_min.x) * 0.14)
+	body_top := s_min.y + hdr_h
+	im.DrawList_AddRectFilled(dl, {s_min.x + 1, body_top}, {s_min.x + rail_w, s_max.y - 1}, im.GetColorU32ImVec4(thm.with_alpha(acc, 0.07)), rnd, im.DrawFlags_RoundCornersBottomLeft)
+	im.DrawList_AddRectFilled(dl, {s_max.x - rail_w, body_top}, {s_max.x - 1, s_max.y - 1}, im.GetColorU32ImVec4(thm.with_alpha(p.status_success, 0.06)), rnd, im.DrawFlags_RoundCornersBottomRight)
+	im.DrawList_AddLine(dl, {s_min.x + rail_w, body_top}, {s_min.x + rail_w, s_max.y - 1}, im.GetColorU32ImVec4(thm.with_alpha(acc, 0.22)), 1.0)
+	im.DrawList_AddLine(dl, {s_max.x - rail_w, body_top}, {s_max.x - rail_w, s_max.y - 1}, im.GetColorU32ImVec4(thm.with_alpha(p.status_success, 0.20)), 1.0)
+
+	// 3. Pinned Header Bar with subtle accent tint & crisp 2px top accent edge
+	hdr_bg := thm.lerp_col(p.bg_elevated, acc, p.is_light ? 0.14 : 0.18)
+	im.DrawList_AddRectFilled(dl, s_min, {s_max.x, body_top}, im.GetColorU32ImVec4(thm.with_alpha(hdr_bg, 0.96)), rnd, im.DrawFlags_RoundCornersTop)
+	im.DrawList_AddRectFilled(dl, s_min, {s_max.x, s_min.y + max(2.5 * zm, 1.5)}, im.GetColorU32ImVec4(thm.with_alpha(acc, 0.95)), rnd, im.DrawFlags_RoundCornersTop)
+	im.DrawList_AddLine(dl, {s_min.x + 1, body_top}, {s_max.x - 1, body_top}, im.GetColorU32ImVec4(thm.with_alpha(acc, 0.32)), 1.0)
+
+	// Outer 1.5px accent border
+	im.DrawList_AddRect(dl, s_min, s_max, im.GetColorU32ImVec4(thm.with_alpha(acc, spec.depth > 0 ? 0.72 : 0.62)), rnd, max(1.5 * zm, 1.0))
+
+	// 4. Interactive Header Buttons (`[Collapse]`, `[Pop Out]`, `[Code]`) & Atomic Header Drag (clipped strictly to header rect!)
+	im.DrawList_PushClipRect(dl, s_min, {s_max.x, body_top}, true)
+	btn_h  := max(hdr_h - 8.0 * zm, 12.0)
+	btn_y  := s_min.y + (hdr_h - btn_h) * 0.5
+	cur_x  := s_min.x + 10.0 * zm
+
+	im.PushStyleVar(.FrameBorderSize, 0.0)
+	im.PushStyleVarImVec2(.FramePadding, {5 * zm, 2 * zm})
+
+	// Collapse button
+	im.SetCursorScreenPos({cur_x, btn_y})
+	im.PushStyleColorImVec4(.Button, thm.with_alpha(p.bg_canvas, 0.55))
+	im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(acc, 0.32))
+	if im.Button(fmt.ctprintf("%s Collapse##tf_col", icons.ICON_MD_CLOSE_FULLSCREEN), {0, btn_h}) {
+		act.collapse_clicked = true
+	}
+	col_w := im.GetItemRectSize().x
+	im.PopStyleColor(2)
+	cur_x += col_w + 5.0 * zm
+
+	// Optional Pop Out to full-screen Sub-Tab button (Option C Hybrid A+B)
+	if spec.show_pop_out {
+		im.SetCursorScreenPos({cur_x, btn_y})
+		im.PushStyleColorImVec4(.Button, thm.with_alpha(p.bg_canvas, 0.55))
+		im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(acc, 0.36))
+		if im.Button(fmt.ctprintf("%s Pop Out##tf_pop", icons.ICON_MD_OPEN_IN_NEW), {0, btn_h}) {
+			act.pop_out_clicked = true
+		}
+		pop_w := im.GetItemRectSize().x
+		im.PopStyleColor(2)
+		cur_x += pop_w + 5.0 * zm
+	}
+
+	// Code button
+	im.SetCursorScreenPos({cur_x, btn_y})
+	im.PushStyleColorImVec4(.Button, thm.with_alpha(acc, 0.22))
+	im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(acc, 0.40))
+	if im.Button(fmt.ctprintf("%s Code##tf_code", icons.ICON_MD_CODE), {0, btn_h}) {
+		act.code_clicked = true
+	}
+	code_w := im.GetItemRectSize().x
+	im.PopStyleColor(2)
+	cur_x += code_w + 8.0 * zm
+	im.PopStyleVar(2)
+
+	// Status pills (`Pure`/`Exec`, `L1` nesting badge, `Odin Body`, `Read-Only`) + signature label
+	draw_pill :: proc(dl: ^im.DrawList, x, y, h, zm: f32, txt: cstring, col: im.Vec4) -> f32 {
+		tsz := im.CalcTextSize(txt)
+		pw := tsz.x + 10.0 * zm
+		im.DrawList_AddRectFilled(dl, {x, y}, {x + pw, y + h}, im.GetColorU32ImVec4(thm.with_alpha(col, 0.20)), 4.0 * zm)
+		im.DrawList_AddText(dl, {x + 5.0 * zm, y + (h - tsz.y) * 0.5}, im.GetColorU32ImVec4(col), txt)
+		return pw + 5.0 * zm
+	}
+	cur_x += draw_pill(dl, cur_x, btn_y, btn_h, zm, spec.is_pure ? "PURE" : "EXEC", spec.is_pure ? p.status_success : acc)
+	if spec.depth > 0 {
+		cur_x += draw_pill(dl, cur_x, btn_y, btn_h, zm, fmt.ctprintf("L%d", spec.depth), acc)
+	}
+	if spec.is_odin_body {
+		cur_x += draw_pill(dl, cur_x, btn_y, btn_h, zm, "ODIN BODY", p.status_info)
+	}
+	if spec.is_read_only {
+		cur_x += draw_pill(dl, cur_x, btn_y, btn_h, zm, "READ-ONLY", p.status_warning)
+	}
+
+	lbl := spec.signature != nil ? spec.signature : spec.title
+	if lbl != nil && cur_x + 24.0 < s_max.x - 10.0 {
+		lsz := im.CalcTextSize(lbl)
+		im.DrawList_AddText(dl, {cur_x + 4.0 * zm, s_min.y + (hdr_h - lsz.y) * 0.5}, im.GetColorU32ImVec4(p.text_primary), lbl)
+	}
+	im.DrawList_PopClipRect(dl)
+
+	// Remaining header strip acts as atomic drag handle moving all contained nodes (omitted if no room)
+	drag_w := s_max.x - cur_x - 8.0 * zm
+	if drag_w >= 12.0 {
+		im.SetCursorScreenPos({cur_x, s_min.y})
+		im.InvisibleButton("##tf_hdr_drag", {drag_w, max(hdr_h, 1.0)})
+		if im.IsItemHovered() {
+			im.SetMouseCursor(.ResizeAll)
+		}
+		if im.IsItemActive() && im.IsMouseDragging(.Left, 0) {
+			act.dragged_delta = io.MouseDelta / zm
+		}
+	}
+
+	// Subtle Entry / Exit labels at bottom of docked rails
+	if zm >= 0.55 {
+		el := spec.entry_label != nil ? spec.entry_label : "IN"
+		xl := spec.exit_label  != nil ? spec.exit_label  : "OUT"
+		im.DrawList_AddText(dl, {s_min.x + 5.0 * zm, body_top + 6.0 * zm}, im.GetColorU32ImVec4(thm.with_alpha(acc, 0.72)), el)
+		xsz := im.CalcTextSize(xl)
+		im.DrawList_AddText(dl, {s_max.x - xsz.x - 5.0 * zm, body_top + 6.0 * zm}, im.GetColorU32ImVec4(thm.with_alpha(p.status_success, 0.72)), xl)
+	}
+
+	im.SetCursorScreenPos(cv.origin)
+	return act
 }
 
 // Processes empty-canvas interactions (Left-Drag Marquee Box Selection, Middle/Right-Drag Panning,
@@ -451,7 +682,7 @@ canvas_begin_context_menu :: proc(
 			if wheel != 0 && !im.IsAnyItemActive() {
 				mp := im.GetMousePos()
 				world := (mp - cv.origin) / cv.zoom - cv.pan
-				cv.zoom = clamp(cv.zoom * math.pow(f32(1.1), wheel), CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
+				cv.zoom = clamp(cv.zoom * math.pow(CANVAS_ZOOM_WHEEL_FACTOR, wheel), CANVAS_ZOOM_MIN, CANVAS_ZOOM_MAX)
 				cv.pan = (mp - cv.origin) / cv.zoom - world
 			}
 		}
@@ -483,17 +714,19 @@ canvas_end :: proc(cv: ^Node_Canvas, node_positions: []im.Vec2 = nil, base_node_
 	im.EndChild()
 }
 
-// Default context menu items shared across all `Node_Canvas` graphs (Wrap in Comment Box, Select All, Wire Style, Reset View).
+// Default context menu items shared across all `Node_Canvas` graphs (Wrap in Comment Box, Select All, Reset View).
+// Note: Global wire routing style lives in Toolbar `Tools v -> Wire Style` and Editor Settings to keep RMB lean.
 canvas_draw_default_context_menu_items :: proc(cv: ^Node_Canvas, node_positions: []im.Vec2 = nil, base_node_id: int = 0) {
 	if cv == nil do return
 	sel_cnt := canvas_selected_count(cv)
 	cmt_lbl: cstring = sel_cnt > 0 ? fmt.ctprintf("+ Wrap %d Selected Node(s) in Comment Box (C)", sel_cnt) : "+ Add Comment Box Here (C)"
 	if im.MenuItem(cmt_lbl) {
-		canvas_spawn_comment_for_selection(cv, node_positions, base_node_id, "Comment Group")
+		_ = canvas_spawn_comment_for_selection(cv, node_positions, base_node_id, "Comment Group")
 	}
 	if node_positions != nil && len(node_positions) > 0 {
 		if im.MenuItem("Select All Nodes") {
-			for _, idx in node_positions {
+			for np, idx in node_positions {
+				if np.x <= -1e5 || np.y <= -1e5 do continue
 				canvas_set_selected(cv, base_node_id + idx, true)
 			}
 		}
@@ -502,24 +735,6 @@ canvas_draw_default_context_menu_items :: proc(cv: ^Node_Canvas, node_positions:
 		if im.MenuItem("Clear Selection") {
 			canvas_clear_selection(cv)
 		}
-	}
-	im.Separator()
-	im.TextDisabled("Wire Routing Style (Global)")
-	if im.MenuItem("Smooth Bezier Wires", nil, cv.wire_style == .Smooth_Bezier) {
-		cv.wire_style = .Smooth_Bezier
-		if !cv.lock_local_wire_style do set_global_wire_style(.Smooth_Bezier, true)
-	}
-	if im.MenuItem("Electronic 45° Wires (UE)", nil, cv.wire_style == .Electronic_45) {
-		cv.wire_style = .Electronic_45
-		if !cv.lock_local_wire_style do set_global_wire_style(.Electronic_45, true)
-	}
-	if im.MenuItem("Electric Jagged Wires", nil, cv.wire_style == .Electric_Jagged) {
-		cv.wire_style = .Electric_Jagged
-		if !cv.lock_local_wire_style do set_global_wire_style(.Electric_Jagged, true)
-	}
-	if im.MenuItem("Orthogonal 90° Wires", nil, cv.wire_style == .Orthogonal_90) {
-		cv.wire_style = .Orthogonal_90
-		if !cv.lock_local_wire_style do set_global_wire_style(.Orthogonal_90, true)
 	}
 	im.Separator()
 	if im.MenuItem("Reset Canvas View (Pan & Zoom)") {
@@ -585,15 +800,7 @@ canvas_node :: proc(
 	}
 	if !cv.suppress_node_drag && im.IsItemActive() && im.IsMouseDragging(.Left, 0) {
 		delta := io.MouseDelta / cv.zoom
-		if all_node_positions != nil && canvas_is_selected(cv, id) && canvas_selected_count(cv) > 1 {
-			for &np, idx in all_node_positions {
-				if canvas_is_selected(cv, base_node_id + idx) {
-					np += delta
-				}
-			}
-		} else {
-			pos^ += delta
-		}
+		_ = canvas_apply_node_drag_delta(cv, id, base_node_id, pos, all_node_positions, delta)
 		// Immediately recompute rmin/rmax in the same frame so card chrome, text,
 		// and ports all render at the exact same position with zero 1-frame lag!
 		rmin = canvas_to_screen(cv, pos^)
@@ -776,8 +983,8 @@ canvas_draw_comment_box :: proc(
 }
 
 // Spawns a new interactive Comment Box on `cv` (wrapping the given position/size).
-canvas_spawn_comment :: proc(cv: ^Node_Canvas, pos: im.Vec2, size: im.Vec2 = {320, 190}, title: string = "Comment Group") {
-	if cv == nil do return
+canvas_spawn_comment :: proc(cv: ^Node_Canvas, pos: im.Vec2, size: im.Vec2 = {320, 190}, title: string = "Comment Group") -> bool {
+	if cv == nil do return false
 	for &c in cv.comments {
 		if !c.active {
 			c.active = true
@@ -789,27 +996,29 @@ canvas_spawn_comment :: proc(cv: ^Node_Canvas, pos: im.Vec2, size: im.Vec2 = {32
 			for i in 0 ..< n_copy {
 				c.title_buf[i] = title[i]
 			}
-			return
+			return true
 		}
 	}
+	return false
 }
 
-// Spawns a Comment Box that automatically wraps all currently selected nodes in `node_positions`
+// Spawns a Comment Box that automatically wraps all currently selected visible nodes in `node_positions`
 // (or spawns at the cursor/center if no nodes are selected).
 canvas_spawn_comment_for_selection :: proc(
 	cv: ^Node_Canvas,
 	node_positions: []im.Vec2 = nil,
 	base_node_id: int = 0,
 	title: string = "Comment Group",
-) {
-	if cv == nil do return
-	zm := max(cv.zoom, 0.25)
+) -> bool {
+	if cv == nil do return false
+	zm := max(cv.zoom, CANVAS_ZOOM_MIN)
 
 	if node_positions != nil && len(node_positions) > 0 {
 		found := false
 		bmin := im.Vec2{ 1e9,  1e9}
 		bmax := im.Vec2{-1e9, -1e9}
 		for np, idx in node_positions {
+			if np.x <= -1e5 || np.y <= -1e5 do continue
 			if canvas_is_selected(cv, base_node_id + idx) {
 				node_sz := canvas_get_node_size(cv, base_node_id + idx, canvas_node_size(4))
 				found = true
@@ -820,22 +1029,30 @@ canvas_spawn_comment_for_selection :: proc(
 			}
 		}
 		if found {
-			pos := im.Vec2{bmin.x - 22.0, bmin.y - 38.0}
-			sz  := im.Vec2{max((bmax.x - bmin.x) + 44.0, 240.0), max((bmax.y - bmin.y) + 56.0, 150.0)}
-			canvas_spawn_comment(cv, pos, sz, title)
-			return
+			pos := im.Vec2{bmin.x - 24.0, bmin.y - 42.0}
+			sz  := im.Vec2{max((bmax.x - bmin.x) + 48.0, 240.0), max((bmax.y - bmin.y) + 64.0, 150.0)}
+			return canvas_spawn_comment(cv, pos, sz, title)
 		}
 	}
 
-	io := im.GetIO()
-	if io.MousePos.x >= cv.origin.x && io.MousePos.x <= cv.origin.x + cv.size.x &&
-	   io.MousePos.y >= cv.origin.y && io.MousePos.y <= cv.origin.y + cv.size.y {
-		spawn_pos := (io.MousePos - cv.origin) / zm - cv.pan - im.Vec2{40, 28}
-		canvas_spawn_comment(cv, spawn_pos, {320, 190}, title)
-	} else {
-		center_world := (cv.size * 0.5) / zm - cv.pan - im.Vec2{160, 90}
-		canvas_spawn_comment(cv, center_world, {340, 190}, title)
+	if im.GetCurrentContext() != nil {
+		io := im.GetIO()
+		if io.MousePos.x >= cv.origin.x && io.MousePos.x <= cv.origin.x + cv.size.x &&
+		   io.MousePos.y >= cv.origin.y && io.MousePos.y <= cv.origin.y + cv.size.y {
+			spawn_pos := (io.MousePos - cv.origin) / zm - cv.pan - im.Vec2{40, 28}
+			return canvas_spawn_comment(cv, spawn_pos, {320, 190}, title)
+		}
 	}
+	center_world := (cv.size * 0.5) / zm - cv.pan - im.Vec2{160, 90}
+	return canvas_spawn_comment(cv, center_world, {340, 190}, title)
+}
+
+// Returns true only when bare `C` (without Ctrl/Alt/Shift or active text input)
+// is pressed on a focused/hovered canvas, preventing `Ctrl+C` copy collisions.
+canvas_should_spawn_comment_shortcut :: proc(
+	canvas_ready, want_text_input, key_ctrl, key_alt, key_shift, key_c_pressed: bool,
+) -> bool {
+	return canvas_ready && !want_text_input && !key_ctrl && !key_alt && !key_shift && key_c_pressed
 }
 
 // Draws and handles interactive dragging/resizing/editing of Comment Boxes on `cv`
@@ -845,28 +1062,35 @@ canvas_update_and_draw_comments :: proc(cv: ^Node_Canvas, node_positions: []im.V
 	if cv == nil do return
 	dl := im.GetWindowDrawList()
 	io := im.GetIO()
-	zm := max(cv.zoom, 0.25)
+	zm := max(cv.zoom, CANVAS_ZOOM_MIN)
 
-	// Press `C` when hovering canvas (and not typing in a text widget) to spawn a Comment Box wrapping selected nodes!
-	if im.IsWindowHovered(im.HoveredFlags_ChildWindows) && !io.WantTextInput && im.IsKeyPressed(.C, false) {
-		canvas_spawn_comment_for_selection(cv, node_positions, base_node_id, "Comment Group")
+	// Press bare `C` (never `Ctrl+C` / `Alt+C` / `Shift+C`) when canvas is hovered or focused to wrap selected nodes!
+	cmt_canvas_ready := (im.IsWindowHovered(im.HoveredFlags_ChildWindows) || im.IsWindowFocused({.ChildWindows})) && !im.IsAnyItemActive() && !im.IsPopupOpen("", im.PopupFlags_AnyPopup)
+	if canvas_should_spawn_comment_shortcut(cmt_canvas_ready, io.WantTextInput, io.KeyCtrl, io.KeyAlt, io.KeyShift, im.IsKeyPressed(.C, false)) {
+		_ = canvas_spawn_comment_for_selection(cv, node_positions, base_node_id, "Comment Group")
 	}
 
 	for &c, c_idx in cv.comments {
 		if !c.active do continue
-		im.PushIDInt(i32(9000 + c_idx))
+		cmt_id := CANVAS_COMMENT_ID_BASE + c_idx
+		im.PushIDInt(i32(cmt_id))
 		sp    := canvas_to_screen(cv, c.pos)
 		bsz   := im.Vec2{max(c.size.x, 180.0), max(c.size.y, 110.0)}
 		sz    := bsz * zm
 		hdr_h := 26.0 * zm
-		is_sel := cv.sel == (9000 + c_idx)
+		is_sel := cv.sel == cmt_id
 
-		// 1. Header Drag Handle FIRST so `sp` updates before drawing (zero 1-frame lag!)
-		drag_x0 := sp.x + max(sz.x - 105.0 * zm, 76.0)
+		// 1. Wide Header Drag Handle FIRST so `sp` updates before drawing (zero 1-frame lag!)
+		title_w := clamp(sz.x * 0.52, 68.0 * zm, max(sz.x - 110.0 * zm, 68.0 * zm))
+		drag_x0 := sp.x + 12.0 * zm + title_w
+		drag_w  := max(sz.x - (12.0 * zm + title_w) - 52.0 * zm, 28.0 * zm)
 		im.SetCursorScreenPos({drag_x0, sp.y})
-		im.InvisibleButton("##nc_cmt_hdr_drag", {max(54.0 * zm, 24.0), max(hdr_h, 1.0)})
+		im.InvisibleButton("##nc_cmt_hdr_drag", {drag_w, max(hdr_h, 1.0)})
+		if im.IsItemHovered() {
+			im.SetMouseCursor(.ResizeAll)
+		}
 		if im.IsItemClicked(.Left) {
-			cv.sel = 9000 + c_idx
+			cv.sel = cmt_id
 			is_sel = true
 		}
 		if im.IsItemActive() && im.IsMouseDragging(.Left, 0) {
@@ -876,6 +1100,7 @@ canvas_update_and_draw_comments :: proc(cv: ^Node_Canvas, node_positions: []im.V
 			c.pos += delta
 			sp = canvas_to_screen(cv, c.pos)
 			for &np, n_i in node_positions {
+				if np.x <= -1e5 || np.y <= -1e5 do continue
 				nsz := canvas_get_node_size(cv, base_node_id + n_i, canvas_node_size(4))
 				nc_center := np + nsz * 0.5
 				if nc_center.x >= old_min.x && nc_center.x <= old_max.x &&
@@ -889,6 +1114,9 @@ canvas_update_and_draw_comments :: proc(cv: ^Node_Canvas, node_positions: []im.V
 		grip_sz := max(16.0 * zm, 1.0)
 		im.SetCursorScreenPos({sp.x + sz.x - grip_sz, sp.y + sz.y - grip_sz})
 		im.InvisibleButton("##nc_cmt_resize", {grip_sz, grip_sz})
+		if im.IsItemHovered() {
+			im.SetMouseCursor(.ResizeNWSE)
+		}
 		if im.IsItemActive() && im.IsMouseDragging(.Left, 0) {
 			c.size.x = max(c.size.x + io.MouseDelta.x / zm, 180.0)
 			c.size.y = max(c.size.y + io.MouseDelta.y / zm, 110.0)
@@ -901,7 +1129,7 @@ canvas_update_and_draw_comments :: proc(cv: ^Node_Canvas, node_positions: []im.V
 
 		// 4. Editable Title, Color Swatch & Delete `[X]` Button
 		im.SetCursorScreenPos({sp.x + 8.0 * zm, sp.y + 3.0 * zm})
-		im.PushItemWidth(max(sz.x - 115.0 * zm, 68.0))
+		im.PushItemWidth(title_w)
 		_ = im.InputText("##nc_cmt_title", cstring(&c.title_buf[0]), len(c.title_buf))
 		im.PopItemWidth()
 
@@ -914,6 +1142,7 @@ canvas_update_and_draw_comments :: proc(cv: ^Node_Canvas, node_positions: []im.V
 		}
 		im.PopID()
 	}
+	im.SetCursorScreenPos(cv.origin)
 }
 
 // Shared Marquee selection rectangle.
@@ -923,27 +1152,501 @@ canvas_draw_marquee :: proc(dl: ^im.DrawList, m_min, m_max: im.Vec2) {
 	im.DrawList_AddRect(dl, m_min, m_max, im.GetColorU32ImVec4(thm.with_alpha(p.accent, 0.85)), 4.0, 1.2)
 }
 
-// Evaluates point along a 4-segment Electronic 45-degree polyline for t in [0..1]
+// Liang-Barsky open-interior segment-vs-AABB test (grazing the outer corridor boundary returns false).
 @(private = "file")
-_electronic_45_pts :: proc(p1, p2: im.Vec2) -> [4]im.Vec2 {
-	dx := p2.x - p1.x
-	dy := p2.y - p1.y
-	abs_dy := abs(dy)
-	stub := clamp(abs(dx) * 0.25, 16.0, 48.0)
-	diag := min(abs_dy * 0.5, max((abs(dx) - stub * 2.0) * 0.45, 0.0))
-	sign_x: f32 = dx >= 0.0 ? 1.0 : -1.0
-	k1 := im.Vec2{p1.x + sign_x * (stub + max(0.0, (abs(dx) * 0.5 - stub - diag))), p1.y}
-	k2 := im.Vec2{p2.x - sign_x * (stub + max(0.0, (abs(dx) * 0.5 - stub - diag))), p2.y}
-	return {p1, k1, k2, p2}
+_seg_hits_rect_open :: proc(a, b, rmin, rmax: im.Vec2) -> bool {
+	eps :: f32(0.25)
+	x0 := rmin.x + eps
+	x1 := rmax.x - eps
+	y0 := rmin.y + eps
+	y1 := rmax.y - eps
+	if x0 >= x1 || y0 >= y1 do return false
+
+	t_min: f32 = 0.0
+	t_max: f32 = 1.0
+
+	dx := b.x - a.x
+	if abs(dx) < 1e-6 {
+		if a.x <= x0 || a.x >= x1 do return false
+	} else {
+		tx1 := (x0 - a.x) / dx
+		tx2 := (x1 - a.x) / dx
+		t_min = max(t_min, min(tx1, tx2))
+		t_max = min(t_max, max(tx1, tx2))
+	}
+
+	dy := b.y - a.y
+	if abs(dy) < 1e-6 {
+		if a.y <= y0 || a.y >= y1 do return false
+	} else {
+		ty1 := (y0 - a.y) / dy
+		ty2 := (y1 - a.y) / dy
+		t_min = max(t_min, min(ty1, ty2))
+		t_max = min(t_max, max(ty1, ty2))
+	}
+
+	return t_max > t_min + 1e-4
 }
 
 @(private = "file")
-_orthogonal_90_pts :: proc(p1, p2: im.Vec2) -> [4]im.Vec2 {
-	mid_x := (p1.x + p2.x) * 0.5
-	if p2.x < p1.x + 24.0 {
-		mid_x = p1.x + 24.0
+_append_route_pt :: proc(r: ^Canvas_Wire_Route, pt: im.Vec2) {
+	if r.count > 0 {
+		last := r.pts[r.count - 1]
+		if abs(pt.x - last.x) < 0.25 && abs(pt.y - last.y) < 0.25 {
+			return
+		}
 	}
-	return {p1, {mid_x, p1.y}, {mid_x, p2.y}, p2}
+	if r.count >= 2 {
+		p0 := r.pts[r.count - 2]
+		p1 := r.pts[r.count - 1]
+		// Collapse strictly collinear consecutive orthogonal OR diagonal forward segments
+		v1 := p1 - p0
+		v2 := pt - p1
+		cross := abs(v1.x * v2.y - v1.y * v2.x)
+		dot   := v1.x * v2.x + v1.y * v2.y
+		l1    := math.hypot(v1.x, v1.y)
+		l2    := math.hypot(v2.x, v2.y)
+		if dot >= 0.0 && cross <= 0.02 * max(l1 * l2, 1.0) {
+			r.pts[r.count - 1] = pt
+			return
+		}
+	}
+	if r.count < len(r.pts) {
+		r.pts[r.count] = pt
+		r.count += 1
+	}
+}
+
+@(private = "file")
+_route_total_length :: proc(r: Canvas_Wire_Route) -> f32 {
+	if r.count < 2 do return 0.0
+	tot: f32 = 0.0
+	for i in 0 ..< r.count - 1 {
+		d := r.pts[i + 1] - r.pts[i]
+		tot += math.hypot(d.x, d.y)
+	}
+	return tot
+}
+
+@(private = "file")
+_route_find_hit :: proc(
+	r: Canvas_Wire_Route,
+	obstacles: []Canvas_Obstacle_Rect,
+	ignore_a, ignore_b: int,
+	pad: f32,
+	include_endpoints_on_inner_segs: bool,
+) -> (hit: bool, obs_idx: int, seg_idx: int) {
+	if r.count < 2 || len(obstacles) == 0 do return false, -1, -1
+	last_seg := r.count - 2
+	for s in 0 ..< r.count - 1 {
+		a := r.pts[s]
+		b := r.pts[s + 1]
+		for obs, oi in obstacles {
+			if obs.node_id == ignore_a {
+				if !include_endpoints_on_inner_segs || s == 0 do continue
+			}
+			if obs.node_id == ignore_b {
+				if !include_endpoints_on_inner_segs || s == last_seg do continue
+			}
+			rmin := obs.min - im.Vec2{pad, pad}
+			rmax := obs.max + im.Vec2{pad, pad}
+			if _seg_hits_rect_open(a, b, rmin, rmax) {
+				return true, oi, s
+			}
+		}
+	}
+	return false, -1, -1
+}
+
+@(private = "file")
+_seg_hits_any_raw_obs :: proc(
+	a, b: im.Vec2,
+	obstacles: []Canvas_Obstacle_Rect,
+	ignore_a, ignore_b: int,
+	include_endpoints: bool,
+) -> bool {
+	for obs in obstacles {
+		if !include_endpoints && (obs.node_id == ignore_a || obs.node_id == ignore_b) do continue
+		if _seg_hits_rect_open(a, b, obs.min, obs.max) {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+_build_ortho_6pt :: proc(from: im.Vec2, x_out, y_corr, x_in: f32, to: im.Vec2) -> Canvas_Wire_Route {
+	r: Canvas_Wire_Route
+	_append_route_pt(&r, from)
+	_append_route_pt(&r, {x_out, from.y})
+	_append_route_pt(&r, {x_out, y_corr})
+	_append_route_pt(&r, {x_in, y_corr})
+	_append_route_pt(&r, {x_in, to.y})
+	_append_route_pt(&r, to)
+	return r
+}
+
+@(private = "file")
+_solve_corridor_route :: proc(
+	from, to: im.Vec2,
+	x_out_init, x_in_init, y_init: f32,
+	dir_y: f32, // -1.0 push upward, +1.0 push downward, 0.0 keep fixed
+	pad, zm: f32,
+	obstacles: []Canvas_Obstacle_Rect,
+	ignore_a, ignore_b: int,
+	is_backward: bool,
+) -> (route: Canvas_Wire_Route, clear: bool) {
+	x_out := x_out_init
+	x_in  := x_in_init
+	y_c   := y_init
+	for _ in 0 ..< 10 {
+		route = _build_ortho_6pt(from, x_out, y_c, x_in, to)
+		hit, oi, si := _route_find_hit(route, obstacles, ignore_a, ignore_b, pad, is_backward)
+		if !hit {
+			return route, true
+		}
+		obs := obstacles[oi]
+		// If a vertical exit/entry leg is clipped by an adjacent node, try shifting x_out/x_in into the clear gap first
+		a := route.pts[si]
+		b := route.pts[si + 1]
+		is_vert := abs(a.x - b.x) < 0.25
+		if is_vert {
+			// Shifting `y_c` can NEVER clear a vertical leg collision (and causes runaway chimney-stack wires!).
+			// Shift `x_out` / `x_in` laterally around the obstacle instead, or terminate cleanly if blocked.
+			shifted_x := false
+			if abs(a.x - x_out) < 0.5 {
+				if is_backward {
+					cand_x := obs.max.x + pad + 1.0
+					if cand_x > x_out + 0.5 && cand_x <= from.x + max(240.0 * zm, pad * 12.0) {
+						x_out = cand_x
+						shifted_x = true
+					}
+				} else if x_out > from.x + 4.0 * zm {
+					cand_x := obs.min.x - pad - 1.0
+					if cand_x >= from.x + 4.0 * zm && cand_x < x_out - 0.5 {
+						x_out = cand_x
+						shifted_x = true
+					}
+				}
+			}
+			if !shifted_x && abs(a.x - x_in) < 0.5 {
+				if is_backward {
+					cand_x := obs.min.x - pad - 1.0
+					if cand_x < x_in - 0.5 && cand_x >= to.x - max(240.0 * zm, pad * 12.0) {
+						x_in = cand_x
+						shifted_x = true
+					}
+				} else if x_in < to.x - 4.0 * zm {
+					cand_x := obs.max.x + pad + 1.0
+					if cand_x <= to.x - 4.0 * zm && cand_x > x_in + 0.5 {
+						x_in = cand_x
+						shifted_x = true
+					}
+				}
+			}
+			if shifted_x do continue
+			return route, false
+		}
+		// Horizontal corridor collision: advance strictly past the blocking obstacle's Y bound (never blind infinite stepping).
+		if dir_y < 0.0 {
+			next_y := obs.min.y - pad - 1.0
+			if next_y < y_c - 0.25 {
+				y_c = next_y
+			} else {
+				return route, false
+			}
+		} else if dir_y > 0.0 {
+			next_y := obs.max.y + pad + 1.0
+			if next_y > y_c + 0.25 {
+				y_c = next_y
+			} else {
+				return route, false
+			}
+		} else {
+			return route, false
+		}
+	}
+	route = _build_ortho_6pt(from, x_out, y_c, x_in, to)
+	hit, _, _ := _route_find_hit(route, obstacles, ignore_a, ignore_b, pad, is_backward)
+	return route, !hit
+}
+
+@(private = "file")
+_chamfer_electronic_route :: proc(
+	backbone: Canvas_Wire_Route,
+	cot_angle: f32, // 1.0 for 45°, 0.26794919 for 75°
+	pad, zm: f32,
+	obstacles: []Canvas_Obstacle_Rect,
+	ignore_a, ignore_b: int,
+	is_backward: bool,
+) -> Canvas_Wire_Route {
+	m := backbone.count
+	if m <= 2 do return backbone
+
+	out: Canvas_Wire_Route
+	_append_route_pt(&out, backbone.pts[0])
+
+	min_stub := max(12.0 * zm, 6.0)
+	is_detour := m > 4
+
+	for i in 1 ..< m - 1 {
+		prev := backbone.pts[i - 1]
+		curr := backbone.pts[i]
+		next := backbone.pts[i + 1]
+
+		vin  := curr - prev
+		vout := next - curr
+		lin  := math.hypot(vin.x, vin.y)
+		lout := math.hypot(vout.x, vout.y)
+		if lin < 1.0 || lout < 1.0 {
+			_append_route_pt(&out, curr)
+			continue
+		}
+
+		in_h  := abs(vin.x) >= abs(vin.y)
+		out_h := abs(vout.x) >= abs(vout.y)
+		if in_h == out_h {
+			_append_route_pt(&out, curr)
+			continue
+		}
+
+		avail_in  := (i == 1)     ? max(lin - min(lin * 0.45, min_stub), 0.0)   : lin * 0.5
+		avail_out := (i == m - 2) ? max(lout - min(lout * 0.45, min_stub), 0.0) : lout * 0.5
+		avail_h   := in_h ? avail_in : avail_out
+		avail_v   := in_h ? avail_out : avail_in
+
+		max_v := is_detour ? min(avail_v, max(pad * 0.90, 14.0 * zm)) : avail_v
+		max_h := is_detour ? min(avail_h, max(pad * 0.90, 14.0 * zm)) : avail_h
+
+		ch_v := min(max_v, max_h / max(cot_angle, 0.05))
+		ch_h := ch_v * cot_angle
+
+		if ch_v < 1.5 * zm || ch_h < 0.8 * zm {
+			_append_route_pt(&out, curr)
+			continue
+		}
+
+		uin  := vin / lin
+		uout := vout / lout
+		p_before := curr - uin * (in_h ? ch_h : ch_v)
+		p_after  := curr + uout * (out_h ? ch_h : ch_v)
+
+		if len(obstacles) > 0 && _seg_hits_any_raw_obs(p_before, p_after, obstacles, ignore_a, ignore_b, is_backward) {
+			_append_route_pt(&out, curr)
+			continue
+		}
+
+		_append_route_pt(&out, p_before)
+		_append_route_pt(&out, p_after)
+	}
+
+	_append_route_pt(&out, backbone.pts[m - 1])
+	return out
+}
+
+// Pure, zero-allocation 2D obstacle-avoiding wire router for Orthogonal 90°, Electronic 45°,
+// and Electronic 75° (Unreal Electronic Nodes style). Routes cleanly around intermediate,
+// source, and destination node cards without slicing through cards.
+canvas_route_wire_avoiding_obstacles :: proc(
+	from, to: im.Vec2,
+	style: Canvas_Wire_Style,
+	zoom: f32,
+	obstacles: []Canvas_Obstacle_Rect = nil,
+	ignore_a: int = -1,
+	ignore_b: int = -1,
+) -> Canvas_Wire_Route {
+	zm   := max(zoom, CANVAS_ZOOM_MIN)
+	stub := max(18.0 * zm, 10.0)
+	pad  := max(14.0 * zm, 8.0)
+
+	// Locate own source & destination node cards (for clean backward/loop-back clearance)
+	has_src := false
+	has_dst := false
+	src_rect, dst_rect: Canvas_Obstacle_Rect
+	for obs in obstacles {
+		if ignore_a >= 0 && obs.node_id == ignore_a {
+			src_rect = obs
+			has_src  = true
+		}
+		if ignore_b >= 0 && obs.node_id == ignore_b {
+			dst_rect = obs
+			has_dst  = true
+		}
+	}
+
+	p_out_x := from.x + stub
+	p_in_x  := to.x - stub
+	is_backward := p_in_x < p_out_x
+
+	backbone: Canvas_Wire_Route
+
+	if !is_backward {
+		// 1. Try clean 4-point forward orthogonal route down the midpoint
+		mid_x := (p_out_x + p_in_x) * 0.5
+		naive: Canvas_Wire_Route
+		_append_route_pt(&naive, from)
+		_append_route_pt(&naive, {mid_x, from.y})
+		_append_route_pt(&naive, {mid_x, to.y})
+		_append_route_pt(&naive, to)
+
+		hit, oi, _ := _route_find_hit(naive, obstacles, ignore_a, ignore_b, pad, false)
+		if !hit {
+			backbone = naive
+		} else {
+			// 2. Try simple vertical-lane shift just left or right of the blocking obstacle
+			best_r: Canvas_Wire_Route
+			best_len := f32(1e18)
+			found_clear := false
+
+			blk := obstacles[oi]
+			shift_xs := [2]f32{blk.min.x - pad - 1.0, blk.max.x + pad + 1.0}
+			for sx in shift_xs {
+				if sx >= p_out_x && sx <= p_in_x {
+					cand: Canvas_Wire_Route
+					_append_route_pt(&cand, from)
+					_append_route_pt(&cand, {sx, from.y})
+					_append_route_pt(&cand, {sx, to.y})
+					_append_route_pt(&cand, to)
+					ch, _, _ := _route_find_hit(cand, obstacles, ignore_a, ignore_b, pad, false)
+					if !ch {
+						clen := _route_total_length(cand)
+						if clen < best_len {
+							best_len    = clen
+							best_r      = cand
+							found_clear = true
+						}
+					}
+				}
+			}
+
+			// 3. Try 2D corridor detours ABOVE and BELOW the blocking obstacle(s)
+			if !found_clear {
+				top_r, top_ok := _solve_corridor_route(
+					from, to, p_out_x, p_in_x, min(from.y, to.y, blk.min.y - pad - 1.0),
+					-1.0, pad, zm, obstacles, ignore_a, ignore_b, false,
+				)
+				bot_r, bot_ok := _solve_corridor_route(
+					from, to, p_out_x, p_in_x, max(from.y, to.y, blk.max.y + pad + 1.0),
+					+1.0, pad, zm, obstacles, ignore_a, ignore_b, false,
+				)
+				top_cost := _route_total_length(top_r) + (top_ok ? 0.0 : 1e6)
+				bot_cost := _route_total_length(bot_r) + (bot_ok ? 0.0 : 1e6)
+				backbone = top_cost <= bot_cost ? top_r : bot_r
+			} else {
+				backbone = best_r
+			}
+		}
+	} else {
+		// Backward / loop-back wire: clear source card on right, target card on left, and route around cards
+		x_out := has_src ? max(p_out_x, src_rect.max.x + pad) : p_out_x
+		x_in  := has_dst ? min(p_in_x,  dst_rect.min.x - pad) : p_in_x
+
+		best_r: Canvas_Wire_Route
+		best_cost := f32(1e18)
+
+		// Candidate 1: Open horizontal alley BETWEEN source and target when they don't overlap vertically
+		has_mid_gap := false
+		y_mid: f32 = (from.y + to.y) * 0.5
+		if has_src && has_dst {
+			if src_rect.max.y + pad < dst_rect.min.y - pad {
+				y_mid       = (src_rect.max.y + dst_rect.min.y) * 0.5
+				has_mid_gap = true
+			} else if dst_rect.max.y + pad < src_rect.min.y - pad {
+				y_mid       = (dst_rect.max.y + src_rect.min.y) * 0.5
+				has_mid_gap = true
+			}
+		} else if abs(to.y - from.y) >= 2.0 * pad {
+			has_mid_gap = true
+		}
+		if has_mid_gap {
+			mid_r, mid_ok := _solve_corridor_route(
+				from, to, x_out, x_in, y_mid,
+				0.0, pad, zm, obstacles, ignore_a, ignore_b, true,
+			)
+			if mid_ok {
+				mc := _route_total_length(mid_r)
+				if mc < best_cost {
+					best_cost = mc
+					best_r    = mid_r
+				}
+			}
+		}
+
+		// Candidate 2: Route ABOVE both source & target cards
+		y_top_init := min(from.y, to.y) - pad - 1.0
+		if has_src do y_top_init = min(y_top_init, src_rect.min.y - pad - 1.0)
+		if has_dst do y_top_init = min(y_top_init, dst_rect.min.y - pad - 1.0)
+		top_r, top_ok := _solve_corridor_route(
+			from, to, x_out, x_in, y_top_init,
+			-1.0, pad, zm, obstacles, ignore_a, ignore_b, true,
+		)
+		top_cost := _route_total_length(top_r) + (top_ok ? 0.0 : 1e6)
+		if top_cost < best_cost {
+			best_cost = top_cost
+			best_r    = top_r
+		}
+
+		// Candidate 3: Route BELOW both source & target cards
+		y_bot_init := max(from.y, to.y) + pad + 1.0
+		if has_src do y_bot_init = max(y_bot_init, src_rect.max.y + pad + 1.0)
+		if has_dst do y_bot_init = max(y_bot_init, dst_rect.max.y + pad + 1.0)
+		bot_r, bot_ok := _solve_corridor_route(
+			from, to, x_out, x_in, y_bot_init,
+			+1.0, pad, zm, obstacles, ignore_a, ignore_b, true,
+		)
+		bot_cost := _route_total_length(bot_r) + (bot_ok ? 0.0 : 1e6)
+		if bot_cost < best_cost {
+			best_r = bot_r
+		}
+
+		backbone = best_r
+	}
+
+	#partial switch style {
+	case .Electronic_45:
+		return _chamfer_electronic_route(backbone, 1.0, pad, zm, obstacles, ignore_a, ignore_b, is_backward)
+	case .Electronic_75:
+		// cot(75°) = cos(75°)/sin(75°) ≈ 0.26794919 (sleek steep Unreal Electronic Nodes angle)
+		return _chamfer_electronic_route(backbone, 0.26794919, pad, zm, obstacles, ignore_a, ignore_b, is_backward)
+	}
+	return backbone
+}
+
+@(private = "file")
+_bezier_ctrl_pts :: proc(
+	from, to: im.Vec2,
+	zm: f32,
+	obstacles: []Canvas_Obstacle_Rect = nil,
+	ignore_a: int = -1,
+	ignore_b: int = -1,
+) -> (c1, c2: im.Vec2) {
+	d := clamp(abs(to.x - from.x) * 0.5, 32.0 * zm, 130.0 * zm)
+	if to.x < from.x {
+		d = clamp(abs(to.x - from.x) * 0.45 + 48.0 * zm, 64.0 * zm, 180.0 * zm)
+	}
+	c1 = from + im.Vec2{d, 0}
+	c2 = to - im.Vec2{d, 0}
+	if len(obstacles) > 0 {
+		// Check if naive Bezier chord crosses an intermediate node card; if so, arch control points into clear corridor
+		mid := _bezier(from, c1, c2, to, 0.5)
+		blocked := false
+		for obs in obstacles {
+			if obs.node_id == ignore_a || obs.node_id == ignore_b do continue
+			if _seg_hits_rect_open(from, mid, obs.min, obs.max) || _seg_hits_rect_open(mid, to, obs.min, obs.max) {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			detour := canvas_route_wire_avoiding_obstacles(from, to, .Orthogonal_90, zm, obstacles, ignore_a, ignore_b)
+			if detour.count >= 5 {
+				y_corr := detour.pts[2].y
+				c1.y = from.y + (y_corr - from.y) * 1.15
+				c2.y = to.y + (y_corr - to.y) * 1.15
+			}
+		}
+	}
+	return c1, c2
 }
 
 @(private = "file")
@@ -960,34 +1663,68 @@ _seg_dist :: proc(pt, a, b: im.Vec2) -> f32 {
 	return math.hypot(d.x, d.y)
 }
 
-// Minimum screen distance from `pt` to the routed wire curve/polyline between `from` and `to`.
-canvas_dist_point_to_wire :: proc(pt, from, to: im.Vec2, style: Canvas_Wire_Style, zoom: f32) -> f32 {
-	zm := max(zoom, 0.25)
-	switch style {
-	case .Electronic_45:
-		pts := _electronic_45_pts(from, to)
-		best := f32(1e9)
-		for s in 0 ..< 3 {
-			best = min(best, _seg_dist(pt, pts[s], pts[s + 1]))
+@(private = "file")
+_route_segment_lengths :: #force_inline proc(r: Canvas_Wire_Route) -> (lens: [15]f32, tot: f32) {
+	if r.count <= 1 do return
+	n_seg := min(r.count - 1, len(lens))
+	for i in 0 ..< n_seg {
+		d := r.pts[i + 1] - r.pts[i]
+		l := math.hypot(d.x, d.y)
+		lens[i] = l
+		tot += l
+	}
+	return
+}
+
+@(private = "file")
+_sample_route_cached :: #force_inline proc(r: Canvas_Wire_Route, lens: ^[15]f32, tot: f32, t: f32) -> im.Vec2 {
+	if r.count <= 0 do return {}
+	if r.count == 1 || tot < 0.001 do return r.pts[0]
+	n_seg := min(r.count - 1, len(lens^))
+	target := clamp(t, 0.0, 1.0) * tot
+	for i in 0 ..< n_seg {
+		l := lens[i]
+		if target <= l || i == n_seg - 1 {
+			u := l > 0.0001 ? clamp(target / l, 0.0, 1.0) : 0.0
+			return r.pts[i] + (r.pts[i + 1] - r.pts[i]) * u
 		}
-		return best
-	case .Orthogonal_90:
-		pts := _orthogonal_90_pts(from, to)
+		target -= l
+	}
+	return r.pts[r.count - 1]
+}
+
+@(private = "file")
+_sample_route :: proc(r: Canvas_Wire_Route, t: f32) -> im.Vec2 {
+	lens, tot := _route_segment_lengths(r)
+	return _sample_route_cached(r, &lens, tot, t)
+}
+
+// Minimum screen distance from `pt` to the routed wire curve/polyline between `from` and `to`.
+canvas_dist_point_to_wire :: proc(
+	pt, from, to: im.Vec2,
+	style: Canvas_Wire_Style,
+	zoom: f32,
+	obstacles: []Canvas_Obstacle_Rect = nil,
+	ignore_a: int = -1,
+	ignore_b: int = -1,
+) -> f32 {
+	zm := max(zoom, CANVAS_ZOOM_MIN)
+	switch style {
+	case .Electronic_45, .Electronic_75, .Orthogonal_90:
+		route := canvas_route_wire_avoiding_obstacles(from, to, style, zm, obstacles, ignore_a, ignore_b)
 		best := f32(1e9)
-		for s in 0 ..< 3 {
-			best = min(best, _seg_dist(pt, pts[s], pts[s + 1]))
+		for s in 0 ..< route.count - 1 {
+			best = min(best, _seg_dist(pt, route.pts[s], route.pts[s + 1]))
 		}
 		return best
 	case .Electric_Jagged:
 		return _seg_dist(pt, from, to)
 	case .Smooth_Bezier:
-		d := clamp(abs(to.x - from.x) * 0.5, 30 * zm, 120 * zm)
-		c1 := from + im.Vec2{d, 0}
-		c2 := to - im.Vec2{d, 0}
+		c1, c2 := _bezier_ctrl_pts(from, to, zm, obstacles, ignore_a, ignore_b)
 		best := f32(1e9)
 		prev := from
-		for s in 1 ..= 8 {
-			cur := _bezier(from, c1, c2, to, f32(s) / 8.0)
+		for s in 1 ..= 10 {
+			cur := _bezier(from, c1, c2, to, f32(s) / 10.0)
 			best = min(best, _seg_dist(pt, prev, cur))
 			prev = cur
 		}
@@ -996,29 +1733,76 @@ canvas_dist_point_to_wire :: proc(pt, from, to: im.Vec2, style: Canvas_Wire_Styl
 	return _seg_dist(pt, from, to)
 }
 
+// Unified wire renderer supporting Smooth Bezier, Electronic 45°, Electronic 75° (Unreal
 @(private = "file")
-_sample_polyline4 :: proc(pts: [4]im.Vec2, t: f32) -> im.Vec2 {
-	l0 := math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)
-	l1 := math.hypot(pts[2].x - pts[1].x, pts[2].y - pts[1].y)
-	l2 := math.hypot(pts[3].x - pts[2].x, pts[3].y - pts[2].y)
-	tot := max(l0 + l1 + l2, 0.001)
-	d := clamp(t, 0.0, 1.0) * tot
-	if d <= l0 {
-		u := l0 > 0.0001 ? d / l0 : 0.0
-		return pts[0] + (pts[1] - pts[0]) * u
-	}
-	d -= l0
-	if d <= l1 {
-		u := l1 > 0.0001 ? d / l1 : 0.0
-		return pts[1] + (pts[2] - pts[1]) * u
-	}
-	d -= l1
-	u := l2 > 0.0001 ? d / l2 : 0.0
-	return pts[2] + (pts[3] - pts[2]) * u
+_wire_anim_last_frame: i32 = -1
+
+// Returns true when any visible node graph rendered animated flow beads or electric wires
+// on the current or immediately preceding frame so the editor loop keeps animating smoothly
+// even while the user's mouse is stationary.
+canvas_has_active_wire_anim :: proc() -> bool {
+	if im.GetCurrentContext() == nil do return false
+	cur := im.GetFrameCount()
+	return _wire_anim_last_frame >= 0 && cur - _wire_anim_last_frame <= 1
 }
 
-// Unified wire renderer supporting Smooth Bezier, Electronic 45-degree, and Electric Jagged
-// styles, soft glow halo, animated flow beads, and optional pill-backed midpoint label.
+Canvas_Wire_Route_Req :: struct {
+	from:     im.Vec2,
+	to:       im.Vec2,
+	ignore_a: int,
+	ignore_b: int,
+}
+
+@(private = "file")
+_Wire_Batch_Ctx :: struct {
+	reqs:      []Canvas_Wire_Route_Req,
+	out:       []Canvas_Wire_Route,
+	style:     Canvas_Wire_Style,
+	zm:        f32,
+	obstacles: []Canvas_Obstacle_Rect,
+}
+
+@(private = "file")
+_wire_batch_worker :: proc(start, end: int, ud: rawptr) {
+	c := (^_Wire_Batch_Ctx)(ud)
+	hi := min(end, min(len(c.reqs), len(c.out)))
+	for i := max(start, 0); i < hi; i += 1 {
+		r := c.reqs[i]
+		c.out[i] = canvas_route_wire_avoiding_obstacles(r.from, r.to, c.style, c.zm, c.obstacles, r.ignore_a, r.ignore_b)
+	}
+}
+
+// Computes obstacle-avoiding polyline wire routes across the multi-core `engine.job_parallel_for`
+// worker pool so large Blueprint/Material graphs keep wire pathfinding off the main thread.
+canvas_route_wires_batch_parallel :: proc(
+	reqs:      []Canvas_Wire_Route_Req,
+	out:       []Canvas_Wire_Route,
+	style:     Canvas_Wire_Style,
+	zoom:      f32,
+	obstacles: []Canvas_Obstacle_Rect,
+) {
+	n := min(len(reqs), len(out))
+	if n <= 0 do return
+	is_poly := (style == .Electronic_45 || style == .Electronic_75 || style == .Orthogonal_90)
+	if !is_poly do return
+	zm := max(zoom, CANVAS_ZOOM_MIN)
+	ctx := _Wire_Batch_Ctx{
+		reqs      = reqs[:n],
+		out       = out[:n],
+		style     = style,
+		zm        = zm,
+		obstacles = obstacles,
+	}
+	if n >= 12 && engine.job_system_worker_count() > 0 {
+		batch := max(n / 8, 4)
+		engine.job_parallel_for(n, batch, _wire_batch_worker, &ctx, .Frame)
+	} else {
+		_wire_batch_worker(0, n, &ctx)
+	}
+}
+
+// Electronic Nodes style), Orthogonal 90°, and Electric Jagged styles with 2D node obstacle
+// avoidance, crisp dark outer casing, soft glow halo, animated flow beads, and midpoint label.
 canvas_draw_wire :: proc(
 	dl: ^im.DrawList,
 	from, to: im.Vec2,
@@ -1029,34 +1813,50 @@ canvas_draw_wire :: proc(
 	zoom: f32 = 1.0,
 	label: cstring = nil,
 	draw_arrow: bool = false,
+	obstacles: []Canvas_Obstacle_Rect = nil,
+	ignore_a: int = -1,
+	ignore_b: int = -1,
+	pre_route: ^Canvas_Wire_Route = nil,
+	draw_halo: bool = true,
+	max_beads: int = 8,
+	clip_min: im.Vec2 = {},
+	clip_max: im.Vec2 = {},
 ) {
-	th := thickness * zoom
-	halo_col := (col & 0x00FFFFFF) | (u32(46) << 24)
+	zm := max(zoom, CANVAS_ZOOM_MIN)
+	th := thickness * zm
+	casing_col := im.GetColorU32ImVec4({0.04, 0.05, 0.08, 0.88})
+	halo_col   := (col & 0x00FFFFFF) | (u32(42) << 24)
+	has_clip   := clip_max.x > clip_min.x && clip_max.y > clip_min.y
+	want_beads := flow > 0.001 && zm >= 0.40 && max_beads > 0
+	if (want_beads || style == .Electric_Jagged) && im.GetCurrentContext() != nil {
+		_wire_anim_last_frame = im.GetFrameCount()
+	}
 
-	d := clamp(abs(to.x - from.x) * 0.5, 30 * zoom, 120 * zoom)
-	c1 := from + im.Vec2{d, 0}
-	c2 := to - im.Vec2{d, 0}
-	e_pts := _electronic_45_pts(from, to)
-	o_pts := _orthogonal_90_pts(from, to)
+	c1, c2: im.Vec2
+	route: Canvas_Wire_Route
+	is_poly_style := (style == .Electronic_45 || style == .Electronic_75 || style == .Orthogonal_90)
+	if is_poly_style {
+		if pre_route != nil && pre_route.count >= 2 {
+			route = pre_route^
+		} else {
+			route = canvas_route_wire_avoiding_obstacles(from, to, style, zm, obstacles, ignore_a, ignore_b)
+		}
+	} else if style == .Smooth_Bezier {
+		c1, c2 = _bezier_ctrl_pts(from, to, zm, obstacles, ignore_a, ignore_b)
+	}
 
+	use_halo := draw_halo && zm >= 0.45
 	switch style {
 	case .Smooth_Bezier:
-		im.DrawList_AddBezierCubic(dl, from, c1, c2, to, halo_col, th + 3.2 * zoom)
+		if use_halo do im.DrawList_AddBezierCubic(dl, from, c1, c2, to, halo_col, th + 4.0 * zm)
+		im.DrawList_AddBezierCubic(dl, from, c1, c2, to, casing_col, th + 2.2 * zm)
 		im.DrawList_AddBezierCubic(dl, from, c1, c2, to, col, th)
-	case .Electronic_45:
-		for s in 0 ..< 3 {
-			im.DrawList_AddLine(dl, e_pts[s], e_pts[s + 1], halo_col, th + 3.2 * zoom)
-			im.DrawList_AddLine(dl, e_pts[s], e_pts[s + 1], col, th)
+	case .Electronic_45, .Electronic_75, .Orthogonal_90:
+		if route.count >= 2 {
+			if use_halo do im.DrawList_AddPolyline(dl, &route.pts[0], i32(route.count), halo_col, th + 4.4 * zm, {})
+			im.DrawList_AddPolyline(dl, &route.pts[0], i32(route.count), casing_col, th + 2.6 * zm, {})
+			im.DrawList_AddPolyline(dl, &route.pts[0], i32(route.count), col, th, {})
 		}
-		im.DrawList_AddCircleFilled(dl, e_pts[1], th * 0.85, col)
-		im.DrawList_AddCircleFilled(dl, e_pts[2], th * 0.85, col)
-	case .Orthogonal_90:
-		for s in 0 ..< 3 {
-			im.DrawList_AddLine(dl, o_pts[s], o_pts[s + 1], halo_col, th + 3.2 * zoom)
-			im.DrawList_AddLine(dl, o_pts[s], o_pts[s + 1], col, th)
-		}
-		im.DrawList_AddCircleFilled(dl, o_pts[1], th * 0.80, col)
-		im.DrawList_AddCircleFilled(dl, o_pts[2], th * 0.80, col)
 	case .Electric_Jagged:
 		segments :: 14
 		prev_pt := from
@@ -1073,20 +1873,26 @@ canvas_draw_wire :: proc(
 			if s < segments {
 				envelope := math.sin(t * math.PI)
 				jitter := (math.sin(t * 37.0 + t_sec * 24.0 + from.x * 0.13) * 0.65 +
-				           math.cos(t * 73.0 - t_sec * 39.0 + from.y * 0.17) * 0.35) * 8.5 * envelope * zoom
+				           math.cos(t * 73.0 - t_sec * 39.0 + from.y * 0.17) * 0.35) * 8.5 * envelope * zm
 				bx += nx * jitter
 				by += ny * jitter
 			}
 			next_pt := im.Vec2{bx, by}
-			im.DrawList_AddLine(dl, prev_pt, next_pt, halo_col, th + 4.0 * zoom)
+			if use_halo do im.DrawList_AddLine(dl, prev_pt, next_pt, halo_col, th + 4.0 * zm)
 			im.DrawList_AddLine(dl, prev_pt, next_pt, col, th)
 			prev_pt = next_pt
 		}
 	}
 
 	if draw_arrow {
-		// Compute incoming direction right at `to` so arrowhead aligns with Bezier/45-deg/90-deg stub
-		prev := style == .Electronic_45 ? _sample_polyline4(e_pts, 0.92) : (style == .Orthogonal_90 ? _sample_polyline4(o_pts, 0.92) : _bezier(from, c1, c2, to, 0.92))
+		prev: im.Vec2
+		if is_poly_style && route.count >= 2 {
+			prev = route.pts[route.count - 2]
+		} else if style == .Smooth_Bezier {
+			prev = _bezier(from, c1, c2, to, 0.92)
+		} else {
+			prev = from
+		}
 		dir := to - prev
 		dl_len := math.hypot(dir.x, dir.y)
 		if dl_len < 0.001 {
@@ -1095,54 +1901,78 @@ canvas_draw_wire :: proc(
 			dir /= dl_len
 		}
 		perp := im.Vec2{-dir.y, dir.x}
-		arrow_len := 9.5 * zoom
-		arrow_hw  := 4.8 * zoom
+		arrow_len := 9.5 * zm
+		arrow_hw  := 4.8 * zm
 		tip := to
 		b1  := to - dir * arrow_len + perp * arrow_hw
 		b2  := to - dir * arrow_len - perp * arrow_hw
 		im.DrawList_AddTriangleFilled(dl, tip, b1, b2, col)
 	}
 
-	if flow > 0.001 {
-		span := max(abs(to.x - from.x), abs(to.y - from.y))
-		n := clamp(int(span / (BEAD_SPACING * zoom)), 2, 10)
+	route_lens: [15]f32
+	route_tot:  f32
+	route_lens_ready := false
+	if want_beads {
+		if is_poly_style {
+			route_lens, route_tot = _route_segment_lengths(route)
+			route_lens_ready = true
+		}
+		span := route_tot if is_poly_style else max(abs(to.x - from.x), abs(to.y - from.y))
+		n := clamp(int(span / (BEAD_SPACING * zm)), 1, max_beads)
 		phase := f32(math.mod(im.GetTime() * f64((0.25 + 0.75 * flow) * BEAD_SPEED), 1))
-		r := (thickness + 0.8) * zoom
+		r := (thickness + 0.7) * zm
 		bead := (col & 0x00FFFFFF) | (u32(clamp(105 + 150 * flow, 0, 255)) << 24)
+		want_bead_halo := draw_halo && flow >= 0.65 && zm >= 0.60
 		bead_halo := (col & 0x00FFFFFF) | (u32(clamp(45 + 70 * flow, 0, 255)) << 24)
+		segs: i32 = 6 if r < 3.5 else 8
+		pad_r := r + (2.5 * zm if want_bead_halo else 0.5)
 		for i in 0 ..< n {
 			t := math.mod(phase + f32(i) / f32(n), 1)
 			pt: im.Vec2
-			switch style {
-			case .Smooth_Bezier:
+			if is_poly_style {
+				pt = _sample_route_cached(route, &route_lens, route_tot, t)
+			} else if style == .Smooth_Bezier {
 				pt = _bezier(from, c1, c2, to, t)
-			case .Electronic_45:
-				pt = _sample_polyline4(e_pts, t)
-			case .Orthogonal_90:
-				pt = _sample_polyline4(o_pts, t)
-			case .Electric_Jagged:
+			} else {
 				pt = from + (to - from) * t
 			}
-			im.DrawList_AddCircleFilled(dl, pt, r + 2.0 * zoom, bead_halo)
-			im.DrawList_AddCircleFilled(dl, pt, r, bead)
+			if has_clip {
+				if pt.x + pad_r < clip_min.x || pt.x - pad_r > clip_max.x || pt.y + pad_r < clip_min.y || pt.y - pad_r > clip_max.y {
+					continue
+				}
+			}
+			if want_bead_halo {
+				im.DrawList_AddCircleFilled(dl, pt, r + 2.0 * zm, bead_halo, segs)
+			}
+			im.DrawList_AddCircleFilled(dl, pt, r, bead, segs)
 		}
 	}
 
-	if label != nil {
+	if label != nil && zm >= 0.45 {
 		p := thm.palette()
-		mid := style == .Electronic_45 ? _sample_polyline4(e_pts, 0.5) : (style == .Orthogonal_90 ? _sample_polyline4(o_pts, 0.5) : _bezier(from, c1, c2, to, 0.5))
-		font_sz := max(im.GetFontSize() * zoom * 0.9, 7)
+		mid: im.Vec2
+		if is_poly_style {
+			if !route_lens_ready {
+				route_lens, route_tot = _route_segment_lengths(route)
+			}
+			mid = _sample_route_cached(route, &route_lens, route_tot, 0.5)
+		} else if style == .Smooth_Bezier {
+			mid = _bezier(from, c1, c2, to, 0.5)
+		} else {
+			mid = (from + to) * 0.5
+		}
+		font_sz := max(im.GetFontSize() * zm * 0.9, 7)
 		ts := im.CalcTextSize(label) * (font_sz / max(im.GetFontSize(), 1.0))
-		lpos := mid + im.Vec2{-ts.x * 0.5, -font_sz - 4 * zoom}
-		p_min := lpos - im.Vec2{5, 2} * zoom
-		p_max := lpos + ts + im.Vec2{5, 2} * zoom
-		im.DrawList_AddRectFilled(dl, p_min, p_max, im.GetColorU32ImVec4(p.bg_popup), 4.0 * zoom)
-		im.DrawList_AddRect(dl, p_min, p_max, im.GetColorU32ImVec4(p.border_subtle), 4.0 * zoom, 1.0)
+		lpos := mid + im.Vec2{-ts.x * 0.5, -font_sz - 4 * zm}
+		p_min := lpos - im.Vec2{5, 2} * zm
+		p_max := lpos + ts + im.Vec2{5, 2} * zm
+		im.DrawList_AddRectFilled(dl, p_min, p_max, im.GetColorU32ImVec4(p.bg_popup), 4.0 * zm)
+		im.DrawList_AddRect(dl, p_min, p_max, im.GetColorU32ImVec4(p.border_subtle), 4.0 * zm, 1.0)
 		im.DrawList_AddTextImFontPtr(dl, im.GetFont(), font_sz, lpos, im.GetColorU32ImVec4(p.text_primary), label)
 	}
 }
 
-// Bezier/Electronic/Electric edge between two port positions (screen coords).
+// Bezier/Electronic/Orthogonal/Electric edge between two port positions (screen coords).
 canvas_link :: proc(
 	cv: ^Node_Canvas,
 	from, to: im.Vec2,
@@ -1151,9 +1981,17 @@ canvas_link :: proc(
 	flow: f32 = 0,
 	label: cstring = nil,
 	draw_arrow: bool = false,
+	obstacles: []Canvas_Obstacle_Rect = nil,
+	ignore_a: int = -1,
+	ignore_b: int = -1,
+	pre_route: ^Canvas_Wire_Route = nil,
+	draw_halo: bool = true,
+	max_beads: int = 8,
 ) {
 	dl := im.GetWindowDrawList()
-	canvas_draw_wire(dl, from, to, col, cv.wire_style, thickness, flow, cv.zoom, label, draw_arrow)
+	cmin := cv.origin
+	cmax := cv.origin + cv.size
+	canvas_draw_wire(dl, from, to, col, cv.wire_style, thickness, flow, cv.zoom, label, draw_arrow, obstacles, ignore_a, ignore_b, pre_route, draw_halo, max_beads, cmin, cmax)
 }
 
 // Screen pixels between flowing beads at zoom 1.

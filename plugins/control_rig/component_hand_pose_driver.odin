@@ -35,6 +35,7 @@ import "core:slice"
 import "core:strings"
 import cgltf "vendor:cgltf"
 import engine "haati:engine"
+import motion "haati:packages/motion"
 import physics3d "haati:packages/physics3d"
 
 Hand_Pose_Preset :: enum i32 {
@@ -57,8 +58,11 @@ Hand_Collider_Mode :: enum i32 {
 }
 
 // Universal Hand Pose Profile: works identically on Left and Right hands.
+// Stores the pose name inline (POD value type) so copies, Undo snapshots, and folder cache
+// invalidations never allocate or dangle.
 Hand_Pose_Profile :: struct {
-	name:            string `json:"-" inspect:"-"`,
+	name_buf:        [64]u8 `json:"-" inspect:"-"`,
+	name_len:        u8     `json:"-" inspect:"-"`,
 
 	// Thumb Controls (2D Abduction/Elevation + Sweep + Axial Roll + 2 Hinges)
 	thumb_pos_2d:    [2]f32, // .x = Abduct/Spread (-1..1), .y = Distal/Up along palm (-1..1)
@@ -88,11 +92,12 @@ Hand_Side_State :: struct {
 	pose:           Hand_Pose_Profile,
 
 	// Runtime smooth transition state
-	blend_start:    Hand_Pose_Profile `json:"-" inspect:"-"`,
-	blend_target:   Hand_Pose_Profile `json:"-" inspect:"-"`,
-	blend_time:     f32 `json:"-" inspect:"-"`,
-	blend_duration: f32 `json:"-" inspect:"-"`,
-	is_blending:    bool `json:"-" inspect:"-"`,
+	blend_start:      Hand_Pose_Profile `json:"-" inspect:"-"`,
+	blend_target:     Hand_Pose_Profile `json:"-" inspect:"-"`,
+	blend_time:       f32 `json:"-" inspect:"-"`,
+	blend_duration:   f32 `json:"-" inspect:"-"`,
+	is_blending:      bool `json:"-" inspect:"-"`,
+	authored_box_sig: u64 `inspect:"-"`,
 }
 
 // Auto-Calibrated Anatomical Finger Bone Cache for one hand (15 phalanges + 5 leaf tips)
@@ -121,6 +126,7 @@ Hand_Calibrated_Bones :: struct {
 	palm_inward_local: [3]f32, // Unit vector pointing out of the palm (anterior)
 	distal_local:      [3]f32, // Unit vector pointing from wrist to middle knuckle
 	radial_local:      [3]f32, // Unit vector pointing from pinky knuckle to index/thumb knuckle
+	distal_axis_local: [5][3]f32, // Unit bone-length axis in each distal phalanx's own local space
 
 	bound:             bool,
 }
@@ -138,8 +144,9 @@ HandPoseDriver :: struct {
 	right:             Hand_Side_State,
 
 	// Runtime calibrated bone caches (never serialized to scene JSON)
-	left_calib:        Hand_Calibrated_Bones `json:"-" inspect:"-"`,
-	right_calib:       Hand_Calibrated_Bones `json:"-" inspect:"-"`,
+	left_calib:          Hand_Calibrated_Bones `json:"-" inspect:"-"`,
+	right_calib:         Hand_Calibrated_Bones `json:"-" inspect:"-"`,
+	applied_pose_active: bool `json:"-" inspect:"-"`,
 }
 
 // =============================================================================
@@ -161,25 +168,72 @@ hand_pose_preset_filename :: proc(preset: Hand_Pose_Preset) -> string {
 	return ""
 }
 
+// Returns the default writable hand-pose folder: project `assets/hand_poses` when a user project is open,
+// falling back to the built-in plugin library directory when editing the engine itself.
+hand_poses_default_user_dir :: proc(allocator := context.temp_allocator) -> string {
+	if proj := engine.active_project_root(context.temp_allocator); proj != "" {
+		return strings.concatenate({strings.trim_right(proj, "/\\"), "/assets/hand_poses"}, allocator)
+	}
+	return strings.clone(HAND_POSES_DIR, allocator)
+}
+
+// Resolves `plugins/...` hand-pose folders relative to the engine root so running with
+// CWD inside `haati/` or an external project never spawns an orphan `haati/plugins/` copy.
+@(private = "file")
+_resolve_hand_poses_dir :: proc(dir_path: string, allocator := context.temp_allocator) -> string {
+	if len(dir_path) == 0 do return ""
+	if strings.has_prefix(dir_path, "plugins/") || strings.has_prefix(dir_path, "plugins\\") {
+		if engine.vfs_is_mounted() {
+			norm, _ := strings.replace_all(dir_path, "\\", "/", context.temp_allocator)
+			return strings.concatenate({"packages/", norm[len("plugins/"):]}, allocator)
+		}
+		return engine.engine_file_path(dir_path, allocator)
+	}
+	return dir_path
+}
+
 // Loads the pose from plugins/control_rig/assets/hand_poses/<Name>.mhpose if it exists on disk,
 // falling back to the built-in calibrated defaults otherwise.
 hand_pose_preset_get :: proc(preset: Hand_Pose_Preset, dir_path: string = HAND_POSES_DIR) -> Hand_Pose_Profile {
 	fname := hand_pose_preset_filename(preset)
-	if len(fname) > 0 && len(dir_path) > 0 {
-		full_path := fmt.tprintf("%s/%s", dir_path, fname)
-		if prof, ok := hand_pose_profile_load_from_disk(full_path); ok {
-			prof.name = hand_pose_builtin_fallback_get(preset).name
+	resolved := _resolve_hand_poses_dir(dir_path, context.temp_allocator)
+	if len(fname) > 0 && len(resolved) > 0 {
+		full_path := fmt.tprintf("%s/%s", resolved, fname)
+		if prof, ok := hand_pose_profile_load_from_disk(full_path, context.temp_allocator); ok {
+			fb := hand_pose_builtin_fallback_get(preset)
+			prof.name_buf = fb.name_buf
+			prof.name_len = fb.name_len
 			return prof
 		}
 	}
 	return hand_pose_builtin_fallback_get(preset)
 }
 
+hand_pose_profile_name :: proc(p: ^Hand_Pose_Profile) -> string {
+	if p == nil do return ""
+	n := min(int(p.name_len), len(p.name_buf))
+	return string(p.name_buf[:n])
+}
+
+hand_pose_profile_set_name :: proc(p: ^Hand_Pose_Profile, s: string) {
+	if p == nil do return
+	n := min(len(s), len(p.name_buf) - 1)
+	p.name_buf = {}
+	if n > 0 do copy(p.name_buf[:n], transmute([]u8)s[:n])
+	p.name_len = u8(n)
+}
+
+@(private = "file")
+_hpd_make_profile_with_name :: proc(name: string, base: Hand_Pose_Profile) -> Hand_Pose_Profile {
+	out := base
+	hand_pose_profile_set_name(&out, name)
+	return out
+}
+
 hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Profile {
 	switch preset {
 	case .Relaxed:
-		return Hand_Pose_Profile{
-			name            = "Relaxed",
+		return _hpd_make_profile_with_name("Relaxed", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.20, 0.15},
 			thumb_sweep     = 0.20,
 			thumb_roll      = 0.15,
@@ -191,11 +245,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {0.38, 0.40, 0.35,  0.10},
 			collider_size   = {0.052, 0.175, 0.105},
 			collider_center = {0.012, 0.088, 0.004},
-		}
+		})
 
 	case .Fist:
-		return Hand_Pose_Profile{
-			name            = "Fist",
+		return _hpd_make_profile_with_name("Fist", Hand_Pose_Profile{
 			thumb_pos_2d    = {-0.10, 0.35},
 			thumb_sweep     = 0.65,
 			thumb_roll      = 0.55,
@@ -207,11 +260,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {1.00, 1.00, 0.95, 0.00},
 			collider_size   = {0.078, 0.118, 0.096},
 			collider_center = {0.024, 0.062, 0.000},
-		}
+		})
 
 	case .Open_Palm:
-		return Hand_Pose_Profile{
-			name            = "Open Palm",
+		return _hpd_make_profile_with_name("Open Palm", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.60, 0.05},
 			thumb_sweep     = 0.00,
 			thumb_roll      = 0.00,
@@ -223,11 +275,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {0.00, 0.00, 0.00,  0.30},
 			collider_size   = {0.038, 0.195, 0.145},
 			collider_center = {0.002, 0.098, 0.008},
-		}
+		})
 
 	case .Point_Trigger:
-		return Hand_Pose_Profile{
-			name            = "Point / Trigger",
+		return _hpd_make_profile_with_name("Point / Trigger", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.05, 0.25},
 			thumb_sweep     = 0.45,
 			thumb_roll      = 0.40,
@@ -239,11 +290,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {1.00, 1.00, 0.95,  0.00},
 			collider_size   = {0.065, 0.190, 0.096},
 			collider_center = {0.016, 0.094, 0.004},
-		}
+		})
 
 	case .Pistol_Grip:
-		return Hand_Pose_Profile{
-			name            = "Pistol Grip",
+		return _hpd_make_profile_with_name("Pistol Grip", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.20, 0.10},
 			thumb_sweep     = 0.30,
 			thumb_roll      = 0.30,
@@ -255,11 +305,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {0.90, 0.90, 0.90,  0.00},
 			collider_size   = {0.072, 0.155, 0.096},
 			collider_center = {0.022, 0.078, 0.002},
-		}
+		})
 
 	case .Rifle_Grip:
-		return Hand_Pose_Profile{
-			name            = "Rifle Grip",
+		return _hpd_make_profile_with_name("Rifle Grip", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.20, 0.05},
 			thumb_sweep     = 0.75,
 			thumb_roll      = 0.65,
@@ -271,11 +320,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {0.90, 0.90, 0.90,  0.00},
 			collider_size   = {0.076, 0.132, 0.098},
 			collider_center = {0.024, 0.068, 0.000},
-		}
+		})
 
 	case .Claw_Grip:
-		return Hand_Pose_Profile{
-			name            = "Claw Grip",
+		return _hpd_make_profile_with_name("Claw Grip", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.35, 0.10},
 			thumb_sweep     = 0.55,
 			thumb_roll      = 0.50,
@@ -287,11 +335,10 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {-0.30, 0.95, 0.95,  0.28},
 			collider_size   = {0.074, 0.155, 0.132},
 			collider_center = {0.020, 0.078, 0.004},
-		}
+		})
 
 	case .Lightning_Cast:
-		return Hand_Pose_Profile{
-			name            = "Lightning Cast",
+		return _hpd_make_profile_with_name("Lightning Cast", Hand_Pose_Profile{
 			thumb_pos_2d    = {0.75, 0.35},
 			thumb_sweep     = 0.20,
 			thumb_roll      = 0.20,
@@ -303,7 +350,7 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 			pinky_finger    = {-0.40, 0.75, -0.25,  0.55},
 			collider_size   = {0.070, 0.172, 0.155},
 			collider_center = {0.015, 0.086, 0.008},
-		}
+		})
 
 	case .Custom:
 		return hand_pose_preset_get(.Relaxed)
@@ -315,7 +362,8 @@ hand_pose_builtin_fallback_get :: proc(preset: Hand_Pose_Preset) -> Hand_Pose_Pr
 hand_pose_profile_lerp :: proc(a, b: Hand_Pose_Profile, t: f32) -> Hand_Pose_Profile {
 	alpha := math.clamp(t, 0.0, 1.0)
 	return Hand_Pose_Profile{
-		name            = alpha < 0.5 ? a.name : b.name,
+		name_buf        = alpha < 0.5 ? a.name_buf : b.name_buf,
+		name_len        = alpha < 0.5 ? a.name_len : b.name_len,
 		thumb_pos_2d    = linalg.lerp(a.thumb_pos_2d, b.thumb_pos_2d, alpha),
 		thumb_sweep     = math.lerp(a.thumb_sweep, b.thumb_sweep, alpha),
 		thumb_roll      = math.lerp(a.thumb_roll, b.thumb_roll, alpha),
@@ -362,12 +410,31 @@ hand_side_infer_macros_from_pose :: proc(side: ^Hand_Side_State) {
 	side.master_spread = math.clamp((side.pose.pinky_finger.w - side.pose.index_finger.w) / 1.55, -0.5, 1.0)
 }
 
+@(private = "file")
+_hand_pose_finger_sig :: proc(p: Hand_Pose_Profile) -> u64 {
+	h := u64(14695981039346656037)
+	mix_f :: #force_inline proc(h: ^u64, v: f32) {
+		h^ = (h^ ~ u64(transmute(u32)v)) * 1099511628211
+	}
+	mix_f(&h, p.thumb_pos_2d.x); mix_f(&h, p.thumb_pos_2d.y)
+	mix_f(&h, p.thumb_sweep); mix_f(&h, p.thumb_roll); mix_f(&h, p.thumb_mid_curl); mix_f(&h, p.thumb_tip_curl)
+	for v in ([4][4]f32{p.index_finger, p.middle_finger, p.ring_finger, p.pinky_finger}) {
+		mix_f(&h, v.x); mix_f(&h, v.y); mix_f(&h, v.z); mix_f(&h, v.w)
+	}
+	return h == 0 ? 1 : h
+}
+
 hand_side_apply_profile :: proc(side: ^Hand_Side_State, prof: Hand_Pose_Profile, preset: Hand_Pose_Preset = .Custom) {
 	if side == nil do return
 	side.preset = preset
 	side.pose   = prof
 	hand_side_infer_macros_from_pose(side)
 	side.is_blending = false
+	if prof.collider_size.x >= 0.01 && prof.collider_size.y >= 0.01 && prof.collider_size.z >= 0.01 {
+		side.authored_box_sig = _hand_pose_finger_sig(prof)
+	} else {
+		side.authored_box_sig = 0
+	}
 }
 
 hand_side_apply_preset :: proc(side: ^Hand_Side_State, preset: Hand_Pose_Preset) {
@@ -483,7 +550,15 @@ _calib_alive :: proc(c: ^Hand_Calibrated_Bones) -> bool {
 	if !c.bound || c.hand_bone == {} do return false
 	w := engine.ctx_world()
 	if w == nil do return false
-	return engine.pool_valid(&w.transforms, engine.Handle(c.hand_bone))
+	if !engine.pool_valid(&w.transforms, engine.Handle(c.hand_bone)) do return false
+	for d in 0 ..< 5 {
+		for p in 0 ..< 3 {
+			bh := c.phalanges[d][p]
+			if bh != {} && !engine.pool_valid(&w.transforms, engine.Handle(bh)) do return false
+		}
+		if c.leaf_tips[d] != {} && !engine.pool_valid(&w.transforms, engine.Handle(c.leaf_tips[d])) do return false
+	}
+	return true
 }
 
 @(private = "file")
@@ -491,7 +566,19 @@ _find_finger_bone :: proc(root: engine.Transform_Handle, digit_name: string, ind
 	side_char := "l" if is_left else "r"
 	side_word := "left" if is_left else "right"
 
-	// Common naming conventions across Quaternius UAL, Unreal Mannequin, Mixamo, Rigify, Blender, VRM, CC4
+	// 3ds Max Bip01 naming: `finger0` = thumb, `finger1` = index, `finger2` = middle, `finger3` = ring, `finger4` = pinky;
+	// phalanges are `finger<d>`, `finger<d>1`, `finger<d>2`.
+	bip_digit := 1
+	switch digit_name {
+	case "thumb":  bip_digit = 0
+	case "index":  bip_digit = 1
+	case "middle": bip_digit = 2
+	case "ring":   bip_digit = 3
+	case "pinky":  bip_digit = 4
+	}
+	bip_phalanx := "" if index <= 1 else fmt.tprintf("%d", index - 1)
+
+	// Common naming conventions across Quaternius UAL, Unreal Mannequin, Mixamo, Rigify, Blender, VRM, CC4, Bip01
 	aliases := [10]string{
 		fmt.tprintf("%s_0%d_%s", digit_name, index, side_char),
 		fmt.tprintf("%s.0%d.%s", digit_name, index, side_char),
@@ -501,7 +588,7 @@ _find_finger_bone :: proc(root: engine.Transform_Handle, digit_name: string, ind
 		fmt.tprintf("def-%s.0%d.%s", digit_name, index, side_char),
 		fmt.tprintf("%shand%s%d", side_word, digit_name, index),
 		fmt.tprintf("mixamorig:%shand%s%d", side_word, digit_name, index),
-		fmt.tprintf("bip01_%s_finger%d", side_char, index),
+		fmt.tprintf("bip01_%s_finger%d%s", side_char, bip_digit, bip_phalanx),
 		fmt.tprintf("%s_0%d.%s", digit_name, index, side_char),
 	}
 	return skeleton_find_bone_by_aliases(root, aliases[:])
@@ -536,11 +623,45 @@ safe_normalize :: #force_inline proc(v: [3]f32, fallback := [3]f32{0, 1, 0}) -> 
 	return fallback
 }
 
-@(private = "file")
-_restore_hand_phalanges_to_bind_pose :: proc(owner: engine.Transform_Handle, search_root: engine.Transform_Handle, calib: ^Hand_Calibrated_Bones) {
-	w := engine.ctx_world()
-	if w == nil || owner == {} do return
+@(private = "package")
+_find_character_mesh_source :: proc(
+	w:           ^engine.World,
+	owner:       engine.Transform_Handle,
+	search_root: engine.Transform_Handle,
+) -> (mesh_guid: engine.Asset_GUID, part: i32, ok: bool) {
+	check_smr_on :: proc(h: engine.Transform_Handle) -> (engine.Asset_GUID, i32, bool) {
+		if h == {} do return {}, 0, false
+		if _, smr := engine.transform_get_comp(h, engine.SkinnedMeshRenderer); smr != nil {
+			if _, mf := engine.transform_get_comp(h, engine.MeshFilter); mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
+				p, pok := engine.mesh_filter_part(mf)
+				return mf.mesh.guid, p if pok else smr.bound_part, true
+			}
+		}
+		return {}, 0, false
+	}
 
+	if g, p, found := check_smr_on(owner); found do return g, p, true
+	if search_root != {} && search_root != owner {
+		if g, p, found := check_smr_on(search_root); found do return g, p, true
+	}
+	// Check direct children of owner/search_root (common glTF layout: root -> {Body_SMR, Armature}).
+	for root_h in ([2]engine.Transform_Handle{owner, search_root}) {
+		if root_h == {} do continue
+		if rt := engine.pool_get(&w.transforms, engine.Handle(root_h)); rt != nil {
+			for ch in rt.children {
+				if g, p, found := check_smr_on(engine.Transform_Handle(ch.handle)); found do return g, p, true
+			}
+		}
+	}
+	// Scan SkinnedMeshRenderers matching owner or root_bone.
+	smr_it := engine.pool_iterator(engine.skinned_mesh_renderers(w))
+	for smr, _ in engine.pool_next(&smr_it) {
+		if smr.owner == owner || smr.owner == search_root ||
+			(search_root != {} && smr.root_bone.handle == engine.Handle(search_root)) {
+			if g, p, found := check_smr_on(engine.Transform_Handle(smr.owner)); found do return g, p, true
+		}
+	}
+	// Legacy fallback: ArmatureDeformedMesh.
 	_, adm := engine.transform_get_comp(owner, ArmatureDeformedMesh)
 	if adm == nil && search_root != {} && search_root != owner {
 		_, adm = engine.transform_get_comp(search_root, ArmatureDeformedMesh)
@@ -554,27 +675,48 @@ _restore_hand_phalanges_to_bind_pose :: proc(owner: engine.Transform_Handle, sea
 			}
 		}
 	}
-	if adm == nil do return
-
-	mesh_guid := adm.mesh
-	if engine.asset_guid_is_empty(mesh_guid) {
-		if _, mf := engine.transform_get_comp(engine.Transform_Handle(adm.owner), engine.MeshFilter); mf != nil {
-			mesh_guid = mf.mesh.guid
+	if adm != nil {
+		mg := adm.mesh
+		if engine.asset_guid_is_empty(mg) {
+			if _, mf := engine.transform_get_comp(engine.Transform_Handle(adm.owner), engine.MeshFilter); mf != nil {
+				mg = mf.mesh.guid
+			}
 		}
+		if !engine.asset_guid_is_empty(mg) do return mg, adm.bound_part, true
 	}
-	if engine.asset_guid_is_empty(mesh_guid) do return
+	return {}, 0, false
+}
+
+@(private = "file")
+_restore_hand_phalanges_to_bind_pose :: proc(owner: engine.Transform_Handle, search_root: engine.Transform_Handle, calib: ^Hand_Calibrated_Bones) {
+	w := engine.ctx_world()
+	if w == nil || owner == {} do return
+
+	mesh_guid, bound_part, found_mesh := _find_character_mesh_source(w, owner, search_root)
+	if !found_mesh || engine.asset_guid_is_empty(mesh_guid) do return
 
 	// 1. Primary path: Reconstruct exact bind-pose local position & rotation from the engine's
-	//    imported binary mesh cache (`mesh.inverse_binds`).
-	//    NOTE: Odin `matrix[4, 4]f32` is indexed `m[row, col]`:
-	//    - Translation is in column 3 (`m[0, 3], m[1, 3], m[2, 3]`, i.e. `m[3].xyz`).
-	//    - Rotation basis vectors are columns 0, 1, 2 (`m[0].xyz`, `m[1].xyz`, `m[2].xyz`).
-	mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-	if mok && mesh != nil && len(mesh.joint_names) > 0 && len(mesh.inverse_binds) > 0 {
-		n_joints := min(len(mesh.joint_names), len(mesh.inverse_binds))
+	//    imported binary mesh cache (`mesh.inverse_binds`), falling back to headless skeleton load.
+	joint_names: []string
+	inverse_binds: []matrix[4, 4]f32
+	if mesh, mok := engine.mesh_load(mesh_guid, bound_part); mok && mesh != nil && len(mesh.joint_names) > 0 && len(mesh.inverse_binds) > 0 {
+		joint_names = mesh.joint_names
+		inverse_binds = mesh.inverse_binds
+	} else if jn, ib, _, sk_ok := engine.mesh_load_skeleton(mesh_guid, bound_part, context.temp_allocator); sk_ok && len(jn) > 0 && len(ib) > 0 {
+		joint_names = jn
+		inverse_binds = ib
+	}
+
+	if len(joint_names) > 0 && len(inverse_binds) > 0 {
+		n_joints := min(len(joint_names), len(inverse_binds))
 		bind_mats := make([]matrix[4, 4]f32, n_joints, context.temp_allocator)
 		for i in 0 ..< n_joints {
-			bind_mats[i] = linalg.inverse(mesh.inverse_binds[i])
+			det := linalg.determinant(inverse_binds[i])
+			if math.is_nan(det) || math.is_inf(det, 0) || abs(det) < 1e-15 {
+				bind_mats[i] = linalg.MATRIX4F32_IDENTITY
+			} else {
+				bind_mats[i] = linalg.inverse(inverse_binds[i])
+			}
 		}
 
 		_find_joint_idx :: proc(names: []string, count: int, target: string) -> int {
@@ -584,6 +726,8 @@ _restore_hand_phalanges_to_bind_pose :: proc(owner: engine.Transform_Handle, sea
 			return -1
 		}
 
+		actor_tw := engine.transform_world(owner)
+		actor_world := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
 		restored_any := false
 		for d in 0 ..< 5 {
 			for p in 0 ..< 3 {
@@ -592,35 +736,39 @@ _restore_hand_phalanges_to_bind_pose :: proc(owner: engine.Transform_Handle, sea
 				bt := engine.pool_get(&w.transforms, engine.Handle(bh))
 				if bt == nil || bt.parent.handle == {} do continue
 
-				b_idx := _find_joint_idx(mesh.joint_names, n_joints, bt.name)
+				b_idx := _find_joint_idx(joint_names, n_joints, bt.name)
 				if b_idx < 0 do continue
 
 				p_idx := -1
+				scene_parent := engine.Transform_Handle(bt.parent.handle)
 				if pt := engine.pool_get(&w.transforms, bt.parent.handle); pt != nil {
-					p_idx = _find_joint_idx(mesh.joint_names, n_joints, pt.name)
+					p_idx = _find_joint_idx(joint_names, n_joints, pt.name)
 				}
 
-				m_parent := bind_mats[p_idx] if p_idx >= 0 else linalg.MATRIX4F32_IDENTITY
-				m_bone   := bind_mats[b_idx]
-				m_local  := linalg.inverse(m_parent) * m_bone
+				m_bone := bind_mats[b_idx]
+				m_local: matrix[4, 4]f32
+				if p_idx >= 0 {
+					m_parent := bind_mats[p_idx]
+					p_det := linalg.determinant(m_parent)
+					if math.is_nan(p_det) || math.is_inf(p_det, 0) || abs(p_det) < 1e-15 do continue
+					m_local = linalg.inverse(m_parent) * m_bone
+				} else if scene_parent != owner && engine.pool_valid(&w.transforms, engine.Handle(scene_parent)) {
+					ptw := engine.transform_world(scene_parent)
+					pw := engine.trs_matrix(ptw.position, ptw.rotation, ptw.scale)
+					p_det := linalg.determinant(pw)
+					if math.is_nan(p_det) || math.is_inf(p_det, 0) || abs(p_det) < 1e-15 do continue
+					m_local = linalg.inverse(pw) * (actor_world * m_bone)
+				} else {
+					m_local = m_bone
+				}
 
-				// Column 3 of m_local holds translation (m_local[0, 3], m_local[1, 3], m_local[2, 3])
-				local_pos := m_local[3].xyz
-				if linalg.length2(local_pos) > 1e-10 {
+				local_pos, local_rot, _ := engine.trs_decompose(m_local)
+				lp_len2 := linalg.length2(local_pos)
+				if !math.is_nan(lp_len2) && !math.is_inf(lp_len2, 0) && lp_len2 > 1e-10 {
 					bt.position = local_pos
 				}
-
-				// Columns 0, 1, 2 of m_local hold the local X, Y, Z basis vectors
-				c0 := safe_normalize(m_local[0].xyz, {1, 0, 0})
-				c1 := safe_normalize(m_local[1].xyz, {0, 1, 0})
-				c2 := safe_normalize(m_local[2].xyz, {0, 0, 1})
-				// matrix[3, 3]f32 literal is row-by-row: row 0 = {c0.x, c1.x, c2.x}, etc.
-				rot_mat := matrix[3, 3]f32{
-					c0.x, c1.x, c2.x,
-					c0.y, c1.y, c2.y,
-					c0.z, c1.z, c2.z,
-				}
-				bt.rotation = safe_quat(engine.quat_from_native(linalg.quaternion_from_matrix3(rot_mat)))
+				bt.rotation = safe_quat(local_rot)
+				engine.wg_mark_transform_dirty(engine.Handle(bh))
 				restored_any = true
 			}
 		}
@@ -644,6 +792,7 @@ _restore_hand_phalanges_to_bind_pose :: proc(owner: engine.Transform_Handle, sea
 						if node.name != nil && strings.equal_fold(string(node.name), bt.name) {
 							if node.has_translation do bt.position = node.translation
 							bt.rotation = node.rotation if node.has_rotation else [4]f32{0, 0, 0, 1}
+							engine.wg_mark_transform_dirty(engine.Handle(bh))
 							break
 						}
 					}
@@ -686,6 +835,14 @@ _calibrate_single_hand :: proc(calib: ^Hand_Calibrated_Bones, owner: engine.Tran
 	_restore_hand_phalanges_to_bind_pose(owner, search_root, calib)
 
 	// Capture rest local transforms and world positions of all joints
+	actor_scale := f32(1.0)
+	if owner != {} && engine.pool_valid(&w.transforms, engine.Handle(owner)) {
+		atw := engine.transform_world(owner)
+		as := max(max(abs(atw.scale.x), abs(atw.scale.y)), abs(atw.scale.z))
+		if as > 1e-4 && !math.is_nan(as) && !math.is_inf(as, 0) do actor_scale = as
+	}
+	inv_actor_scale := f32(1.0) / actor_scale
+
 	joint_wpos: [5][4][3]f32
 	joint_wrot: [5][3]quaternion128
 
@@ -708,7 +865,8 @@ _calibrate_single_hand :: proc(calib: ^Hand_Calibrated_Bones, owner: engine.Tran
 			joint_wpos[d][3] = joint_wpos[d][2] + dir_12 * 0.85
 		}
 		for p in 0 ..< 3 {
-			calib.segment_length[d][p] = linalg.distance(joint_wpos[d][p], joint_wpos[d][p + 1])
+			// Store canonical 1.0-actor-scale meters so scaling the actor post-calibration stays accurate!
+			calib.segment_length[d][p] = linalg.distance(joint_wpos[d][p], joint_wpos[d][p + 1]) * inv_actor_scale
 			if calib.segment_length[d][p] < 0.005 do calib.segment_length[d][p] = 0.030
 		}
 	}
@@ -741,7 +899,7 @@ _calibrate_single_hand :: proc(calib: ^Hand_Calibrated_Bones, owner: engine.Tran
 	// Verify palmar_w using thumb_01 position (the thumb base always sits on the palmar-radial side of the hand)
 	if calib.phalanges[0][0] != {} && calib.phalanges[1][0] != {} {
 		thumb_offset := joint_wpos[0][0] - joint_wpos[1][0]
-		if linalg.dot(thumb_offset, palmar_w) < -0.005 {
+		if linalg.dot(thumb_offset, palmar_w) < -0.005 * actor_scale {
 			palmar_w = -palmar_w
 		}
 	}
@@ -761,6 +919,9 @@ _calibrate_single_hand :: proc(calib: ^Hand_Calibrated_Bones, owner: engine.Tran
 
 			// Bone length vector in world space
 			bone_dir_w := safe_normalize(joint_wpos[d][p + 1] - joint_wpos[d][p], distal_w)
+			if p == 2 {
+				calib.distal_axis_local[d] = safe_normalize(linalg.quaternion128_mul_vector3(inv_q, bone_dir_w), {0, 1, 0})
+			}
 
 			// Positive Curl rotates bone_dir_w toward palmar_w: axis = normalize(bone_dir_w x palmar_w)
 			curl_w := safe_normalize(linalg.cross(bone_dir_w, palmar_w), radial_w)
@@ -784,7 +945,7 @@ _calibrate_single_hand :: proc(calib: ^Hand_Calibrated_Bones, owner: engine.Tran
 		thumb_dir_w  := safe_normalize(thumb_tip_w - thumb_base_w, safe_normalize(distal_w + radial_w, {0, 1, 0}))
 
 		// Anatomical thumb sweep/flexion target: sweeps across the palm toward the ring/pinky knuckle on the palmar side
-		pinch_target_w := joint_wpos[3][0] + palmar_w * 0.035
+		pinch_target_w := joint_wpos[3][0] + palmar_w * (0.035 * actor_scale)
 		inward_sweep_w := safe_normalize(pinch_target_w - thumb_base_w, palmar_w)
 
 		// Shared anatomical thumb flexion hinge axis (rotates thumb_dir_w across palm toward pinch_target_w)
@@ -812,6 +973,10 @@ _calibrate_single_hand :: proc(calib: ^Hand_Calibrated_Bones, owner: engine.Tran
 			if calib.phalanges[0][p] == {} do continue
 			inv_qp := linalg.quaternion_inverse(joint_wrot[0][p])
 			calib.curl_axis_local[0][p] = safe_normalize(linalg.quaternion128_mul_vector3(inv_qp, thumb_flex_axis_w), {1, 0, 0})
+			if p == 2 {
+				d2_w := safe_normalize(joint_wpos[0][3] - joint_wpos[0][2], thumb_dir_w)
+				calib.distal_axis_local[0] = safe_normalize(linalg.quaternion128_mul_vector3(inv_qp, d2_w), {0, 1, 0})
+			}
 		}
 	}
 
@@ -863,10 +1028,10 @@ hand_pose_driver_ensure_bound :: proc(driver: ^HandPoseDriver) -> bool {
 			driver.right.master_spread = driver.left.master_spread
 			driver.right.pose          = driver.left.pose
 		}
-		_solve_single_hand(&driver.left_calib, &driver.left, driver.weight, driver.collider_mode)
-		_solve_single_hand(&driver.right_calib, &driver.right, driver.weight, driver.collider_mode)
+		_solve_single_hand(&driver.left_calib, &driver.left, driver.weight, driver.collider_mode, driver.owner)
+		_solve_single_hand(&driver.right_calib, &driver.right, driver.weight, driver.collider_mode, driver.owner)
 		if _, adm := engine.transform_get_comp(driver.owner, ArmatureDeformedMesh); adm != nil {
-			adm.posed_frame = 0
+			adm.posed_frame = max(u64)
 		}
 	}
 
@@ -883,6 +1048,7 @@ _solve_single_hand :: proc(
 	side: ^Hand_Side_State,
 	weight: f32,
 	collider_mode: Hand_Collider_Mode,
+	actor_h: engine.Transform_Handle = {},
 ) {
 	if !calib.bound || calib.hand_bone == {} do return
 	w := engine.ctx_world()
@@ -994,16 +1160,17 @@ _solve_single_hand :: proc(
 	// 3. DYNAMIC HAND BOX COLLIDER UPDATE
 	// -------------------------------------------------------------------------
 	if collider_mode != .Disabled {
-		_update_hand_box_collider(calib, side, collider_mode)
+		_update_hand_box_collider(calib, side, collider_mode, actor_h)
 	}
 }
 
-// Computes the canonical BoxCollider size & center from the current posed finger joints!
+// Computes the canonical BoxCollider size & center from the current posed finger joints
+// normalized into canonical 1.0-actor-scale meters (so scaled characters never hit unscaled clamps).
 // Canonical coordinates:
 //   .x = Palmar/Dorsal thickness (along calib.palm_inward_local)
 //   .y = Distal length from wrist to fingertips (along calib.distal_local)
 //   .z = Radial/Ulnar width across knuckles/splayed fingers (along calib.radial_local)
-hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones) -> (canonical_size: [3]f32, canonical_center: [3]f32) {
+hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones, actor_h: engine.Transform_Handle = {}) -> (canonical_size: [3]f32, canonical_center: [3]f32) {
 	if !calib.bound || calib.hand_bone == {} {
 		return {0.052, 0.175, 0.105}, {0.012, 0.088, 0.004}
 	}
@@ -1012,6 +1179,30 @@ hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones) -> (canonical_
 	hand_pos := hand_tw.position
 	hand_rot := safe_quat_native(engine.quat_to_native(hand_tw.rotation))
 	inv_hand_rot := linalg.quaternion_inverse(hand_rot)
+
+	actor_scale := f32(1.0)
+	ax, ay, az := f32(1.0), f32(1.0), f32(1.0)
+	if actor_h != {} {
+		atw := engine.transform_world(actor_h)
+		ax = max(abs(atw.scale.x), f32(1e-4))
+		ay = max(abs(atw.scale.y), f32(1e-4))
+		az = max(abs(atw.scale.z), f32(1e-4))
+		as := max(max(ax, ay), az)
+		if as > 1e-4 && !math.is_nan(as) && !math.is_inf(as, 0) do actor_scale = as
+	}
+	inv_actor_scale := f32(1.0) / actor_scale
+
+	// Exact inverse of `_update_hand_box_collider`'s `(local / {sx, sy, sz})` hand-local transform:
+	// Transform world joint positions via `inv(hand_m)` into `hand_bone` local space and multiply by
+	// bone-relative scale `{sx, sy, sz}` so non-uniform / Mixamo / scaled rigs round-trip identically.
+	hand_m := engine.trs_matrix(hand_tw.position, hand_tw.rotation, hand_tw.scale)
+	has_inv_hand_m := abs(linalg.determinant(hand_m)) > 1e-12
+	inv_hand_m := linalg.matrix4_inverse(hand_m) if has_inv_hand_m else linalg.MATRIX4F32_IDENTITY
+	rel_scale := [3]f32{
+		max(abs(hand_tw.scale.x) / ax, f32(1e-4)),
+		max(abs(hand_tw.scale.y) / ay, f32(1e-4)),
+		max(abs(hand_tw.scale.z) / az, f32(1e-4)),
+	}
 
 	// Start bounds at the wrist joint with anatomical wrist pad thickness
 	b_min := [3]f32{-0.014, 0.000, -0.036}
@@ -1024,7 +1215,7 @@ hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones) -> (canonical_
 			bh := calib.phalanges[d][p]
 			if bh == {} do continue
 			wpos := engine.transform_world_position(bh)
-			rel_local := linalg.quaternion128_mul_vector3(inv_hand_rot, wpos - hand_pos)
+			rel_local := ((inv_hand_m * [4]f32{wpos.x, wpos.y, wpos.z, 1.0}).xyz * rel_scale) if has_inv_hand_m else linalg.quaternion128_mul_vector3(inv_hand_rot, (wpos - hand_pos) * inv_actor_scale)
 
 			// Project into canonical (palmar, distal, radial) coordinates
 			cx := linalg.dot(rel_local, calib.palm_inward_local)
@@ -1039,7 +1230,7 @@ hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones) -> (canonical_
 			b_max.z = math.max(b_max.z, cz + pad.z)
 		}
 
-		// Also include leaf fingertip if present, or extrapolate from distal phalanx
+		// Also include leaf fingertip if present, or extrapolate along the calibrated distal bone axis
 		tip_wpos: [3]f32
 		has_tip := false
 		if calib.leaf_tips[d] != {} {
@@ -1048,11 +1239,12 @@ hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones) -> (canonical_
 		} else if calib.phalanges[d][2] != {} {
 			p2_wpos := engine.transform_world_position(calib.phalanges[d][2])
 			p2_wrot := safe_quat_native(engine.quat_to_native(engine.transform_world_rotation(calib.phalanges[d][2])))
-			tip_wpos = p2_wpos + linalg.quaternion128_mul_vector3(p2_wrot, [3]f32{0, calib.segment_length[d][2], 0})
+			tip_axis := linalg.length2(calib.distal_axis_local[d]) > 0.25 ? calib.distal_axis_local[d] : [3]f32{0, 1, 0}
+			tip_wpos = p2_wpos + linalg.quaternion128_mul_vector3(p2_wrot, tip_axis * (calib.segment_length[d][2] * actor_scale))
 			has_tip = true
 		}
 		if has_tip {
-			rel_local := linalg.quaternion128_mul_vector3(inv_hand_rot, tip_wpos - hand_pos)
+			rel_local := ((inv_hand_m * [4]f32{tip_wpos.x, tip_wpos.y, tip_wpos.z, 1.0}).xyz * rel_scale) if has_inv_hand_m else linalg.quaternion128_mul_vector3(inv_hand_rot, (tip_wpos - hand_pos) * inv_actor_scale)
 			cx := linalg.dot(rel_local, calib.palm_inward_local)
 			cy := linalg.dot(rel_local, calib.distal_local)
 			cz := linalg.dot(rel_local, calib.radial_local)
@@ -1077,27 +1269,18 @@ hand_pose_compute_auto_box :: proc(calib: ^Hand_Calibrated_Bones) -> (canonical_
 
 @(private = "file")
 _update_hand_box_collider :: proc(
-	calib: ^Hand_Calibrated_Bones,
-	side: ^Hand_Side_State,
-	mode: Hand_Collider_Mode,
+	calib:   ^Hand_Calibrated_Bones,
+	side:    ^Hand_Side_State,
+	mode:    Hand_Collider_Mode,
+	actor_h: engine.Transform_Handle = {},
 ) {
 	w := engine.ctx_world()
 	if w == nil || calib.hand_bone == {} do return
 
-	// Ensure a BoxCollider exists on the hand bone (replaces legacy static SphereCollider if present)
-	if _, sph := engine.transform_get_comp(calib.hand_bone, physics3d.SphereCollider); sph != nil {
-		engine.transform_destroy_comp(calib.hand_bone, physics3d.SphereCollider)
-	}
+	// Passive evaluation NEVER adds or destroys components on the hand bone (that would bypass
+	// Scene Undo and clobber restored SphereColliders on undo/redo poll). Structural swaps are
+	// performed exclusively by explicit undo-recorded editor actions.
 	_, box := engine.transform_get_comp(calib.hand_bone, physics3d.BoxCollider)
-	if box == nil {
-		_, raw := engine.transform_add_comp(calib.hand_bone, .BoxCollider)
-		box = cast(^physics3d.BoxCollider)raw
-		if box != nil {
-			box.rotation = {0, 0, 0, 1}
-			box.density  = 1.0
-			box.friction = 0.7
-		}
-	}
 	if box == nil do return
 
 	can_size   := side.pose.collider_size
@@ -1105,19 +1288,17 @@ _update_hand_box_collider :: proc(
 
 	switch mode {
 	case .Auto_From_Fingers:
-		can_size, can_center = hand_pose_compute_auto_box(calib)
+		can_size, can_center = hand_pose_compute_auto_box(calib, actor_h)
 		side.pose.collider_size   = can_size
 		side.pose.collider_center = can_center
 
 	case .Pose_And_Auto:
-		// If user is in Custom mode (e.g. dragging Master Curl or individual fingers),
-		// auto-fit from fingers; when using a preset or blending between presets, use the preset/blended box!
-		if side.preset == .Custom && !side.is_blending {
-			can_size, can_center = hand_pose_compute_auto_box(calib)
-			side.pose.collider_size   = can_size
-			side.pose.collider_center = can_center
-		} else if can_size.x < 0.01 || can_size.y < 0.01 || can_size.z < 0.01 {
-			can_size, can_center = hand_pose_compute_auto_box(calib)
+		// Preserve authored `.mhpose` collider_size/collider_center on load; only auto-fit when
+		// fingers have been edited away from the loaded profile or when the box is unset/degenerate.
+		fingers_edited := side.authored_box_sig == 0 || _hand_pose_finger_sig(side.pose) != side.authored_box_sig
+		if (side.preset == .Custom && !side.is_blending && fingers_edited) ||
+		   can_size.x < 0.01 || can_size.y < 0.01 || can_size.z < 0.01 {
+			can_size, can_center = hand_pose_compute_auto_box(calib, actor_h)
 			side.pose.collider_size   = can_size
 			side.pose.collider_center = can_center
 		}
@@ -1147,25 +1328,74 @@ _update_hand_box_collider :: proc(
 		abs(calib.palm_inward_local.z) * can_size.x + abs(calib.distal_local.z) * can_size.y + abs(calib.radial_local.z) * can_size.z,
 	}
 
-	box.size   = local_size
-	box.center = local_center
+	// Divide ONLY by bone-relative scale (hand_world / actor_world) so Mixamo 0.01x rigs convert
+	// cleanly to local cm units while intentional character actor scale still scales the hand collider!
+	hand_tw := engine.transform_world(calib.hand_bone)
+	ax, ay, az := f32(1.0), f32(1.0), f32(1.0)
+	if actor_h != {} {
+		atw := engine.transform_world(actor_h)
+		ax = max(abs(atw.scale.x), f32(1e-4))
+		ay = max(abs(atw.scale.y), f32(1e-4))
+		az = max(abs(atw.scale.z), f32(1e-4))
+	}
+	sx := max(abs(hand_tw.scale.x) / ax, f32(1e-4))
+	sy := max(abs(hand_tw.scale.y) / ay, f32(1e-4))
+	sz := max(abs(hand_tw.scale.z) / az, f32(1e-4))
+	scaled_center := [3]f32{local_center.x / sx, local_center.y / sy, local_center.z / sz}
+	scaled_size   := [3]f32{local_size.x / sx, local_size.y / sy, local_size.z / sz}
+
+	if _hpd_vec3_finite(scaled_size) && _hpd_vec3_finite(scaled_center) {
+		box.rotation = {0, 0, 0, 1}
+		box.size     = {max(scaled_size.x, 0.005 / sx), max(scaled_size.y, 0.005 / sy), max(scaled_size.z, 0.005 / sz)}
+		box.center   = scaled_center
+	}
+}
+
+@(private = "file")
+_restore_single_hand_rest :: proc(calib: ^Hand_Calibrated_Bones) {
+	if calib == nil || !calib.bound || calib.hand_bone == {} do return
+	w := engine.ctx_world()
+	if w == nil do return
+	for d in 0 ..< 5 {
+		for p in 0 ..< 3 {
+			bh := calib.phalanges[d][p]
+			if bh == {} do continue
+			if bt := engine.pool_get(&w.transforms, engine.Handle(bh)); bt != nil {
+				bt.rotation = safe_quat(calib.rest_local_rot[d][p])
+			}
+		}
+	}
 }
 
 // Evaluates a single HandPoseDriver immediately (called by tick and by editor sliders)
 hand_pose_driver_evaluate :: proc(driver: ^HandPoseDriver, dt: f32 = 0.0) {
-	if driver == nil || !driver.enabled || !driver.active || driver.weight <= 0.001 do return
+	if driver == nil do return
+	safe_dt := (math.is_nan(dt) || math.is_inf(dt, 0)) ? f32(0.0) : dt
+	if !driver.enabled || !driver.active || driver.weight <= 0.001 {
+		if driver.applied_pose_active {
+			_restore_single_hand_rest(&driver.left_calib)
+			_restore_single_hand_rest(&driver.right_calib)
+			driver.applied_pose_active = false
+			if _, adm := engine.transform_get_comp(driver.owner, ArmatureDeformedMesh); adm != nil {
+				adm.posed_frame = max(u64)
+			}
+			invalidate_character_smr_palettes(engine.ctx_world(), driver.owner)
+		}
+		return
+	}
 	if !hand_pose_driver_ensure_bound(driver) do return
+	_ensure_character_motion_bone_sync(engine.ctx_world(), driver.owner)
 
 	// Advance runtime blends if active
-	if dt > 0.0 {
+	if safe_dt > 0.0 {
 		if driver.left.is_blending {
-			driver.left.blend_time += dt
+			driver.left.blend_time += safe_dt
 			t := math.clamp(driver.left.blend_time / math.max(driver.left.blend_duration, 0.001), 0.0, 1.0)
 			driver.left.pose = hand_pose_profile_lerp(driver.left.blend_start, driver.left.blend_target, t)
 			if t >= 1.0 do driver.left.is_blending = false
 		}
 		if driver.right.is_blending {
-			driver.right.blend_time += dt
+			driver.right.blend_time += safe_dt
 			t := math.clamp(driver.right.blend_time / math.max(driver.right.blend_duration, 0.001), 0.0, 1.0)
 			driver.right.pose = hand_pose_profile_lerp(driver.right.blend_start, driver.right.blend_target, t)
 			if t >= 1.0 do driver.right.is_blending = false
@@ -1173,28 +1403,126 @@ hand_pose_driver_evaluate :: proc(driver: ^HandPoseDriver, dt: f32 = 0.0) {
 	}
 
 	if driver.mirror_hands {
-		driver.right.preset        = driver.left.preset
-		driver.right.master_curl   = driver.left.master_curl
-		driver.right.master_claw   = driver.left.master_claw
-		driver.right.master_spread = driver.left.master_spread
-		driver.right.pose          = driver.left.pose
+		driver.right.preset           = driver.left.preset
+		driver.right.master_curl      = driver.left.master_curl
+		driver.right.master_claw      = driver.left.master_claw
+		driver.right.master_spread    = driver.left.master_spread
+		driver.right.pose             = driver.left.pose
+		driver.right.authored_box_sig = driver.left.authored_box_sig
 	}
 
-	_solve_single_hand(&driver.left_calib, &driver.left, driver.weight, driver.collider_mode)
-	_solve_single_hand(&driver.right_calib, &driver.right, driver.weight, driver.collider_mode)
+	_solve_single_hand(&driver.left_calib, &driver.left, driver.weight, driver.collider_mode, driver.owner)
+	_solve_single_hand(&driver.right_calib, &driver.right, driver.weight, driver.collider_mode, driver.owner)
+	driver.applied_pose_active = true
 
 	if _, adm := engine.transform_get_comp(driver.owner, ArmatureDeformedMesh); adm != nil {
-		adm.posed_frame = 0
+		adm.posed_frame = max(u64)
 	}
+	invalidate_character_smr_palettes(engine.ctx_world(), driver.owner)
+}
+
+@(private = "package")
+_find_character_rig_root :: proc(w: ^engine.World, node: engine.Transform_Handle) -> engine.Transform_Handle {
+	if w == nil || node == {} do return {}
+	has_child_smr :: proc(w: ^engine.World, h: engine.Transform_Handle) -> bool {
+		t := engine.pool_get(&w.transforms, engine.Handle(h))
+		if t == nil do return false
+		for ch in t.children {
+			if _, smr := engine.transform_get_comp(engine.Transform_Handle(ch.handle), engine.SkinnedMeshRenderer); smr != nil {
+				return true
+			}
+		}
+		return false
+	}
+	is_multi_char_folder :: proc(w: ^engine.World, h: engine.Transform_Handle) -> bool {
+		t := engine.pool_get(&w.transforms, engine.Handle(h))
+		if t == nil do return false
+		rig_kids := 0
+		for ch in t.children {
+			ch_h := engine.Transform_Handle(ch.handle)
+			if _, mp := engine.transform_get_comp(ch_h, motion.MotionPlayer); mp != nil {
+				rig_kids += 1
+			} else if _, cr := engine.transform_get_comp(ch_h, ControlRig); cr != nil {
+				rig_kids += 1
+			}
+			if rig_kids >= 1 do return true
+		}
+		return false
+	}
+
+	// Walk the full ancestor chain (including top-level scene-root character nodes) so an
+	// ancestor `MotionPlayer`/`ControlRig` always wins over child `HandPoseDriver`/`SkinnedMeshRenderer`.
+	best_fallback: engine.Transform_Handle
+	best_has_child_smr := false
+	curr := node
+	for steps := 0; steps < 32; steps += 1 {
+		if _, mp := engine.transform_get_comp(curr, motion.MotionPlayer); mp != nil do return curr
+		if _, cr := engine.transform_get_comp(curr, ControlRig); cr != nil do return curr
+
+		if !is_multi_char_folder(w, curr) {
+			if has_child_smr(w, curr) {
+				best_fallback = curr
+				best_has_child_smr = true
+			} else if !best_has_child_smr && best_fallback == {} {
+				if _, hpd := engine.transform_get_comp(curr, HandPoseDriver); hpd != nil {
+					best_fallback = curr
+				} else if _, smr := engine.transform_get_comp(curr, engine.SkinnedMeshRenderer); smr != nil {
+					best_fallback = curr
+				}
+			}
+		}
+
+		t := engine.pool_get(&w.transforms, engine.Handle(curr))
+		if t == nil || t.parent.handle == {} do break
+		curr = engine.Transform_Handle(t.parent.handle)
+	}
+	return best_fallback != {} ? best_fallback : node
+}
+
+// Ensures any `MotionPlayer` driving `node`'s character has `sync_bone_transforms = true`
+// and has pushed its current pose into bone Transforms before post-MotionPlayer modifiers run.
+@(private = "package")
+_ensure_character_motion_bone_sync :: proc(w: ^engine.World, node: engine.Transform_Handle) {
+	if w == nil || node == {} do return
+	root := _find_character_rig_root(w, node)
+	if _, mp := engine.transform_get_comp(root, motion.MotionPlayer); mp != nil && !mp.sync_bone_transforms {
+		mp.sync_bone_transforms = true
+		motion.motion_player_sync_transforms_now(w, mp)
+	}
+}
+
+// Clears BOTH `external_palette_frame` AND `posed_frame` on SkinnedMeshRenderers belonging
+// to `node`'s own character root (never climbing into sibling-holding folders) so post-
+// MotionPlayer modifiers (HandPoseDriver / SpringBone / Edit gizmos) re-skin every frame.
+invalidate_character_smr_palettes :: proc(w: ^engine.World, node: engine.Transform_Handle) {
+	if w == nil || node == {} do return
+	clear_subtree :: proc(w: ^engine.World, h: engine.Transform_Handle) {
+		if _, smr := engine.transform_get_comp(h, engine.SkinnedMeshRenderer); smr != nil {
+			smr.external_palette_frame = max(u64)
+			smr.posed_frame = max(u64)
+		}
+		if _, adm := engine.transform_get_comp(h, ArmatureDeformedMesh); adm != nil {
+			adm.posed_frame = max(u64)
+		}
+		t := engine.pool_get(&w.transforms, engine.Handle(h))
+		if t == nil do return
+		for ch in t.children {
+			clear_subtree(w, engine.Transform_Handle(ch.handle))
+		}
+	}
+	root := _find_character_rig_root(w, node)
+	clear_subtree(w, root)
 }
 
 @(update={order=4})
 hand_pose_driver_tick :: proc(dt: f32) {
+	if math.is_nan(dt) || math.is_inf(dt, 0) do return
 	w := engine.ctx_world()
 	if w == nil do return
 
 	it := engine.pool_iterator(hand_pose_drivers(w))
 	for driver, _ in engine.pool_next(&it) {
+		if !engine.transform_active_in_hierarchy(driver.owner) do continue
 		hand_pose_driver_evaluate(driver, dt)
 	}
 }
@@ -1252,7 +1580,10 @@ _ensure_dir_recursive :: proc(dir_path: string) {
 // Seeds the 8 default hand poses into `dir_path` as fast binary .mhpose files.
 // When `force_overwrite` is false, only missing files are written so user adjustments are preserved!
 hand_pose_seed_default_folder :: proc(dir_path: string = HAND_POSES_DIR, force_overwrite: bool = false) {
-	_ensure_dir_recursive(dir_path)
+	resolved := _resolve_hand_poses_dir(dir_path, context.temp_allocator)
+	if len(resolved) == 0 do return
+	if !engine.path_is_writable_in_active_project(resolved) do return
+	_ensure_dir_recursive(resolved)
 
 	presets := [8]Hand_Pose_Preset{
 		.Relaxed,
@@ -1268,10 +1599,10 @@ hand_pose_seed_default_folder :: proc(dir_path: string = HAND_POSES_DIR, force_o
 	for p in presets {
 		fname := hand_pose_preset_filename(p)
 		if len(fname) == 0 do continue
-		full_path := fmt.tprintf("%s/%s", dir_path, fname)
+		full_path := fmt.tprintf("%s/%s", resolved, fname)
 		if force_overwrite || !os.exists(full_path) {
 			prof := hand_pose_builtin_fallback_get(p)
-			_ = hand_pose_profile_save_to_folder(prof, fname, dir_path)
+			_ = hand_pose_profile_save_to_folder(prof, fname, resolved)
 		}
 	}
 }
@@ -1280,10 +1611,11 @@ hand_pose_seed_default_folder :: proc(dir_path: string = HAND_POSES_DIR, force_o
 // Automatically seeds the default 8 files on first run if the folder is empty.
 hand_pose_scan_folder :: proc(dir_path: string = HAND_POSES_DIR, allocator := context.temp_allocator) -> [dynamic]Hand_Pose_Folder_Entry {
 	entries := make([dynamic]Hand_Pose_Folder_Entry, allocator)
-	if len(dir_path) == 0 do return entries
+	resolved := _resolve_hand_poses_dir(dir_path, context.temp_allocator)
+	if len(resolved) == 0 do return entries
 
-	if !engine.vfs_is_mounted() && !os.is_dir(dir_path) {
-		hand_pose_seed_default_folder(dir_path, false)
+	if !engine.vfs_is_mounted() && !os.is_dir(resolved) {
+		hand_pose_seed_default_folder(resolved, false)
 	}
 
 	_scan_into :: proc(dir_path: string, entries: ^[dynamic]Hand_Pose_Folder_Entry, allocator: mem.Allocator) {
@@ -1302,9 +1634,9 @@ hand_pose_scan_folder :: proc(dir_path: string = HAND_POSES_DIR, allocator := co
 		for fi in infos {
 			if strings.has_suffix(fi.name, HAND_POSE_BINARY_EXT) {
 				full_p := fmt.tprintf("%s/%s", dir_path, fi.name)
-				if prof, ok := hand_pose_profile_load_from_disk(full_p); ok {
+				if prof, ok := hand_pose_profile_load_from_disk(full_p, allocator); ok {
 					disp := fi.name[:len(fi.name) - len(HAND_POSE_BINARY_EXT)]
-					if len(prof.name) == 0 do prof.name = disp
+					if prof.name_len == 0 do hand_pose_profile_set_name(&prof, disp)
 					append(entries, Hand_Pose_Folder_Entry{
 						display_name = strings.clone(disp, allocator),
 						filename     = strings.clone(fi.name, allocator),
@@ -1316,27 +1648,89 @@ hand_pose_scan_folder :: proc(dir_path: string = HAND_POSES_DIR, allocator := co
 		}
 	}
 
-	_scan_into(dir_path, &entries, allocator)
+	if engine.vfs_is_mounted() {
+		vfs_files := engine.vfs_list_dir(resolved, HAND_POSE_BINARY_EXT, context.temp_allocator)
+		if len(vfs_files) == 0 && resolved != dir_path {
+			vfs_files = engine.vfs_list_dir(dir_path, HAND_POSE_BINARY_EXT, context.temp_allocator)
+		}
+		for full_p in vfs_files {
+			fname := full_p
+			if sl := strings.last_index_byte(full_p, '/'); sl >= 0 && sl + 1 < len(full_p) {
+				fname = full_p[sl + 1:]
+			}
+			if prof, ok := hand_pose_profile_load_from_disk(full_p, allocator); ok {
+				disp := fname[:len(fname) - len(HAND_POSE_BINARY_EXT)]
+				if prof.name_len == 0 do hand_pose_profile_set_name(&prof, disp)
+				append(&entries, Hand_Pose_Folder_Entry{
+					display_name = strings.clone(disp, allocator),
+					filename     = strings.clone(fname, allocator),
+					full_path    = strings.clone(full_p, allocator),
+					profile      = prof,
+				})
+			}
+		}
+		if len(entries) > 0 do return entries
+	}
+
+	_scan_into(resolved, &entries, allocator)
 	if len(entries) == 0 && !engine.vfs_is_mounted() {
-		hand_pose_seed_default_folder(dir_path, false)
-		_scan_into(dir_path, &entries, allocator)
+		hand_pose_seed_default_folder(resolved, false)
+		_scan_into(resolved, &entries, allocator)
 	}
 
 	return entries
 }
 
+@(private = "file")
+_hpd_f32_finite :: proc(v: f32) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+@(private = "file")
+_hpd_vec2_finite :: proc(v: [2]f32) -> bool {
+	return _hpd_f32_finite(v.x) && _hpd_f32_finite(v.y)
+}
+
+@(private = "file")
+_hpd_vec3_finite :: proc(v: [3]f32) -> bool {
+	return _hpd_f32_finite(v.x) && _hpd_f32_finite(v.y) && _hpd_f32_finite(v.z)
+}
+
+@(private = "file")
+_hpd_finger_finite :: proc(f: [4]f32) -> bool {
+	return _hpd_f32_finite(f.x) && _hpd_f32_finite(f.y) &&
+	       _hpd_f32_finite(f.z) && _hpd_f32_finite(f.w)
+}
+
+// Rejects path traversal and directory separators so pose files stay confined inside `dir_path`.
+@(private = "file")
+_hpd_is_safe_filename :: proc(name: string) -> bool {
+	if len(name) == 0 || name == "." || name == ".." do return false
+	if strings.contains(name, "..") do return false
+	for i in 0 ..< len(name) {
+		c := name[i]
+		if c == '/' || c == '\\' || c == ':' || c == 0 do return false
+	}
+	return true
+}
+
 // Writes `profile` directly as a 188-byte packed binary struct (.mhpose) with zero heap allocations!
 hand_pose_profile_save_to_folder :: proc(profile: Hand_Pose_Profile, filename: string, dir_path: string = HAND_POSES_DIR) -> bool {
-	if len(filename) == 0 || len(dir_path) == 0 do return false
-	_ensure_dir_recursive(dir_path)
+	resolved := _resolve_hand_poses_dir(dir_path, context.temp_allocator)
+	if len(filename) == 0 || len(resolved) == 0 do return false
+	if !engine.path_is_writable_in_active_project(resolved) do return false
 
 	clean_name := strings.trim_space(filename)
+	if !_hpd_is_safe_filename(clean_name) do return false
 	if !strings.has_suffix(clean_name, HAND_POSE_BINARY_EXT) {
 		clean_name = fmt.tprintf("%s%s", clean_name, HAND_POSE_BINARY_EXT)
 	}
-	full_path := fmt.tprintf("%s/%s", dir_path, clean_name)
+	full_path := fmt.tprintf("%s/%s", resolved, clean_name)
+	if !engine.path_is_writable_in_active_project(full_path) do return false
+	_ensure_dir_recursive(resolved)
 
-	disp_name := profile.name
+	prof_copy := profile
+	disp_name := hand_pose_profile_name(&prof_copy)
 	if len(disp_name) == 0 {
 		disp_name = clean_name[:len(clean_name) - len(HAND_POSE_BINARY_EXT)]
 	}
@@ -1363,7 +1757,7 @@ hand_pose_profile_save_to_folder :: proc(profile: Hand_Pose_Profile, filename: s
 		copy(rec.name_buf[:nlen], transmute([]u8)disp_name[:nlen])
 	}
 
-	return os.write_entire_file(full_path, mem.ptr_to_bytes(&rec)) == nil
+	return engine.os_write_file_atomic(full_path, mem.ptr_to_bytes(&rec))
 }
 
 hand_pose_profile_save_to_disk :: proc(profile: Hand_Pose_Profile, filename: string) -> bool {
@@ -1371,7 +1765,8 @@ hand_pose_profile_save_to_disk :: proc(profile: Hand_Pose_Profile, filename: str
 }
 
 // Reads a 188-byte .mhpose binary file directly into a Hand_Pose_Profile by pointer cast!
-hand_pose_profile_load_from_disk :: proc(full_path: string) -> (Hand_Pose_Profile, bool) {
+// `allocator` owns the cloned `profile.name` string (defaults to `context.allocator`).
+hand_pose_profile_load_from_disk :: proc(full_path: string, allocator := context.allocator) -> (Hand_Pose_Profile, bool) {
 	data, rerr := engine.vfs_read_entire_file(full_path, context.temp_allocator)
 	if rerr != nil do return {}, false
 	if len(data) < size_of(Hand_Pose_Binary_Record) do return {}, false
@@ -1380,12 +1775,18 @@ hand_pose_profile_load_from_disk :: proc(full_path: string) -> (Hand_Pose_Profil
 	if rec.magic != HAND_POSE_BINARY_MAGIC || rec.version != HAND_POSE_BINARY_VER {
 		return {}, false
 	}
+	if !_hpd_vec2_finite(rec.thumb_pos_2d) ||
+	   !_hpd_f32_finite(rec.thumb_sweep) || !_hpd_f32_finite(rec.thumb_roll) ||
+	   !_hpd_f32_finite(rec.thumb_mid_curl) || !_hpd_f32_finite(rec.thumb_tip_curl) ||
+	   !_hpd_finger_finite(rec.index_finger) || !_hpd_finger_finite(rec.middle_finger) ||
+	   !_hpd_finger_finite(rec.ring_finger) || !_hpd_finger_finite(rec.pinky_finger) ||
+	   !_hpd_vec3_finite(rec.collider_size) || !_hpd_vec3_finite(rec.collider_center) ||
+	   rec.collider_size.x < 0 || rec.collider_size.y < 0 || rec.collider_size.z < 0 {
+		return {}, false
+	}
 
-	nlen := min(int(rec.name_len), len(rec.name_buf) - 1)
-	name_str := strings.clone(string(rec.name_buf[:nlen]), context.temp_allocator) if nlen > 0 else ""
-
-	return Hand_Pose_Profile{
-		name            = name_str,
+	_ = allocator
+	out := Hand_Pose_Profile{
 		thumb_pos_2d    = rec.thumb_pos_2d,
 		thumb_sweep     = rec.thumb_sweep,
 		thumb_roll      = rec.thumb_roll,
@@ -1397,10 +1798,17 @@ hand_pose_profile_load_from_disk :: proc(full_path: string) -> (Hand_Pose_Profil
 		pinky_finger    = rec.pinky_finger,
 		collider_size   = rec.collider_size,
 		collider_center = rec.collider_center,
-	}, true
+	}
+	nlen := min(int(rec.name_len), len(rec.name_buf) - 1)
+	if nlen > 0 {
+		hand_pose_profile_set_name(&out, string(rec.name_buf[:nlen]))
+	}
+	return out, true
 }
 
 hand_pose_delete_from_disk :: proc(full_path: string) -> bool {
-	if len(full_path) == 0 || !os.exists(full_path) do return false
+	if len(full_path) == 0 || strings.contains(full_path, "..") || !strings.has_suffix(full_path, HAND_POSE_BINARY_EXT) do return false
+	if !engine.path_is_writable_in_active_project(full_path) do return false
+	if !os.exists(full_path) do return false
 	return os.remove(full_path) == nil
 }

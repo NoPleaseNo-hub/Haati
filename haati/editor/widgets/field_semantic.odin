@@ -22,6 +22,7 @@ Field_Value_Kind :: enum u8 {
 	Vec4,
 	Quat,
 	String,
+	Color_RGB_U8,
 	Other,
 }
 
@@ -117,6 +118,9 @@ infer_field_semantic :: proc(name: string, kind: Field_Value_Kind, tag_text: str
 		return .Generic
 	}
 
+	if kind == .Color_RGB_U8 {
+		return .Color_RGB
+	}
 	if kind != .Vec3 && kind != .Vec4 && kind != .Quat {
 		return .Generic
 	}

@@ -49,8 +49,8 @@ tween_provide :: proc(w: ^db.World) -> bool {
 		eval_name := strings.concatenate({"evaluate_", decl.name}, context.temp_allocator)
 		cleanup_name := strings.concatenate({"cleanup_", decl.name}, context.temp_allocator)
 		db.set(tweens, entity, Tween_GenComp{
-			has_evaluate = gen_core.FileHasProc(decl.file, eval_name),
-			has_cleanup  = gen_core.FileHasProc(decl.file, cleanup_name),
+			has_evaluate = gen_core.PkgHasProc(decl.pkg, decl.file, eval_name),
+			has_cleanup  = gen_core.PkgHasProc(decl.pkg, decl.file, cleanup_name),
 		})
 	}
 	return true

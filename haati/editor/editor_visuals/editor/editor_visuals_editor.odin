@@ -114,7 +114,7 @@ editor_visuals_window_draw :: proc() {
 	p := thm.palette()
 
 	im.TextColored(p.text_primary, icons.ICON_MD_PALETTE + "  Themes, Clean Studio Geometry & UI Scaling")
-	im.TextDisabled("Switch between Antigravity Dark/Light and studio palettes, adjust density & corner geometry, or tune window zoom.")
+	im.TextDisabled("Switch between Haati Dark/Light and studio palettes, adjust density & corner geometry, or tune window zoom.")
 	im.Separator()
 	im.Spacing()
 
@@ -153,7 +153,7 @@ editor_visuals_window_draw :: proc() {
 		im.SameLine(lbl_col_x)
 		if _choice_pill("Compact", cur_d == .Compact)               do thm.set_density(.Compact)
 		im.SameLine()
-		if _choice_pill("Clean (Antigravity)", cur_d == .Clean)     do thm.set_density(.Clean)
+		if _choice_pill("Clean (Default)", cur_d == .Clean)         do thm.set_density(.Clean)
 		im.SameLine()
 		if _choice_pill("Spacious", cur_d == .Spacious)             do thm.set_density(.Spacious)
 
@@ -180,7 +180,7 @@ editor_visuals_window_draw :: proc() {
 		im.SameLine()
 		Accent_Preset :: struct { name: cstring, col: [4]f32 }
 		acc_presets := [?]Accent_Preset{
-			{"Antigravity Blue", {0.478, 0.659, 0.973, 1.0}},
+			{"Haati Blue",       {0.478, 0.659, 0.973, 1.0}},
 			{"Studio Blue",      {0.102, 0.451, 0.910, 1.0}},
 			{"Void Lavender",    {0.643, 0.522, 1.000, 1.0}},
 			{"Mint Green",       {0.298, 0.765, 0.541, 1.0}},
@@ -213,28 +213,32 @@ editor_visuals_window_draw :: proc() {
 		im.SameLine()
 		im.TextDisabled("(Scales default editor text, dock panels, and all windows)")
 
+		apply_scale :: proc(s: f32) {
+			wnd.set_main_scale(s)
+			ev.appearance_settings.ui_scale = wnd.get_main_scale()
+		}
 		if im.SliderFloat("##MainScaleSlider", &main_scale, 0.6, 2.5, "%.2fx") {
-			wnd.set_main_scale(main_scale)
+			apply_scale(main_scale)
 		}
 		im.SameLine()
 		if im.Button("Reset Global##ResetMain") {
-			wnd.set_main_scale(1.0)
+			apply_scale(1.0)
 		}
 
 		im.Spacing()
 		im.TextDisabled("Quick Presets:")
 		im.SameLine()
-		if _choice_pill("Small (0.85x)", abs(main_scale - 0.85) < 0.02)       do wnd.set_main_scale(0.85)
+		if _choice_pill("Small (0.85x)", abs(main_scale - 0.85) < 0.02)       do apply_scale(0.85)
 		im.SameLine()
-		if _choice_pill("Default (1.00x)", abs(main_scale - 1.00) < 0.02)     do wnd.set_main_scale(1.00)
+		if _choice_pill("Default (1.00x)", abs(main_scale - 1.00) < 0.02)     do apply_scale(1.00)
 		im.SameLine()
-		if _choice_pill("Medium (1.15x)", abs(main_scale - 1.15) < 0.02)      do wnd.set_main_scale(1.15)
+		if _choice_pill("Medium (1.15x)", abs(main_scale - 1.15) < 0.02)      do apply_scale(1.15)
 		im.SameLine()
-		if _choice_pill("Large (1.30x)", abs(main_scale - 1.30) < 0.02)       do wnd.set_main_scale(1.30)
+		if _choice_pill("Large (1.30x)", abs(main_scale - 1.30) < 0.02)       do apply_scale(1.30)
 		im.SameLine()
-		if _choice_pill("Extra Large (1.50x)", abs(main_scale - 1.50) < 0.02) do wnd.set_main_scale(1.50)
+		if _choice_pill("Extra Large (1.50x)", abs(main_scale - 1.50) < 0.02) do apply_scale(1.50)
 		im.SameLine()
-		if _choice_pill("HiDPI (1.75x)", abs(main_scale - 1.75) < 0.02)       do wnd.set_main_scale(1.75)
+		if _choice_pill("HiDPI (1.75x)", abs(main_scale - 1.75) < 0.02)       do apply_scale(1.75)
 
 		im.Spacing()
 		im.TextColored(p.accent, icons.ICON_MD_INFO + "  Zoom Shortcut:")

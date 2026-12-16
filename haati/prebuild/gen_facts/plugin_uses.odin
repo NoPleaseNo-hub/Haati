@@ -20,9 +20,9 @@ Plugin_Owner :: struct {
 
 // The guids every package owns: asset guids from .meta files, type guids from
 // @(typ_guid) declarations. A plugin's samples/ belong to the samples. Strings
-// on context.allocator.
-plugin_owners :: proc(pkgs: []Plugin_Folder) -> map[string]Plugin_Owner {
-	owners := make(map[string]Plugin_Owner)
+// on `allocator`.
+plugin_owners :: proc(pkgs: []Plugin_Folder, allocator := context.allocator) -> map[string]Plugin_Owner {
+	owners := make(map[string]Plugin_Owner, 0, allocator)
 	for p in pkgs {
 		files := make([dynamic]string, context.temp_allocator)
 		plugin_files(p.dir, {"samples", "tests", "gen"}, &files)
@@ -32,42 +32,45 @@ plugin_owners :: proc(pkgs: []Plugin_Folder) -> map[string]Plugin_Owner {
 				if err != nil do continue
 				ids := make([dynamic]string, context.temp_allocator)
 				_scan_meta_guids(string(data), &ids)
-				asset := strings.clone(f[len(p.dir) + 1:len(f) - len(".meta")])
-				for id in ids do if id not_in owners do owners[strings.clone(id)] = Plugin_Owner{pkg = strings.clone(p.name), what = asset}
+				asset := strings.clone(f[len(p.dir) + 1:len(f) - len(".meta")], allocator)
+				for id in ids do if id not_in owners do owners[strings.clone(id, allocator)] = Plugin_Owner{pkg = strings.clone(p.name, allocator), what = asset}
 			} else if strings.has_suffix(f, ".odin") && !strings.has_suffix(f, "_generated.odin") {
 				data, err := os.read_entire_file(f, context.temp_allocator)
 				if err != nil do continue
-				dir := f[:strings.last_index_byte(f, '/')]
+				slash := strings.last_index_byte(f, '/')
+				dir := slash >= 0 ? f[:slash] : "."
 				decls := make([dynamic]Plugin_Type_Decl, context.temp_allocator)
 				plugin_scan_typ_guids(string(data), p.name, dir, &decls)
-				for d in decls do owners[strings.clone(d.guid)] = Plugin_Owner{pkg = strings.clone(d.pkg), what = strings.clone(d.name), dir = strings.clone(d.dir), type = true}
+				for d in decls do owners[strings.clone(d.guid, allocator)] = Plugin_Owner{pkg = strings.clone(d.pkg, allocator), what = strings.clone(d.name, allocator), dir = strings.clone(d.dir, allocator), type = true}
 			}
 		}
 	}
 	return owners
 }
 
-// The guids a .meta owns: the values of its "guid" keys (the asset's, and a
-// sub-asset's, a model clip's). Other uuids in it are not the asset's: the
-// settings' __type_guid names an engine type.
+// The guids a .meta owns: the values of its `guid` keys (the asset's, and any
+// `[[settings.clips]]` sub-asset's). Skips `__type_guid` and sub-tables cleanly.
 @(private = "file")
 _scan_meta_guids :: proc(src: string, out: ^[dynamic]string) {
-	KEY :: "\"guid\""
 	rest := src
-	for {
-		at := strings.index(rest, KEY)
-		if at < 0 do break
-		rest = rest[at + len(KEY):]
+	for raw_line in strings.split_lines_iterator(&rest) {
+		line := strings.trim_space(raw_line)
+		if line == "" || line[0] == '#' || line[0] == '[' do continue
+		eq := strings.index_byte(line, '=')
+		if eq <= 0 do continue
+		key := strings.trim_space(line[:eq])
+		if key != "guid" do continue
+		val_part := line[eq + 1:]
 		ids := make([dynamic]string, context.temp_allocator)
-		plugin_scan_uuids(rest[:min(len(rest), 48)], &ids)
+		plugin_scan_uuids(val_part[:min(len(val_part), 48)], &ids)
 		if len(ids) > 0 do append(out, ids[0])
 	}
 }
 
-// A text file's contents, or ok=false for a binary or oversized one (temp).
-// Sniffs the first 8 KB before reading the rest: a texture or an audio file
-// costs one small read, not its size, so the scan grows with the text in
-// the tree, not with the assets.
+// A text file's contents (or binary `HTSCN001` `.scene` container whose UTF-8
+// summary + TLV component `__type` strings hold ASCII UUIDs), or ok=false for
+// other binary or oversized files (temp). Sniffs the first 8 KB before reading
+// the rest so textures/audio cost one small read.
 plugin_read_text :: proc(path: string) -> (string, bool) {
 	MAX :: 64 * 1024 * 1024
 	info, serr := os.stat(path, context.temp_allocator)
@@ -77,7 +80,9 @@ plugin_read_text :: proc(path: string) -> (string, bool) {
 	defer os.close(f)
 	head: [8192]u8
 	n, rerr := os.read(f, head[:])
-	if rerr != nil || slice.contains(head[:n], 0) do return "", false
+	if rerr != nil do return "", false
+	is_binary_container := n >= 8 && (string(head[:8]) == "HTSCN001" || string(head[:8]) == "HTMAT001")
+	if !is_binary_container && slice.contains(head[:n], 0) do return "", false
 	data := make([]u8, info.size, context.temp_allocator)
 	copy(data, head[:n])
 	if int(info.size) > n {
@@ -106,9 +111,13 @@ plugin_all_uses :: proc(p: Plugin_Folder, dirs: map[string]string, owners: map[s
 	// out (their inline scenes point at textures they never load).
 	files := make([dynamic]string, context.temp_allocator)
 	plugin_files(strings.join({p.dir, "assets"}, "/", context.temp_allocator), {}, &files)
+	p_dir_slash := strings.concatenate({p.dir, "/"}, context.temp_allocator)
 	tests_dir := strings.join({p.dir, "tests"}, "/", context.temp_allocator)
+	tests_dir_slash := strings.concatenate({tests_dir, "/"}, context.temp_allocator)
 	for dir in reached {
-		if !strings.has_prefix(dir, p.dir) || strings.has_prefix(dir, tests_dir) do continue
+		in_p := dir == p.dir || strings.has_prefix(dir, p_dir_slash)
+		in_tests := dir == tests_dir || strings.has_prefix(dir, tests_dir_slash)
+		if !in_p || in_tests do continue
 		append(&files, ..plugin_dir_odin_files(dir)[:])
 	}
 	slice.sort(files[:])
@@ -163,7 +172,7 @@ plugin_deps_on_disk :: proc(root := PLUGINS_DIR) -> [dynamic]Plugin_Dep_Row {
 	pkgs := plugin_folders(root)
 	dirs := make(map[string]string, context.temp_allocator)
 	for p in pkgs do dirs[p.name] = p.dir
-	owners := plugin_owners(pkgs[:])
+	owners := plugin_owners(pkgs[:], context.temp_allocator)
 	rows := make([dynamic]Plugin_Dep_Row, context.temp_allocator)
 	for p in pkgs {
 		at := make(map[string]int, context.temp_allocator)

@@ -67,11 +67,12 @@ struct GpuVfxCounters
     uint telemetry_p2p_pairs;
     uint telemetry_hash_overflows;
     uint telemetry_hash_inserts;
-    uint pad0;
+    uint draw_liquid;
     uint ribbon_add_list[1024];
     uint ribbon_alpha_list[1024];
     uint ribbon_head[1024];
     uint ribbon_len[1024];
+    uint ribbon_owner[1024];
 };
 
 struct CountersBuf
@@ -97,8 +98,8 @@ struct RibbonVertUBO
     float4 time_unused;
 };
 
-constant spvUnsafeArray<float, 6> _155 = spvUnsafeArray<float, 6>({ 0.0, 1.0, 1.0, 0.0, 1.0, 0.0 });
-constant spvUnsafeArray<float, 6> _163 = spvUnsafeArray<float, 6>({ -1.0, -1.0, 1.0, -1.0, 1.0, 1.0 });
+constant spvUnsafeArray<float, 6> _156 = spvUnsafeArray<float, 6>({ 0.0, 1.0, 1.0, 0.0, 1.0, 0.0 });
+constant spvUnsafeArray<float, 6> _164 = spvUnsafeArray<float, 6>({ -1.0, -1.0, 1.0, -1.0, 1.0, 1.0 });
 
 struct main0_out
 {
@@ -109,45 +110,45 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-GpuVfxRibbonNode get_chronological_node(thread const uint& r_slot, thread const uint& chrono_idx, thread const uint& total_len, const device CountersBuf& v_27, const device RibbonBuf& v_49)
+GpuVfxRibbonNode get_chronological_node(thread const uint& r_slot, thread const uint& chrono_idx, thread const uint& total_len, const device CountersBuf& v_28, const device RibbonBuf& v_50)
 {
-    uint head = v_27.ctr.ribbon_head[r_slot];
+    uint head = v_28.ctr.ribbon_head[r_slot];
     uint ring_idx = ((((head + 64u) + 1u) - total_len) + chrono_idx) % 64u;
-    uint _53 = (r_slot * 64u) + ring_idx;
-    GpuVfxRibbonNode _58;
-    _58.pos_width = v_49.ribbon_nodes[_53].pos_width;
-    _58.col_age = v_49.ribbon_nodes[_53].col_age;
-    return _58;
+    uint _54 = (r_slot * 64u) + ring_idx;
+    GpuVfxRibbonNode _59;
+    _59.pos_width = v_50.ribbon_nodes[_54].pos_width;
+    _59.col_age = v_50.ribbon_nodes[_54].col_age;
+    return _59;
 }
 
-vertex main0_out main0(const device CountersBuf& v_27 [[buffer(0)]], constant RibbonVertUBO& _72 [[buffer(0)]], const device RibbonBuf& v_49 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(const device CountersBuf& v_28 [[buffer(1)]], constant RibbonVertUBO& _73 [[buffer(0)]], const device RibbonBuf& v_50 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
-    uint _80;
-    if (_72.cam_pos_blend.w < 0.5)
+    uint _81;
+    if (_73.cam_pos_blend.w < 0.5)
     {
-        _80 = v_27.ctr.ribbon_add_list[min(uint(int(gl_InstanceIndex)), 1023u)];
+        _81 = v_28.ctr.ribbon_add_list[min(uint(int(gl_InstanceIndex)), 1023u)];
     }
     else
     {
-        _80 = v_27.ctr.ribbon_alpha_list[min(uint(int(gl_InstanceIndex)), 1023u)];
+        _81 = v_28.ctr.ribbon_alpha_list[min(uint(int(gl_InstanceIndex)), 1023u)];
     }
-    uint r_slot = _80;
+    uint r_slot = _81;
     r_slot = min(r_slot, 1023u);
-    uint total_len = min(v_27.ctr.ribbon_len[r_slot], 64u);
+    uint total_len = min(v_28.ctr.ribbon_len[r_slot], 64u);
     uint seg = uint(int(gl_VertexIndex)) / 6u;
     uint tri_v = uint(int(gl_VertexIndex)) % 6u;
-    bool _120 = total_len < 2u;
-    bool _128;
-    if (!_120)
+    bool _121 = total_len < 2u;
+    bool _129;
+    if (!_121)
     {
-        _128 = seg >= (total_len - 1u);
+        _129 = seg >= (total_len - 1u);
     }
     else
     {
-        _128 = _120;
+        _129 = _121;
     }
-    if (_128)
+    if (_129)
     {
         out.gl_Position = float4(0.0, 0.0, 2.0, 1.0);
         out.frag_uv = float2(0.0);
@@ -155,18 +156,18 @@ vertex main0_out main0(const device CountersBuf& v_27 [[buffer(0)]], constant Ri
         out.frag_world_pos = float3(0.0);
         return out;
     }
-    float along = _155[tri_v];
-    float side = _163[tri_v];
+    float along = _156[tri_v];
+    float side = _164[tri_v];
     uint idx_a = seg;
     uint idx_b = seg + 1u;
     uint param = r_slot;
     uint param_1 = idx_a;
     uint param_2 = total_len;
-    GpuVfxRibbonNode n_a = get_chronological_node(param, param_1, param_2, v_27, v_49);
+    GpuVfxRibbonNode n_a = get_chronological_node(param, param_1, param_2, v_28, v_50);
     uint param_3 = r_slot;
     uint param_4 = idx_b;
     uint param_5 = total_len;
-    GpuVfxRibbonNode n_b = get_chronological_node(param_3, param_4, param_5, v_27, v_49);
+    GpuVfxRibbonNode n_b = get_chronological_node(param_3, param_4, param_5, v_28, v_50);
     if (length(n_b.pos_width.xyz - n_a.pos_width.xyz) > 4.5)
     {
         out.gl_Position = float4(0.0, 0.0, 2.0, 1.0);
@@ -178,37 +179,49 @@ vertex main0_out main0(const device CountersBuf& v_27 [[buffer(0)]], constant Ri
     float3 p0 = mix(n_a.pos_width.xyz, n_b.pos_width.xyz, float3(along));
     float3 tan_dir = n_b.pos_width.xyz - n_a.pos_width.xyz;
     float tan_len = length(tan_dir);
-    float3 _229;
+    float3 _230;
     if (tan_len > 9.9999997473787516355514526367188e-05)
     {
-        _229 = tan_dir / float3(tan_len);
+        _230 = tan_dir / float3(tan_len);
     }
     else
     {
-        _229 = float3(0.0, 1.0, 0.0);
+        _230 = float3(0.0, 1.0, 0.0);
     }
-    float3 T = _229;
-    float3 V = normalize(_72.cam_pos_blend.xyz - p0);
+    float3 T = _230;
+    float3 to_cam_v = _73.cam_pos_blend.xyz - p0;
+    float tc2 = dot(to_cam_v, to_cam_v);
+    float3 _255;
+    if (tc2 > 9.9999999392252902907785028219223e-09)
+    {
+        _255 = to_cam_v * rsqrt(tc2);
+    }
+    else
+    {
+        _255 = float3(0.0, 0.0, 1.0);
+    }
+    float3 V = _255;
     float3 right = cross(V, T);
     float rlen = length(right);
-    float3 _256;
+    float3 _274;
     if (rlen > 9.9999997473787516355514526367188e-05)
     {
-        _256 = right / float3(rlen);
+        _274 = right / float3(rlen);
     }
     else
     {
-        _256 = float3(1.0, 0.0, 0.0);
+        _274 = float3(1.0, 0.0, 0.0);
     }
-    right = _256;
+    right = _274;
     float u_global = (float(seg) + along) / fast::max(float(total_len - 1u), 1.0);
     float taper = smoothstep(0.0, 0.3499999940395355224609375, u_global);
     float half_w = mix(n_a.pos_width.w, n_b.pos_width.w, along) * taper;
     float3 world_pos = p0 + (right * (side * half_w));
-    out.gl_Position = _72.view_proj * float4(world_pos, 1.0);
+    out.gl_Position = _73.view_proj * float4(world_pos, 1.0);
     out.frag_uv = float2(u_global, (side * 0.5) + 0.5);
     float3 rgb = mix(n_a.col_age.xyz, n_b.col_age.xyz, float3(along));
-    out.frag_color = float4(rgb, taper);
+    float col_a = fast::clamp(mix(n_a.col_age.w, n_b.col_age.w, along), 0.0, 1.0);
+    out.frag_color = float4(rgb, taper * col_a);
     out.frag_world_pos = world_pos;
     return out;
 }

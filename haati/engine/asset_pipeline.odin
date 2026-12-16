@@ -3,10 +3,11 @@ package engine
 import "core:os"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:path/filepath"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "base:runtime"
+import catalog "catalog"
 
 // The asset pipeline's READ half: the artifact index, meta/settings reading,
 // artifact path resolution. The WRITE half — scanning, importing, meta
@@ -24,7 +25,6 @@ import "base:runtime"
 // freshness check cheap (no rehash of unchanged files).
 LIBRARY_DIR          :: "library"
 ARTIFACTS_DIR        :: "library/artifacts" // Artifacts/<first 2 hex>/<32-hex key>.bin
-ARTIFACT_DB_PATH     :: "library/artifact_db.json"
 ARTIFACT_DB_BIN_PATH :: "library/artifact_db.bin"
 
 _ARTIFACT_IDX_MAGIC  :: "HTIDX001"
@@ -39,23 +39,62 @@ ImportMeta :: struct {
     settings: any, // typed settings instance (nil = none)
 }
 
-// A typed settings instance from a guid-tagged settings JSON object: zeroed,
-// then the object over the type's reset defaults. Empty `any` when the object
-// carries no known __type_guid.
-_settings_from_value :: proc(v: json.Value, allocator := context.allocator) -> any {
-    obj, is_obj := v.(json.Object)
-    if !is_obj do return {}
-    tg, tok := obj["__type_guid"].(json.String)
+// A typed settings instance directly from binary TLV carrying `"__type_guid"`:
+// zero JSON parse/marshal.
+_settings_from_tlv :: proc(tlv: Scene_TLV, allocator := context.allocator) -> any {
+    tg, tok := tlv_obj_get_string(tlv, "__type_guid")
     if !tok do return {}
-    guid, gerr := uuid.read(string(tg))
+    guid, gerr := uuid.read(tg)
     if gerr != nil do return {}
-    // A type no installed plugin declares is dangling data, not a bug.
     if _, known := get_typeid_by_guid_ok(guid); !known do return {}
+    prev_alloc := context.allocator
     context.allocator = allocator
+    defer context.allocator = prev_alloc
     settings := create_zero_instance_by_guid(guid)
-    unmarshal_value_over_reset(v, settings.data, settings.id)
+    if !tlv_decode_over_reset(tlv, settings.data, settings.id, allocator) {
+        type_cleanup_by_typeid(settings.id, settings.data)
+        free(settings.data, allocator)
+        return {}
+    }
     type_on_validate_by_typeid(settings.id, settings.data)
     return settings
+}
+
+_Meta_Settings_Cache_Entry :: struct {
+    mtime:        i64,
+    size:         i64,
+    has_settings: bool,
+    tlv:          []u8,
+}
+
+@(private = "file") _meta_cache_mu: sync.RW_Mutex
+@(private = "file") _meta_cache: map[string]_Meta_Settings_Cache_Entry
+
+@(private = "file")
+_meta_cache_clear :: proc() {
+    sync.rw_mutex_lock(&_meta_cache_mu)
+    defer sync.rw_mutex_unlock(&_meta_cache_mu)
+    def := runtime.default_allocator()
+    for k, entry in _meta_cache {
+        if len(entry.tlv) > 0 do delete(entry.tlv, def)
+        delete(k, def)
+    }
+    delete(_meta_cache)
+    _meta_cache = nil
+}
+
+asset_pipeline_meta_cache_evict :: proc(source_path: string) {
+    if len(source_path) == 0 do return
+    meta_path := strings.concatenate({source_path, ".meta"}, context.temp_allocator)
+    sync.rw_mutex_lock(&_meta_cache_mu)
+    defer sync.rw_mutex_unlock(&_meta_cache_mu)
+    if _meta_cache == nil do return
+    if meta_path in _meta_cache {
+        k, entry := delete_key(&_meta_cache, meta_path)
+        def := runtime.default_allocator()
+        if len(entry.tlv) > 0 do delete(entry.tlv, def)
+        delete(k, def)
+    }
 }
 
 // The typed settings instance for an asset, allocated on `allocator` (the
@@ -65,24 +104,80 @@ asset_pipeline_get_settings :: proc(source_path: string, allocator := context.al
     // Catalog pipeline: settings are baked into the catalog — no .meta exists
     // in an exported data dir.
     if asset_db.pipeline == .Catalog {
-        guid, gok := asset_db.path_to_guid[source_path]
+        guid, gok := asset_db_get_guid(source_path)
         if !gok do return {}, false
         blob, has := _catalog_settings[guid]
         if !has do return {}, false
-        prev := context.allocator
-        context.allocator = context.temp_allocator
-        root, perr := json.parse(transmute([]u8)blob, .JSON, true)
-        context.allocator = prev
-        if perr != nil do return {}, false
-        settings := _settings_from_value(root, allocator)
+        if !strings.has_prefix(blob, CATALOG_SETTINGS_BIN_MAGIC) {
+            return {}, false
+        }
+        raw_tlv := transmute([]u8)blob[len(CATALOG_SETTINGS_BIN_MAGIC):]
+        settings := _settings_from_tlv(raw_tlv, allocator)
         return settings, settings.data != nil
     }
 
     meta_path := strings.concatenate({source_path, ".meta"}, context.temp_allocator)
+    fi, serr := os.stat(meta_path, context.temp_allocator)
+    if serr != nil do return {}, false
+    mtime := fi.modification_time._nsec
+    fsize := fi.size
+
+    // Fast path: mtime+size-validated RAM TLV cache (zero file read, zero JSON parse).
+    cached_hit := false
+    cached_has := false
+    cached_tlv: []u8 = nil
+    {
+        sync.rw_mutex_shared_lock(&_meta_cache_mu)
+        if ce, ok := _meta_cache[meta_path]; ok && ce.mtime == mtime && ce.size == fsize {
+            cached_hit = true
+            cached_has = ce.has_settings
+            if ce.has_settings && len(ce.tlv) > 0 {
+                cached_tlv = make([]u8, len(ce.tlv), context.temp_allocator)
+                copy(cached_tlv, ce.tlv)
+            }
+        }
+        sync.rw_mutex_shared_unlock(&_meta_cache_mu)
+    }
+    if cached_hit {
+        if !cached_has || len(cached_tlv) == 0 do return {}, false
+        settings := _settings_from_tlv(cached_tlv, allocator)
+        return settings, settings.data != nil
+    }
 
     import_meta := _read_import_meta(meta_path, allocator)
-    if import_meta.guid == "" do return {}, false
-    delete(import_meta.guid)
+    if import_meta.guid == "" {
+        if import_meta.importer != "" do delete(import_meta.importer, allocator)
+        return {}, false
+    }
+    delete(import_meta.guid, allocator)
+    if import_meta.importer != "" do delete(import_meta.importer, allocator)
+
+    // Populate RAM TLV cache on default_allocator (freed cleanly in `_catalog_pipeline_reset`).
+    def := runtime.default_allocator()
+    new_entry := _Meta_Settings_Cache_Entry{
+        mtime        = mtime,
+        size         = fsize,
+        has_settings = import_meta.settings.data != nil,
+    }
+    cache_ok := !new_entry.has_settings
+    if new_entry.has_settings {
+        guid_str := uuid.to_string(get_guid_by_typeid(import_meta.settings.id), context.temp_allocator)
+        if enc, eok := tlv_encode_any(import_meta.settings.data, import_meta.settings.id, def, "__type_guid", guid_str); eok {
+            new_entry.tlv = enc
+            cache_ok = true
+        }
+    }
+    if cache_ok {
+        sync.rw_mutex_lock(&_meta_cache_mu)
+        if _meta_cache == nil do _meta_cache = make(map[string]_Meta_Settings_Cache_Entry, 64, def)
+        if meta_path in _meta_cache {
+            old_k, old_e := delete_key(&_meta_cache, meta_path)
+            if len(old_e.tlv) > 0 do delete(old_e.tlv, def)
+            delete(old_k, def)
+        }
+        _meta_cache[strings.clone(meta_path, def)] = new_entry
+        sync.rw_mutex_unlock(&_meta_cache_mu)
+    }
 
     return import_meta.settings, import_meta.settings.data != nil
 }
@@ -91,7 +186,9 @@ asset_pipeline_get_settings :: proc(source_path: string, allocator := context.al
 _catalog_settings: map[uuid.Identifier]string
 
 _catalog_settings_set :: proc(guid: uuid.Identifier, blob: string) {
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
     if _catalog_settings == nil do _catalog_settings = make(map[uuid.Identifier]string)
     if old, has := _catalog_settings[guid]; has do delete(old)
     _catalog_settings[guid] = strings.clone(blob)
@@ -108,6 +205,7 @@ _Artifact_Entry :: struct {
     settings:   string, // 16-hex settings hash (owned)
 }
 
+@(private = "file") _artifact_index_mu: sync.RW_Mutex
 @(private = "file") _artifact_index: map[uuid.Identifier]_Artifact_Entry
 @(private = "file") _artifact_index_loaded: bool
 @(private = "file") _artifact_index_dirty: bool
@@ -118,11 +216,15 @@ artifact_index_load_binary :: proc(path: string = ARTIFACT_DB_BIN_PATH) -> bool 
     _artifact_index_ensure()
     data, err := os.read_entire_file(path, context.temp_allocator)
     if err != nil do return false
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
     return _artifact_index_load_bin_bytes(data)
 }
 
 artifact_index_save_binary :: proc(path: string = ARTIFACT_DB_BIN_PATH) -> bool {
     _artifact_index_ensure()
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_shared_unlock(&_artifact_index_mu)
     return _artifact_index_save_bin(path)
 }
 
@@ -132,11 +234,26 @@ _artifact_index_load_bin_bytes :: proc(data: []u8) -> bool {
     r := _Bin_Reader{buf = data, pos = 8}
     ver, ok_v := _br_u32(&r)
     cnt, ok_c := _br_u32(&r)
-    if !ok_v || !ok_c || ver != _ARTIFACT_IDX_VER do return false
+    // Minimum per-entry bytes: 16B guid + 4*8B stamps + 2*4B string lens = 56B.
+    max_possible := u64(len(data) - r.pos) / 56
+    if !ok_v || !ok_c || ver != _ARTIFACT_IDX_VER || u64(cnt) > max_possible do return false
 
+    def_alloc := runtime.default_allocator()
     prev_alloc := context.allocator
-    context.allocator = runtime.default_allocator()
+    context.allocator = def_alloc
     defer context.allocator = prev_alloc
+
+    // Decode into a staged local map first so a truncated/corrupt file never leaves
+    // half-populated entries inside `_artifact_index`.
+    staged := make(map[uuid.Identifier]_Artifact_Entry, int(cnt), def_alloc)
+    committed := false
+    defer if !committed {
+        for _, se in staged {
+            delete(se.artifact, def_alloc)
+            delete(se.settings, def_alloc)
+        }
+        delete(staged)
+    }
 
     for _ in 0 ..< cnt {
         guid_g, ok_g := _br_guid(&r)
@@ -144,27 +261,36 @@ _artifact_index_load_bin_bytes :: proc(data: []u8) -> bool {
         size, ok_sz := _br_i64(&r)
         meta_mtime, ok_mmt := _br_i64(&r)
         meta_size, ok_msz := _br_i64(&r)
-        art, ok_art := _br_str(&r, runtime.default_allocator())
+        art, ok_art := _br_str(&r, def_alloc)
         if !ok_g || !ok_mt || !ok_sz || !ok_mmt || !ok_msz || !ok_art {
-            if ok_art do delete(art)
+            if ok_art do delete(art, def_alloc)
             return false
         }
-        settings, ok_set := _br_str(&r, runtime.default_allocator())
+        settings, ok_set := _br_str(&r, def_alloc)
         if !ok_set {
-            delete(art)
+            delete(art, def_alloc)
             return false
         }
-        if len(art) < 2 {
-            delete(art)
-            delete(settings)
+        art_valid := len(art) >= 2 && len(art) <= 64
+        if art_valid {
+            for b in transmute([]u8)art {
+                if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+                    art_valid = false
+                    break
+                }
+            }
+        }
+        if !art_valid {
+            delete(art, def_alloc)
+            delete(settings, def_alloc)
             continue
         }
         gid := uuid.Identifier(guid_g)
-        if old, has := _artifact_index[gid]; has {
-            delete(old.artifact)
-            delete(old.settings)
+        if old, has := staged[gid]; has {
+            delete(old.artifact, def_alloc)
+            delete(old.settings, def_alloc)
         }
-        _artifact_index[gid] = _Artifact_Entry{
+        staged[gid] = _Artifact_Entry{
             artifact   = art,
             mtime      = mtime,
             size       = size,
@@ -173,6 +299,16 @@ _artifact_index_load_bin_bytes :: proc(data: []u8) -> bool {
             settings   = settings,
         }
     }
+
+    for gid, se in staged {
+        if old, has := _artifact_index[gid]; has {
+            delete(old.artifact, def_alloc)
+            delete(old.settings, def_alloc)
+        }
+        _artifact_index[gid] = se
+    }
+    delete(staged)
+    committed = true
     return true
 }
 
@@ -193,73 +329,84 @@ _artifact_index_save_bin :: proc(path: string = ARTIFACT_DB_BIN_PATH) -> bool {
     }
     if path == ARTIFACT_DB_BIN_PATH {
         os.make_directory(LIBRARY_DIR)
+    } else {
+        catalog.ensure_parent_dirs(path)
     }
-    return os.write_entire_file(path, w.buf[:]) == nil
+    return os_write_file_atomic(path, w.buf[:])
 }
 
 // Lazy so every consumer works with no init wiring — the game binary loads
 // artifacts through the same index the editor wrote.
 _artifact_index_ensure :: proc() {
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    loaded := _artifact_index_loaded
+    sync.rw_mutex_shared_unlock(&_artifact_index_mu)
+    if loaded do return
+
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
     if _artifact_index_loaded do return
     _artifact_index_loaded = true
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
-    _artifact_index = make(map[uuid.Identifier]_Artifact_Entry)
-
-    if bdata, berr := os.read_entire_file(ARTIFACT_DB_BIN_PATH, context.temp_allocator); berr == nil {
-        if _artifact_index_load_bin_bytes(bdata) {
-            return
-        }
+    defer context.allocator = prev_alloc
+    if _artifact_index == nil {
+        _artifact_index = make(map[uuid.Identifier]_Artifact_Entry)
     }
 
-    // Legacy JSON fallback for existing workspaces; next save writes `artifact_db.bin`.
-    data, read_err := os.read_entire_file(ARTIFACT_DB_PATH, context.temp_allocator)
-    if read_err != nil do return
-    raw: map[string]_Artifact_Entry
-    if json.unmarshal(data, &raw, allocator = context.temp_allocator) != nil do return
-    for guid_str, e in raw {
-        guid, perr := uuid.read(guid_str)
-        if perr != nil || len(e.artifact) < 2 do continue
-        _artifact_index[guid] = _Artifact_Entry{
-            artifact   = strings.clone(e.artifact),
-            mtime      = e.mtime,
-            size       = e.size,
-            meta_mtime = e.meta_mtime,
-            meta_size  = e.meta_size,
-            settings   = strings.clone(e.settings),
-        }
+    if bdata, berr := os.read_entire_file(ARTIFACT_DB_BIN_PATH, context.temp_allocator); berr == nil {
+        _ = _artifact_index_load_bin_bytes(bdata)
     }
 }
 
-// The current entry for a guid — strings are BORROWED views into the index
-// (valid until the entry is replaced). The import driver's freshness check.
+// The current entry for a guid — strings are temp-allocated copies safe across concurrent updates.
 _artifact_index_lookup :: proc(guid: uuid.Identifier) -> (entry: _Artifact_Entry, ok: bool) {
     _artifact_index_ensure()
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_shared_unlock(&_artifact_index_mu)
     e, has := _artifact_index[guid]
-    return e, has
+    if !has do return {}, false
+    e.artifact = strings.clone(e.artifact, context.temp_allocator)
+    e.settings = strings.clone(e.settings, context.temp_allocator)
+    return e, true
 }
 
 _artifact_index_batch_set :: proc(on: bool) {
+    sync.rw_mutex_lock(&_artifact_index_mu)
     _artifact_index_batch = on
+    sync.rw_mutex_unlock(&_artifact_index_mu)
 }
 
 _artifact_index_set :: proc(guid: uuid.Identifier, key: string, mtime, size: i64, settings_hex: string, meta_mtime: i64 = 0, meta_size: i64 = 0) {
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
+    if _artifact_index == nil {
+        _artifact_index = make(map[uuid.Identifier]_Artifact_Entry)
+    }
+    // Clone BEFORE freeing old entry so callers passing a view of old.artifact never UAF.
+    new_art := strings.clone(key)
+    new_set := strings.clone(settings_hex)
     if old, has := _artifact_index[guid]; has {
         delete(old.artifact)
         delete(old.settings)
     }
     _artifact_index[guid] = _Artifact_Entry{
-        artifact   = strings.clone(key),
+        artifact   = new_art,
         mtime      = mtime,
         size       = size,
         meta_mtime = meta_mtime,
         meta_size  = meta_size,
-        settings   = strings.clone(settings_hex),
+        settings   = new_set,
     }
     _artifact_index_dirty = true
 }
 
 _artifact_index_save :: proc() {
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
     if !_artifact_index_dirty || _artifact_index_batch do return
     _artifact_index_dirty = false
     _ = _artifact_index_save_bin(ARTIFACT_DB_BIN_PATH)
@@ -268,7 +415,11 @@ _artifact_index_save :: proc() {
 // Drops entries whose asset no longer exists, so the artifact sweep below can
 // collect their files. Editor-only in practice (the game has no full db walk).
 _artifact_index_prune :: proc() {
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator() // index strings live there
+    defer context.allocator = prev_alloc
     to_drop := make([dynamic]uuid.Identifier, context.temp_allocator)
     for guid in _artifact_index {
         if _, has := asset_db.guid_to_path[guid]; !has {
@@ -293,7 +444,11 @@ _artifact_dir := ARTIFACTS_DIR
 @(private = "file") _artifact_dir_owned: bool
 
 _artifact_dir_set :: proc(dir: string) {
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
     if _artifact_dir_owned do delete(_artifact_dir)
     _artifact_dir = strings.clone(dir)
     _artifact_dir_owned = true
@@ -303,15 +458,37 @@ _artifact_dir_set :: proc(dir: string) {
 // tree, baked settings gone. Called from asset_db_shutdown so a later live
 // init (tests, editor after a catalog-pipeline tool run) starts clean.
 _catalog_pipeline_reset :: proc() {
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
     if _artifact_dir_owned {
         delete(_artifact_dir)
         _artifact_dir = ARTIFACTS_DIR
         _artifact_dir_owned = false
     }
+    for _, e in _artifact_index {
+        delete(e.artifact)
+        delete(e.settings)
+    }
+    delete(_artifact_index)
+    _artifact_index = nil
+    _artifact_index_loaded = false
+    _artifact_index_dirty = false
+    _artifact_index_batch = false
     for _, blob in _catalog_settings do delete(blob)
     delete(_catalog_settings)
     _catalog_settings = nil
+    _meta_cache_clear()
+}
+
+@(private = "file")
+_artifact_key_path_locked :: proc(key: string, allocator := context.allocator) -> string {
+    if len(key) < 2 {
+        return strings.clone("", allocator)
+    }
+    return fmt.aprintf("%s/%s/%s.bin", _artifact_dir, key[:2], key, allocator = allocator)
 }
 
 // "library/artifacts/<first 2 hex>/<key>.bin" — Unity's fan-out layout.
@@ -319,19 +496,13 @@ _artifact_key_path :: proc(key: string, allocator := context.allocator) -> strin
     if len(key) < 2 {
         return strings.clone("", allocator)
     }
-    return fmt.aprintf("%s/%s/%s.bin", _artifact_dir, key[:2], key, allocator = allocator)
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_shared_unlock(&_artifact_index_mu)
+    return _artifact_key_path_locked(key, allocator)
 }
 
 _ensure_artifact_dir :: proc(artifact_path: string) {
-    // Create every missing segment — os.make_directory is non-recursive, so a
-    // bare "library/artifacts" fails outright when "library" itself is absent
-    // (fresh checkout, cleaned workspace).
-    dir := filepath.dir(artifact_path)
-    for i := 0; i <= len(dir); i += 1 {
-        if i == len(dir) || dir[i] == '/' {
-            if i > 0 do os.make_directory(dir[:i])
-        }
-    }
+    catalog.ensure_parent_dirs(artifact_path)
 }
 
 // Garbage collection: an artifact file no index entry references is dead —
@@ -340,9 +511,14 @@ _ensure_artifact_dir :: proc(artifact_path: string) {
 // ("<key>_m<i>.bin" mesh parts, "<key>_a<i>.bin" baked clips) live and die
 // with their primary key.
 _cleanup_stale_artifacts :: proc() {
-    referenced := make(map[string]bool, len(_artifact_index), context.temp_allocator)
-    for _, e in _artifact_index {
-        referenced[e.artifact] = true
+    referenced: map[string]bool
+    {
+        sync.rw_mutex_shared_lock(&_artifact_index_mu)
+        referenced = make(map[string]bool, len(_artifact_index), context.temp_allocator)
+        for _, e in _artifact_index {
+            referenced[strings.clone(e.artifact, context.temp_allocator)] = true
+        }
+        sync.rw_mutex_shared_unlock(&_artifact_index_mu)
     }
 
     removed := 0
@@ -386,8 +562,10 @@ _cleanup_stale_artifacts :: proc() {
 // owned string — empty (still owned) when the asset has no artifact.
 _artifact_path :: proc(guid: uuid.Identifier) -> string {
     _artifact_index_ensure()
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_shared_unlock(&_artifact_index_mu)
     if e, has := _artifact_index[guid]; has {
-        return _artifact_key_path(e.artifact)
+        return _artifact_key_path_locked(e.artifact)
     }
     return strings.clone("")
 }
@@ -396,6 +574,8 @@ _artifact_path :: proc(guid: uuid.Identifier) -> string {
 // Temp-allocated.
 asset_pipeline_artifact_key :: proc(guid: Asset_GUID) -> (key: string, ok: bool) {
     _artifact_index_ensure()
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_shared_unlock(&_artifact_index_mu)
     if e, has := _artifact_index[uuid.Identifier(guid)]; has {
         return strings.clone(e.artifact, context.temp_allocator), true
     }
@@ -407,20 +587,31 @@ asset_pipeline_artifact_key :: proc(guid: Asset_GUID) -> (key: string, ok: bool)
 // Stamps stay zero: they only feed the import freshness check, and imports
 // are refused under the catalog pipeline.
 _artifact_index_seed :: proc(guid: uuid.Identifier, key: string) {
+    sync.rw_mutex_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_unlock(&_artifact_index_mu)
     _artifact_index_loaded = true
+    def_alloc := runtime.default_allocator()
     if _artifact_index == nil {
-        context.allocator = runtime.default_allocator()
-        _artifact_index = make(map[uuid.Identifier]_Artifact_Entry)
+        _artifact_index = make(map[uuid.Identifier]_Artifact_Entry, def_alloc)
     }
-    _artifact_index_set(guid, key, 0, 0, "")
-    _artifact_index_dirty = false // seeded entries never write back to disk
+    new_art := strings.clone(key, def_alloc)
+    if old, has := _artifact_index[guid]; has {
+        delete(old.artifact, def_alloc)
+        delete(old.settings, def_alloc)
+    }
+    _artifact_index[guid] = _Artifact_Entry{
+        artifact = new_art,
+    }
+    // Seeded entries never mark `_artifact_index_dirty` and never clear a real dirty bit.
 }
 
 // Public resolve for tooling (thumbnail/preview caches). Temp-allocated path.
 asset_pipeline_artifact_path :: proc(guid: Asset_GUID) -> (path: string, ok: bool) {
     _artifact_index_ensure()
+    sync.rw_mutex_shared_lock(&_artifact_index_mu)
+    defer sync.rw_mutex_shared_unlock(&_artifact_index_mu)
     if e, has := _artifact_index[uuid.Identifier(guid)]; has && len(e.artifact) >= 2 {
-        return _artifact_key_path(e.artifact, context.temp_allocator), true
+        return _artifact_key_path_locked(e.artifact, context.temp_allocator), true
     }
     return "", false
 }
@@ -439,11 +630,16 @@ asset_pipeline_add_reimport_hook :: proc(hook: Reimport_Hook) {
     for existing in _reimport_hooks {
         if existing == hook do return
     }
+    prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
     append(&_reimport_hooks, hook)
 }
 
 _notify_reimported :: proc(guid: uuid.Identifier) {
+    if p, ok := asset_db_get_path(guid); ok {
+        asset_pipeline_meta_cache_evict(p)
+    }
     for hook in _reimport_hooks do hook(Asset_GUID(guid))
 }
 
@@ -463,31 +659,27 @@ asset_pipeline_request_import :: proc(source_path: string, force: bool) -> bool 
     return _import_request(source_path, force)
 }
 
-// guid is cloned (caller deletes), the settings instance lives on `allocator`
-// (materialized from the settings object's __type_guid — no importer registry).
+// All fields (`guid`, `importer`, `settings`) live uniformly on `allocator`.
 _read_import_meta :: proc(meta_path: string, allocator := context.temp_allocator) -> ImportMeta {
     data, read_err := os.read_entire_file(meta_path, context.temp_allocator)
     if read_err != nil do return {}
 
-    prev := context.allocator
-    context.allocator = context.temp_allocator
-    root, perr := json.parse(data, .JSON, true)
-    context.allocator = prev
-    if perr != nil do return {}
-    obj, is_obj := root.(json.Object)
-    if !is_obj do return {}
+    root_tlv, kv_ok := catalog.kv_to_tlv(data, context.temp_allocator)
+    if !kv_ok do return {}
 
-    guid_v, g_ok := obj["guid"].(json.String)
-    if !g_ok || string(guid_v) == "" do return {}
+    guid_s, g_ok := tlv_obj_get_string(root_tlv, "guid")
+    if !g_ok || guid_s == "" do return {}
     importer := ""
-    if imp_v, i_ok := obj["importer"].(json.String); i_ok do importer = string(imp_v)
+    if imp_s, i_ok := tlv_obj_get_string(root_tlv, "importer"); i_ok && imp_s != "" {
+        importer = strings.clone(imp_s, allocator)
+    }
 
     meta := ImportMeta{
-        guid     = strings.clone(string(guid_v)),
+        guid     = strings.clone(guid_s, allocator),
         importer = importer,
     }
-    if sv, has := obj["settings"]; has {
-        meta.settings = _settings_from_value(sv, allocator)
+    if s_tlv, has := tlv_obj_get_field(root_tlv, "settings"); has && len(s_tlv) > 0 && _TLV_Tag(s_tlv[0]) != .Null {
+        meta.settings = _settings_from_tlv(s_tlv, allocator)
     }
     return meta
 }

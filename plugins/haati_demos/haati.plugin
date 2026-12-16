@@ -1,0 +1,5 @@
+name = haati_demos
+guid = a7f3c812-4d91-4b28-9e63-1c8a50f2d941
+description = Optional Haati Demo & Validation Suite: Proving Ground Districts 0-4, SDF Slime Lens Test Ball, GI/CSG Lighting Torture Chambers, and sample showcase assets.
+dependencies = cad_csg, physics3d, physics_sdf
+editor_only = true

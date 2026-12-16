@@ -74,15 +74,16 @@ ddgi_collect_emissive_samples :: proc(cam_pos: [3]f32, out: ^[dynamic]DDGI_Emiss
 // 32-byte AVX2-aligned single-slab 8-wide SIMD-padded SoA layout for analytical OBB evaluation on CPU.
 @(private = "file")
 _SDF_OBB_SoA :: struct {
-	slab:         []u8,
-	cap_padded:   int,
-	count:        int,
-	padded_count: int,
-	cx, cy, cz:   []f32,
-	ex, ey, ez:   []f32,
+	slab:              []u8,
+	cap_padded:        int,
+	count:             int,
+	padded_count:      int,
+	cx, cy, cz:        []f32,
+	ex, ey, ez:        []f32,
 	axx, axy, axz, hx: []f32,
 	ayx, ayy, ayz, hy: []f32,
 	azx, azy, azz, hz: []f32,
+	ellipsoid_indices: [dynamic]int,
 }
 
 // 32-byte AVX2-aligned single-slab per-plane SoA layout for 8-wide SIMD convex hull evaluation on CPU.
@@ -189,11 +190,12 @@ world_sdf_mark_dirty :: proc() {
 	_world_sdf.burst_debounce_frames = 0
 }
 
-// True when the 2-cascade World SDF has an initial build or dirty/debounced rebuild pending.
+// True when the 2-cascade World SDF has an initial build, dirty/debounced rebuild, or unbaked GPU cascade pending.
 world_sdf_has_pending_work :: proc() -> bool {
 	sdf_needed := (graphics_settings.world_sdf_enabled && graphics_settings.dfao_intensity > 1e-4) || gi_any_sdf_gi_is_active()
 	if !sdf_needed do return false
-	return !_world_sdf.has_init || _world_sdf.dirty || _world_sdf.explicit_dirty || _world_sdf.geom_pending_dirty || _world_sdf.burst_pending_dirty
+	gpu_cascades_pending := gfx.device() != nil && (!_world_sdf.has_origins[0] || !_world_sdf.has_origins[1])
+	return !_world_sdf.has_init || _world_sdf.dirty || _world_sdf.explicit_dirty || _world_sdf.geom_pending_dirty || _world_sdf.burst_pending_dirty || gpu_cascades_pending
 }
 
 world_sdf_mark_dirty_debounced :: proc(delay_frames: int = 12) {
@@ -209,8 +211,69 @@ world_sdf_burst_debounce_remaining :: proc() -> int {
 	return _world_sdf.burst_debounce_frames
 }
 
+// Generic extension hooks so optional plugins (e.g., `haati_demos` SDFTestBall)
+// can inject dynamic GI emitters and react to `world_sdf_reset()` without
+// polluting core `haati/engine` with demo components.
+World_SDF_Emitter_Hook :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen_Emitter)
+World_SDF_Reset_Hook   :: proc()
+
+@(private = "file") _world_sdf_emitter_hooks: [16]World_SDF_Emitter_Hook
+@(private = "file") _world_sdf_emitter_hook_count: int
+@(private = "file") _world_sdf_reset_hooks: [16]World_SDF_Reset_Hook
+@(private = "file") _world_sdf_reset_hook_count: int
+
+world_sdf_register_emitter_hook :: proc(fn: World_SDF_Emitter_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _world_sdf_emitter_hook_count {
+		if _world_sdf_emitter_hooks[i] == fn do return
+	}
+	if _world_sdf_emitter_hook_count < len(_world_sdf_emitter_hooks) {
+		_world_sdf_emitter_hooks[_world_sdf_emitter_hook_count] = fn
+		_world_sdf_emitter_hook_count += 1
+	}
+}
+
+world_sdf_unregister_emitter_hook :: proc(fn: World_SDF_Emitter_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _world_sdf_emitter_hook_count {
+		if _world_sdf_emitter_hooks[i] == fn {
+			_world_sdf_emitter_hook_count -= 1
+			_world_sdf_emitter_hooks[i] = _world_sdf_emitter_hooks[_world_sdf_emitter_hook_count]
+			_world_sdf_emitter_hooks[_world_sdf_emitter_hook_count] = nil
+			return
+		}
+	}
+}
+
+world_sdf_register_reset_hook :: proc(fn: World_SDF_Reset_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _world_sdf_reset_hook_count {
+		if _world_sdf_reset_hooks[i] == fn do return
+	}
+	if _world_sdf_reset_hook_count < len(_world_sdf_reset_hooks) {
+		_world_sdf_reset_hooks[_world_sdf_reset_hook_count] = fn
+		_world_sdf_reset_hook_count += 1
+	}
+}
+
+world_sdf_unregister_reset_hook :: proc(fn: World_SDF_Reset_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _world_sdf_reset_hook_count {
+		if _world_sdf_reset_hooks[i] == fn {
+			_world_sdf_reset_hook_count -= 1
+			_world_sdf_reset_hooks[i] = _world_sdf_reset_hooks[_world_sdf_reset_hook_count]
+			_world_sdf_reset_hooks[_world_sdf_reset_hook_count] = nil
+			return
+		}
+	}
+}
+
 world_sdf_reset :: proc() {
-	_sdf_test_balls_reset_runtime()
+	for hi in 0 ..< _world_sdf_reset_hook_count {
+		if fn := _world_sdf_reset_hooks[hi]; fn != nil {
+			fn()
+		}
+	}
 	alloc := runtime.default_allocator()
 	delete(_world_sdf.obbs)
 	delete(_world_sdf.hulls)
@@ -244,7 +307,8 @@ world_sdf_reset :: proc() {
 	gfx.sdfgi_reset_gpu_state()
 }
 
-// Analytical signed distance + outward unit gradient to one oriented bounding box.
+// Analytical signed distance + outward unit gradient to one oriented primitive
+// (`center_pad.w > 0.5` = ellipsoid/sphere, otherwise oriented box).
 world_sdf_eval_obb_grad :: proc(p: [3]f32, obb: gfx.SDF_OBB) -> (dist: f32, grad: [3]f32) {
 	rel := p - obb.center_pad.xyz
 	ax := obb.axis_x_hx.xyz
@@ -255,6 +319,28 @@ world_sdf_eval_obb_grad :: proc(p: [3]f32, obb: gfx.SDF_OBB) -> (dist: f32, grad
 		max(obb.axis_x_hx.w, f32(0.02)),
 		max(obb.axis_y_hy.w, f32(0.02)),
 		max(obb.axis_z_hz.w, f32(0.02)),
+	}
+	if obb.center_pad.w > 0.5 {
+		if abs(he.x - he.y) < 1e-3 && abs(he.x - he.z) < 1e-3 {
+			ql := linalg.length(q)
+			ln := ql > 1e-6 ? (q / ql) : [3]f32{0, 1, 0}
+			wn := ax * ln.x + ay * ln.y + az * ln.z
+			grad = linalg.length2(wn) > 1e-8 ? linalg.normalize0(wn) : [3]f32{0, 1, 0}
+			dist = ql - he.x
+			return
+		}
+		qn := [3]f32{q.x / he.x, q.y / he.y, q.z / he.z}
+		qg := [3]f32{qn.x / he.x, qn.y / he.y, qn.z / he.z}
+		k0 := linalg.length(qn)
+		k1 := linalg.length(qg)
+		if k0 <= 1e-6 || k1 <= 1e-6 {
+			return -min(he.x, min(he.y, he.z)), [3]f32{0, 1, 0}
+		}
+		ln := qg / k1
+		wn := ax * ln.x + ay * ln.y + az * ln.z
+		grad = linalg.length2(wn) > 1e-8 ? linalg.normalize0(wn) : [3]f32{0, 1, 0}
+		dist = k0 * (k0 - 1.0) / k1
+		return
 	}
 	d := [3]f32{abs(q.x) - he.x, abs(q.y) - he.y, abs(q.z) - he.z}
 	max_d := max(d.x, max(d.y, d.z))
@@ -278,7 +364,7 @@ world_sdf_eval_obb_grad :: proc(p: [3]f32, obb: gfx.SDF_OBB) -> (dist: f32, grad
 	return
 }
 
-// Analytical signed distance to one oriented bounding box (`< 0` inside).
+// Analytical signed distance to one oriented primitive (`< 0` inside).
 world_sdf_eval_obb :: proc(p: [3]f32, obb: gfx.SDF_OBB) -> f32 {
 	rel := p - obb.center_pad.xyz
 	q := [3]f32{
@@ -290,6 +376,19 @@ world_sdf_eval_obb :: proc(p: [3]f32, obb: gfx.SDF_OBB) -> f32 {
 		max(obb.axis_x_hx.w, f32(0.02)),
 		max(obb.axis_y_hy.w, f32(0.02)),
 		max(obb.axis_z_hz.w, f32(0.02)),
+	}
+	if obb.center_pad.w > 0.5 {
+		if abs(he.x - he.y) < 1e-3 && abs(he.x - he.z) < 1e-3 {
+			return linalg.length(q) - he.x
+		}
+		qn := [3]f32{q.x / he.x, q.y / he.y, q.z / he.z}
+		qg := [3]f32{qn.x / he.x, qn.y / he.y, qn.z / he.z}
+		k0 := linalg.length(qn)
+		k1 := linalg.length(qg)
+		if k0 <= 1e-6 || k1 <= 1e-6 {
+			return -min(he.x, min(he.y, he.z))
+		}
+		return k0 * (k0 - 1.0) / k1
 	}
 	d := [3]f32{abs(q.x) - he.x, abs(q.y) - he.y, abs(q.z) - he.z}
 	out_vec := [3]f32{max(d.x, f32(0)), max(d.y, f32(0)), max(d.z, f32(0))}
@@ -337,6 +436,9 @@ _world_sdf_destroy_simd_soa :: proc() {
 	if len(s.slab) > 0 {
 		mem.free_bytes(s.slab, runtime.default_allocator())
 	}
+	if s.ellipsoid_indices != nil {
+		delete(s.ellipsoid_indices)
+	}
 	s^ = {}
 	ps := &_world_sdf.plane_soa
 	if len(ps.slab) > 0 {
@@ -376,18 +478,32 @@ _world_sdf_sync_simd_soa :: proc() {
 		s.axx = fp[6  * st : 6  * st + padded]; s.axy = fp[7  * st : 7  * st + padded]; s.axz = fp[8  * st : 8  * st + padded]; s.hx = fp[9  * st : 9  * st + padded]
 		s.ayx = fp[10 * st : 10 * st + padded]; s.ayy = fp[11 * st : 11 * st + padded]; s.ayz = fp[12 * st : 12 * st + padded]; s.hy = fp[13 * st : 13 * st + padded]
 		s.azx = fp[14 * st : 14 * st + padded]; s.azy = fp[15 * st : 15 * st + padded]; s.azz = fp[16 * st : 16 * st + padded]; s.hz = fp[17 * st : 17 * st + padded]
+		clear(&s.ellipsoid_indices)
 		for i in 0 ..< n {
 			b := _world_sdf.obbs[i]
 			hx := max(b.axis_x_hx.w, f32(0.02))
 			hy := max(b.axis_y_hy.w, f32(0.02))
 			hz := max(b.axis_z_hz.w, f32(0.02))
-			s.cx[i]  = b.center_pad.x; s.cy[i]  = b.center_pad.y; s.cz[i]  = b.center_pad.z
 			s.ex[i]  = abs(b.axis_x_hx.x) * b.axis_x_hx.w + abs(b.axis_y_hy.x) * b.axis_y_hy.w + abs(b.axis_z_hz.x) * b.axis_z_hz.w
 			s.ey[i]  = abs(b.axis_x_hx.y) * b.axis_x_hx.w + abs(b.axis_y_hy.y) * b.axis_y_hy.w + abs(b.axis_z_hz.y) * b.axis_z_hz.w
 			s.ez[i]  = abs(b.axis_x_hx.z) * b.axis_x_hx.w + abs(b.axis_y_hy.z) * b.axis_y_hy.w + abs(b.axis_z_hz.z) * b.axis_z_hz.w
-			s.axx[i] = b.axis_x_hx.x;  s.axy[i] = b.axis_x_hx.y;  s.axz[i] = b.axis_x_hx.z; s.hx[i] = hx
-			s.ayx[i] = b.axis_y_hy.x;  s.ayy[i] = b.axis_y_hy.y;  s.ayz[i] = b.axis_y_hy.z; s.hy[i] = hy
-			s.azx[i] = b.axis_z_hz.x;  s.azy[i] = b.axis_z_hz.y;  s.azz[i] = b.axis_z_hz.z; s.hz[i] = hz
+			if b.center_pad.w > 0.5 {
+				// Ellipsoid/sphere primitives are evaluated analytically in `world_sdf_eval_obbs_simd8`;
+				// park the box SIMD lane at infinity so box corners never pollute the distance field.
+				if s.ellipsoid_indices == nil {
+					s.ellipsoid_indices = make([dynamic]int, 0, 8, def_a)
+				}
+				append(&s.ellipsoid_indices, i)
+				s.cx[i]  = 1e9; s.cy[i]  = 1e9; s.cz[i]  = 1e9
+				s.axx[i] = 1;   s.axy[i] = 0;   s.axz[i] = 0; s.hx[i] = 0.02
+				s.ayx[i] = 0;   s.ayy[i] = 1;   s.ayz[i] = 0; s.hy[i] = 0.02
+				s.azx[i] = 0;   s.azy[i] = 0;   s.azz[i] = 1; s.hz[i] = 0.02
+			} else {
+				s.cx[i]  = b.center_pad.x; s.cy[i]  = b.center_pad.y; s.cz[i]  = b.center_pad.z
+				s.axx[i] = b.axis_x_hx.x;  s.axy[i] = b.axis_x_hx.y;  s.axz[i] = b.axis_x_hx.z; s.hx[i] = hx
+				s.ayx[i] = b.axis_y_hy.x;  s.ayy[i] = b.axis_y_hy.y;  s.ayz[i] = b.axis_y_hy.z; s.hy[i] = hy
+				s.azx[i] = b.axis_z_hz.x;  s.azy[i] = b.axis_z_hz.y;  s.azz[i] = b.axis_z_hz.z; s.hz[i] = hz
+			}
 		}
 		for i in n ..< padded {
 			s.cx[i]  = 1e9; s.cy[i]  = 1e9; s.cz[i]  = 1e9
@@ -471,8 +587,16 @@ world_sdf_eval_obbs_simd8 :: proc(p: [3]f32) -> f32 {
 	}
 
 	in_min := simd.reduce_min(best_in)
-	if in_min < 0.0 do return in_min
-	return min(f32(100.0), math.sqrt(max(simd.reduce_min(best_out_sq), f32(0.0))))
+	best_box := in_min < 0.0 ? in_min : min(f32(100.0), math.sqrt(max(simd.reduce_min(best_out_sq), f32(0.0))))
+	if len(s.ellipsoid_indices) > 0 {
+		for ei in s.ellipsoid_indices {
+			if ei >= 0 && ei < len(_world_sdf.obbs) {
+				ed := world_sdf_eval_obb(p, _world_sdf.obbs[ei])
+				if ed < best_box do best_box = ed
+			}
+		}
+	}
+	return best_box
 }
 
 // Evaluates a convex polyhedron hull across 8-wide SIMD plane slices from `_world_sdf.plane_soa`.
@@ -665,99 +789,6 @@ world_sdf_query_distance_and_grad :: proc(p: [3]f32) -> (dist: f32, grad: [3]f32
 	return world_sdf_eval_primitives_analytical(p, _world_sdf.obbs[:], _world_sdf.hulls[:], _world_sdf.planes[:], _world_sdf.cuts[:])
 }
 
-// Pushes a DDGI probe out of solid walls along the SDF gradient up to `max_offset`.
-// Returns `trapped_inside = true` when the probe remains buried deeper than `-0.10m`.
-world_sdf_relocate_probe :: proc(pos: [3]f32, max_offset: f32) -> (new_pos: [3]f32, trapped_inside: bool) {
-	new_pos = pos
-	if len(_world_sdf.obbs) == 0 && len(_world_sdf.hulls) == 0 {
-		return pos, false
-	}
-	target_clear := f32(0.18)
-	cur := pos
-	for _ in 0 ..< 3 {
-		d, grad := world_sdf_query_distance_and_grad(cur)
-		if d >= target_clear do break
-		push := min(target_clear - d + 0.02, max_offset)
-		cand := cur + grad * push
-		delta := cand - pos
-		d2 := linalg.dot(delta, delta)
-		if d2 > max_offset * max_offset && d2 > 1e-10 {
-			cand = pos + delta * (max_offset / math.sqrt(d2))
-		}
-		cur = cand
-	}
-	d_final, _ := world_sdf_query_distance_and_grad(cur)
-	if d_final < -0.10 {
-		return pos, true
-	}
-	return cur, false
-}
-
-@(private = "file")
-_world_sdf_eval_smart_safe :: proc(q: [3]f32) -> f32 {
-	best := f32(100.0)
-	if len(_world_sdf.hulls) > 0 {
-		best = world_sdf_eval_primitives(q, nil, _world_sdf.hulls[:], _world_sdf.planes[:])
-	}
-	if len(_world_sdf.obbs) > 0 {
-		d_obb := world_sdf_eval_primitives(q, _world_sdf.obbs[:], nil, nil)
-		// Only apply static OBBs near surface walls; deep negative interior belongs to hollow room AABBs.
-		if d_obb > -0.55 {
-			best = min(best, d_obb)
-		}
-	}
-	return best
-}
-
-// Computes an exact shader-visible world-space relocation offset pushing wall-grazing
-// DDGI probes up to `max_offset` meters into open room air while ignoring hollow OBB interiors.
-world_sdf_smart_probe_offset :: proc(pos: [3]f32, max_offset: f32) -> [3]f32 {
-	if len(_world_sdf.obbs) == 0 && len(_world_sdf.hulls) == 0 {
-		return {}
-	}
-	eff_max := max(max_offset, f32(0.0))
-	if eff_max <= 1e-4 do return {}
-
-	d0 := _world_sdf_eval_smart_safe(pos)
-	if d0 >= 0.06 || d0 <= -0.45 {
-		return {}
-	}
-
-	target_clear := f32(0.22)
-	cur := pos
-	eps := f32(0.04)
-	for _ in 0 ..< 3 {
-		d := _world_sdf_eval_smart_safe(cur)
-		if d >= target_clear do break
-
-		gx := _world_sdf_eval_smart_safe(cur + {eps, 0, 0}) - _world_sdf_eval_smart_safe(cur - {eps, 0, 0})
-		gy := _world_sdf_eval_smart_safe(cur + {0, eps, 0}) - _world_sdf_eval_smart_safe(cur - {0, eps, 0})
-		gz := _world_sdf_eval_smart_safe(cur + {0, 0, eps}) - _world_sdf_eval_smart_safe(cur - {0, 0, eps})
-		g := [3]f32{gx, gy, gz}
-		if linalg.length2(g) <= 1e-8 do break
-
-		grad := linalg.normalize0(g)
-		push := min(target_clear - d + 0.02, eff_max)
-		cand := cur + grad * push
-		delta := cand - pos
-		dlen := linalg.length(delta)
-		if dlen > eff_max && dlen > 1e-5 {
-			cand = pos + (delta / dlen) * eff_max
-		}
-		cur = cand
-	}
-	d_final := _world_sdf_eval_smart_safe(cur)
-	if d_final <= d0 || d_final < 0.05 {
-		return {}
-	}
-	res := cur - pos
-	rlen := linalg.length(res)
-	if rlen > eff_max && rlen > 1e-5 {
-		res = (res / rlen) * eff_max
-	}
-	return res
-}
-
 // Explicitly injects primitive arrays (used by headless unit tests without a GPU).
 world_sdf_set_test_primitives :: proc(obbs: []gfx.SDF_OBB, hulls: []gfx.SDF_Hull = nil, planes: []gfx.SDF_Plane = nil, cuts: []gfx.SDF_Cut_Sphere = nil) {
 	prev_a := context.allocator
@@ -898,8 +929,9 @@ _world_sdf_rebuild_primitives :: proc() {
 				hz := max(abs(le.z * tw.scale.z), f32(0.02))
 				alb, em := _sdf_material_radiance(mr.materials[:])
 				if len(_world_sdf.obbs) < gfx.WORLD_SDF_MAX_OBBS {
+					shape_kind: f32 = m.sdf_is_ellipsoid ? 1.0 : 0.0
 					append(&_world_sdf.obbs, gfx.SDF_OBB{
-						center_pad   = {wc.x, wc.y, wc.z, 0.0},
+						center_pad   = {wc.x, wc.y, wc.z, shape_kind},
 						axis_x_hx    = {ax.x, ax.y, ax.z, hx},
 						axis_y_hy    = {ay.x, ay.y, ay.z, hy},
 						axis_z_hz    = {az.x, az.y, az.z, hz},
@@ -1022,6 +1054,7 @@ lumen_collect_dynamic_emitters :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen
 			owner:     Transform_Handle,
 			materials: []Asset_GUID,
 			tw:        Transform_World,
+			mesh_sz:   [3]f32,
 		}
 		cands := make([dynamic]_Emissive_Cand, 0, 32, context.temp_allocator)
 		it := pool_iterator(mesh_renderers(w))
@@ -1039,24 +1072,27 @@ lumen_collect_dynamic_emitters :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen
 			if !transform_active_in_hierarchy(mr.owner) do continue
 			tw := transform_world(mr.owner)
 			if linalg.length2(tw.position - cam_pos) > 48.0 * 48.0 do continue
+			// Resolve mesh AABB on the main thread before parallel evaluation so worker threads
+			// never touch the unsynchronized global `_mesh_parts` map via `_world_sdf_lookup_mesh`.
+			mesh_sz := [3]f32{1, 1, 1}
+			if _, mf := transform_get_comp(mr.owner, MeshFilter); mf != nil && mf.mesh.guid != {} {
+				if m, mok := _world_sdf_lookup_mesh(mf); mok && m.aabb_max != m.aabb_min {
+					mesh_sz = linalg.max(m.aabb_max - m.aabb_min, [3]f32{0.02, 0.02, 0.02})
+				}
+			}
 			append(&cands, _Emissive_Cand{
 				owner     = mr.owner,
 				materials = mr.materials[:],
 				tw        = tw,
+				mesh_sz   = mesh_sz,
 			})
 		}
 
 		eval_emissive_cand :: proc(c: _Emissive_Cand) -> (_Emissive_Piece, bool) {
 			_, em := _sdf_material_radiance(c.materials)
 			if em.r + em.g + em.b <= 0.05 do return {}, false
-			full_sz := linalg.max([3]f32{abs(c.tw.scale.x), abs(c.tw.scale.y), abs(c.tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
+			full_sz := linalg.max(c.mesh_sz * [3]f32{abs(c.tw.scale.x), abs(c.tw.scale.y), abs(c.tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
 			epos := c.tw.position
-			if _, mf := transform_get_comp(c.owner, MeshFilter); mf != nil && mf.mesh.guid != {} {
-				if m, mok := _world_sdf_lookup_mesh(mf); mok && m.aabb_max != m.aabb_min {
-					msz := linalg.max(m.aabb_max - m.aabb_min, [3]f32{0.02, 0.02, 0.02})
-					full_sz = linalg.max(msz * [3]f32{abs(c.tw.scale.x), abs(c.tw.scale.y), abs(c.tw.scale.z)}, [3]f32{0.02, 0.02, 0.02})
-				}
-			}
 			surf_area := 2.0 * (full_sz.x * full_sz.y + full_sz.y * full_sz.z + full_sz.z * full_sz.x)
 			area_scale := surf_area > 2.5 ? clamp(math.sqrt(surf_area / 2.5), 1.0, 2.2) : clamp(surf_area / 2.5, 0.002, 1.0)
 			scaled_em := [3]f32{em.r, em.g, em.b} * area_scale
@@ -1232,36 +1268,11 @@ lumen_collect_dynamic_emitters :: proc(cam_pos: [3]f32, out: ^[dynamic]gfx.Lumen
 		}
 	}
 
-	// 4. SDFTestBall dynamic emitters (Direct Emissive and/or Reflection-as-Emissive)
-	if sb_pool := s_d_f_test_balls(w); sb_pool != nil {
-	it_sb := pool_iterator(sb_pool)
-	for sb, _ in pool_next(&it_sb) {
-		if len(out^) >= gfx.LUMEN_MAX_EMITTERS do break
-		if !sb.enabled || !transform_active_in_hierarchy(sb.owner) do continue
-		has_direct_em := sb.emissive_enabled && sb.emissive_intensity > 0.05
-		has_refl_em   := sb.reflections_enabled && sb.emit_reflection_as_emissive && sb.reflection_emissive_boost > 0.05
-		if !has_direct_em && !has_refl_em do continue
-		tw := transform_world(sb.owner)
-		if linalg.length2(tw.position - cam_pos) > 48.0 * 48.0 do continue
-		eff_r := max(sb.radius * max(abs(tw.scale.x), max(abs(tw.scale.y), abs(tw.scale.z))), 0.25)
-		em_col: [3]f32
-		if has_direct_em {
-			em_col += srgb_to_linear_rgb(sb.emissive_color.rgb) * (sb.emissive_intensity * 2.0)
+	// 4. Optional plugin dynamic emitters (e.g., haati_demos SDFTestBall)
+	for hi in 0 ..< _world_sdf_emitter_hook_count {
+		if fn := _world_sdf_emitter_hooks[hi]; fn != nil {
+			fn(cam_pos, out)
 		}
-		if has_refl_em {
-			bc := srgb_to_linear_rgb({
-				max(sb.base_color.r, 0.1),
-				max(sb.base_color.g, 0.1),
-				max(sb.base_color.b, 0.1),
-			})
-			em_col += bc * sb.reflection_strength * sb.reflection_emissive_boost * 0.85
-		}
-		if em_col.r + em_col.g + em_col.b <= 0.05 do continue
-		append(out, gfx.Lumen_Emitter{
-			pos_radius = {tw.position.x, tw.position.y, tw.position.z, max(eff_r * 7.0 + 6.0, 8.0)},
-			rad_kind   = {em_col.x, em_col.y, em_col.z, eff_r},
-		})
-	}
 	}
 }
 
@@ -1367,6 +1378,8 @@ world_sdf_update :: proc(cam_pos: [3]f32, view_kind: View_Kind = .Game) {
 				ghash ~= q_hash(tw.position.x) * 73856093
 				ghash ~= q_hash(tw.position.y) * 19349663
 				ghash ~= q_hash(tw.position.z) * 83492791
+				ghash ~= q_hash(tw.rotation.x) * 2654435761 ~ q_hash(tw.rotation.y) * 2246822519
+				ghash ~= q_hash(tw.rotation.z) * 3266489917 ~ q_hash(tw.rotation.w) * 668265263
 				ghash ~= q_hash(tw.scale.x) * 31 + q_hash(tw.scale.y) * 17 + q_hash(tw.scale.z) * 13
 			}
 		}

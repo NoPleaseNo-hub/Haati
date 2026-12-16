@@ -326,7 +326,7 @@ armature_deformed_mesh_gizmos :: proc(adm: ^crig.ArmatureDeformedMesh, ctx: hand
 				wire_color.a = 0.95
 
 				_, cap := engine.transform_get_comp(j, physics3d.CapsuleCollider)
-				if cap != nil {
+				if cap != nil && cap.enabled {
 					if collider_shading_mode == .Semi_Transparent || collider_shading_mode == .Solid_Only {
 						physics3d.draw_capsule_collider_solid(cap, solid_color)
 					}
@@ -335,7 +335,7 @@ armature_deformed_mesh_gizmos :: proc(adm: ^crig.ArmatureDeformedMesh, ctx: hand
 					}
 				}
 				_, box := engine.transform_get_comp(j, physics3d.BoxCollider)
-				if box != nil {
+				if box != nil && box.enabled {
 					if collider_shading_mode == .Semi_Transparent || collider_shading_mode == .Solid_Only {
 						physics3d.draw_box_collider_solid(box, solid_color)
 					}
@@ -344,7 +344,7 @@ armature_deformed_mesh_gizmos :: proc(adm: ^crig.ArmatureDeformedMesh, ctx: hand
 					}
 				}
 				_, sph := engine.transform_get_comp(j, physics3d.SphereCollider)
-				if sph != nil {
+				if sph != nil && sph.enabled {
 					if collider_shading_mode == .Semi_Transparent || collider_shading_mode == .Solid_Only {
 						physics3d.draw_sphere_collider_solid(sph, solid_color)
 					}
@@ -377,8 +377,8 @@ armature_deformed_mesh_gizmos :: proc(adm: ^crig.ArmatureDeformedMesh, ctx: hand
 	rest_positions := make([][3]f32, len(mesh.inverse_binds), context.temp_allocator)
 	for i in 0 ..< len(mesh.inverse_binds) {
 		inv := mesh.inverse_binds[i]
-		bind_m := linalg.inverse(inv)
-		local_pos := [3]f32{bind_m[3, 0], bind_m[3, 1], bind_m[3, 2]}
+		bind_m := linalg.inverse(inv) if abs(linalg.determinant(inv)) > 1e-12 else linalg.MATRIX4F32_IDENTITY
+		local_pos := bind_m[3].xyz
 		p4 := actor_m * [4]f32{local_pos.x, local_pos.y, local_pos.z, 1}
 		rest_positions[i] = p4.xyz
 	}

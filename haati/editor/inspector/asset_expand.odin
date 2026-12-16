@@ -15,6 +15,7 @@ package inspector
 import "core:encoding/uuid"
 import im "haati:external/odin-imgui"
 import engine "../../engine"
+import thm "haati:editor/theme"
 import "haati:editor/widgets"
 
 EXPAND_BTN_W :: f32(24)
@@ -48,8 +49,12 @@ draw_expanded_asset :: proc(guid: engine.Asset_GUID) {
 	doc := asset_doc_get(path)
 	if doc == nil do return
 
-	im.Indent()
-	defer im.Unindent()
+	dl := im.GetWindowDrawList()
+	bar_x := im.GetCursorScreenPos().x + 4.0
+	y_start := im.GetCursorScreenPos().y
+
+	im.Indent(12.0)
+	defer im.Unindent(12.0)
 	im.PushID("##expand_body")
 	defer im.PopID()
 
@@ -65,4 +70,11 @@ draw_expanded_asset :: proc(guid: engine.Asset_GUID) {
 	defer field_edit_set_path(prev_path)
 
 	draw_asset_doc(doc)
+
+	y_end := im.GetCursorScreenPos().y - 2.0
+	if y_end > y_start + 4.0 {
+		p := thm.palette()
+		im.DrawList_AddLine(dl, {bar_x, y_start}, {bar_x, y_end}, im.GetColorU32ImVec4(thm.with_alpha(p.accent, 0.55)), 2.0)
+	}
+	im.Spacing()
 }

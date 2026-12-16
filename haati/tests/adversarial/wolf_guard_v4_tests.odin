@@ -590,11 +590,9 @@ adversarial_wolf_guard_v4_firewall_false_positive_immunity_and_ring_overflow :: 
 
 	// Curveball C: 200 simultaneous poisoned transforms (subnormal quat {1e-30,0,0,0}, -Inf scale, +1e12 pos)
 	//              overflowing the 32-slot incident ring 6x with STRICT ZERO heap allocations!
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc)
+	tc := common.test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	root_h := engine.Transform_Handle(tc.scene.root.handle)
 	POISON_N :: 200

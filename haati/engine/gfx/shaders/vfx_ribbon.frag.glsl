@@ -6,8 +6,6 @@ layout(location = 0) in vec2 frag_uv;
 layout(location = 1) in vec4 frag_color;
 layout(location = 2) in vec3 frag_world_pos;
 
-layout(set = 2, binding = 0) uniform sampler3D u_rad_near;
-
 layout(std140, set = 3, binding = 0) uniform RibbonFragUBO {
     vec4 params; // x = time_sec, y = edge_sharpness, z = core_boost, w = pulse_freq
 };

@@ -8,27 +8,26 @@ package code_studio
 //   - Stage A (`150 ms–5000 ms` debounce, `< 0.15 ms`, zero disk IO, zero OS process):
 //     Lock-free TLS `core:odin/parser` on the in-RAM string inside a resettable
 //     `mem.Dynamic_Arena` to catch syntax errors almost instantly without stalling UI.
-//   - Stage B (single-flight coalesced `odin check -json-errors`, BELOW_NORMAL priority):
-//     Stages an isolated `builds/_studio_check_env/` collection mirror (`haati_col`,
-//     incremental `proj_mirror/<slug>`, and `pkg_sandbox`) with live dirty-tab RAM
-//     overlays so unsaved edits across all workspace/project `.odin`/`.bodin` files
-//     typecheck accurately with zero writes into `haati/packages/<slug>`.
+//   - Stage B (single-flight coalesced `odin check -overlay -export-semantics:cbor -error-pos-style:unix`, BELOW_NORMAL priority):
+//     Uses Odin's native `-overlay` for in-repo packages (zero stale-disk skips, zero copies)
+//     and isolated `builds/_studio_check_env/` staging for `.bodin`/scoped/project mirrors,
+//     exporting binary CBOR compiler semantics (`Semantics_Store`) with zero JSON!
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:odin/ast"
 import "core:odin/tokenizer"
 import "core:os"
 import "core:path/filepath"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
 import "haati:engine"
+import core "haati:engine/core"
 import crash_journal "haati:engine/crash_journal"
+import intel "haati:editor/odin_intel"
 
 DEFAULT_PROBLEM_CHECK_DELAY_MS :: i64(900)
 SCOPED_NODE_DECL_VIRTUAL_FILE  :: "mh_scoped_node_decl.odin"
@@ -89,29 +88,6 @@ Dirty_File_Overlay :: struct {
 	is_bodin: bool,
 }
 
-// JSON schema emitted by `odin check <pkg> -json-errors`
-@(private = "file")
-_Odin_JSON_Pos :: struct {
-	file:       string,
-	offset:     int,
-	line:       int,
-	column:     int,
-	end_column: int,
-}
-
-@(private = "file")
-_Odin_JSON_Err :: struct {
-	type: string,
-	pos:  _Odin_JSON_Pos,
-	msgs: []string,
-}
-
-@(private = "file")
-_Odin_JSON_Output :: struct {
-	error_count: int,
-	errors:      []_Odin_JSON_Err,
-}
-
 @(private = "file")
 _Checker_Worker_State :: struct {
 	started:           bool,
@@ -134,6 +110,9 @@ _Checker_Worker_State :: struct {
 	// Mirror cleanup tracking
 	linked_proj_slug:  string,
 
+	// Compiler ground-truth binary CBOR semantics store (`-export-semantics:cbor`)
+	semantics:         intel.Semantics_Store,
+
 	// Published result read lock-protected by UI thread
 	pub_stage:         Check_Stage,
 	pub_revision:      u64,
@@ -143,6 +122,11 @@ _Checker_Worker_State :: struct {
 	pub_stage_b_diags: [dynamic]Studio_Diagnostic,
 	pub_stage_b_file:  string,
 	pub_summary:       string,
+}
+
+// Returns the shared compiler-verified binary CBOR semantics store populated by Stage B.
+get_compiler_semantics_store :: proc() -> ^intel.Semantics_Store {
+	return &_chk.semantics
 }
 
 @(private = "file")
@@ -406,14 +390,18 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 	}
 
 	typo_diags := lint_odin_keyword_typos(code, "in_ram_buffer.odin", context.temp_allocator)
-	typo_lines := make(map[int]bool, len(typo_diags) + 1, context.temp_allocator)
+	tag_diags  := lint_struct_field_quote_tags(code, "in_ram_buffer.odin", context.temp_allocator)
+	typo_lines := make(map[int]bool, len(typo_diags) + len(tag_diags) + 1, context.temp_allocator)
 	for td in typo_diags {
 		typo_lines[td.line] = true
 	}
+	for gd in tag_diags {
+		typo_lines[gd.line] = true
+	}
 
 	for d in _stage_a_diags {
-		// Supersede cryptic parser fallback errors (e.g. "expected ';'" on `bob :: struck {a:f32}`)
-		// when our keyword typo linter has an exact actionable diagnostic for the same line.
+		// Supersede cryptic parser fallback errors (e.g. "expected ';'" on `bob :: struck {a:f32}` or `speed: f32 'hide'`)
+		// when our keyword typo or struct-tag linter has an exact actionable diagnostic for the same line.
 		if typo_lines[d.line] {
 			continue
 		}
@@ -434,6 +422,16 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 			end_column = td.end_column,
 			is_warning = td.is_warning,
 			message    = strings.clone(td.message, allocator),
+		})
+	}
+	for gd in tag_diags {
+		append(&local_out, Studio_Diagnostic{
+			file       = strings.clone(gd.file, allocator),
+			line       = gd.line,
+			column     = gd.column,
+			end_column = gd.end_column,
+			is_warning = gd.is_warning,
+			message    = strings.clone(gd.message, allocator),
 		})
 	}
 
@@ -477,7 +475,80 @@ check_odin_syntax_in_ram :: proc(code: string, is_scoped_body: bool, allocator :
 		comp_diags := lint_missing_component_base(code, "in_ram_buffer.odin", context.temp_allocator)
 		_merge_diagnostics_no_dup_line(&local_out, comp_diags, allocator)
 	}
+	if !is_scoped_body && (strings.contains(code, "begin_play") || strings.contains(code, "BeginPlay")) {
+		bp_diags := lint_unwired_begin_play_proc(code, "in_ram_buffer.odin", context.temp_allocator)
+		_merge_diagnostics_no_dup_line(&local_out, bp_diags, allocator)
+	}
 	return local_out[:], ms
+}
+
+// Warns loudly if a script defines `begin_play` / `on_begin_play` / `BeginPlay` without `@(event = "init")` —
+// preventing the silent trap where it compiles cleanly as valid Odin yet never executes on Play!
+lint_unwired_begin_play_proc :: proc(code, file_path: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
+	if code == "" do return nil
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	f, ok, used_src := parse_odin_in_arena(code, file_path != "" ? file_path : "buffer.odin", false, &arena)
+	if !ok do return nil
+	out := make([dynamic]Studio_Diagnostic, 0, 2, allocator)
+	for decl in f.decls {
+		vd, is_vd := decl.derived_stmt.(^ast.Value_Decl)
+		if !is_vd || len(vd.names) == 0 || len(vd.values) == 0 do continue
+		id, is_id := vd.names[0].derived_expr.(^ast.Ident)
+		if !is_id do continue
+		if _, is_pl := vd.values[0].derived_expr.(^ast.Proc_Lit); !is_pl do continue
+		lo := strings.to_lower(id.name, context.temp_allocator)
+		if lo != "begin_play" && lo != "on_begin_play" && lo != "beginplay" do continue
+		has_event_attr := false
+		for a in vd.attributes {
+			if a == nil do continue
+			s0 := clamp(a.pos.offset, 0, len(used_src))
+			s1 := clamp(a.end.offset, s0, len(used_src))
+			if strings.contains(used_src[s0:s1], "event") {
+				has_event_attr = true
+				break
+			}
+		}
+		if has_event_attr do continue
+		append(&out, Studio_Diagnostic{
+			file       = strings.clone(file_path, allocator),
+			line       = max(id.pos.line, 1),
+			column     = max(id.pos.column, 1),
+			end_column = max(id.pos.column + len(id.name), 2),
+			is_warning = true,
+			message    = fmt.aprintf("'%s' is NOT a Haati lifecycle event and will never run! Add `@(event = \"init\")` above it or rename to `on_init`.", id.name, allocator = allocator),
+		})
+	}
+	return out[:]
+}
+
+// Detects single-quoted tags on Odin struct fields (e.g. `speed: f32 'hide',`)
+// and replaces cryptic parser errors with an actionable backtick-tag hint + Alt+Enter Quick-Fix.
+lint_struct_field_quote_tags :: proc(code, file_path: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
+	if code == "" || strings.index_byte(code, '\'') < 0 || !strings.contains(code, "struct") do return nil
+	out := make([dynamic]Studio_Diagnostic, 0, 4, allocator)
+	line_no := 1
+	ls := 0
+	for i := 0; i <= len(code); i += 1 {
+		if i < len(code) && code[i] != '\n' do continue
+		le := i
+		if le > ls && code[le - 1] == '\r' do le -= 1
+		line := code[ls:le]
+		if sq_off, sq_end, tag_body, ok := detect_single_quoted_struct_field_tag(code, ls, line); ok {
+			append(&out, Studio_Diagnostic{
+				file       = strings.clone(file_path, allocator),
+				line       = line_no,
+				column     = sq_off + 1,
+				end_column = sq_end + 1,
+				is_warning = false,
+				message    = fmt.aprintf("Odin struct field tags use backticks (`%s`), not single quotes ('%s'). Type ` after a field type for tag autocomplete (Alt+Enter to convert).", tag_body, tag_body, allocator = allocator),
+			})
+		}
+		line_no += 1
+		ls = i + 1
+	}
+	return out[:]
 }
 
 @(private = "file")
@@ -523,7 +594,7 @@ lint_odin_keyword_typos :: proc(code, file_label: string, allocator := context.t
 	out := make([dynamic]Studio_Diagnostic, 0, 4, allocator)
 	emitted_lines := make(map[int]bool, 8, context.temp_allocator)
 
-	_emit :: proc(out: ^[dynamic]Studio_Diagnostic, emitted: ^map[int]bool, file_label: string, tk: tokenizer.Token, msg: string, alloc: mem.Allocator) {
+	_emit :: proc(out: ^[dynamic]Studio_Diagnostic, emitted: ^map[int]bool, file_label: string, tk: tokenizer.Token, msg: string, alloc: mem.Allocator, is_warn: bool = false) {
 		if emitted^[tk.pos.line] do return
 		emitted^[tk.pos.line] = true
 		col := max(tk.pos.column, 1)
@@ -532,7 +603,7 @@ lint_odin_keyword_typos :: proc(code, file_label: string, allocator := context.t
 			line       = max(tk.pos.line, 1),
 			column     = col,
 			end_column = col + max(len(tk.text), 1),
-			is_warning = false,
+			is_warning = is_warn,
 			message    = strings.clone(msg, alloc),
 		})
 	}
@@ -575,45 +646,43 @@ lint_odin_keyword_typos :: proc(code, file_label: string, allocator := context.t
 
 		next2 := i + 2 < len(toks) ? toks[i + 2] : tokenizer.Token{}
 
-		// 1. Top-level `name : struct` / `name : proc { ... }` / `name : struck` (single `:` instead of `::`).
-		//    Skip nested `{}`/`()`/`[]` (struct/proc fields like `using _: struct #raw_union` or `cb: proc "c" (...)`)
-		//    as well as valid `using` statements and `bit_set[...]` / proc-pointer variable types without a body `{`.
+		// 1. Top-level `foo : proc(...) { ... }` (single `:` instead of `::` on a proc literal with a body).
+		//    NOTE: `name: struct { ... }`, `name: enum { ... }`, `name: union { ... }`, `name: bit_field u8 { ... }`,
+		//    and `cb: proc(...)` (without a body `{`) are all 100% valid Odin variable declarations of anonymous
+		//    or proc-pointer types (e.g. `_splash: struct { tex: ^gfx.Texture }`), so never flag them!
 		if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && prev3.kind != .Using &&
 		   prev2.kind == .Ident && prev1.kind == .Colon && prev2.pos.line == prev1.pos.line && prev1.pos.line == tk.pos.line {
 			if tk.kind != .String && tk.kind != .Rune {
-				if is_odin_decl_kw(tk.text) {
-					should_emit := true
-					if tk.text == "proc" {
-						should_emit = false
-						p_d := 0
-						b_d := 0
-						lim_j := min(i + 33, len(toks))
-						for j := i + 1; j < lim_j; j += 1 {
-							nt := toks[j]
-							if nt.kind == .Open_Paren {
-								p_d += 1
-							} else if nt.kind == .Close_Paren {
-								if p_d > 0 do p_d -= 1
-							} else if nt.kind == .Open_Bracket {
-								b_d += 1
-							} else if nt.kind == .Close_Bracket {
-								if b_d > 0 do b_d -= 1
-							} else if p_d == 0 && b_d == 0 {
-								if nt.kind == .Open_Brace {
-									should_emit = true
-									break
-								}
-								if nt.kind == .Semicolon || nt.kind == .Comma || nt.kind == .Close_Brace || nt.kind == .At {
-									break
-								}
-								if nt.pos.line > toks[j - 1].pos.line && j + 1 < len(toks) && toks[j + 1].kind == .Colon {
-									break
-								}
+				if tk.text == "proc" {
+					should_emit := false
+					p_d := 0
+					b_d := 0
+					lim_j := min(i + 33, len(toks))
+					for j := i + 1; j < lim_j; j += 1 {
+						nt := toks[j]
+						if nt.kind == .Open_Paren {
+							p_d += 1
+						} else if nt.kind == .Close_Paren {
+							if p_d > 0 do p_d -= 1
+						} else if nt.kind == .Open_Bracket {
+							b_d += 1
+						} else if nt.kind == .Close_Bracket {
+							if b_d > 0 do b_d -= 1
+						} else if p_d == 0 && b_d == 0 {
+							if nt.kind == .Open_Brace {
+								should_emit = true
+								break
+							}
+							if nt.kind == .Semicolon || nt.kind == .Comma || nt.kind == .Close_Brace || nt.kind == .At {
+								break
+							}
+							if nt.pos.line > toks[j - 1].pos.line && j + 1 < len(toks) && toks[j + 1].kind == .Colon {
+								break
 							}
 						}
 					}
 					if should_emit {
-						msg := fmt.tprintf("Use `::` (constant declaration) instead of `:` to define `%s`: `%s :: %s { ... }`", tk.text, prev2.text, tk.text)
+						msg := fmt.tprintf("Use `::` (constant declaration) instead of `:` to define `%s`: `%s :: %s {{ ... }}`", tk.text, prev2.text, tk.text)
 						_emit(&out, &emitted_lines, file_label, prev1, msg, allocator)
 						continue
 					}
@@ -727,11 +796,11 @@ lint_odin_keyword_typos :: proc(code, file_label: string, allocator := context.t
 				}
 			case "class":
 				if next1.kind == .Ident && next1.pos.line == tk.pos.line {
-					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin has no `class` keyword — declare a struct instead: `%s :: struct { ... }`", next1.text), allocator)
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin has no `class` keyword — declare a struct instead: `%s :: struct {{ ... }}`", next1.text), allocator)
 				}
 			case "func", "fn", "function", "def":
 				if next1.kind == .Ident && next1.pos.line == tk.pos.line {
-					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin declares procedures as `%s :: proc(...) { ... }` (not `%s %s`).", next1.text, tk.text, next1.text), allocator)
+					_emit(&out, &emitted_lines, file_label, tk, fmt.tprintf("Odin declares procedures as `%s :: proc(...) {{ ... }}` (not `%s %s`).", next1.text, tk.text, next1.text), allocator)
 				}
 			case "var", "let", "const":
 				if next1.kind == .Ident && next1.pos.line == tk.pos.line {
@@ -945,7 +1014,7 @@ lint_odin_package_for_file :: proc(code: string, file_abs: string, allocator := 
 	if file_abs == "" || len(strings.trim_space(code)) == 0 do return nil
 	low_f := strings.to_lower(file_abs, context.temp_allocator)
 	if !strings.has_suffix(low_f, ".odin") do return nil
-	if is_protected_readonly_script_path(file_abs) do return nil
+	if is_engine_script_path(file_abs) do return nil
 
 	dir := filepath.dir(file_abs)
 	if dir == "" || dir == "." do return nil
@@ -1061,16 +1130,8 @@ lint_missing_component_base :: proc(code, file_label: string, allocator := conte
 	}
 
 	arena: mem.Dynamic_Arena
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
 	mem.dynamic_arena_init(&arena)
-	context.allocator = prev_a
-	defer {
-		pa := context.allocator
-		context.allocator = runtime.default_allocator()
-		mem.dynamic_arena_destroy(&arena)
-		context.allocator = pa
-	}
+	defer mem.dynamic_arena_destroy(&arena)
 
 	pf, _, _ := parse_odin_in_arena(parse_src, file_label != "" ? file_label : "component_lint.odin", false, &arena)
 	for decl in pf.decls {
@@ -1380,91 +1441,40 @@ predict_unsafe_odin_hazards :: proc(code: string, file_label: string = "buffer.o
 	return out[:]
 }
 
-// Parses `odin check ... -json-errors` output text into `Studio_Diagnostic` entries,
-// elevating fatal syntax/import errors even when Odin tags `type` as `"warning"`.
-parse_odin_json_errors :: proc(json_text: string, allocator := context.temp_allocator) -> []Studio_Diagnostic {
-	out := make([dynamic]Studio_Diagnostic, 0, 8, allocator)
-	trimmed := strings.trim_space(json_text)
-	if len(trimmed) == 0 do return out[:]
-
-	brace_idx := strings.index(trimmed, "{\"error_count\"")
-	if brace_idx < 0 {
-		brace_idx = strings.index_byte(trimmed, '{')
-	}
-	if brace_idx < 0 do return out[:]
-	payload := trimmed[brace_idx:]
-	if last_b := strings.last_index_byte(payload, '}'); last_b >= 0 {
-		payload = payload[:last_b + 1]
-	}
-
-	parsed: _Odin_JSON_Output
-	if jerr := json.unmarshal(transmute([]u8)payload, &parsed, .JSON, context.temp_allocator); jerr != nil {
-		return out[:]
-	}
-
-	for e in parsed.errors {
-		joined := len(e.msgs) > 0 ? strings.join(e.msgs, " — ", context.temp_allocator) : "Compiler error"
-		type_lo := strings.to_lower(e.type, context.temp_allocator)
-		msg_lo  := strings.to_lower(joined, context.temp_allocator)
-		is_warn := strings.contains(type_lo, "warn")
-		is_fatal_msg := strings.contains(msg_lo, "syntax error") ||
-		                strings.contains(msg_lo, "invalid path") ||
-		                strings.contains(msg_lo, "cannot find package") ||
-		                strings.contains(msg_lo, "does not exist") ||
-		                strings.contains(msg_lo, "undeclared name")
-		if is_fatal_msg || (parsed.error_count > 0 && parsed.error_count >= len(parsed.errors)) {
+// Parses `odin check -error-pos-style:unix` plain-text output into `Studio_Diagnostic`
+// entries via zero-JSON `odin_intel.parse_odin_text_diagnostics`.
+parse_odin_compiler_diagnostics :: proc(raw_out, fallback_file: string, exit_code: int, allocator := context.temp_allocator) -> []Studio_Diagnostic {
+	parsed := intel.parse_odin_text_diagnostics(raw_out, context.temp_allocator)
+	out := make([dynamic]Studio_Diagnostic, 0, max(len(parsed), 1), allocator)
+	for d in parsed {
+		norm_file := _norm_path(d.file, context.temp_allocator)
+		msg_lo := strings.to_lower(d.message, context.temp_allocator)
+		is_warn := d.severity == .Warning || d.severity == .Hint
+		if strings.contains(msg_lo, "syntax error") ||
+		   strings.contains(msg_lo, "invalid path") ||
+		   strings.contains(msg_lo, "cannot find package") ||
+		   strings.contains(msg_lo, "does not exist") ||
+		   strings.contains(msg_lo, "undeclared name") {
 			is_warn = false
 		}
-		norm_file := _norm_path(e.pos.file, context.temp_allocator)
 		append(&out, Studio_Diagnostic{
 			file       = strings.clone(norm_file, allocator),
-			line       = max(e.pos.line, 1),
-			column     = max(e.pos.column, 1),
-			end_column = max(e.pos.end_column, e.pos.column + 1),
+			line       = max(d.line, 1),
+			column     = max(d.col, 1),
+			end_column = max(d.end_col, d.col + 1),
 			is_warning = is_warn,
-			message    = strings.clone(joined, allocator),
+			message    = strings.clone(d.message, allocator),
 		})
 	}
-	return out[:]
-}
-
-@(private = "file")
-_parse_odin_plain_text_errors :: proc(raw_out, fallback_file: string, exit_code: int, allocator := context.temp_allocator) -> []Studio_Diagnostic {
-	out := make([dynamic]Studio_Diagnostic, 0, 4, allocator)
-	first_meaningful := ""
-	for raw_ln in strings.split_lines(raw_out, context.temp_allocator) {
-		ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
-		if ln == "" do continue
-		if first_meaningful == "" && !strings.has_prefix(ln, "{") {
-			first_meaningful = ln
-		}
-		// Match Odin format `<path>(<line>:<col>) <msg>`
-		rp := strings.index(ln, ") ")
-		if rp > 3 {
-			lp := strings.last_index_byte(ln[:rp], '(')
-			if lp > 0 {
-				coord := ln[lp + 1 : rp]
-				if colon := strings.index_byte(coord, ':'); colon > 0 {
-					ln_no, ok1 := strconv.parse_int(coord[:colon])
-					col_no, ok2 := strconv.parse_int(coord[colon + 1:])
-					if ok1 && ok2 && ln_no > 0 {
-						f_norm := _norm_path(strings.trim_space(ln[:lp]), context.temp_allocator)
-						msg_s := strings.trim_space(ln[rp + 2:])
-						if msg_s == "" do msg_s = "Typecheck error"
-						append(&out, Studio_Diagnostic{
-							file       = strings.clone(f_norm, allocator),
-							line       = ln_no,
-							column     = max(col_no, 1),
-							end_column = max(col_no + 1, 2),
-							is_warning = false,
-							message    = strings.clone(msg_s, allocator),
-						})
-					}
-				}
+	if len(out) == 0 && exit_code != 0 {
+		first_meaningful := ""
+		for raw_ln in strings.split_lines(raw_out, context.temp_allocator) {
+			ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
+			if ln != "" {
+				first_meaningful = ln
+				break
 			}
 		}
-	}
-	if len(out) == 0 {
 		msg := first_meaningful != "" ? first_meaningful : fmt.tprintf("odin check failed (exit %d)", exit_code)
 		fb := fallback_file != "" ? _norm_path(fallback_file, allocator) : strings.clone("buffer.odin", allocator)
 		append(&out, Studio_Diagnostic{
@@ -1477,6 +1487,142 @@ _parse_odin_plain_text_errors :: proc(raw_out, fallback_file: string, exit_code:
 		})
 	}
 	return out[:]
+}
+
+// Stages temp overlay files and writes an ephemeral `-overlay:<file>` manifest for unsaved
+// in-repo `haati/*` / `plugins/*` buffers so `odin check` sees live unsaved RAM edits
+// without copying directories or breaking `#load(...)` relative paths.
+@(private = "file")
+_build_stage_b_overlay_manifest :: proc(
+	repo_root:     string,
+	eff_haati_abs: string,
+	file_abs:      string,
+	ram_code:      string,
+	overlays:      []Dirty_File_Overlay,
+	pid:           int,
+	run_seq:       u64,
+	allocator := context.temp_allocator,
+) -> (manifest_path: string, temp_files: []string, has_overlay: bool) {
+	env_ov_dir, _ := filepath.join({repo_root, "builds", "_studio_check_env", "ov_tmp"}, context.temp_allocator)
+	_ = os.make_directory_all(env_ov_dir)
+
+	entries := make([dynamic]intel.Overlay_Entry, 0, len(overlays) + 2, context.temp_allocator)
+	temps   := make([dynamic]string, 0, len(overlays) + 2, allocator)
+	seen    := make(map[string]bool, len(overlays) * 2 + 4, context.temp_allocator)
+
+	haati_real_norm := _norm_path(_join_path({repo_root, "haati"}, context.temp_allocator), context.temp_allocator)
+	haati_real_key  := _norm_path_key(haati_real_norm, context.temp_allocator)
+	core_mod_norm   := _norm_path(_join_path({repo_root, "core_components"}, context.temp_allocator), context.temp_allocator)
+	core_mod_key    := _norm_path_key(core_mod_norm, context.temp_allocator)
+	plugins_norm    := _norm_path(_join_path({repo_root, "plugins"}, context.temp_allocator), context.temp_allocator)
+	plugins_key     := _norm_path_key(plugins_norm, context.temp_allocator)
+	pkgs_norm       := fmt.tprintf("%s/packages", strings.trim_suffix(haati_real_norm, "/"))
+	pkgs_key        := _norm_path_key(pkgs_norm, context.temp_allocator)
+	eff_haati_norm  := _norm_path(eff_haati_abs, context.temp_allocator)
+	eff_haati_key   := _norm_path_key(eff_haati_abs, context.temp_allocator)
+	remap_haati     := eff_haati_key != "" && eff_haati_key != haati_real_key
+
+	add_buf :: proc(
+		orig_abs:       string,
+		code:           string,
+		idx:            int,
+		env_ov_dir:     string,
+		pid:            int,
+		run_seq:        u64,
+		haati_real_key: string,
+		core_mod_norm:  string,
+		core_mod_key:   string,
+		plugins_norm:   string,
+		plugins_key:    string,
+		pkgs_norm:      string,
+		pkgs_key:       string,
+		eff_haati_norm: string,
+		remap_haati:    bool,
+		entries:        ^[dynamic]intel.Overlay_Entry,
+		temps:          ^[dynamic]string,
+		seen:           ^map[string]bool,
+		alloc:          runtime.Allocator,
+	) {
+		if orig_abs == "" do return
+		if !strings.has_suffix(strings.to_lower(orig_abs, context.temp_allocator), ".odin") do return
+		orig_norm := _norm_path(orig_abs, context.temp_allocator)
+		orig_key  := _norm_path_key(orig_norm, context.temp_allocator)
+		if seen[orig_key] do return
+
+		tmp_f, _ := filepath.join({env_ov_dir, fmt.tprintf("_studio_ov_%d_%d_%d.odin", pid, run_seq, idx)}, alloc)
+		if os.write_entire_file(tmp_f, transmute([]u8)code) != nil do return
+		append(temps, tmp_f)
+		tmp_norm := _norm_path(tmp_f, context.temp_allocator)
+
+		add_alias :: proc(alias_norm, tmp_norm: string, entries: ^[dynamic]intel.Overlay_Entry, seen: ^map[string]bool) {
+			if alias_norm == "" do return
+			alias_key := _norm_path_key(alias_norm, context.temp_allocator)
+			if !seen[alias_key] {
+				seen[alias_key] = true
+				append(entries, intel.Overlay_Entry{original_path = alias_norm, replacement_path = tmp_norm})
+			}
+		}
+
+		add_alias(orig_norm, tmp_norm, entries, seen)
+
+		// Alias core_components/ and plugins/ NTFS junctions bidirectionally with `haati/packages/<pkg>/...`
+		// so `odin check haati/packages/<pkg>` ALWAYS reads the live RAM overlay instead of stale disk!
+		if core_mod_key != "" && strings.has_prefix(orig_key, core_mod_key) && len(orig_norm) > len(core_mod_key) {
+			tail := strings.trim_prefix(orig_norm[len(core_mod_key):], "/")
+			pkg_alias := fmt.tprintf("%s/%s", strings.trim_suffix(pkgs_norm, "/"), tail)
+			add_alias(pkg_alias, tmp_norm, entries, seen)
+			if remap_haati {
+				eff_pkg_alias := fmt.tprintf("%s/packages/%s", strings.trim_suffix(eff_haati_norm, "/"), tail)
+				add_alias(eff_pkg_alias, tmp_norm, entries, seen)
+			}
+		} else if plugins_key != "" && strings.has_prefix(orig_key, plugins_key) && len(orig_norm) > len(plugins_key) {
+			tail := strings.trim_prefix(orig_norm[len(plugins_key):], "/")
+			pkg_alias := fmt.tprintf("%s/%s", strings.trim_suffix(pkgs_norm, "/"), tail)
+			add_alias(pkg_alias, tmp_norm, entries, seen)
+			if remap_haati {
+				eff_pkg_alias := fmt.tprintf("%s/packages/%s", strings.trim_suffix(eff_haati_norm, "/"), tail)
+				add_alias(eff_pkg_alias, tmp_norm, entries, seen)
+			}
+		} else if pkgs_key != "" && strings.has_prefix(orig_key, pkgs_key) && len(orig_norm) > len(pkgs_key) {
+			tail := strings.trim_prefix(orig_norm[len(pkgs_key):], "/")
+			core_alias := fmt.tprintf("%s/%s", strings.trim_suffix(core_mod_norm, "/"), tail)
+			add_alias(core_alias, tmp_norm, entries, seen)
+			plug_alias := fmt.tprintf("%s/%s", strings.trim_suffix(plugins_norm, "/"), tail)
+			add_alias(plug_alias, tmp_norm, entries, seen)
+		}
+
+		// If `haati:` collection resolves through `builds/_studio_check_env/haati_col`,
+		// also overlay the junction alias path so imported packages see the same RAM buffer.
+		if remap_haati && strings.has_prefix(orig_key, haati_real_key) && len(orig_norm) > len(haati_real_key) {
+			tail := strings.trim_prefix(orig_norm[len(haati_real_key):], "/")
+			alias_norm := fmt.tprintf("%s/%s", strings.trim_suffix(eff_haati_norm, "/"), tail)
+			add_alias(alias_norm, tmp_norm, entries, seen)
+		}
+	}
+
+	idx := 0
+	if file_abs != "" {
+		add_buf(file_abs, ram_code, idx, env_ov_dir, pid, run_seq, haati_real_key, core_mod_norm, core_mod_key, plugins_norm, plugins_key, pkgs_norm, pkgs_key, eff_haati_norm, remap_haati, &entries, &temps, &seen, allocator)
+		idx += 1
+	}
+	for ov in overlays {
+		if ov.is_bodin || ov.abs_path == "" do continue
+		add_buf(ov.abs_path, ov.code, idx, env_ov_dir, pid, run_seq, haati_real_key, core_mod_norm, core_mod_key, plugins_norm, plugins_key, pkgs_norm, pkgs_key, eff_haati_norm, remap_haati, &entries, &temps, &seen, allocator)
+		idx += 1
+	}
+
+	if len(entries) == 0 {
+		return "", temps[:], false
+	}
+
+	manifest_path, _ = filepath.join({env_ov_dir, fmt.tprintf("_studio_ov_%d_%d.manifest", pid, run_seq)}, allocator)
+	ov_bytes := intel.format_odin_overlay_bytes(entries[:], context.temp_allocator)
+	if os.write_entire_file(manifest_path, ov_bytes) != nil {
+		for tf in temps do _ = os.remove(tf)
+		return "", nil, false
+	}
+	append(&temps, manifest_path)
+	return manifest_path, temps[:], true
 }
 
 @(private = "file")
@@ -1642,10 +1788,35 @@ _unlink_checker_env_junctions :: proc(repo_root: string) {
 @(private = "file")
 _sync_dir_link :: proc(link_path, target_dir: string) {
 	if target_dir == "" || !os.is_dir(target_dir) do return
-	if os.is_dir(link_path) do return
-	when ODIN_OS != .Windows {
-		if linfo, lerr := os.lstat(link_path, context.temp_allocator); lerr == nil && linfo.type == .Symlink {
-			_ = os.remove(link_path)
+	want_target := target_dir
+	if abs_t, aerr := filepath.abs(target_dir, context.temp_allocator); aerr == nil && abs_t != "" {
+		want_target = abs_t
+	}
+	if clean_t, cerr := filepath.clean(want_target, context.temp_allocator); cerr == nil && clean_t != "" {
+		want_target = clean_t
+	}
+	if linfo, lerr := os.lstat(link_path, context.temp_allocator); lerr == nil {
+		if linfo.type == .Symlink || engine.os_is_symlink_or_junction(link_path) {
+			if cur, rerr := os.read_link(link_path, context.temp_allocator); rerr == nil && cur != "" {
+				resolved := cur
+				if !filepath.is_abs(cur) {
+					if par := _dir_of_temp(link_path); par != "" && par != "." {
+						resolved = _join_path({par, cur})
+					}
+				}
+				if abs_c, caerr := filepath.abs(resolved, context.temp_allocator); caerr == nil && abs_c != "" {
+					resolved = abs_c
+				}
+				if clean_c, ccerr := filepath.clean(resolved, context.temp_allocator); ccerr == nil && clean_c != "" {
+					resolved = clean_c
+				}
+				if engine.paths_equal(resolved, want_target) && os.is_dir(link_path) {
+					return
+				}
+			}
+			_ = engine.os_remove_dir_link(link_path)
+		} else if os.is_dir(link_path) {
+			return
 		}
 	}
 	_ = engine.os_create_dir_link(link_path, target_dir)
@@ -1670,6 +1841,7 @@ _ensure_haati_col_links :: proc(repo_root, env_root: string, proj_slug: string) 
 		os.close(dh)
 	}
 
+	valid_pkgs := make(map[string]bool, 32, context.temp_allocator)
 	src_pkgs, _ := filepath.join({src_haati, "packages"}, context.temp_allocator)
 	if os.is_dir(src_pkgs) {
 		if dh, derr := os.open(src_pkgs); derr == nil {
@@ -1682,28 +1854,45 @@ _ensure_haati_col_links :: proc(repo_root, env_root: string, proj_slug: string) 
 					if !os.is_dir(src_d) do continue
 					dst_d, _ := filepath.join({pkgs_col_dir, e.name}, context.temp_allocator)
 					_sync_dir_link(dst_d, src_d)
+					valid_pkgs[strings.to_lower(e.name, context.temp_allocator)] = true
 				}
 			}
 			os.close(dh)
 		}
 	}
 
-	// Fallback: also link any `plugins/<name>` not yet present in `haati_col/packages/` (e.g. fresh/copied workspace with spaces)
-	src_plugins, _ := filepath.join({repo_root, "plugins"}, context.temp_allocator)
-	if os.is_dir(src_plugins) {
-		if dh, derr := os.open(src_plugins); derr == nil {
+	// Fallback: also link built-in `core_components/<name>` if not yet present in `haati_col/packages/`.
+	// Never blindly link disabled optional `plugins/<name>` — only enabled packages in `haati/packages/` compile.
+	src_mods, _ := filepath.join({repo_root, "core_components"}, context.temp_allocator)
+	if os.is_dir(src_mods) {
+		if dh, derr := os.open(src_mods); derr == nil {
 			if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
 				for e in entries {
 					if e.type != .Directory && e.type != .Symlink do continue
 					if proj_slug != "" && engine.paths_equal(e.name, proj_slug) do continue
-					src_d, _ := filepath.join({src_plugins, e.name}, context.temp_allocator)
+					src_d, _ := filepath.join({src_mods, e.name}, context.temp_allocator)
 					if !os.is_dir(src_d) do continue
 					dst_d, _ := filepath.join({pkgs_col_dir, e.name}, context.temp_allocator)
 					_sync_dir_link(dst_d, src_d)
+					valid_pkgs[strings.to_lower(e.name, context.temp_allocator)] = true
 				}
 			}
 			os.close(dh)
 		}
+	}
+
+	// Prune any stale or newly disabled plugin links in `haati_col/packages/`.
+	if dh, derr := os.open(pkgs_col_dir); derr == nil {
+		if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
+			for e in entries {
+				if e.name == "." || e.name == ".." do continue
+				if proj_slug != "" && engine.paths_equal(e.name, proj_slug) do continue
+				if valid_pkgs[strings.to_lower(e.name, context.temp_allocator)] do continue
+				stale_d, _ := filepath.join({pkgs_col_dir, e.name}, context.temp_allocator)
+				_ = engine.os_remove_dir_link(stale_d)
+			}
+		}
+		os.close(dh)
 	}
 
 	// Unlink stale project mirror junction when switching active projects
@@ -1750,6 +1939,13 @@ _sync_proj_mirror_tree :: proc(
 			continue
 		}
 		if e.type != .Regular || !strings.has_suffix(strings.to_lower(e.name, context.temp_allocator), ".odin") do continue
+		if e.name == "components_ext_generated.odin" ||
+		   e.name == "unions_generated.odin" ||
+		   e.name == "bp_nodes_wrappers_generated.odin" ||
+		   e.name == "hot_procs_generated.odin" ||
+		   e.name == "type_registration_generated.odin" {
+			continue
+		}
 
 		src_f, _ := filepath.join({src_dir, e.name}, context.temp_allocator)
 		dst_f, _ := filepath.join({dst_dir, e.name}, context.temp_allocator)
@@ -1775,15 +1971,34 @@ _sync_proj_mirror_tree :: proc(
 	}
 
 	// Remove orphaned mirrored files/dirs deleted from the source tree
+	_remove_mirror_entry :: proc(path: string) {
+		if engine.os_is_symlink_or_junction(path) {
+			_ = engine.os_remove_dir_link(path)
+			return
+		}
+		if os.is_dir(path) {
+			if h, oerr := os.open(path); oerr == nil {
+				if kids, kerr := os.read_dir(h, -1, context.temp_allocator); kerr == nil {
+					for k in kids {
+						if k.name == "." || k.name == ".." do continue
+						kp, _ := filepath.join({path, k.name}, context.temp_allocator)
+						_remove_mirror_entry(kp)
+					}
+				}
+				os.close(h)
+			}
+			_ = os.remove(path)
+			return
+		}
+		_ = os.remove(path)
+	}
 	if ddh, dderr := os.open(dst_dir); dderr == nil {
 		if dentries, drerr := os.read_dir(ddh, -1, context.temp_allocator); drerr == nil {
 			for de in dentries {
 				if de.name == "." || de.name == ".." do continue
 				if !(_norm_path_key(de.name, context.temp_allocator) in live_names) {
 					rm_p, _ := filepath.join({dst_dir, de.name}, context.temp_allocator)
-					if de.type == .Regular {
-						_ = os.remove(rm_p)
-					}
+					_remove_mirror_entry(rm_p)
 				}
 			}
 		}
@@ -2035,16 +2250,19 @@ _stage_check_environment :: proc(
 		_sync_proj_mirror_tree(proj_root, proj_mirror_slug, prev_overlaid, &staged_map)
 		pkg_link, _ := filepath.join({haati_col_dir, "packages", proj_slug}, context.temp_allocator)
 		_sync_dir_link(pkg_link, proj_mirror_slug)
+		sync.mutex_lock(&_chk.mu)
 		if _chk.linked_proj_slug == "" {
 			_chk.linked_proj_slug = strings.clone(proj_slug, runtime.default_allocator())
 		}
+		sync.mutex_unlock(&_chk.mu)
 
-		// Overlay dirty project files into `proj_mirror/<slug>`
-		norm_proj_key := _norm_path_key(proj_root, context.temp_allocator)
+		// Overlay dirty project files into `proj_mirror/<slug>` (enforce '/' path boundary so `Proj2` never matches `Proj`)
+		norm_proj_key := strings.trim_right(_norm_path_key(proj_root, context.temp_allocator), "/")
+		norm_proj_prefix := strings.concatenate({norm_proj_key, "/"}, context.temp_allocator)
 		for ov in overlays {
 			ov_key := _norm_path_key(ov.abs_path, context.temp_allocator)
-			if strings.has_prefix(ov_key, norm_proj_key) {
-				rel_sub := strings.trim_prefix(_norm_path(ov.abs_path, context.temp_allocator)[len(norm_proj_key):], "/")
+			if strings.has_prefix(ov_key, norm_proj_prefix) {
+				rel_sub := _norm_path(ov.abs_path, context.temp_allocator)[len(norm_proj_prefix):]
 				if ov.is_bodin {
 					gen_nm := _staged_bodin_odin_filename(ov.abs_path, context.temp_allocator)
 					rel_dir := _dir_of_temp(rel_sub)
@@ -2060,8 +2278,8 @@ _stage_check_environment :: proc(
 		// If the currently focused buffer is inside the active project, check its mirrored dir
 		// (except `.bodin`, which lives in `package hot_scripts` and needs built-in wrapper isolation).
 		file_key := _norm_path_key(file_abs, context.temp_allocator)
-		if !is_scoped && !is_bodin && file_abs != "" && strings.has_prefix(file_key, norm_proj_key) {
-			rel_sub := strings.trim_prefix(_norm_path(file_abs, context.temp_allocator)[len(norm_proj_key):], "/")
+		if !is_scoped && !is_bodin && file_abs != "" && strings.has_prefix(file_key, norm_proj_prefix) {
+			rel_sub := _norm_path(file_abs, context.temp_allocator)[len(norm_proj_prefix):]
 			rel_dir := _dir_of_temp(rel_sub)
 			dst_active: string
 			if is_bodin {
@@ -2117,6 +2335,11 @@ _stage_check_environment :: proc(
 		}
 	}
 
+	// Never stage bundled Odin stdlib files (`tools/odin/{base,core,vendor}/`) into `pkg_sandbox/`.
+	if is_odin_stdlib_path(file_abs) || is_odin_stdlib_path(eff_abs_pkg_dir) {
+		return "", haati_col_dir, proj_mirror_slug, proj_root, proj_slug, staged_map, new_overlaid, "", 0, false
+	}
+
 	// Stage any other workspace/plugin/sandbox `.odin`/`.bodin` package in `pkg_sandbox/`
 	sandbox_dir, _ := filepath.join({env_root, "pkg_sandbox"}, context.temp_allocator)
 	_ = os.make_directory_all(sandbox_dir)
@@ -2133,7 +2356,7 @@ _stage_check_environment :: proc(
 					if strings.has_prefix(e.name, ".") do continue
 					src_f, _ := filepath.join({eff_abs_pkg_dir, e.name}, context.temp_allocator)
 					dst_f, _ := filepath.join({sandbox_dir, e.name}, context.temp_allocator)
-					if e.type == .Directory || (e.type == .Symlink && os.is_dir(src_f)) {
+					if engine.os_entry_is_dir(e.type, src_f) {
 						if e.name != "tests" && e.name != "builds" && e.name != "library" {
 							_sync_dir_link(dst_f, src_f)
 						}
@@ -2228,17 +2451,19 @@ _remap_checker_diag_path :: proc(
 		}
 	}
 
+	norm_lo := core.ascii_to_lower(norm, context.temp_allocator)
 	if proj_slug != "" && proj_root != "" {
 		marker := fmt.tprintf("builds/_studio_check_env/proj_mirror/%s/", proj_slug)
-		if idx := strings.index(strings.to_lower(norm, context.temp_allocator), strings.to_lower(marker, context.temp_allocator)); idx >= 0 {
-			rel := norm[idx + len(marker):]
+		marker_lo := core.ascii_to_lower(marker, context.temp_allocator)
+		if idx := strings.index(norm_lo, marker_lo); idx >= 0 && idx + len(marker_lo) <= len(norm) {
+			rel := norm[idx + len(marker_lo):]
 			mapped, _ := filepath.join({proj_root, rel}, allocator)
 			return _norm_path(mapped, allocator)
 		}
 	}
 
 	col_marker := "builds/_studio_check_env/haati_col/"
-	if idx := strings.index(strings.to_lower(norm, context.temp_allocator), col_marker); idx >= 0 {
+	if idx := strings.index(norm_lo, col_marker); idx >= 0 && idx + len(col_marker) <= len(norm) {
 		rel := norm[idx + len(col_marker):]
 		if !filepath.is_abs(repo_root) {
 			return fmt.aprintf("haati/%s", rel, allocator = allocator)
@@ -2306,6 +2531,28 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			is_scoped   := _chk.req_is_scoped
 			sync.mutex_unlock(&_chk.mu)
 
+			// Skip Stage A & Stage B for read-only bundled Odin Stdlib files and `#+build ignore`
+			// compiler-builtin doc stubs (e.g. `tools/odin/base/intrinsics/intrinsics.odin`).
+			if !is_scoped && (is_odin_stdlib_path(file_copy) || odin_source_has_build_ignore(code_copy)) {
+				last_syntax_rev   = cur_rev
+				last_compiler_rev = cur_rev
+				last_syntax_ok    = false
+				sync.mutex_lock(&_chk.mu)
+				if _chk.req_revision == cur_rev {
+					_clear_pub_diags_locked()
+					_clear_stage_b_diags_locked()
+					_chk.pub_revision      = cur_rev
+					_chk.pub_syntax_ms     = 0
+					_chk.req_force_stage_b = false
+					_chk.pub_stage         = .Idle
+					lbl := is_odin_stdlib_path(file_copy) ? "Odin Stdlib (Read-Only)" : "Build-Ignored Stub"
+					_set_pub_summary_locked(lbl)
+				}
+				sync.mutex_unlock(&_chk.mu)
+				free_all(context.temp_allocator)
+				continue
+			}
+
 			diags_raw, syn_ms := check_odin_syntax_in_ram(code_copy, is_scoped, context.temp_allocator)
 			diags_buf := make([dynamic]Studio_Diagnostic, 0, len(diags_raw) + 2, context.temp_allocator)
 			for d in diags_raw do append(&diags_buf, d)
@@ -2315,7 +2562,7 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			}
 			diags := diags_buf[:]
 			last_syntax_rev = cur_rev
-			skip_hazards_a := is_protected_readonly_script_path(file_copy)
+			skip_hazards_a := is_engine_script_path(file_copy)
 			has_syn_errors := false
 			first_err_line := 1
 			for d in diags {
@@ -2386,7 +2633,7 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			continue
 		}
 
-		// --- STAGE B: Isolated Single-Flight `odin check -json-errors` ---
+		// --- STAGE B: Isolated Single-Flight `odin check -overlay -export-semantics:cbor -error-pos-style:unix` ---
 		if last_syntax_ok && has_pkg && (force_now || cur_rev > last_compiler_rev) {
 			if !force_now && elapsed_ms < delay_ms {
 				wait_dur := time.Duration(delay_ms - elapsed_ms + 10) * time.Millisecond
@@ -2428,7 +2675,9 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 			odin_exe  := engine.resolve_odin_binary(context.temp_allocator)
 			builds_d, _ := filepath.join({repo_root, "builds"}, context.temp_allocator)
 			_ = os.make_directory_all(builds_d)
-			json_out_path, _ := filepath.join({repo_root, fmt.tprintf("builds/_studio_check_%d_%d.tmp", os.get_pid(), run_seq)}, context.temp_allocator)
+			pid_now := os.get_pid()
+			diag_out_path, _ := filepath.join({repo_root, fmt.tprintf("builds/_studio_check_%d_%d.tmp", pid_now, run_seq)}, context.temp_allocator)
+			sem_cbor_path, _ := filepath.join({repo_root, fmt.tprintf("builds/_studio_check_%d_%d.cbor", pid_now, run_seq)}, context.temp_allocator)
 
 			check_target, haati_col_dir, proj_mirror_slug, proj_root, proj_slug, staged_map, new_overlaid, staged_target_file, synthetic_header_lines, stage_ok :=
 				_stage_check_environment(repo_root, abs_pkg_dir, pkg_dir, file_abs, ram_code, cur_is_bodin, comp_is_scoped, overlays_copy, &prev_overlaid_mirrors, context.temp_allocator)
@@ -2443,6 +2692,7 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 
 			comp_diags: []Studio_Diagnostic = nil
 			comp_exit := 0
+			was_cancelled := false
 			if stage_ok && check_target != "" {
 				check_arg := _repo_relative_if_inside(repo_root, check_target, context.temp_allocator)
 				check_abs := filepath.is_abs(check_arg) ? check_arg : _join_path({repo_root, check_arg}, context.temp_allocator)
@@ -2468,7 +2718,6 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 				append(&cmd,
 					"-thread-count:2",
 					fmt.tprintf("-collection:haati=%s", eff_haati_col),
-					fmt.tprintf("-collection:moonhug=%s", eff_haati_col),
 				)
 				if proj_mirror_slug != "" && proj_slug != "" {
 					rel_pm := _repo_relative_if_inside(repo_root, proj_mirror_slug, context.temp_allocator)
@@ -2483,26 +2732,86 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 						fmt.tprintf("-collection:%s=%s", proj_slug, rel_pr),
 					)
 				}
-				append(&cmd, "-ignore-unknown-attributes", "-json-errors")
 
-				if p_h, started := engine.bg_process_start_to_file(repo_root, cmd[:], nil, json_out_path, true); started {
-					exited, exit_code := engine.bg_process_wait(&p_h, 25000)
-					comp_exit = exited ? exit_code : -1
-					if raw_json, rerr := os.read_entire_file(json_out_path, context.temp_allocator); rerr == nil {
-						raw_str := string(raw_json)
-						comp_diags = parse_odin_json_errors(raw_str, context.temp_allocator)
-						if comp_exit != 0 && len(comp_diags) == 0 {
-							fb_file := file_abs != "" ? file_abs : "buffer.odin"
-							comp_diags = _parse_odin_plain_text_errors(raw_str, fb_file, comp_exit, context.temp_allocator)
-						}
-					} else if comp_exit != 0 {
-						comp_diags = _parse_odin_plain_text_errors("", file_abs, comp_exit, context.temp_allocator)
+				// Native Odin `-overlay` for unsaved in-repo `haati/*` / `plugins/*` buffers (fixes stale disk skip!)
+				ov_temp_files: []string = nil
+				if staged_target_file == "" && !comp_is_scoped && !cur_is_bodin {
+					if ov_manifest, ov_files, has_ov := _build_stage_b_overlay_manifest(
+						repo_root, eff_haati_abs, file_abs, ram_code, overlays_copy, pid_now, run_seq, context.temp_allocator,
+					); has_ov {
+						ov_temp_files = ov_files
+						ov_rel := _repo_relative_if_inside(repo_root, ov_manifest, context.temp_allocator)
+						append(&cmd, fmt.tprintf("-overlay:%s", ov_rel))
 					}
-					_ = os.remove(json_out_path)
+				}
+
+				sem_cbor_rel := _repo_relative_if_inside(repo_root, sem_cbor_path, context.temp_allocator)
+				append(&cmd,
+					"-ignore-unknown-attributes",
+					"-error-pos-style:unix",
+					"-max-error-count:1000",
+					"-export-semantics:cbor",
+					fmt.tprintf("-export-semantics-file:%s", sem_cbor_rel),
+				)
+
+				odin_env := engine.env_with_bundled_odin_root(nil, context.temp_allocator)
+				if p_h, started := engine.bg_process_start_to_file(repo_root, cmd[:], odin_env, diag_out_path, true); started {
+					exited := false
+					exit_code := -1
+					deadline := time.tick_add(time.tick_now(), 25 * time.Second)
+					for {
+						ex, ec := engine.bg_process_poll(&p_h)
+						if ex {
+							exited = true
+							exit_code = ec
+							break
+						}
+						// Instant 15ms cancellation when a newer keystroke arrives or checker stops!
+						sync.mutex_lock(&_chk.mu)
+						stale_now := _chk.req_revision != cur_rev || _chk.stop_requested
+						sync.mutex_unlock(&_chk.mu)
+						if stale_now {
+							engine.bg_process_kill(&p_h)
+							was_cancelled = true
+							break
+						}
+						if time.tick_diff(time.tick_now(), deadline) <= 0 {
+							engine.bg_process_kill(&p_h)
+							exited = false
+							exit_code = -1
+							break
+						}
+						time.sleep(15 * time.Millisecond)
+					}
+
+					if !was_cancelled {
+						comp_exit = exited ? exit_code : -1
+						fb_file := file_abs != "" ? file_abs : "buffer.odin"
+						if raw_diag, rerr := os.read_entire_file(diag_out_path, context.temp_allocator); rerr == nil {
+							comp_diags = parse_odin_compiler_diagnostics(string(raw_diag), fb_file, comp_exit, context.temp_allocator)
+						} else if comp_exit != 0 {
+							comp_diags = parse_odin_compiler_diagnostics("", fb_file, comp_exit, context.temp_allocator)
+						}
+						// Ingest compiler-exact binary CBOR semantics into `_chk.semantics` (remapping mirror paths -> real workspace paths)
+						if cbor_bytes, cerr := os.read_entire_file(sem_cbor_path, context.temp_allocator); cerr == nil && len(cbor_bytes) > 0 {
+							doc_vers := intel.document_store_snapshot_versions(get_studio_doc_store(), context.temp_allocator)
+							_, _ = intel.semantics_store_load_cbor(&_chk.semantics, cbor_bytes, doc_vers, staged_map)
+						}
+					}
+					_ = os.remove(diag_out_path)
+					_ = os.remove(sem_cbor_path)
 				} else {
 					comp_exit = -1
-					comp_diags = _parse_odin_plain_text_errors("", file_abs, comp_exit, context.temp_allocator)
+					comp_diags = parse_odin_compiler_diagnostics("", file_abs, comp_exit, context.temp_allocator)
 				}
+				for tf in ov_temp_files {
+					_ = os.remove(tf)
+				}
+			}
+
+			if was_cancelled {
+				free_all(context.temp_allocator)
+				continue
 			}
 
 			comp_ms := f32(time.duration_milliseconds(time.tick_since(t_comp)))
@@ -2510,7 +2819,7 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 
 			display_file := file_abs != "" ? file_abs : "in_ram_buffer.odin"
 			is_bodin_b := strings.has_suffix(strings.to_lower(display_file, context.temp_allocator), ".bodin")
-			hazards_b := !is_protected_readonly_script_path(display_file) ? predict_unsafe_odin_hazards(ram_code, display_file, context.temp_allocator) : nil
+			hazards_b := !is_engine_script_path(display_file) ? predict_unsafe_odin_hazards(ram_code, display_file, context.temp_allocator) : nil
 			legacy_b  := strings.contains(ram_code, "moonhug:") ? lint_legacy_moonhug_imports(ram_code, display_file, proj_slug, context.temp_allocator) : nil
 			immut_b   := !is_bodin_b ? lint_immutable_param_assignments(ram_code, comp_is_scoped, display_file, context.temp_allocator) : nil
 
@@ -2621,6 +2930,7 @@ _worker_proc :: proc(_t: ^thread.Thread) {
 
 @(private = "file")
 _req_file_valid_for_stage_b :: proc(file_abs, code: string) -> bool {
+	if is_odin_stdlib_path(file_abs) || odin_source_has_build_ignore(code) do return false
 	if _is_bodin_ram_source(file_abs, code) do return true
 	if file_abs != "" && strings.has_suffix(strings.to_lower(file_abs, context.temp_allocator), ".odin") {
 		return true
@@ -2638,7 +2948,8 @@ ensure_checker_started :: proc() {
 	if dh, derr := os.open(builds_d); derr == nil {
 		if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
 			for e in entries {
-				if e.type == .Regular && strings.has_prefix(e.name, "_studio_check_") && strings.has_suffix(e.name, ".tmp") {
+				if e.type == .Regular && strings.has_prefix(e.name, "_studio_check_") &&
+				   (strings.has_suffix(e.name, ".tmp") || strings.has_suffix(e.name, ".cbor")) {
 					full, _ := filepath.join({builds_d, e.name}, context.temp_allocator)
 					_ = os.remove(full)
 				}
@@ -2646,9 +2957,22 @@ ensure_checker_started :: proc() {
 		}
 		os.close(dh)
 	}
+	ov_d, _ := filepath.join({builds_d, "_studio_check_env", "ov_tmp"}, context.temp_allocator)
+	if dh2, derr2 := os.open(ov_d); derr2 == nil {
+		if entries, rerr := os.read_dir(dh2, -1, context.temp_allocator); rerr == nil {
+			for e in entries {
+				if e.type == .Regular && strings.has_prefix(e.name, "_studio_ov_") {
+					full, _ := filepath.join({ov_d, e.name}, context.temp_allocator)
+					_ = os.remove(full)
+				}
+			}
+		}
+		os.close(dh2)
+	}
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
+	intel.semantics_store_init(&_chk.semantics, runtime.default_allocator())
 	_chk.started        = true
 	_chk.stop_requested = false
 	t := thread.create(_worker_proc)
@@ -2683,6 +3007,7 @@ shutdown_checker :: proc() {
 	sync.mutex_lock(&_chk.mu)
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
+	intel.semantics_store_destroy(&_chk.semantics)
 	_clear_pub_diags_locked()
 	delete(_chk.pub_diags)
 	_clear_stage_b_diags_locked()
@@ -2730,7 +3055,7 @@ submit_async_check :: proc(code: string, is_scoped_body: bool, pkg_dir: string =
 
 	// Skip identical re-submissions from 60-FPS UI polls so the background checker
 	// stays Idle unless code, package dir, file path, or scope actually changed (or F7/Play forced a check).
-	if !force_compiler_now && _chk.req_revision > 0 && _chk.req_code == code && _chk.req_pkg_dir == pkg_dir && _chk.req_file_abs == norm_in && _chk.req_is_scoped == is_scoped_body {
+	if !force_compiler_now && _chk.req_revision > 0 && _chk.req_code == code && _chk.req_pkg_dir == pkg_dir && _norm_path_key(_chk.req_file_abs, context.temp_allocator) == _norm_path_key(norm_in, context.temp_allocator) && _chk.req_is_scoped == is_scoped_body {
 		return
 	}
 

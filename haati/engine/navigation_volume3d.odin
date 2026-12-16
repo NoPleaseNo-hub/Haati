@@ -48,15 +48,11 @@ _world_to_voxel :: #force_inline proc(p: [3]f32) -> [3]i32 {
 
 @(private = "file")
 _voxel_to_chunk_local :: #force_inline proc(v: [3]i32) -> (cc: [3]i32, lx, ly, lz: i32) {
-	inv := f32(1.0) / f32(NAV3D_RES)
-	cc = {
-		i32(math.floor(f32(v.x) * inv)),
-		i32(math.floor(f32(v.y) * inv)),
-		i32(math.floor(f32(v.z) * inv)),
-	}
-	lx = v.x - cc.x * NAV3D_RES
-	ly = v.y - cc.y * NAV3D_RES
-	lz = v.z - cc.z * NAV3D_RES
+	#assert(NAV3D_RES == 16)
+	cc = {v.x >> 4, v.y >> 4, v.z >> 4}
+	lx = v.x & 15
+	ly = v.y & 15
+	lz = v.z & 15
 	return
 }
 

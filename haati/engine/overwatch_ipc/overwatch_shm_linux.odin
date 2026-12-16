@@ -60,6 +60,12 @@ _posix_open_and_map :: proc(
 			_ = posix.shm_unlink(cname)
 			return -1, nil, {}, false
 		}
+	} else {
+		st: posix.stat_t
+		if posix.fstat(opened_fd, &st) != .OK || st.st_size < posix.off_t(size_bytes) {
+			posix.close(opened_fd)
+			return -1, nil, {}, false
+		}
 	}
 
 	mapped := posix.mmap(nil, c.size_t(size_bytes), {.READ, .WRITE}, {.SHARED}, opened_fd, 0)
@@ -99,12 +105,17 @@ shm_open :: proc(name: string) -> (m: SHM_Mapping, ok: bool) {
 
 shm_close :: proc(m: ^SHM_Mapping) {
 	if m == nil do return
+	was_mapped := m.block != nil || m.handle != nil
 	if m.block != nil {
 		_ = posix.munmap(m.block, c.size_t(size_of(Overwatch_SHM_Block)))
 		m.block = nil
 	}
 	m.handle = nil
-	if m.fd >= 0 {
+	// Never close fd 0 (STDIN) on a zero-initialized struct that was never opened!
+	if was_mapped && m.fd >= 0 {
+		posix.close(m.fd)
+		m.fd = -1
+	} else if m.fd > 0 {
 		posix.close(m.fd)
 		m.fd = -1
 	}
@@ -164,13 +175,14 @@ vault_shm_signal_wake :: proc(m: ^Vault_Mapping) {
 
 vault_shm_close :: proc(m: ^Vault_Mapping) {
 	if m == nil do return
+	was_mapped := m.view != nil || m.handle != nil
 	if m.view != nil {
 		_ = posix.munmap(m.view, c.size_t(WD_VAULT_CAP))
 		m.view = nil
 		m.header = nil
 	}
 	m.handle = nil
-	if m.fd >= 0 {
+	if (was_mapped && m.fd >= 0) || m.fd > 0 {
 		posix.close(m.fd)
 		m.fd = -1
 	}
@@ -208,12 +220,13 @@ raw_shm_open :: proc(name: string, size_bytes: uint) -> (m: Raw_SHM_Mapping, ok:
 
 raw_shm_close :: proc(m: ^Raw_SHM_Mapping, unlink_if_owner := false) {
 	if m == nil do return
+	was_mapped := m.view != nil || m.handle != nil
 	if m.view != nil && m.size > 0 {
 		_ = posix.munmap(m.view, c.size_t(m.size))
 		m.view = nil
 	}
 	m.handle = nil
-	if m.fd >= 0 {
+	if (was_mapped && m.fd >= 0) || m.fd > 0 {
 		posix.close(posix.FD(m.fd))
 		m.fd = -1
 	}

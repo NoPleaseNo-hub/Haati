@@ -16,8 +16,8 @@ import "../undo"
 draw_inspector_union :: proc(field_ptr: rawptr, field_tid: typeid, label: cstring, record_undo := true) {
 	ti := runtime.type_info_base(type_info_of(field_tid))
 
-	if info, ok := ti.variant.(runtime.Type_Info_Union); ok {
-		draw_union_field(field_ptr, info, label, field_tid, record_undo)
+	if info, ok := ti.variant.(^runtime.Type_Info_Union); ok {
+		draw_union_field(field_ptr, info^, label, field_tid, record_undo)
 	} else {
 		im.TextColored(im.Vec4{1, 0, 0, 1}, "Not a union type")
 	}
@@ -25,7 +25,7 @@ draw_inspector_union :: proc(field_ptr: rawptr, field_tid: typeid, label: cstrin
 
 is_union_type :: proc(tid: typeid) -> bool {
 	ti := runtime.type_info_base(type_info_of(tid))
-	_, is_union := ti.variant.(runtime.Type_Info_Union)
+	_, is_union := ti.variant.(^runtime.Type_Info_Union)
 	return is_union
 }
 
@@ -60,16 +60,54 @@ _union_index_for_tag :: proc(info: runtime.Type_Info_Union, tag: i64) -> int {
 // The session covers the ACTIVE object only. Unions are not multi-edited (see
 // docs/Multiselection.md) — the same bytes mean different things when peers hold
 // different variants — so there is no peer write to record.
+@(private)
+_union_read_tag :: proc(tag_ptr: rawptr, info: runtime.Type_Info_Union) -> i64 {
+	if tag_ptr == nil || info.tag_type == nil do return 0
+	switch info.tag_type.size {
+	case 1: return i64((^u8)(tag_ptr)^)
+	case 2: return i64((^u16)(tag_ptr)^)
+	case 4: return i64((^u32)(tag_ptr)^)
+	case 8: return (^i64)(tag_ptr)^
+	}
+	return 0
+}
+
+@(private)
+_union_write_tag :: proc(tag_ptr: rawptr, info: runtime.Type_Info_Union, tag: i64) {
+	if tag_ptr == nil || info.tag_type == nil do return
+	switch info.tag_type.size {
+	case 1: (^u8)(tag_ptr)^  = u8(tag)
+	case 2: (^u16)(tag_ptr)^ = u16(tag)
+	case 4: (^u32)(tag_ptr)^ = u32(tag)
+	case 8: (^i64)(tag_ptr)^ = tag
+	}
+}
+
 union_set_variant :: proc(ptr: rawptr, tag_ptr: rawptr, info: runtime.Type_Info_Union, variant_index: int, record_undo := true) {
-	if ptr == nil || tag_ptr == nil do return
+	if ptr == nil || tag_ptr == nil || info.tag_type == nil do return
 
 	prev := multi_set_peers(nil)
 	defer multi_set_peers(prev)
 
 	sess: undo.Edit_Session
 	if record_undo do sess = structural_edit_begin("Change Variant")
-	mem.zero(ptr, int(info.tag_offset))
-	(^i64)(tag_ptr)^ = _union_tag_for_index(info, variant_index)
+
+	// Clean up any heap data owned by the outgoing variant before zeroing payload bytes.
+	old_tag := _union_read_tag(tag_ptr, info)
+	old_idx := _union_index_for_tag(info, old_tag)
+	if old_idx >= 0 && old_idx < len(info.variants) && info.variants[old_idx] != nil {
+		vtid := info.variants[old_idx].id
+		if key, has_k := engine.get_type_key_by_typeid(vtid); has_k && engine.type_has_cleanup(key) {
+			engine.type_cleanup(key, ptr)
+		} else {
+			engine.binary_snapshot_cleanup_value(ptr, vtid, false, context.allocator)
+		}
+	}
+
+	if info.tag_offset > 0 {
+		mem.zero(ptr, int(info.tag_offset))
+	}
+	_union_write_tag(tag_ptr, info, _union_tag_for_index(info, variant_index))
 	if record_undo {
 		structural_edit_end(&sess)
 	} else {
@@ -78,8 +116,12 @@ union_set_variant :: proc(ptr: rawptr, tag_ptr: rawptr, info: runtime.Type_Info_
 }
 
 draw_union_field :: proc(ptr: rawptr, info: runtime.Type_Info_Union, label: cstring, field_tid: typeid, record_undo := true) {
+	if ptr == nil || info.tag_type == nil {
+		im.TextDisabled("(unsupported shared_nil union)")
+		return
+	}
 	tag_ptr := rawptr(uintptr(ptr) + uintptr(info.tag_offset))
-	current_tag := (^i64)(tag_ptr)^
+	current_tag := _union_read_tag(tag_ptr, info)
 
 	is_no_nil := info.no_nil
 

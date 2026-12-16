@@ -20,7 +20,7 @@ import "haati:editor/icons"
 import "haati:editor/widgets"
 
 _register_asset_previews :: proc() {
-	for ext in ([]string{".png", ".jpg", ".jpeg", ".bmp"}) {
+	for ext in ([]string{".png", ".jpg", ".jpeg", ".bmp", ".dds", ".tga", ".gif"}) {
 		inspector.mapAssetPreview[ext] = _preview_texture
 	}
 	for ext in ([]string{".glb", ".gltf"}) {
@@ -46,6 +46,11 @@ asset_previews_shutdown :: proc() {
 		gfx.rt_destroy(_mesh_pv_rt)
 		_mesh_pv_rt = nil
 	}
+	_mesh_pv_last_key = {}
+}
+
+asset_previews_invalidate :: proc() {
+	_mesh_pv_dirty_gen += 1
 }
 
 // The active selection's sub-asset for `path`, when one is selected.
@@ -87,6 +92,7 @@ _preview_texture :: proc(path: string) {
 
 	uv0, uv1 := [2]f32{0, 0}, [2]f32{1, 1}
 	w, h := f32(tex.width), f32(tex.height)
+	if w <= 0 || h <= 0 || tex.gfx == nil do return
 	if s, sok := _preview_selected_sub(path); sok {
 		if rect, rok := engine.texture_sprite_rect(tex, s.id); rok {
 			uv0 = {rect.rect.x / w, rect.rect.y / h}
@@ -103,10 +109,25 @@ _preview_texture :: proc(path: string) {
 // one Draw_Mesh command straight through render_execute (white unlit, the
 // filter carries no materials).
 
+@(private = "file")
+_Mesh_Preview_Key :: struct {
+	mode:      u8, // 1 = model, 2 = scene, 3 = clip
+	guid:      engine.Asset_GUID,
+	part:      i32,
+	w, h:      i32,
+	yaw:       f32,
+	pitch:     f32,
+	zoom:      f32,
+	clip_time: f32,
+	dirty_gen: u64,
+}
+
 _mesh_pv_rt: ^gfx.Render_Target
 _mesh_pv_yaw: f32 = 0.8
 _mesh_pv_pitch: f32 = 0.5
 _mesh_pv_zoom: f32 = 1
+@(private = "file") _mesh_pv_last_key: _Mesh_Preview_Key
+@(private = "file") _mesh_pv_dirty_gen: u64 = 1
 
 _preview_model :: proc(path: string) {
 	raw_guid, gok := engine.asset_db_get_guid(path)
@@ -131,27 +152,42 @@ _preview_model :: proc(path: string) {
 	avail := im.GetContentRegionAvail()
 	if avail.x < 32 || avail.y < 32 do return
 	if _mesh_pv_rt == nil do _mesh_pv_rt = gfx.rt_create(1, 1)
-	gfx.rt_resize(_mesh_pv_rt, i32(avail.x), i32(avail.y))
+	rw, rh := i32(avail.x), i32(avail.y)
+	gfx.rt_resize(_mesh_pv_rt, rw, rh)
 
-	center := (mesh.aabb_min + mesh.aabb_max) * 0.5
-	radius := max(linalg.length(mesh.aabb_max - mesh.aabb_min) * 0.5, 0.01)
-	rv, forward := _pv_view(center, radius, avail)
-
-	// Lit, with a camera headlight (Unity's preview light) — the mesh draws
-	// directly, bypassing material resolution (no material = unlit white).
-	gfx.set_lights([]gfx.Light{{
-		kind      = .Directional,
-		direction = forward,
-		color     = {1, 1, 1},
-		intensity = 1,
-	}}, 0.35)
-	gfx.pass_begin_target(_mesh_pv_rt, [4]f32{0.16, 0.16, 0.18, 1})
-	gfx.set_view_proj(rv.view_proj, rv.cam_pos)
-	for sub in mesh.submeshes {
-		gfx.draw_mesh(mesh.gpu, nil, linalg.MATRIX4F32_IDENTITY, {1, 1, 1, 1}, "lit", sub.first_index, sub.index_count, nil, nil)
+	cur_key := _Mesh_Preview_Key{
+		mode      = 1,
+		guid      = guid,
+		part      = part,
+		w         = rw,
+		h         = rh,
+		yaw       = _mesh_pv_yaw,
+		pitch     = _mesh_pv_pitch,
+		zoom      = _mesh_pv_zoom,
+		dirty_gen = _mesh_pv_dirty_gen,
 	}
-	gfx.pass_end()
-	gfx.set_lights_default() // the headlight must not leak into later passes
+	if cur_key != _mesh_pv_last_key {
+		center := (mesh.aabb_min + mesh.aabb_max) * 0.5
+		radius := max(linalg.length(mesh.aabb_max - mesh.aabb_min) * 0.5, 0.01)
+		rv, forward := _pv_view(center, radius, avail)
+
+		// Lit, with a camera headlight (Unity's preview light) — the mesh draws
+		// directly, bypassing material resolution (no material = unlit white).
+		gfx.set_lights([]gfx.Light{{
+			kind      = .Directional,
+			direction = forward,
+			color     = {1, 1, 1},
+			intensity = 2.8,
+		}}, 0.35)
+		gfx.pass_begin_target(_mesh_pv_rt, [4]f32{0.16, 0.16, 0.18, 1})
+		gfx.set_view_proj(rv.view_proj, rv.cam_pos)
+		for sub in mesh.submeshes {
+			gfx.draw_mesh(mesh.gpu, nil, linalg.MATRIX4F32_IDENTITY, {1, 1, 1, 1}, "lit", sub.first_index, sub.index_count, nil, nil)
+		}
+		gfx.pass_end()
+		gfx.set_lights_default() // the headlight must not leak into later passes
+		_mesh_pv_last_key = cur_key
+	}
 
 	_pv_image_orbit(_mesh_pv_rt, avail)
 }
@@ -222,41 +258,55 @@ _preview_scene :: proc(path: string) {
 	avail := im.GetContentRegionAvail()
 	if avail.x < 32 || avail.y < 32 do return
 	if _mesh_pv_rt == nil do _mesh_pv_rt = gfx.rt_create(1, 1)
-	gfx.rt_resize(_mesh_pv_rt, i32(avail.x), i32(avail.y))
+	rw, rh := i32(avail.x), i32(avail.y)
+	gfx.rt_resize(_mesh_pv_rt, rw, rh)
 
-	prev := preview_world_begin()
-	defer preview_world_end(prev)
-
-	// Respawn only when the selection moved to another scene. Bounds come
-	// from the same pass, so the tree is walked once per instance rather than
-	// once per frame.
-	if guid != _scene_pv_guid || _scene_pv_root == {} {
-		preview_world_hold(_scene_pv_release)
-		_scene_pv_release()
-		spawned := engine.scene_instantiate_guid(guid, preview_world_root())
-		if spawned == {} {
-			im.TextDisabled("scene not loadable")
-			return
-		}
-		_thumb_set_layer(spawned)
-		bmin, bmax, bok := _thumb_bounds(spawned)
-		if !bok {
-			engine.transform_destroy(spawned)
-			return
-		}
-		_scene_pv_guid = guid
-		_scene_pv_root = spawned
-		_scene_pv_center = (bmin + bmax) * 0.5
-		_scene_pv_radius = max(linalg.length(bmax - bmin) * 0.5, 0.01)
+	cur_key := _Mesh_Preview_Key{
+		mode      = 2,
+		guid      = guid,
+		w         = rw,
+		h         = rh,
+		yaw       = _mesh_pv_yaw,
+		pitch     = _mesh_pv_pitch,
+		zoom      = _mesh_pv_zoom,
+		dirty_gen = _mesh_pv_dirty_gen,
 	}
+	if cur_key != _mesh_pv_last_key || guid != _scene_pv_guid || _scene_pv_root == {} {
+		prev := preview_world_begin()
+		defer preview_world_end(prev)
 
-	rv, _ := _pv_view(_scene_pv_center, _scene_pv_radius, avail)
+		// Respawn only when the selection moved to another scene. Bounds come
+		// from the same pass, so the tree is walked once per instance rather than
+		// once per frame.
+		if guid != _scene_pv_guid || _scene_pv_root == {} {
+			preview_world_hold(_scene_pv_release)
+			_scene_pv_release()
+			spawned := engine.scene_instantiate_guid(guid, preview_world_root())
+			if spawned == {} {
+				im.TextDisabled("scene not loadable")
+				return
+			}
+			_thumb_set_layer(spawned)
+			bmin, bmax, bok := _thumb_bounds(spawned)
+			if !bok {
+				engine.transform_destroy(spawned)
+				return
+			}
+			_scene_pv_guid = guid
+			_scene_pv_root = spawned
+			_scene_pv_center = (bmin + bmax) * 0.5
+			_scene_pv_radius = max(linalg.length(bmax - bmin) * 0.5, 0.01)
+		}
 
-	cmds := make([dynamic]engine.Render_Command, 0, 64, context.temp_allocator)
-	engine.render_collect_commands(rv, &cmds)
-	gfx.pass_begin_target(_mesh_pv_rt, [4]f32{0.16, 0.16, 0.18, 1})
-	engine.render_execute(rv, cmds[:])
-	gfx.pass_end()
+		rv, _ := _pv_view(_scene_pv_center, _scene_pv_radius, avail)
+
+		cmds := make([dynamic]engine.Render_Command, 0, 64, context.temp_allocator)
+		engine.render_collect_commands(rv, &cmds)
+		gfx.pass_begin_target(_mesh_pv_rt, [4]f32{0.16, 0.16, 0.18, 1})
+		engine.render_execute(rv, cmds[:])
+		gfx.pass_end()
+		_mesh_pv_last_key = cur_key
+	}
 
 	_pv_image_orbit(_mesh_pv_rt, avail)
 }
@@ -326,26 +376,43 @@ _preview_clip :: proc(path: string, owner: engine.Asset_GUID, clip_id: engine.Lo
 	im.SameLine()
 	im.SetNextItemWidth(im.GetContentRegionAvail().x)
 	if im.SliderFloat("##clip_time", &_clip_pv.time, 0, rig.length, "%.2f s") do _clip_pv.playing = false
-	if _clip_pv.playing {
+	if _clip_pv.playing && rig.length > 0 {
 		_clip_pv.time += im.GetIO().DeltaTime
-		if _clip_pv.time > rig.length do _clip_pv.time -= rig.length
+		if _clip_pv.time > rig.length do _clip_pv.time = math.mod(_clip_pv.time, rig.length)
 	}
-	model_clip_rig_pose(rig, _clip_pv.time)
 
 	avail = im.GetContentRegionAvail()
 	if avail.x < 32 || avail.y < 32 do return
 	if _mesh_pv_rt == nil do _mesh_pv_rt = gfx.rt_create(1, 1)
-	gfx.rt_resize(_mesh_pv_rt, i32(avail.x), i32(avail.y))
-	rv, forward := _pv_view(_clip_pv.center, _clip_pv.radius, avail)
-	cmds := make([dynamic]engine.Render_Command, 0, 64, context.temp_allocator)
-	engine.render_collect_commands(rv, &cmds)
-	// A headlight from the camera, the same one the model preview uses: the
-	// preview world has no lights of its own, and unlit reads as flat white.
-	gfx.set_lights([]gfx.Light{{kind = .Directional, direction = forward, color = {1, 1, 1}, intensity = 1}}, 0.35)
-	gfx.pass_begin_target(_mesh_pv_rt, [4]f32{0.16, 0.16, 0.18, 1})
-	engine.render_execute(rv, cmds[:])
-	gfx.pass_end()
-	gfx.set_lights_default() // the headlight must not leak into later passes
+	rw, rh := i32(avail.x), i32(avail.y)
+	gfx.rt_resize(_mesh_pv_rt, rw, rh)
+
+	cur_key := _Mesh_Preview_Key{
+		mode      = 3,
+		guid      = owner,
+		part      = i32(clip_id),
+		w         = rw,
+		h         = rh,
+		yaw       = _mesh_pv_yaw,
+		pitch     = _mesh_pv_pitch,
+		zoom      = _mesh_pv_zoom,
+		clip_time = _clip_pv.time,
+		dirty_gen = _mesh_pv_dirty_gen,
+	}
+	if cur_key != _mesh_pv_last_key {
+		model_clip_rig_pose(rig, _clip_pv.time)
+		rv, forward := _pv_view(_clip_pv.center, _clip_pv.radius, avail)
+		cmds := make([dynamic]engine.Render_Command, 0, 64, context.temp_allocator)
+		engine.render_collect_commands(rv, &cmds)
+		// A headlight from the camera, the same one the model preview uses: the
+		// preview world has no lights of its own, and unlit reads as flat white.
+		gfx.set_lights([]gfx.Light{{kind = .Directional, direction = forward, color = {1, 1, 1}, intensity = 2.8}}, 0.35)
+		gfx.pass_begin_target(_mesh_pv_rt, [4]f32{0.16, 0.16, 0.18, 1})
+		engine.render_execute(rv, cmds[:])
+		gfx.pass_end()
+		gfx.set_lights_default() // the headlight must not leak into later passes
+		_mesh_pv_last_key = cur_key
+	}
 	_pv_image_orbit(_mesh_pv_rt, avail)
 }
 

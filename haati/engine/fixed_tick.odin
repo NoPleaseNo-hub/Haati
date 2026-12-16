@@ -1,5 +1,7 @@
 package engine
 
+import "core:math"
+
 // Fixed-rate simulation tick (docs/FixedTick.md). ONE project tick rate — no
 // independent per-system rates; coarse systems schedule with the divisor on
 // their @(fixed_update) attribute instead. The app loop drives the generated
@@ -89,20 +91,28 @@ fixed_in_tick :: proc() -> bool {
 //   executes multiple safe `fixed_dt()` sub-steps per frame without physics tunneling.
 // - When `time_scale() <= 0.0`: returns 0 ticks (simulation frozen).
 fixed_frame_ticks :: proc(frame_dt: f32) -> int {
+	if math.is_nan(frame_dt) || math.is_inf(frame_dt) || frame_dt <= 0.0 do return 0
 	g := time_scale()
-	if g <= 0.0 do return 0
-	acc_dt := f64(frame_dt) if g <= 1.0 else f64(frame_dt * g)
-	_fixed.accumulator += acc_dt
+	if math.is_nan(g) || math.is_inf(g) || g <= 0.0 do return 0
 	dt := f64(fixed_dt())
+	if dt <= 0.0 do return 0
+	max_catchup := FIXED_MAX_CATCHUP_TICKS if g <= 1.0 else int(min(f32(FIXED_MAX_CATCHUP_TICKS) * g + 0.999, 25.0))
+	acc_dt := f64(frame_dt) if g <= 1.0 else f64(frame_dt) * f64(g)
+	if math.is_nan(acc_dt) || math.is_inf(acc_dt) || acc_dt <= 0.0 do return 0
+	if math.is_nan(_fixed.accumulator) || math.is_inf(_fixed.accumulator) || _fixed.accumulator < 0.0 {
+		_fixed.accumulator = 0.0
+	}
+	// Cap accumulator BEFORE loop so huge finite dt never spins millions of iterations.
+	max_acc := dt * f64(max_catchup + 1)
+	if _fixed.accumulator + acc_dt >= max_acc {
+		_fixed.accumulator = 0.0
+		return max_catchup
+	}
+	_fixed.accumulator += acc_dt
 	n := 0
-	for _fixed.accumulator >= dt {
+	for _fixed.accumulator >= dt && n < max_catchup {
 		_fixed.accumulator -= dt
 		n += 1
-	}
-	max_catchup := FIXED_MAX_CATCHUP_TICKS if g <= 1.0 else int(min(f32(FIXED_MAX_CATCHUP_TICKS) * g + 0.999, 25.0))
-	if n > max_catchup {
-		n = max_catchup
-		_fixed.accumulator = 0
 	}
 	return n
 }

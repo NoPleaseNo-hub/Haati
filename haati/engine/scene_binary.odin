@@ -12,9 +12,7 @@ package engine
 //     invariants and unknown-component preservation stay 100% intact.
 //   - Payload CRC32 verification + strict slice bounds checking against corruption.
 
-import "base:runtime"
 import "core:encoding/endian"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:hash"
@@ -22,22 +20,12 @@ import "core:math"
 import "core:slice"
 import "core:strings"
 
+SCENE_SCHEMA_VERSION        :: 2
 SCENE_BINARY_MAGIC          :: "HTSCN001"
 SCENE_BINARY_HEADER_SIZE    :: 32
 SCENE_BINARY_FORMAT_VERSION :: u32(1)
 _SCENE_BIN_MAX_ITEMS        :: 4_000_000
 _SCENE_BIN_MAX_JSON_DEPTH   :: 64
-
-@(private = "file")
-_Bin_JSON_Tag :: enum u8 {
-	Null    = 0,
-	Boolean = 1,
-	Integer = 2,
-	Float   = 3,
-	String  = 4,
-	Array   = 5,
-	Object  = 6,
-}
 
 @(private)
 _Bin_Writer :: struct {
@@ -78,14 +66,6 @@ _bw_f32 :: proc(w: ^_Bin_Writer, v: f32) {
 	append(&w.buf, ..b[:])
 }
 
-@(private = "file")
-_bw_f64 :: proc(w: ^_Bin_Writer, v: f64) {
-	b: [8]u8
-	clean := (math.is_nan(v) || math.is_inf(v) || v == 0) ? f64(0) : v
-	endian.put_f64(b[:], .Little, clean)
-	append(&w.buf, ..b[:])
-}
-
 @(private)
 _bw_guid :: proc(w: ^_Bin_Writer, g: Asset_GUID) {
 	raw := ([16]u8)(g)
@@ -97,6 +77,14 @@ _bw_str :: proc(w: ^_Bin_Writer, s: string) {
 	_bw_u32(w, u32(len(s)))
 	if len(s) > 0 {
 		append(&w.buf, ..transmute([]u8)s)
+	}
+}
+
+@(private)
+_bw_bytes :: proc(w: ^_Bin_Writer, b: []u8) {
+	_bw_u32(w, u32(len(b)))
+	if len(b) > 0 {
+		append(&w.buf, ..b)
 	}
 }
 
@@ -118,51 +106,6 @@ _bw_tlv_begin :: proc(w: ^_Bin_Writer, tag: u8) -> int {
 _bw_tlv_end :: proc(w: ^_Bin_Writer, len_pos: int) {
 	plen := u32(len(w.buf) - (len_pos + 4))
 	endian.put_u32(w.buf[len_pos:len_pos + 4], .Little, plen)
-}
-
-@(private = "file")
-_bw_json_value :: proc(w: ^_Bin_Writer, v: json.Value) {
-	if v == nil {
-		_bw_u8(w, u8(_Bin_JSON_Tag.Null))
-		return
-	}
-	switch val in v {
-	case json.Null:
-		_bw_u8(w, u8(_Bin_JSON_Tag.Null))
-	case json.Boolean:
-		_bw_u8(w, u8(_Bin_JSON_Tag.Boolean))
-		_bw_u8(w, val ? 1 : 0)
-	case json.Integer:
-		_bw_u8(w, u8(_Bin_JSON_Tag.Integer))
-		_bw_i64(w, i64(val))
-	case json.Float:
-		_bw_u8(w, u8(_Bin_JSON_Tag.Float))
-		_bw_f64(w, f64(val))
-	case json.String:
-		_bw_u8(w, u8(_Bin_JSON_Tag.String))
-		_bw_str(w, string(val))
-	case json.Array:
-		_bw_u8(w, u8(_Bin_JSON_Tag.Array))
-		_bw_u32(w, u32(len(val)))
-		for item in val {
-			_bw_json_value(w, item)
-		}
-	case json.Object:
-		_bw_u8(w, u8(_Bin_JSON_Tag.Object))
-		keys := make([dynamic]string, 0, len(val), context.temp_allocator)
-		for k in val {
-			if len(k) > 0 && k[0] == '_' && !strings.has_prefix(k, "__") do continue
-			append(&keys, k)
-		}
-		_bw_u32(w, u32(len(keys)))
-		if len(keys) > 0 {
-			slice.sort(keys[:])
-			for k in keys {
-				_bw_str(w, k)
-				_bw_json_value(w, val[k])
-			}
-		}
-	}
 }
 
 @(private)
@@ -221,15 +164,6 @@ _br_f32 :: proc(r: ^_Bin_Reader) -> (f32, bool) {
 	return v, true
 }
 
-@(private = "file")
-_br_f64 :: proc(r: ^_Bin_Reader) -> (f64, bool) {
-	if _br_rem(r) < 8 do return 0, false
-	v, ok := endian.get_f64(r.buf[r.pos:r.pos + 8], .Little)
-	if !ok do return 0, false
-	r.pos += 8
-	return v, true
-}
-
 @(private)
 _br_guid :: proc(r: ^_Bin_Reader) -> (Asset_GUID, bool) {
 	if _br_rem(r) < 16 do return {}, false
@@ -252,6 +186,19 @@ _br_str :: proc(r: ^_Bin_Reader, allocator := context.allocator) -> (string, boo
 }
 
 @(private)
+_br_bytes :: proc(r: ^_Bin_Reader, allocator := context.allocator) -> ([]u8, bool) {
+	n, ok := _br_u32(r)
+	if !ok do return nil, false
+	ni := int(n)
+	if ni < 0 || ni > _br_rem(r) do return nil, false
+	if ni == 0 do return nil, true
+	out := make([]u8, ni, allocator)
+	copy(out, r.buf[r.pos:r.pos + ni])
+	r.pos += ni
+	return out, true
+}
+
+@(private)
 _br_pptr :: proc(r: ^_Bin_Reader) -> (PPtr, bool) {
 	lid, ok1 := _br_i64(r)
 	if !ok1 do return {}, false
@@ -261,80 +208,10 @@ _br_pptr :: proc(r: ^_Bin_Reader) -> (PPtr, bool) {
 }
 
 @(private = "file")
-_br_json_value :: proc(r: ^_Bin_Reader, allocator := context.allocator, depth: int = 0) -> (json.Value, bool) {
-	if depth > _SCENE_BIN_MAX_JSON_DEPTH do return nil, false
-	tb, tok := _br_u8(r)
-	if !tok do return nil, false
-	switch _Bin_JSON_Tag(tb) {
-	case .Null:
-		return json.Null{}, true
-	case .Boolean:
-		b, bok := _br_u8(r)
-		if !bok do return nil, false
-		return json.Boolean(b != 0), true
-	case .Integer:
-		iv, iok := _br_i64(r)
-		if !iok do return nil, false
-		return json.Integer(iv), true
-	case .Float:
-		fv, fok := _br_f64(r)
-		if !fok do return nil, false
-		return json.Float(fv), true
-	case .String:
-		s, sok := _br_str(r, allocator)
-		if !sok do return nil, false
-		return json.String(s), true
-	case .Array:
-		cnt, cok := _br_u32(r)
-		if !cok || cnt > _SCENE_BIN_MAX_ITEMS || int(cnt) > _br_rem(r) do return nil, false
-		arr := make(json.Array, 0, int(cnt), allocator)
-		for _ in 0 ..< cnt {
-			elem, eok := _br_json_value(r, allocator, depth + 1)
-			if !eok {
-				for it in arr {
-					json.destroy_value(it, allocator)
-				}
-				delete(arr)
-				return nil, false
-			}
-			append(&arr, elem)
-		}
-		return arr, true
-	case .Object:
-		cnt, cok := _br_u32(r)
-		if !cok || cnt > _SCENE_BIN_MAX_ITEMS || int(cnt) * 5 > _br_rem(r) do return nil, false
-		obj := make(json.Object, int(cnt), allocator)
-		for _ in 0 ..< cnt {
-			k, kok := _br_str(r, allocator)
-			if !kok {
-				for ok_k, ok_v in obj {
-					delete(ok_k, allocator)
-					json.destroy_value(ok_v, allocator)
-				}
-				delete(obj)
-				return nil, false
-			}
-			val, vok := _br_json_value(r, allocator, depth + 1)
-			if !vok {
-				delete(k, allocator)
-				for ok_k, ok_v in obj {
-					delete(ok_k, allocator)
-					json.destroy_value(ok_v, allocator)
-				}
-				delete(obj)
-				return nil, false
-			}
-			if prev_val, dup := obj[k]; dup {
-				json.destroy_value(prev_val, allocator)
-				obj[k] = val
-				delete(k, allocator)
-			} else {
-				obj[k] = val
-			}
-		}
-		return obj, true
-	}
-	return nil, false
+_br_tlv_clone :: proc(r: ^_Bin_Reader, allocator := context.allocator) -> (Scene_TLV, bool) {
+	start := r.pos
+	if !tlv_validate_next(r, 0) do return nil, false
+	return tlv_clone(r.buf[start:r.pos], allocator), true
 }
 
 // Fast prefix check for HTSCN001 binary `.scene` buffers.
@@ -343,15 +220,9 @@ scene_bytes_is_binary :: proc(data: []byte) -> bool {
 }
 
 @(private = "file")
-_component_short_name_no_log :: proc(v: json.Value) -> string {
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return "Component"
-	tv, has_type := obj[EXT_TYPE_KEY]
-	if !has_type do return "Component"
-	gs, is_str := tv.(json.String)
-	if !is_str do return "Component"
-	guid, gerr := uuid.read(string(gs))
-	if gerr != nil do return "UnknownComponent"
+_component_short_name_no_log :: proc(tlv: Scene_TLV) -> string {
+	guid, _, gok := tlv_obj_get_type_guid(tlv)
+	if !gok do return "UnknownComponent"
 	tid, tok := get_typeid_by_guid_ok(guid)
 	if !tok do return "UnknownComponent"
 	full := fmt.tprintf("%v", tid)
@@ -378,10 +249,8 @@ _build_scene_summary_text :: proc(sf: ^SceneFile, allocator := context.temp_allo
 	// Map component local_id -> short struct name (without echoing component GUIDs)
 	comp_names := make(map[Local_ID]string, len(sf.components), context.temp_allocator)
 	for cv in sf.components {
-		if obj, is_o := cv.(json.Object); is_o {
-			if lid, lok := _json_local_id_of(obj); lok && lid != 0 {
-				comp_names[lid] = _component_short_name_no_log(cv)
-			}
+		if lid, lok := tlv_obj_get_lid(cv); lok && lid != 0 {
+			comp_names[lid] = _component_short_name_no_log(cv)
 		}
 	}
 
@@ -450,29 +319,6 @@ _build_scene_summary_text :: proc(sf: ^SceneFile, allocator := context.temp_allo
 	add_dep := #force_inline proc(set: ^map[Asset_GUID]bool, g: Asset_GUID) {
 		if !asset_guid_is_empty(g) do set^[g] = true
 	}
-	collect_json_guids :: proc(set: ^map[Asset_GUID]bool, v: json.Value, skip_type_key := false) {
-		if v == nil do return
-		switch val in v {
-		case json.Null, json.Boolean, json.Integer, json.Float:
-		case json.String:
-			s := string(val)
-			if len(s) == 36 {
-				if id, err := uuid.read(s); err == nil {
-					g := Asset_GUID(id)
-					if !asset_guid_is_empty(g) do set^[g] = true
-				}
-			}
-		case json.Array:
-			for it in val {
-				collect_json_guids(set, it, false)
-			}
-		case json.Object:
-			for k, it in val {
-				if skip_type_key && k == EXT_TYPE_KEY do continue
-				collect_json_guids(set, it, false)
-			}
-		}
-	}
 	collect_raw_uuid_tokens :: proc(set: ^map[Asset_GUID]bool, text: string) {
 		for i := 0; i + 36 <= len(text); i += 1 {
 			if text[i + 8] == '-' && text[i + 13] == '-' && text[i + 18] == '-' && text[i + 23] == '-' {
@@ -497,21 +343,31 @@ _build_scene_summary_text :: proc(sf: ^SceneFile, allocator := context.temp_allo
 		add_dep(&deps_set, ns.source_prefab)
 		for &ov in ns.overrides {
 			add_dep(&deps_set, ov.target.guid)
-			collect_json_guids(&deps_set, ov.value, false)
+			tlv_collect_guids(ov.value, &deps_set, false)
 		}
 		for &rc in ns.removed_components do add_dep(&deps_set, rc.target.guid)
 		for &ac in ns.added_components {
 			add_dep(&deps_set, ac.owner.guid)
-			collect_raw_uuid_tokens(&deps_set, ac.json)
+			if tlv_validate_full(ac.data) {
+				tlv_collect_guids(ac.data, &deps_set, true)
+			} else {
+				collect_raw_uuid_tokens(&deps_set, string(ac.data))
+			}
 		}
 		for &ro in ns.removed_objects do add_dep(&deps_set, ro.target.guid)
 		for &ao in ns.added_objects {
 			add_dep(&deps_set, ao.parent.guid)
-			collect_raw_uuid_tokens(&deps_set, ao.json)
+			if scene_bytes_is_binary(ao.data) {
+				if sub_sum, sok := scene_extract_summary(ao.data, context.temp_allocator); sok {
+					collect_raw_uuid_tokens(&deps_set, sub_sum)
+				}
+			} else {
+				collect_raw_uuid_tokens(&deps_set, string(ao.data))
+			}
 		}
 	}
 	for cv in sf.components {
-		collect_json_guids(&deps_set, cv, true)
+		tlv_collect_guids(cv, &deps_set, true)
 	}
 	if len(deps_set) > 0 {
 		dep_strs := make([dynamic]string, 0, len(deps_set), context.temp_allocator)
@@ -571,6 +427,23 @@ scene_binary_encode :: proc(sf: ^SceneFile, allocator := context.allocator) -> (
 			_bw_i64(&pw, i64(comp.local_id))
 		}
 		_bw_tlv_end(&pw, p10)
+		if tr.tags.count > 0 {
+			cnt := int(min(tr.tags.count, TRANSFORM_MAX_TAGS))
+			valid_n: u8 = 0
+			for ti in 0 ..< cnt {
+				if gameplay_tag_name(tr.tags.tags[ti]) != "" do valid_n += 1
+			}
+			if valid_n > 0 {
+				p11 := _bw_tlv_begin(&pw, 11)
+				_bw_u8(&pw, valid_n)
+				for ti in 0 ..< cnt {
+					if tn := gameplay_tag_name(tr.tags.tags[ti]); tn != "" {
+						_bw_str(&pw, tn)
+					}
+				}
+				_bw_tlv_end(&pw, p11)
+			}
+		}
 		_bw_u8(&pw, 0)
 	}
 
@@ -588,7 +461,11 @@ scene_binary_encode :: proc(sf: ^SceneFile, allocator := context.allocator) -> (
 		for &ov in ns.overrides {
 			_bw_pptr(&pw, ov.target)
 			_bw_str(&pw, ov.property_path)
-			_bw_json_value(&pw, ov.value)
+			if len(ov.value) > 0 {
+				append(&pw.buf, ..ov.value)
+			} else {
+				_bw_u8(&pw, u8(_TLV_Tag.Null))
+			}
 		}
 		_bw_tlv_end(&pw, p7)
 		p8 := _bw_tlv_begin(&pw, 8)
@@ -603,7 +480,7 @@ scene_binary_encode :: proc(sf: ^SceneFile, allocator := context.allocator) -> (
 			_bw_pptr(&pw, ac.owner)
 			_bw_i64(&pw, i64(ac.local_id))
 			_bw_str(&pw, ac.type_guid)
-			_bw_str(&pw, ac.json)
+			_bw_bytes(&pw, ac.data)
 		}
 		_bw_tlv_end(&pw, p9)
 		p10 := _bw_tlv_begin(&pw, 10)
@@ -617,7 +494,7 @@ scene_binary_encode :: proc(sf: ^SceneFile, allocator := context.allocator) -> (
 		for &ao in ns.added_objects {
 			_bw_pptr(&pw, ao.parent)
 			_bw_i64(&pw, i64(ao.local_id))
-			_bw_str(&pw, ao.json)
+			_bw_bytes(&pw, ao.data)
 		}
 		_bw_tlv_end(&pw, p11)
 		_bw_u8(&pw, 0)
@@ -632,10 +509,14 @@ scene_binary_encode :: proc(sf: ^SceneFile, allocator := context.allocator) -> (
 		_bw_u8(&pw, 0)
 	}
 
-	// Section 4: Components (json.Value records with sorted object keys)
+	// Section 4: Components (pre-encoded deterministic binary TLV records)
 	_bw_u32(&pw, u32(len(sf.components)))
-	for comp_val in sf.components {
-		_bw_json_value(&pw, comp_val)
+	for comp_tlv in sf.components {
+		if len(comp_tlv) > 0 {
+			append(&pw.buf, ..comp_tlv)
+		} else {
+			_bw_u8(&pw, u8(_TLV_Tag.Null))
+		}
 	}
 
 	sum_off := u32(SCENE_BINARY_HEADER_SIZE)
@@ -795,6 +676,23 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 					}
 					append(&tr.components, Owned{local_id = Local_ID(cid)})
 				}
+			case 11:
+				tr.tags = {}
+				tn, tok2 := _br_u8(&sub)
+				if !tok2 || int(tn) > TRANSFORM_MAX_TAGS {
+					_transform_free_owned(&tr, allocator)
+					return fail_cleanup(sf)
+				}
+				for _ in 0 ..< int(tn) {
+					ts, sok := _br_str(&sub, context.temp_allocator)
+					if !sok {
+						_transform_free_owned(&tr, allocator)
+						return fail_cleanup(sf)
+					}
+					if tag := gameplay_tag_make(ts); tag != GAMEPLAY_TAG_NONE {
+						_ = tag_set_add(&tr.tags, tag)
+					}
+				}
 			}
 		}
 		append(&sf.transforms, tr)
@@ -849,7 +747,7 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 			case 7:
 				for &ov in ns.overrides {
 					delete(ov.property_path, allocator)
-					json.destroy_value(ov.value, allocator)
+					delete(ov.value, allocator)
 				}
 				delete(ns.overrides)
 				ns.overrides = nil
@@ -863,7 +761,7 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 					if !ok1 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
 					pp, ok2 := _br_str(&sub, allocator)
 					if !ok2 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
-					val, ok3 := _br_json_value(&sub, allocator)
+					val, ok3 := _br_tlv_clone(&sub, allocator)
 					if !ok3 {
 						delete(pp, allocator)
 						nested_scene_free_owned(&ns)
@@ -887,7 +785,7 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 			case 9:
 				for &ac in ns.added_components {
 					delete(ac.type_guid, allocator)
-					delete(ac.json, allocator)
+					delete(ac.data, allocator)
 				}
 				delete(ns.added_components)
 				ns.added_components = nil
@@ -903,7 +801,7 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 					if !ok2 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
 					tg, ok3 := _br_str(&sub, allocator)
 					if !ok3 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
-					js, ok4 := _br_str(&sub, allocator)
+					raw_b, ok4 := _br_bytes(&sub, allocator)
 					if !ok4 {
 						delete(tg, allocator)
 						nested_scene_free_owned(&ns)
@@ -913,7 +811,7 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 						owner     = own,
 						local_id  = Local_ID(lid),
 						type_guid = tg,
-						json      = js,
+						data      = raw_b,
 					})
 				}
 			case 10:
@@ -931,7 +829,7 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 				}
 			case 11:
 				for &ao in ns.added_objects {
-					delete(ao.json, allocator)
+					delete(ao.data, allocator)
 				}
 				delete(ns.added_objects)
 				ns.added_objects = nil
@@ -945,12 +843,12 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 					if !ok1 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
 					lid, ok2 := _br_i64(&sub)
 					if !ok2 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
-					js, ok3 := _br_str(&sub, allocator)
+					raw_b, ok3 := _br_bytes(&sub, allocator)
 					if !ok3 { nested_scene_free_owned(&ns); return fail_cleanup(sf) }
 					append(&ns.added_objects, Added_Object{
 						parent   = par,
 						local_id = Local_ID(lid),
-						json     = js,
+						data     = raw_b,
 					})
 				}
 			}
@@ -990,12 +888,12 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 		append(&sf.breadcrumbs, bc)
 	}
 
-	// Section 4: Components
+	// Section 4: Components (zero-DOM binary TLV slices)
 	comp_cnt, ccok := _br_u32(&r)
 	if !ccok || comp_cnt > _SCENE_BIN_MAX_ITEMS || int(comp_cnt) > _br_rem(&r) do return fail_cleanup(sf)
-	sf.components = make([dynamic]json.Value, 0, int(comp_cnt), allocator)
+	sf.components = make([dynamic]Scene_TLV, 0, int(comp_cnt), allocator)
 	for _ in 0 ..< comp_cnt {
-		cv, vok := _br_json_value(&r, allocator)
+		cv, vok := _br_tlv_clone(&r, allocator)
 		if !vok do return fail_cleanup(sf)
 		append(&sf.components, cv)
 	}
@@ -1003,57 +901,10 @@ scene_binary_decode :: proc(data: []byte, sf: ^SceneFile, allocator := context.a
 	return true
 }
 
-// Reads the embedded UTF-8 summary directly in O(1) for valid HTSCN001 binaries,
-// or synthesizes an identical summary for legacy JSON `.scene` inputs.
+// Reads the embedded UTF-8 summary directly in O(1) for valid HTSCN001 binaries.
 scene_extract_summary :: proc(data: []byte, allocator := context.allocator) -> (string, bool) {
-	if scene_bytes_is_binary(data) {
-		_, soff, slen, _, _, hok := _scene_bin_parse_header(data)
-		if !hok do return "", false
-		return strings.clone(string(data[soff:soff + slen]), allocator), true
-	}
-
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	sf: SceneFile
-	err := scene_file_unmarshal(data, &sf)
-	context.allocator = prev
-	if err != nil do return "", false
-	defer {
-		prev2 := context.allocator
-		context.allocator = runtime.default_allocator()
-		scene_file_destroy(&sf)
-		context.allocator = prev2
-	}
-	return _build_scene_summary_text(&sf, allocator), true
-}
-
-// Converts HTSCN001 binary scene bytes back into canonical JSON bytes on demand for
-// tools/diffs that inspect raw JSON object trees; clones JSON inputs untouched.
-scene_bytes_to_json_if_binary :: proc(data: []byte, allocator := context.allocator) -> ([]byte, bool) {
-	if !scene_bytes_is_binary(data) {
-		out := make([]byte, len(data), allocator)
-		copy(out, data)
-		return out, true
-	}
-
-	prev := context.allocator
-	context.allocator = runtime.default_allocator()
-	sf: SceneFile
-	dec_ok := scene_binary_decode(data, &sf, runtime.default_allocator())
-	if !dec_ok {
-		context.allocator = prev
-		return nil, false
-	}
-	opts := json.Marshal_Options{
-		spec             = .JSON,
-		pretty           = true,
-		use_spaces       = true,
-		spaces           = 2,
-		sort_maps_by_key = true,
-	}
-	raw, merr := json.marshal(sf, opts, context.temp_allocator)
-	scene_file_destroy(&sf)
-	context.allocator = prev
-	if merr != nil do return nil, false
-	return json_canonicalize_floats(raw, allocator), true
+	if !scene_bytes_is_binary(data) do return "", false
+	_, soff, slen, _, _, hok := _scene_bin_parse_header(data)
+	if !hok do return "", false
+	return strings.clone(string(data[soff:soff + slen]), allocator), true
 }

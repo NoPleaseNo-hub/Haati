@@ -3,11 +3,11 @@ package code_studio
 // =============================================================================
 // THROTTLED ASYNC SMART AUTOCOMPLETE ENGINE (`code_autocomplete.odin`)
 // =============================================================================
-// Zero-stutter, context-aware Odin autocomplete built on `core:odin/parser`:
-//   - 1 persistent sleeping worker thread (`sync.Cond`, `0.0%` CPU when idle,
-//     `120 ms` debounce so typing never floods cores or blocks the main thread).
+// Zero-stutter, context-aware Odin autocomplete built on `odin_intel` + `core:odin/parser`:
+//   - Unified with `odin_intel.Package_Index`, live `Proc_Catalog`, and Stage-B CBOR semantics
+//     (zero per-keystroke disk I/O on the UI thread).
 //   - Understands:
-//       1. Scoped Node Pins (`● Copy` vs `◆ ^Ref` with dereference hints & types)
+//       1. Scoped Node Pins (`â— Copy` vs `â—† ^Ref` with dereference hints & types)
 //       2. Local variables, loop iterators, constants, procs & structs in the live buffer
 //       3. Sibling `.odin` package procs, structs (with fields!), and enums
 //       4. Dot-Member Completion (`hot.`, `api.`, `math.`, `linalg.`, vector `.x/.y/.z/.w`,
@@ -18,22 +18,22 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:odin/ast"
-import "core:os"
-import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 import "core:sync"
-import "core:thread"
-import "core:time"
 import "haati:engine"
-import crash_journal "haati:engine/crash_journal"
 
-AUTOCOMPLETE_DEBOUNCE_MS :: 120
 AUTOCOMPLETE_MAX_RESULTS :: 12
 
+// Gate for floating autocomplete popup visibility: pressing `Esc` stores `dismissed_pos`
+// to suppress re-opening at the exact same caret offset until the caret moves or `Ctrl+Space` (`force_open`) overrides it.
+should_open_autocomplete_popup :: proc(cursor_pos, dismissed_pos: int, force_open: bool) -> bool {
+	return cursor_pos != dismissed_pos || force_open
+}
+
 Completion_Kind :: enum u8 {
-	Pin_Ref   = 0, // `◆ ^Ref` mutable pointer pin
-	Pin_Copy  = 1, // `● Copy` value pin
+	Pin_Ref   = 0, // `â—† ^Ref` mutable pointer pin
+	Pin_Copy  = 1, // `â— Copy` value pin
 	Pin_Out   = 2, // `-> Out` output pin
 	Local_Var = 3, // Local variable or parameter
 	Field     = 4, // Struct / vector member field
@@ -58,58 +58,31 @@ Autocomplete_Item :: struct {
 	kind:            Completion_Kind,
 	score:           int,
 	auto_import_pkg: string,
+	append_decl:     string, // Optional Odin declaration appended at end of file (e.g. callback proc stub)
 }
 
 @(private = "file")
 _AC_Worker_State :: struct {
 	started:        bool,
-	stop_requested: bool,
-	worker_thread:  ^thread.Thread,
 	mu:             sync.Mutex,
-	cv:             sync.Cond,
 
-	// Latest indexing request from UI thread
-	req_revision:   u64,
-	req_code:       string,
-	req_is_scoped:  bool,
+	// Active package directory context (package indexing is unified in `odin_intel.Package_Index`)
 	req_pkg_dir:    string,
-	req_edit_tick:  time.Tick,
-
-	// Cached package-level symbols (re-indexed only when `pkg_dir` or `extra_dirs_key` changes)
-	req_extra_dirs:    string, // `;`-joined repo-relative package dirs (`alias=dir;alias2=dir2`)
-	cached_pkg_dir:    string,
-	cached_extra_dirs: string,
-	pkg_symbols:       [dynamic]Indexed_Symbol,
-
-	// Published buffer-local symbols + local variable type map (`var_name -> type_name`)
-	pub_revision:   u64,
-	buf_symbols:    [dynamic]Indexed_Symbol,
-	local_types:    map[string]string,
 
 	// Active Blueprint `using self` variables, custom procedures & `using` spaces
 	bp_vars:        [dynamic]Scoped_Pin_Badge,
 	bp_procs:       [dynamic]string,
 	bp_spaces:      [dynamic]string,
+	bp_ctx_rev:     u64,
 
-	// Background-refreshed dynamic import package catalog (10s TTL, zero UI-thread disk walks)
-	cached_import_pkgs:    [dynamic][2]string,
-	cached_import_pkgs_at: time.Tick,
-	cached_import_pkgs_ok: bool,
+	// Dynamic import package catalog cache (invalidates immediately on Proc_Catalog generation change)
+	cached_import_pkgs:     [dynamic][2]string,
+	cached_import_pkgs_gen: u64,
+	cached_import_pkgs_ok:  bool,
 }
 
 @(private)
 _ac: _AC_Worker_State
-
-@(private = "file")
-_free_indexed_symbol :: proc(s: Indexed_Symbol) {
-	prev_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_alloc
-	if s.name        != "" do delete(s.name)
-	if s.insert_text != "" do delete(s.insert_text)
-	if s.detail      != "" do delete(s.detail)
-	if s.receiver    != "" do delete(s.receiver)
-}
 
 @(private)
 _clone_indexed_symbol :: proc(s: Indexed_Symbol, allocator := context.allocator) -> Indexed_Symbol {
@@ -286,16 +259,8 @@ parse_buffer_symbols_in_ram :: proc(
 	local_types: map[string]string,
 ) {
 	arena: mem.Dynamic_Arena
-	prev_arena_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
 	mem.dynamic_arena_init(&arena)
-	context.allocator = prev_arena_alloc
-	defer {
-		pa := context.allocator
-		context.allocator = runtime.default_allocator()
-		mem.dynamic_arena_destroy(&arena)
-		context.allocator = pa
-	}
+	defer mem.dynamic_arena_destroy(&arena)
 
 	f, _, wrapped := parse_odin_in_arena(code, "ac_buffer.odin", is_scoped_body, &arena)
 
@@ -466,348 +431,43 @@ parse_buffer_symbols_in_ram :: proc(
 	return out[:], ltypes
 }
 
-// Indexes top-level procs, types, and struct/enum fields across all non-test `.odin`
-// files in `pkg_dir` using isolated heap-backed Dynamic_Arenas so indexing large engine
-// packages (90+ files) never overflows or corrupts the 4 MB `context.temp_allocator` ring buffer.
-index_package_dir_symbols :: proc(pkg_dir: string, allocator := context.temp_allocator) -> []Indexed_Symbol {
-	out := make([dynamic]Indexed_Symbol, 0, 64, allocator)
-	if pkg_dir == "" do return out[:]
-
-	dir_arena: mem.Dynamic_Arena
-	file_arena: mem.Dynamic_Arena
-	prev_arena_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	mem.dynamic_arena_init(&dir_arena)
-	mem.dynamic_arena_init(&file_arena)
-	context.allocator = prev_arena_alloc
-	defer {
-		pa := context.allocator
-		context.allocator = runtime.default_allocator()
-		mem.dynamic_arena_destroy(&file_arena)
-		mem.dynamic_arena_destroy(&dir_arena)
-		context.allocator = pa
-	}
-
-	dir_alloc  := mem.dynamic_arena_allocator(&dir_arena)
-	file_alloc := mem.dynamic_arena_allocator(&file_arena)
-
-	abs_dir := pkg_dir
-	if !filepath.is_abs(pkg_dir) {
-		repo_root := engine.engine_root(dir_alloc)
-		if repo_root == "" {
-			repo_root = engine.resolve_repo_root(dir_alloc)
-		}
-		abs_dir, _ = filepath.join({repo_root, pkg_dir}, dir_alloc)
-	}
-	if !os.is_dir(abs_dir) do return out[:]
-	entries, err := os.read_all_directory_by_path(abs_dir, dir_alloc)
-	if err != nil do return out[:]
-
-	seen := make(map[string]bool, 256, dir_alloc)
-	for fi in entries {
-		if !strings.has_suffix(fi.name, ".odin") || strings.has_suffix(fi.name, "_test.odin") do continue
-		mem.dynamic_arena_reset(&file_arena)
-		raw, rerr := os.read_entire_file(fi.fullpath, file_alloc)
-		if rerr != nil do continue
-		file_syms, _ := parse_buffer_symbols_in_ram(string(raw), false, file_alloc, false)
-		for s in file_syms {
-			// Only keep top-level procs, types, and struct/enum fields from sibling files (not private locals)
-			if s.kind == .Local_Var do continue
-			key := s.receiver != "" ? fmt.aprintf("%s.%s", s.receiver, s.name, allocator = file_alloc) : s.name
-			if key in seen do continue
-			seen[strings.clone(key, dir_alloc)] = true
-			append(&out, _clone_indexed_symbol(s, allocator))
-		}
-	}
-	return out[:]
-}
-
-@(private = "file")
-_ac_worker_proc :: proc(_t: ^thread.Thread) {
-	context = runtime.default_context()
-	context.assertion_failure_proc = crash_journal.assertion_failure
-	last_rev: u64 = 0
-
-	for {
-		sync.mutex_lock(&_ac.mu)
-		for !_ac.stop_requested && _ac.req_revision <= last_rev {
-			sync.cond_wait(&_ac.cv, &_ac.mu)
-		}
-		if _ac.stop_requested {
-			sync.mutex_unlock(&_ac.mu)
-			break
-		}
-
-		cur_rev := _ac.req_revision
-		elapsed := time.duration_milliseconds(time.tick_since(_ac.req_edit_tick))
-		if elapsed < AUTOCOMPLETE_DEBOUNCE_MS {
-			wait_d := time.Duration(AUTOCOMPLETE_DEBOUNCE_MS - elapsed + 5) * time.Millisecond
-			_ = sync.cond_wait_with_timeout(&_ac.cv, &_ac.mu, wait_d)
-			sync.mutex_unlock(&_ac.mu)
-			continue
-		}
-
-		pass_arena: mem.Dynamic_Arena
-		mem.dynamic_arena_init(&pass_arena)
-		pass_alloc := mem.dynamic_arena_allocator(&pass_arena)
-
-		code_copy  := strings.clone(_ac.req_code, pass_alloc)
-		is_scoped  := _ac.req_is_scoped
-		pkg_dir    := strings.clone(_ac.req_pkg_dir, pass_alloc)
-		extra_dirs := strings.clone(_ac.req_extra_dirs, pass_alloc)
-		need_pkg   := (pkg_dir != "" && pkg_dir != _ac.cached_pkg_dir) || (extra_dirs != _ac.cached_extra_dirs)
-		need_imp_pkgs := !_ac.cached_import_pkgs_ok || time.duration_seconds(time.tick_since(_ac.cached_import_pkgs_at)) >= 10.0
-		sync.mutex_unlock(&_ac.mu)
-
-		buf_syms, ltypes := parse_buffer_symbols_in_ram(code_copy, is_scoped, pass_alloc)
-		dyn_imp_pkgs: [][2]string = nil
-		if need_imp_pkgs {
-			dyn_imp_pkgs = _collect_dynamic_import_packages(pass_alloc)
-		}
-		var_pkg_syms := make([dynamic]Indexed_Symbol, 0, 64, pass_alloc)
-		if need_pkg {
-			if pkg_dir != "" {
-				for s in index_package_dir_symbols(pkg_dir, pass_alloc) {
-					append(&var_pkg_syms, s)
-				}
-			}
-			if extra_dirs != "" {
-				for entry in strings.split(extra_dirs, ";", pass_alloc) {
-					eq := strings.index_byte(entry, '=')
-					if eq <= 0 do continue
-					alias := strings.trim_space(entry[:eq])
-					edir  := strings.trim_space(entry[eq + 1:])
-					for s in index_package_dir_symbols(edir, pass_alloc) {
-						if s.receiver == "" {
-							cs := _clone_indexed_symbol(s, pass_alloc)
-							cs.receiver = strings.clone(alias, pass_alloc)
-							append(&var_pkg_syms, cs)
-						} else {
-							append(&var_pkg_syms, s)
-						}
-					}
-				}
-			}
-		}
-		last_rev = cur_rev
-
-		sync.mutex_lock(&_ac.mu)
-		if need_imp_pkgs {
-			prev_a := context.allocator
-			context.allocator = runtime.default_allocator()
-			for entry in _ac.cached_import_pkgs {
-				delete(entry[0])
-				delete(entry[1])
-			}
-			clear(&_ac.cached_import_pkgs)
-			for entry in dyn_imp_pkgs {
-				append(&_ac.cached_import_pkgs, [2]string{strings.clone(entry[0]), strings.clone(entry[1])})
-			}
-			_ac.cached_import_pkgs_at = time.tick_now()
-			_ac.cached_import_pkgs_ok = true
-			context.allocator = prev_a
-		}
-		if _ac.req_revision == cur_rev {
-			prev_alloc := context.allocator
-			context.allocator = runtime.default_allocator()
-			for s in _ac.buf_symbols do _free_indexed_symbol(s)
-			clear(&_ac.buf_symbols)
-			for s in buf_syms {
-				append(&_ac.buf_symbols, _clone_indexed_symbol(s))
-			}
-
-			for k, v in _ac.local_types {
-				delete(k)
-				delete(v)
-			}
-			clear(&_ac.local_types)
-			for k, v in ltypes {
-				_ac.local_types[strings.clone(k)] = strings.clone(v)
-			}
-
-			if need_pkg {
-				for s in _ac.pkg_symbols do _free_indexed_symbol(s)
-				clear(&_ac.pkg_symbols)
-				for s in var_pkg_syms {
-					append(&_ac.pkg_symbols, _clone_indexed_symbol(s))
-				}
-				if _ac.cached_pkg_dir != "" do delete(_ac.cached_pkg_dir)
-				if _ac.cached_extra_dirs != "" do delete(_ac.cached_extra_dirs)
-				_ac.cached_pkg_dir    = strings.clone(pkg_dir)
-				_ac.cached_extra_dirs = strings.clone(extra_dirs)
-			}
-			_ac.pub_revision = cur_rev
-			context.allocator = prev_alloc
-		}
-		sync.mutex_unlock(&_ac.mu)
-		mem.dynamic_arena_destroy(&pass_arena)
-		free_all(context.temp_allocator)
-	}
-}
-
 ensure_autocomplete_started :: proc() {
 	sync.mutex_lock(&_ac.mu)
 	defer sync.mutex_unlock(&_ac.mu)
-	if _ac.started do return
-	prev_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_alloc
-	_ac.started        = true
-	_ac.stop_requested = false
-	_ac.local_types    = make(map[string]string, 32)
-	t := thread.create(_ac_worker_proc)
-	if t != nil {
-		thread.start(t)
-		_ac.worker_thread = t
-	}
+	_ac.started = true
 }
 
 shutdown_autocomplete :: proc() {
 	sync.mutex_lock(&_ac.mu)
-	if !_ac.started {
-		sync.mutex_unlock(&_ac.mu)
-		return
-	}
-	_ac.stop_requested = true
-	th := _ac.worker_thread
-	sync.cond_broadcast(&_ac.cv)
-	sync.mutex_unlock(&_ac.mu)
-
-	if th != nil {
-		thread.join(th)
-		thread.destroy(th)
-	}
-
-	sync.mutex_lock(&_ac.mu)
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
-	for s in _ac.buf_symbols do _free_indexed_symbol(s)
-	delete(_ac.buf_symbols)
-	for s in _ac.pkg_symbols do _free_indexed_symbol(s)
-	delete(_ac.pkg_symbols)
-	for k, v in _ac.local_types {
-		delete(k)
-		delete(v)
-	}
-	delete(_ac.local_types)
-	if _ac.req_code          != "" do delete(_ac.req_code)
-	if _ac.req_pkg_dir       != "" do delete(_ac.req_pkg_dir)
-	if _ac.req_extra_dirs    != "" do delete(_ac.req_extra_dirs)
-	if _ac.cached_pkg_dir    != "" do delete(_ac.cached_pkg_dir)
-	if _ac.cached_extra_dirs != "" do delete(_ac.cached_extra_dirs)
+
+	if _ac.req_pkg_dir != "" do delete(_ac.req_pkg_dir)
 	for v in _ac.bp_vars {
 		delete(v.name)
 		delete(v.odin_type)
 	}
-	delete(_ac.bp_vars)
+	if _ac.bp_vars != nil do delete(_ac.bp_vars)
 	for p in _ac.bp_procs do delete(p)
-	delete(_ac.bp_procs)
+	if _ac.bp_procs != nil do delete(_ac.bp_procs)
 	for s in _ac.bp_spaces do delete(s)
-	delete(_ac.bp_spaces)
+	if _ac.bp_spaces != nil do delete(_ac.bp_spaces)
 	for entry in _ac.cached_import_pkgs {
 		delete(entry[0])
 		delete(entry[1])
 	}
-	delete(_ac.cached_import_pkgs)
-	_ac.started           = false
-	_ac.stop_requested    = false
-	_ac.worker_thread     = nil
-	_ac.req_revision      = 0
-	_ac.req_code          = ""
-	_ac.req_is_scoped     = false
-	_ac.req_pkg_dir       = ""
-	_ac.req_edit_tick     = {}
-	_ac.req_extra_dirs    = ""
-	_ac.cached_pkg_dir    = ""
-	_ac.cached_extra_dirs = ""
-	_ac.pkg_symbols       = nil
-	_ac.pub_revision      = 0
-	_ac.buf_symbols       = nil
-	_ac.local_types       = nil
-	_ac.bp_vars           = nil
-	_ac.bp_procs          = nil
-	_ac.bp_spaces         = nil
-	_ac.cached_import_pkgs    = nil
-	_ac.cached_import_pkgs_at = {}
-	_ac.cached_import_pkgs_ok = false
+	if _ac.cached_import_pkgs != nil do delete(_ac.cached_import_pkgs)
+	_ac.started                = false
+	_ac.req_pkg_dir            = ""
+	_ac.bp_vars                = nil
+	_ac.bp_procs               = nil
+	_ac.bp_spaces              = nil
+	_ac.cached_import_pkgs     = nil
+	_ac.cached_import_pkgs_gen = 0
+	_ac.cached_import_pkgs_ok  = false
 	sync.mutex_unlock(&_ac.mu)
 }
-
-// Catalog entry for the interactive `[ + Using / Spaces ▾ ]` selector in Blueprint Studio & Code Studio!
-Using_Space_Spec :: struct {
-	id:          string,
-	label:       string,
-	import_line: string,
-	pkg_alias:   string,
-	repo_dir:    string, // Empty for `core:*` or `"self"`
-	hot_safe:    bool,   // `true` = safe inside 240 ms `hot_cartridge.dll` Blueprints; `false` = full-file packages
-	description: string,
-}
-
-// Dynamic Using & Package catalog built live from `engine.proc_catalog_list_packages()` (zero hardcoded stdlib/engine proc tables).
-get_using_space_catalog :: proc(allocator := context.temp_allocator) -> []Using_Space_Spec {
-	out := make([dynamic]Using_Space_Spec, 0, 32, allocator)
-	append(&out, Using_Space_Spec{
-		id          = strings.clone("self", allocator),
-		label       = strings.clone("using self (Blueprint)", allocator),
-		import_line = "",
-		pkg_alias   = strings.clone("bp", allocator),
-		repo_dir    = "",
-		hot_safe    = true,
-		description = strings.clone("Injects Blueprint State fields directly into unqualified scope", allocator),
-	})
-
-	pkgs := engine.proc_catalog_list_packages(context.temp_allocator)
-	for pk in pkgs {
-		if pk.import_path == "" do continue
-		if pk.import_path == "haati:engine/hot_api" {
-			append(&out, Using_Space_Spec{
-				id          = strings.clone("hot", allocator),
-				label       = strings.clone("hot (Hot API)", allocator),
-				import_line = strings.clone("import hot \"haati:engine/hot_api\"", allocator),
-				pkg_alias   = strings.clone("hot", allocator),
-				repo_dir    = strings.clone("haati/engine/hot_api", allocator),
-				hot_safe    = true,
-				description = strings.clone("Package haati:engine/hot_api", allocator),
-			})
-			continue
-		}
-		is_core := strings.has_prefix(pk.import_path, "core:")
-		is_base := strings.has_prefix(pk.import_path, "base:")
-		is_std  := pk.source == .Stdlib
-		id_str  := pk.import_path
-		if is_core && (pk.alias == "math" || pk.alias == "linalg" || pk.alias == "ease" || pk.alias == "rand") {
-			id_str = pk.alias
-		} else if pk.import_path == "haati:engine" {
-			id_str = "engine"
-		} else if strings.has_prefix(pk.import_path, "haati:engine/") || strings.has_prefix(pk.import_path, "haati:packages/") {
-			id_str = pk.alias
-		}
-		append(&out, Using_Space_Spec{
-			id          = strings.clone(id_str, allocator),
-			label       = is_std ? strings.clone(pk.import_path, allocator) : strings.clone(pk.alias != "" ? pk.alias : pk.import_path, allocator),
-			import_line = fmt.aprintf("@(require) import %q", pk.import_path, allocator = allocator),
-			pkg_alias   = strings.clone(pk.alias, allocator),
-			repo_dir    = strings.clone(pk.dir_path, allocator),
-			hot_safe    = is_core || is_base,
-			description = fmt.aprintf("Package %s", pk.import_path, allocator = allocator),
-		})
-		if is_core && (pk.alias == "math" || pk.alias == "linalg") {
-			append(&out, Using_Space_Spec{
-				id          = fmt.aprintf("using_%s", pk.alias, allocator = allocator),
-				label       = fmt.aprintf("using %s", pk.alias, allocator = allocator),
-				import_line = fmt.aprintf("@(require) import %q", pk.import_path, allocator = allocator),
-				pkg_alias   = strings.clone(pk.alias, allocator),
-				repo_dir    = strings.clone(pk.dir_path, allocator),
-				hot_safe    = true,
-				description = fmt.aprintf("Brings `%s` exports directly into unqualified scope", pk.import_path, allocator = allocator),
-			})
-		}
-	}
-	return out[:]
-}
-
 // Updates the Blueprint `using self` variables, custom procedures, and active `using_spaces` for zero-guess autocomplete!
 set_blueprint_autocomplete_context :: proc(vars: []Scoped_Pin_Badge, procs: []string, active_spaces: []string) {
 	sync.mutex_lock(&_ac.mu)
@@ -841,6 +501,7 @@ set_blueprint_autocomplete_context :: proc(vars: []Scoped_Pin_Badge, procs: []st
 	for s in active_spaces {
 		if s != "" do append(&_ac.bp_spaces, strings.clone(s))
 	}
+	_ac.bp_ctx_rev += 1
 }
 
 @(private)
@@ -860,178 +521,20 @@ _snapshot_bp_vars_for_checker :: proc(allocator := context.temp_allocator) -> []
 	return out
 }
 
-@(private = "file")
-_resolve_import_spec_to_dir :: proc(imp_spec: string, allocator := context.temp_allocator) -> (dir: string, default_alias: string) {
-	spec := strings.trim_space(imp_spec)
-	if spec == "" do return "", ""
-
-	colon := strings.index_byte(spec, ':')
-	if colon < 0 do return "", ""
-	col_name := spec[:colon]
-	sub_raw, _ := strings.replace_all(spec[colon + 1:], "\\", "/", context.temp_allocator)
-	sub := strings.trim_prefix(strings.trim_space(sub_raw), "/")
-
-	has_proj := engine.has_active_project()
-	proj_root := has_proj ? engine.active_project_root() : ""
-	proj_slug := (has_proj && proj_root != "") ? engine.active_project_slug(context.temp_allocator) : ""
-
-	_map_packages_sub :: proc(p_sub, p_root, p_slug: string, alloc: mem.Allocator) -> string {
-		rest := strings.trim_prefix(p_sub, "packages/")
-		if p_slug != "" && p_root != "" {
-			if rest == p_slug {
-				return strings.clone(p_root, alloc)
-			}
-			pref := fmt.tprintf("%s/", p_slug)
-			if strings.has_prefix(rest, pref) {
-				joined, _ := filepath.join({p_root, rest[len(pref):]}, alloc)
-				return joined
-			}
-		}
-		return fmt.aprintf("haati/packages/%s", rest, allocator = alloc)
-	}
-
-	switch col_name {
-	case "core", "base", "vendor":
-		odin_root, has_odin := engine.resolve_odin_root(context.temp_allocator)
-		if has_odin && odin_root != "" {
-			if sub != "" && sub != "." {
-				if joined, jerr := filepath.join({odin_root, col_name, sub}, context.temp_allocator); jerr == nil && os.is_dir(joined) {
-					dir = strings.clone(joined, allocator)
-				}
-			} else {
-				if joined, jerr := filepath.join({odin_root, col_name}, context.temp_allocator); jerr == nil && os.is_dir(joined) {
-					dir = strings.clone(joined, allocator)
-				}
-			}
-		}
-	case "haati":
-		if sub == "" || sub == "." {
-			dir = strings.clone("haati", allocator)
-		} else if strings.has_prefix(sub, "packages/") {
-			dir = _map_packages_sub(sub, proj_root, proj_slug, allocator)
-		} else {
-			dir = fmt.aprintf("haati/%s", sub, allocator = allocator)
-		}
-	case "moonhug":
-		if sub == "" || sub == "." {
-			dir = strings.clone("haati", allocator)
-		} else if strings.has_prefix(sub, "packages/") {
-			dir = _map_packages_sub(sub, proj_root, proj_slug, allocator)
-		} else if strings.has_prefix(sub, "app") {
-			dir = fmt.aprintf("haati/packages/%s", sub, allocator = allocator)
-		} else {
-			dir = fmt.aprintf("haati/%s", sub, allocator = allocator)
-		}
-	case "project":
-		if proj_root != "" && proj_slug != "" {
-			if sub == "" || sub == "." {
-				dir = strings.clone(proj_root, allocator)
-			} else {
-				dir, _ = filepath.join({proj_root, sub}, allocator)
-			}
-		}
-	case:
-		if proj_root != "" && proj_slug != "" && col_name == proj_slug {
-			if sub == "" || sub == "." {
-				dir = strings.clone(proj_root, allocator)
-			} else {
-				dir, _ = filepath.join({proj_root, sub}, allocator)
-			}
-		}
-	}
-
-	if dir == "" {
-		return "", ""
-	}
-	if sub != "" && sub != "." {
-		trimmed := strings.trim_suffix(sub, "/")
-		if sl := strings.last_index_byte(trimmed, '/'); sl >= 0 {
-			default_alias = strings.clone(trimmed[sl + 1:], allocator)
-		} else {
-			default_alias = strings.clone(trimmed, allocator)
-		}
-	} else {
-		norm_dir, _ := strings.replace_all(dir, "\\", "/", context.temp_allocator)
-		norm_dir = strings.trim_suffix(norm_dir, "/")
-		if sl := strings.last_index_byte(norm_dir, '/'); sl >= 0 {
-			default_alias = strings.clone(norm_dir[sl + 1:], allocator)
-		} else {
-			default_alias = strings.clone(norm_dir, allocator)
-		}
-	}
-	return dir, default_alias
-}
-
-@(private = "file")
-_extract_imported_package_dirs :: proc(code: string, allocator := context.temp_allocator) -> string {
-	pairs := make([dynamic]string, 0, 8, allocator)
-	seen := make(map[string]bool, 16, context.temp_allocator)
-
-	_push_pair :: proc(pairs: ^[dynamic]string, seen: ^map[string]bool, alias, dir: string, alloc: mem.Allocator) {
-		if alias == "" || alias == "_" || dir == "" do return
-		entry := fmt.aprintf("%s=%s", alias, dir, allocator = alloc)
-		if !(entry in seen^) {
-			seen^[entry] = true
-			append(pairs, entry)
-		}
-	}
-
-	for raw_ln in strings.split_lines(code, context.temp_allocator) {
-		tl := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
-		if tl == "" || strings.has_prefix(tl, "//") || strings.has_prefix(tl, "package ") do continue
-
-		// Strip leading `@(...)` attributes (e.g. `@(require) import ...`)
-		work := tl
-		for strings.has_prefix(work, "@(") {
-			rp := strings.index_byte(work, ')')
-			if rp < 0 do break
-			work = strings.trim_left_space(work[rp + 1:])
-		}
-		if strings.has_prefix(work, "import ") {
-			work = strings.trim_left_space(work[len("import "):])
-		} else if strings.has_prefix(work, "import\t") {
-			work = strings.trim_left_space(work[len("import\t"):])
-		} else {
-			continue
-		}
-
-		q1 := strings.index_byte(work, '"')
-		if q1 < 0 do continue
-		q2_rel := strings.index_byte(work[q1 + 1:], '"')
-		if q2_rel <= 0 do continue
-
-		explicit_alias := strings.trim_space(work[:q1])
-		imp_spec := work[q1 + 1 : q1 + 1 + q2_rel]
-		dir, def_alias := _resolve_import_spec_to_dir(imp_spec, context.temp_allocator)
-		if dir != "" {
-			alias := explicit_alias != "" ? explicit_alias : def_alias
-			_push_pair(&pairs, &seen, alias, dir, allocator)
-		}
-	}
-	return strings.join(pairs[:], ";", allocator)
-}
-
-// Non-blocking submission (`< 0.01 ms`) from UI thread on edit/open.
+// Non-blocking submission (zero filesystem I/O on UI thread). Updates the active package directory context;
+// full AST & package indexing is handled asynchronously by `odin_intel.Package_Index`.
 submit_async_autocomplete_index :: proc(code: string, is_scoped_body: bool, pkg_dir: string) {
+	_ = code
+	_ = is_scoped_body
 	ensure_autocomplete_started()
-	extra := !is_scoped_body ? _extract_imported_package_dirs(code, context.temp_allocator) : ""
-
 	sync.mutex_lock(&_ac.mu)
 	defer sync.mutex_unlock(&_ac.mu)
-
+	if _ac.req_pkg_dir == pkg_dir do return
 	prev_alloc := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev_alloc
-	if _ac.req_code       != "" do delete(_ac.req_code)
-	if _ac.req_pkg_dir    != "" do delete(_ac.req_pkg_dir)
-	if _ac.req_extra_dirs != "" do delete(_ac.req_extra_dirs)
-	_ac.req_code       = strings.clone(code)
-	_ac.req_is_scoped  = is_scoped_body
-	_ac.req_pkg_dir    = pkg_dir != "" ? strings.clone(pkg_dir) : ""
-	_ac.req_extra_dirs = extra != "" ? strings.clone(extra) : ""
-	_ac.req_revision  += 1
-	_ac.req_edit_tick  = time.tick_now()
-	sync.cond_signal(&_ac.cv)
+	if _ac.req_pkg_dir != "" do delete(_ac.req_pkg_dir)
+	_ac.req_pkg_dir = pkg_dir != "" ? strings.clone(pkg_dir) : ""
 }
 
 // =============================================================================
@@ -1137,7 +640,8 @@ _BUILTIN_ENTRIES := [?]_Builtin_Entry{
 	{"", "struct",        "struct {",      "keyword",                      .Keyword},
 	{"", "enum",          "enum {",        "keyword",                      .Keyword},
 	{"", "union",         "union {",       "keyword",                      .Keyword},
-	{"", "bit_set",       "bit_set[",      "keyword",                      .Keyword},
+	{"", "bit_field",     "bit_field u8 {\n\tfield: bool | 1,\n}", "bit_field BackingInt { field: Type | bits }", .Keyword},
+	{"", "bit_set",       "bit_set[",      "bit_set[Enum; BackingInt]",    .Keyword},
 	{"", "distinct",      "distinct ",     "keyword",                      .Keyword},
 	{"", "using",         "using ",        "keyword",                      .Keyword},
 	{"", "when",          "when ",         "keyword",                      .Keyword},
@@ -1168,7 +672,7 @@ _BUILTIN_ENTRIES := [?]_Builtin_Entry{
 	{"", "quaternion128", "quaternion128", "128-bit quaternion",           .Type_Sym},
 }
 
-@(private = "file")
+@(private = "package")
 _is_vec_like_type :: proc(t: string) -> (dim: int) {
 	clean := strings.trim_space(t)
 	for strings.has_prefix(clean, "^") {
@@ -1179,383 +683,37 @@ _is_vec_like_type :: proc(t: string) -> (dim: int) {
 	if strings.has_prefix(clean, "[4]") || clean == "Vec4" || clean == "Quat" || clean == "quaternion128" do return 4
 	return 0
 }
-
-// Extracts `import [alias] "<spec>"` mappings from an Odin source buffer.
-@(private)
-_extract_buffer_import_alias_map :: proc(src: string, allocator := context.temp_allocator) -> map[string]string {
-	out := make(map[string]string, 16, allocator)
-	for raw_ln in strings.split_lines(src, context.temp_allocator) {
-		tl := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
-		if tl == "" || strings.has_prefix(tl, "//") do continue
-		work := tl
-		for strings.has_prefix(work, "@(") {
-			rp := strings.index_byte(work, ')')
-			if rp < 0 do break
-			work = strings.trim_left_space(work[rp + 1:])
-		}
-		if strings.has_prefix(work, "import ") {
-			work = strings.trim_left_space(work[len("import "):])
-		} else if strings.has_prefix(work, "import\t") {
-			work = strings.trim_left_space(work[len("import\t"):])
-		} else {
-			continue
-		}
-		q1 := strings.index_byte(work, '"')
-		if q1 < 0 do continue
-		q2_rel := strings.index_byte(work[q1 + 1:], '"')
-		if q2_rel <= 0 do continue
-		explicit_alias := strings.trim_space(work[:q1])
-		imp_spec := work[q1 + 1 : q1 + 1 + q2_rel]
-		alias := explicit_alias
-		if alias == "" {
-			leaf := imp_spec
-			if sl := strings.last_index_byte(leaf, '/'); sl >= 0 do leaf = leaf[sl + 1:]
-			else if col := strings.index_byte(leaf, ':'); col >= 0 do leaf = leaf[col + 1:]
-			alias = leaf
-		}
-		if alias != "" && alias != "_" {
-			out[strings.clone(alias, allocator)] = strings.clone(imp_spec, allocator)
-		}
-	}
-	return out
-}
-
+// Detects when the cursor sits directly after `for ` (with optional short query) inside a procedure
+// so beginners typing `for ` immediately see runnable Odin loop templates!
 @(private = "file")
-_is_import_query_char :: #force_inline proc(c: byte) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-	       c == '_' || c == ':' || c == '/' || c == '.' || c == '-'
-}
-
-@(private = "file")
-_line_import_context :: proc(src: string, cursor_pos: int) -> (is_import_line: bool, pkg_query: string, replace_start: int, inside_quotes: bool, has_close_quote: bool, has_alias: bool) {
+_line_for_statement_context :: proc(src: string, cursor_pos: int) -> (is_for_line: bool, query: string, replace_start: int) {
 	pos := clamp(cursor_pos, 0, len(src))
 	ls := pos
-	for ls > 0 && src[ls - 1] != '\n' {
-		ls -= 1
+	for ls > 0 && src[ls - 1] != '\n' do ls -= 1
+	line_pre := src[ls:pos]
+	work := strings.trim_left_space(line_pre)
+	if !strings.has_prefix(work, "for ") && !strings.has_prefix(work, "for\t") {
+		return false, "", pos
 	}
-	le := pos
-	for le < len(src) && src[le] != '\n' && src[le] != '\r' {
-		le += 1
+	// Bail once the user has already started a clause containing `;`, `{`, `..`, or ` in `
+	after_for := strings.trim_left_space(work[len("for"):])
+	if strings.contains_any(after_for, "{;(") || strings.contains(after_for, "..") || strings.contains(after_for, " in ") {
+		return false, "", pos
 	}
-	line_prefix := src[ls:pos]
-	line_rest := src[pos:le]
-
-	work := strings.trim_left_space(line_prefix)
-	for strings.has_prefix(work, "@(") {
-		rp := strings.index_byte(work, ')')
-		if rp < 0 do break
-		work = strings.trim_left_space(work[rp + 1:])
+	if len(after_for) > 12 do return false, "", pos
+	for ci in 0 ..< len(after_for) {
+		if !is_odin_ident_char(after_for[ci]) do return false, "", pos
 	}
-	if strings.has_prefix(work, "import ") || strings.has_prefix(work, "import\t") || work == "import" {
-		if work == "import" {
-			return false, "", pos, false, false, false
-		}
-		after_imp := strings.trim_left_space(work[len("import"):])
-		after_imp_abs := ls + len(line_prefix) - len(after_imp)
-
-		if q1 := strings.index_byte(line_prefix, '"'); q1 >= 0 {
-			if strings.index_byte(line_prefix[q1 + 1:], '"') >= 0 {
-				return false, "", pos, false, false, false
-			}
-			q_abs := ls + q1
-			has_al := q_abs > after_imp_abs && strings.trim_space(src[after_imp_abs:q_abs]) != ""
-			has_close := strings.index_byte(line_rest, '"') >= 0
-			return true, line_prefix[q1 + 1:], q_abs, true, has_close, has_al
-		}
-
-		// User typed `import ` or `import foo` without quotes yet
-		sp := pos
-		for sp > after_imp_abs && _is_import_query_char(src[sp - 1]) {
-			sp -= 1
-		}
-		has_al := sp > after_imp_abs && strings.trim_space(src[after_imp_abs:sp]) != ""
-		return true, src[sp:pos], sp, false, false, has_al
-	}
-	return false, "", pos, false, false, false
+	rep_start := pos - len(after_for)
+	return true, after_for, rep_start
 }
 
 @(private = "file")
-_dir_has_odin_files :: proc(abs_dir: string) -> bool {
-	if abs_dir == "" || !os.is_dir(abs_dir) do return false
-	dh, derr := os.open(abs_dir)
-	if derr != nil do return false
-	defer os.close(dh)
-	entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
-	if rerr != nil do return false
-	for fi in entries {
-		if fi.type == .Regular && strings.has_suffix(fi.name, ".odin") && !strings.has_suffix(fi.name, "_test.odin") {
-			return true
-		}
-	}
-	return false
-}
-
-@(private = "file")
-_collect_dynamic_import_packages :: proc(allocator := context.temp_allocator) -> [][2]string {
-	out := make([dynamic][2]string, 0, 24, allocator)
-	eng_root := engine.engine_root(context.temp_allocator)
-	if eng_root == "" {
-		eng_root = engine.resolve_repo_root(context.temp_allocator)
-	}
-
-	_scan_subdirs :: proc(base_abs, imp_prefix, desc: string, skip_names: []string, out: ^[dynamic][2]string, alloc: mem.Allocator) {
-		if base_abs == "" || !os.is_dir(base_abs) do return
-		dh, derr := os.open(base_abs)
-		if derr != nil do return
-		defer os.close(dh)
-		entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
-		if rerr != nil do return
-		for fi in entries {
-			if fi.type != .Directory do continue
-			if strings.has_prefix(fi.name, ".") do continue
-			skip := false
-			for s in skip_names do if fi.name == s { skip = true; break }
-			if skip do continue
-			sub_abs, _ := filepath.join({base_abs, fi.name}, context.temp_allocator)
-			if _dir_has_odin_files(sub_abs) {
-				append(out, [2]string{
-					fmt.aprintf("%s%s", imp_prefix, fi.name, allocator = alloc),
-					strings.clone(desc, alloc),
-				})
-			}
-		}
-	}
-
-	_scan_collection_tree :: proc(base_abs, prefix, desc: string, depth, max_depth: int, out: ^[dynamic][2]string, alloc: mem.Allocator) {
-		if depth > max_depth || base_abs == "" || !os.is_dir(base_abs) do return
-		dh, derr := os.open(base_abs)
-		if derr != nil do return
-		defer os.close(dh)
-		entries, rerr := os.read_dir(dh, -1, context.temp_allocator)
-		if rerr != nil do return
-		for fi in entries {
-			if fi.type != .Directory do continue
-			if strings.has_prefix(fi.name, ".") || strings.has_prefix(fi.name, "_") do continue
-			sub_abs, _ := filepath.join({base_abs, fi.name}, context.temp_allocator)
-			sub_pkg := fmt.tprintf("%s%s", prefix, fi.name)
-			if _dir_has_odin_files(sub_abs) {
-				append(out, [2]string{
-					strings.clone(sub_pkg, alloc),
-					strings.clone(desc, alloc),
-				})
-			}
-			if depth < max_depth {
-				_scan_collection_tree(sub_abs, fmt.tprintf("%s/", sub_pkg), desc, depth + 1, max_depth, out, alloc)
-			}
-		}
-	}
-
-	// Prefer the already-indexed live Proc_Catalog package table when available
-	cat_pkgs := engine.proc_catalog_list_packages(context.temp_allocator)
-	if len(cat_pkgs) > 1 {
-		for pk in cat_pkgs {
-			if pk.import_path == "" do continue
-			desc := "Package"
-			switch pk.source {
-			case .Hot_API: desc = "Haati Hot API"
-			case .Stdlib:  desc = strings.has_prefix(pk.import_path, "base:") ? "Odin base runtime" : (strings.has_prefix(pk.import_path, "vendor:") ? "Odin vendor binding" : "Odin core stdlib")
-			case .Engine:  desc = "Haati engine package"
-			case .Plugin:  desc = "Haati plugin package"
-			case .Project: desc = "Active project package"
-			}
-			append(&out, [2]string{strings.clone(pk.import_path, allocator), strings.clone(desc, allocator)})
-		}
-		return out[:]
-	}
-
-	if eng_root != "" {
-		h_dir, _ := filepath.join({eng_root, "haati"}, context.temp_allocator)
-		_scan_subdirs(h_dir, "haati:", "Haati engine package", []string{"packages", "external", "builds"}, &out, allocator)
-
-		e_dir, _ := filepath.join({h_dir, "engine"}, context.temp_allocator)
-		_scan_subdirs(e_dir, "haati:engine/", "Haati engine subpackage", nil, &out, allocator)
-
-		p_dir, _ := filepath.join({h_dir, "packages"}, context.temp_allocator)
-		_scan_subdirs(p_dir, "haati:packages/", "Haati package", nil, &out, allocator)
-	}
-
-	if odin_root, has_odin := engine.resolve_odin_root(context.temp_allocator); has_odin && odin_root != "" {
-		for col in ([3]string{"core", "base", "vendor"}) {
-			col_dir, _ := filepath.join({odin_root, col}, context.temp_allocator)
-			col_desc := col == "core" ? "Odin core stdlib" : (col == "base" ? "Odin base runtime" : "Odin vendor binding")
-			_scan_collection_tree(col_dir, fmt.tprintf("%s:", col), col_desc, 0, 4, &out, allocator)
-		}
-	}
-
-	if engine.has_active_project() {
-		proj_root := engine.active_project_root()
-		slug := engine.active_project_slug(context.temp_allocator)
-		if proj_root != "" && slug != "" && os.is_dir(proj_root) {
-			if _dir_has_odin_files(proj_root) {
-				append(&out, [2]string{strings.clone("project:.", allocator), strings.clone("Active project root package", allocator)})
-			}
-			proj_skip := []string{"builds", "cache"}
-			if dh1, d1err := os.open(proj_root); d1err == nil {
-				if e1, r1err := os.read_dir(dh1, -1, context.temp_allocator); r1err == nil {
-					for fi1 in e1 {
-						if fi1.type != .Directory || strings.has_prefix(fi1.name, ".") do continue
-						skip1 := false
-						for s in proj_skip do if fi1.name == s { skip1 = true; break }
-						if skip1 do continue
-						abs1, _ := filepath.join({proj_root, fi1.name}, context.temp_allocator)
-						if _dir_has_odin_files(abs1) {
-							append(&out, [2]string{fmt.aprintf("project:%s", fi1.name, allocator = allocator), strings.clone("Active project package", allocator)})
-						}
-						if dh2, d2err := os.open(abs1); d2err == nil {
-							if e2, r2err := os.read_dir(dh2, -1, context.temp_allocator); r2err == nil {
-								for fi2 in e2 {
-									if fi2.type != .Directory || strings.has_prefix(fi2.name, ".") do continue
-									skip2 := false
-									for s in proj_skip do if fi2.name == s { skip2 = true; break }
-									if skip2 do continue
-									abs2, _ := filepath.join({abs1, fi2.name}, context.temp_allocator)
-									if _dir_has_odin_files(abs2) {
-										append(&out, [2]string{fmt.aprintf("project:%s/%s", fi1.name, fi2.name, allocator = allocator), strings.clone("Active project subpackage", allocator)})
-									}
-								}
-							}
-							os.close(dh2)
-						}
-					}
-				}
-				os.close(dh1)
-			}
-		}
-	}
-	return out[:]
-}
-
-// Returns the cached dynamic import package list populated on the background worker thread
-// (0 filesystem I/O on the UI thread once warmed up; falls back once with 10s TTL if worker not started).
-@(private = "file")
-_get_cached_dynamic_import_packages :: proc(allocator := context.temp_allocator) -> [][2]string {
-	sync.mutex_lock(&_ac.mu)
-	if _ac.cached_import_pkgs_ok {
-		out := make([][2]string, len(_ac.cached_import_pkgs), allocator)
-		for entry, i in _ac.cached_import_pkgs {
-			out[i] = {strings.clone(entry[0], allocator), strings.clone(entry[1], allocator)}
-		}
-		sync.mutex_unlock(&_ac.mu)
-		return out
-	}
-	worker_running := _ac.started
-	sync.mutex_unlock(&_ac.mu)
-
-	if worker_running {
-		cat_pkgs := engine.proc_catalog_list_packages(context.temp_allocator)
-		if len(cat_pkgs) == 0 do return nil
-		out := make([dynamic][2]string, 0, len(cat_pkgs), allocator)
-		for pk in cat_pkgs {
-			if pk.import_path == "" do continue
-			desc := "Package"
-			switch pk.source {
-			case .Hot_API: desc = "Haati Hot API"
-			case .Stdlib:  desc = strings.has_prefix(pk.import_path, "base:") ? "Odin base runtime" : (strings.has_prefix(pk.import_path, "vendor:") ? "Odin vendor binding" : "Odin core stdlib")
-			case .Engine:  desc = "Haati engine package"
-			case .Plugin:  desc = "Haati plugin package"
-			case .Project: desc = "Active project package"
-			}
-			append(&out, [2]string{strings.clone(pk.import_path, allocator), strings.clone(desc, allocator)})
-		}
-		return out[:]
-	}
-	fresh := _collect_dynamic_import_packages(context.temp_allocator)
-	sync.mutex_lock(&_ac.mu)
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	for entry in _ac.cached_import_pkgs {
-		delete(entry[0])
-		delete(entry[1])
-	}
-	clear(&_ac.cached_import_pkgs)
-	for entry in fresh {
-		append(&_ac.cached_import_pkgs, [2]string{strings.clone(entry[0]), strings.clone(entry[1])})
-	}
-	_ac.cached_import_pkgs_at = time.tick_now()
-	_ac.cached_import_pkgs_ok = true
-	context.allocator = prev_a
-	sync.mutex_unlock(&_ac.mu)
-
-	out := make([][2]string, len(fresh), allocator)
-	for entry, i in fresh {
-		out[i] = {strings.clone(entry[0], allocator), strings.clone(entry[1], allocator)}
-	}
-	return out
-}
-
-// Thread-safe snapshot of worker `pub_revision` for UI-thread autocomplete result caching.
-autocomplete_pub_revision :: proc() -> u64 {
-	if !_ac.started do return 0
-	sync.mutex_lock(&_ac.mu)
-	defer sync.mutex_unlock(&_ac.mu)
-	return _ac.pub_revision
-}
-
-// Thread-safe snapshot of worker `local_types` for UI-thread EOL inlay hints & quick-fixes.
-autocomplete_snapshot_local_types :: proc(allocator := context.temp_allocator) -> map[string]string {
-	out := make(map[string]string, 16, allocator)
-	if !_ac.started do return out
-	sync.mutex_lock(&_ac.mu)
-	defer sync.mutex_unlock(&_ac.mu)
-	for k, v in _ac.local_types {
-		out[strings.clone(k, allocator)] = strings.clone(v, allocator)
-	}
-	return out
-}
-
-invalidate_dynamic_package_cache :: proc() {
-	sync.mutex_lock(&_ac.mu)
-	_ac.cached_import_pkgs_ok = false
-	sync.mutex_unlock(&_ac.mu)
-}
-
-// Public read of the async-indexed import package catalog (dynamic `core:*`, `base:*`, `vendor:*`, `haati:*`, `project:*`).
-autocomplete_cached_import_packages :: proc(allocator := context.temp_allocator) -> [][2]string {
-	return _get_cached_dynamic_import_packages(allocator)
-}
-
-// Resolves a missing package alias or catalog procedure name to its canonical import specification.
-lookup_import_for_symbol :: proc(sym_or_alias: string, allocator := context.temp_allocator) -> (pkg_spec: string, import_line: string, ok: bool) {
-	id := strings.trim_space(sym_or_alias)
-	if id == "" do return "", "", false
-
-	for dyn in _get_cached_dynamic_import_packages(context.temp_allocator) {
-		p := dyn[0]
-		leaf := p
-		if sl := strings.last_index_byte(p, '/'); sl >= 0 do leaf = p[sl + 1:]
-		else if co := strings.index_byte(p, ':'); co >= 0 do leaf = p[co + 1:]
-		if leaf == id || (id == "hot" && p == "haati:engine/hot_api") || (id == "input_mgr" && p == "haati:packages/input_manager") {
-			imp_ln := p == "haati:engine/hot_api" \
-				? strings.clone("import hot \"haati:engine/hot_api\"", allocator) \
-				: fmt.aprintf("import \"%s\"", p, allocator = allocator)
-			return strings.clone(p, allocator), imp_ln, true
-		}
-	}
-	if entry, found := engine.proc_catalog_find_entry(id, "", context.temp_allocator); !found {
-		if entry2, found2 := engine.proc_catalog_find_entry("", id, context.temp_allocator); found2 && entry2.import_path != "" {
-			imp_ln := entry2.import_alias != "" && !strings.has_suffix(entry2.import_path, entry2.import_alias) \
-				? fmt.aprintf("import %s \"%s\"", entry2.import_alias, entry2.import_path, allocator = allocator) \
-				: fmt.aprintf("import \"%s\"", entry2.import_path, allocator = allocator)
-			return strings.clone(entry2.import_path, allocator), imp_ln, true
-		}
-	} else if entry.import_path != "" {
-		imp_ln := entry.import_alias != "" && !strings.has_suffix(entry.import_path, entry.import_alias) \
-			? fmt.aprintf("import %s \"%s\"", entry.import_alias, entry.import_path, allocator = allocator) \
-			: fmt.aprintf("import \"%s\"", entry.import_path, allocator = allocator)
-		return strings.clone(entry.import_path, allocator), imp_ln, true
-	}
-	return "", "", false
-}
-
-@(private = "file")
-_format_import_insert_text :: proc(pkg: string, inside_quotes, has_close_quote, has_alias: bool, allocator: mem.Allocator) -> string {
-	if inside_quotes {
-		return has_close_quote ? fmt.aprintf("\"%s", pkg, allocator = allocator) : fmt.aprintf("\"%s\"", pkg, allocator = allocator)
-	}
-	if !has_alias && pkg == "haati:engine/hot_api" {
-		return strings.clone("hot \"haati:engine/hot_api\"", allocator)
-	}
-	return fmt.aprintf("\"%s\"", pkg, allocator = allocator)
+_is_internal_codegen_hot_proc :: #force_inline proc(name: string) -> bool {
+	return strings.has_prefix(name, "__bpwrap_") ||
+	       strings.has_prefix(name, "_mhnode_") ||
+	       strings.has_prefix(name, "mhgraph_") ||
+	       strings.has_prefix(name, "__")
 }
 
 // Queries ranked smart completions for `(src, cursor_pos)` without blocking the main thread!
@@ -1775,6 +933,11 @@ _decl_keyword_typo_score :: proc(prefix: string, kw: string) -> int {
 		case "unoin", "unio", "unino", "unnion", "unon":
 			return 960
 		}
+	case "bit_field":
+		switch lo {
+		case "bitfield", "bit_feild", "bitfeild", "bt_field", "bit_fild", "bit_fld", "bit_feeld":
+			return 960
+		}
 	case "bit_set":
 		switch lo {
 		case "bit_ste", "bitset", "bit_sett", "bt_set", "bitste":
@@ -1791,11 +954,17 @@ _ODIN_ATTR_SUGGESTIONS := [?][3]string{
 	{"event = \"init\"",    "event = \"init\"",    "Blueprint On Init (BeginPlay) event proc"},
 	{"event = \"tick\"",    "event = \"tick\"",    "Blueprint On Tick per-frame event proc"},
 	{"event = \"destroy\"", "event = \"destroy\"", "Blueprint On Destroy cleanup event proc"},
-	{"event = \"trigger\"", "event = \"trigger\"", "Blueprint On Trigger overlap event proc"},
-	{"event = \"custom\"",  "event = \"custom\"",  "Blueprint Custom Event / Delegate proc"},
-	{"component",         "component",         "Register struct as Haati ECS Component"},
-	{"hot_proc",          "hot_proc",          "Export proc to Haati hot-reload cartridge"},
-	{"bp_node",           "bp_node={title=\"My_Node\", namespace=\"Custom\"}", "Expose proc in Blueprint palette"},
+	{"event = \"trigger\"",       "event = \"trigger\"",       "Blueprint On Trigger overlap event proc"},
+	{"event = \"hit\"",           "event = \"hit\"",           "Blueprint On Hit solid physics collision proc"},
+	{"event = \"overlap_enter\"", "event = \"overlap_enter\"", "Blueprint On Overlap Enter trigger volume proc"},
+	{"event = \"overlap_exit\"",  "event = \"overlap_exit\"",  "Blueprint On Overlap Exit trigger volume proc"},
+	{"event = \"gameplay:Tag\"",  "event = \"gameplay:Gameplay.Custom\"", "Blueprint On Gameplay Event tag-filtered proc"},
+	{"event = \"custom\"",        "event = \"custom\"",        "Blueprint Custom Event / Delegate proc"},
+	{"component",                 "component",                 "Register struct as Haati ECS Component"},
+	{"hot_proc",                  "hot_proc",                  "Export C-ABI proc to Haati hot-reload table"},
+	{"hot_script",                "hot_script",                "Idiomatic stateful native hot-script proc (auto state migration)"},
+	{"hot_event",                 "hot_event = \"Gameplay.Custom\"", "Idiomatic native Gameplay Event handler (auto-unpacked Hot_Gameplay_Event)"},
+	{"bp_node",                   "bp_node={title=\"My_Node\", namespace=\"Custom\"}", "Expose proc in Blueprint palette"},
 	{"private = \"file\"",  "private = \"file\"",  "Restrict symbol visibility to current file"},
 	{"private",           "private",           "Restrict symbol visibility to current package"},
 	{"require",           "require",           "Keep import/decl even if unused (-vet-unused)"},
@@ -1825,29 +994,6 @@ _detect_odin_attr_context :: proc(src: string, cursor_pos: int) -> (is_attr: boo
 		seg_start += 1
 	}
 	return true, src[ls + seg_start : pos], ls + seg_start
-}
-
-// Extracts multi-hop dot receiver chain before `replace_start` (e.g. `st.bob.pos.` -> `["st", "bob", "pos"]`).
-@(private = "file")
-_extract_receiver_chain :: proc(src: string, replace_start: int, allocator := context.temp_allocator) -> []string {
-	out := make([dynamic]string, 0, 4, allocator)
-	p := clamp(replace_start, 0, len(src))
-	for len(out) < 8 {
-		for p > 0 && (src[p - 1] == ' ' || src[p - 1] == '\t') do p -= 1
-		if p <= 0 || src[p - 1] != '.' do break
-		p -= 1 // consume '.'
-		for p > 0 && (src[p - 1] == ' ' || src[p - 1] == '\t' || src[p - 1] == '^') do p -= 1
-		end := p
-		for p > 0 && is_odin_ident_char(src[p - 1]) do p -= 1
-		if end <= p do break
-		append(&out, src[p:end])
-	}
-	// Reverse so root comes first: ["st", "bob", "pos"]
-	for i := 0; i < len(out) / 2; i += 1 {
-		j := len(out) - 1 - i
-		out[i], out[j] = out[j], out[i]
-	}
-	return out[:]
 }
 
 // Detects Odin implicit-dot enum shorthand (`mode == .|`, `edge = .|`, `case .|`).
@@ -1925,10 +1071,403 @@ _detect_struct_literal_type :: proc(src: string, replace_start: int) -> string {
 	if t_end <= t_start do return ""
 	cand := src[t_start:t_end]
 	switch cand {
-	case "if", "else", "for", "switch", "proc", "struct", "enum", "union", "defer", "case", "when", "or_else":
+	case "if", "else", "for", "switch", "proc", "struct", "enum", "union", "bit_field",
+	     "defer", "case", "when", "or_else",
+	     "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128",
+	     "uint", "int", "uintptr", "byte",
+	     "u16le", "u32le", "u64le", "u128le", "u16be", "u32be", "u64be", "u128be",
+	     "i16le", "i32le", "i64le", "i128le", "i16be", "i32be", "i64be", "i128be":
 		return ""
 	}
+	// Guard against control-flow headers (`if ok {`, `for x in items {`, `switch mode {`),
+	// proc return headers (`make_bob :: proc() -> Bob {`), and type declarations (`Foo :: struct #packed {`).
+	stmt_start := t_start
+	for stmt_start > 0 && src[stmt_start - 1] != '\n' && src[stmt_start - 1] != ';' && src[stmt_start - 1] != '{' && src[stmt_start - 1] != '}' {
+		stmt_start -= 1
+	}
+	header_before := strings.trim_space(src[stmt_start:t_start])
+	if header_before != "" {
+		// Reject type declarations & procedure headers before `cand {`
+		if strings.contains(header_before, "::") || strings.contains(header_before, "->") ||
+		   strings.contains(header_before, "#packed") || strings.contains(header_before, "#raw_union") {
+			// Exception: `FOO :: Bob{` or `f := proc() -> Bob { return Bob{` — allow if `=` or `(` or `,` or `[` or `return` directly precedes `cand`!
+			if !strings.has_suffix(header_before, "::") {
+				return ""
+			}
+		}
+		// Extract first identifier on the statement to reject `if ... cand {`, `for ... cand {`, `switch ... cand {`, `when ... cand {`
+		fw_end := 0
+		for fw_end < len(header_before) && is_odin_ident_char(header_before[fw_end]) do fw_end += 1
+		if fw_end > 0 {
+			switch header_before[:fw_end] {
+			case "if", "else", "for", "switch", "when", "case", "defer":
+				// Only allow if directly inside an expression delimiter like `if foo(Bob{` or `if x == Bob{`
+				if !(strings.has_suffix(header_before, "=") || strings.has_suffix(header_before, "(") ||
+				     strings.has_suffix(header_before, ",") || strings.has_suffix(header_before, "[") ||
+				     strings.has_suffix(header_before, "{")) {
+					return ""
+				}
+			}
+		}
+		// Walk back past optional `pkg.` qualifier before `cand` to inspect immediate preceding token
+		pre_expr := header_before
+		if strings.has_suffix(pre_expr, ".") {
+			dot_pos := len(pre_expr) - 1
+			for dot_pos > 0 && (pre_expr[dot_pos - 1] == ' ' || pre_expr[dot_pos - 1] == '\t') do dot_pos -= 1
+			for dot_pos > 0 && is_odin_ident_char(pre_expr[dot_pos - 1]) do dot_pos -= 1
+			pre_expr = strings.trim_right_space(pre_expr[:dot_pos])
+		}
+		if pre_expr != "" {
+			last_c := pre_expr[len(pre_expr) - 1]
+			is_expr_delim := last_c == '=' || last_c == '(' || last_c == ',' || last_c == '[' || last_c == '{' || last_c == ':'
+			if !is_expr_delim {
+				pw_start := len(pre_expr)
+				for pw_start > 0 && is_odin_ident_char(pre_expr[pw_start - 1]) do pw_start -= 1
+				prev_word := pre_expr[pw_start:]
+				switch prev_word {
+				case "return", "or_else":
+					// Valid value expression: `return Bob{` or `x or_else Bob{`
+				case:
+					return ""
+				}
+			}
+		}
+	}
 	return cand
+}
+
+@(private = "file")
+_Call_Arg_Context :: struct {
+	kind:            enum { None, Callback_Proc, Action_Name, Delegate_Name, Tag_Name, Entity_Arg, Proc_Delegate },
+	callee:          string,
+	prefix:          string,
+	rep_start:       int,
+	in_quotes:       bool,
+	has_close_quote: bool,
+	prev_str_arg:    string, // e.g. `"Jump"` when completing arg 2 of `hot.bind_input(hot.self(), "Jump", |)`
+	expected_type:   string, // e.g. `proc(a: int, b: f32) -> bool` for `.Proc_Delegate`
+}
+
+// Detects when cursor sits inside a string/delegate/action/entity parameter slot of a call like
+// `hot.bind_action(|)`, `hot.bind_action(hot.self(), "Jump", "|")`, or `hot.bind_action(hot.self(), "Jump", |)`.
+@(private = "file")
+_detect_call_arg_completion_context :: proc(src: string, cursor_pos: int, allocator := context.temp_allocator) -> (ctx: _Call_Arg_Context, ok: bool) {
+	pos := clamp(cursor_pos, 0, len(src))
+	tip, has_tip := extract_call_tip_info(src, pos, context.temp_allocator)
+	if !has_tip || tip.callee == "" || tip.active_param < 0 || tip.active_param >= len(tip.params) {
+		return {}, false
+	}
+
+	raw_param := strings.trim_space(tip.params[tip.active_param])
+	param_name := raw_param
+	param_type := ""
+	if col := strings.index_byte(raw_param, ':'); col >= 0 {
+		param_name = strings.trim_space(raw_param[:col])
+		param_type = strings.trim_space(raw_param[col + 1:])
+	}
+	kind := _Call_Arg_Context{}.kind
+	switch param_name {
+	case "target_proc", "proc_name", "callback_proc", "on_complete_proc":
+		kind = .Callback_Proc
+	case "action_name":
+		kind = .Action_Name
+	case "delegate_name":
+		kind = .Delegate_Name
+	case "tag_name", "tag_prefix":
+		kind = .Tag_Name
+	case:
+		if strings.contains(param_type, "Hot_Entity") {
+			kind = .Entity_Arg
+		} else if strings.has_prefix(param_type, "proc(") || strings.has_prefix(param_type, "proc ") {
+			kind = .Proc_Delegate
+		} else {
+			return {}, false
+		}
+	}
+
+	// Scan current line up to `pos` to see whether caret sits inside `"..."` quotes
+	ls := pos
+	for ls > 0 && src[ls - 1] != '\n' do ls -= 1
+	in_q := false
+	open_q_at := -1
+	for i := ls; i < pos; i += 1 {
+		if src[i] == '"' && (i == ls || src[i - 1] != '\\') {
+			in_q = !in_q
+			if in_q do open_q_at = i
+		}
+	}
+
+	if (kind == .Entity_Arg || kind == .Proc_Delegate) && in_q {
+		return {}, false
+	}
+
+	prefix := ""
+	rep_start := pos
+	has_close := false
+	if in_q && open_q_at >= ls {
+		rep_start = open_q_at + 1
+		prefix = src[rep_start:pos]
+		// Check if there is an immediate closing `"` before end-of-line
+		for j := pos; j < len(src) && src[j] != '\n' && src[j] != '\r'; j += 1 {
+			if src[j] == '"' && (j == pos || src[j - 1] != '\\') {
+				has_close = true
+				break
+			}
+		}
+	} else {
+		// Unquoted argument slot: accept empty right after `,`/`(` or identifier prefix (never after a completed string or `.`)
+		s := pos
+		for s > ls && is_odin_ident_char(src[s - 1]) do s -= 1
+		chk := s
+		for chk > ls && (src[chk - 1] == ' ' || src[chk - 1] == '\t') do chk -= 1
+		if chk <= ls || (src[chk - 1] != ',' && src[chk - 1] != '(') {
+			return {}, false
+		}
+		rep_start = s
+		prefix = src[s:pos]
+	}
+
+	// Extract preceding string literal argument on this line (e.g. `"Jump"` -> suggest `on_jump`)
+	prev_str := ""
+	if kind == .Callback_Proc {
+		scan_end := in_q && open_q_at >= ls ? open_q_at : rep_start
+		// Walk backward from `scan_end` to find the last `"..."` literal inside this call
+		end_q := -1
+		for k := scan_end - 1; k >= ls; k -= 1 {
+			if src[k] == '"' && (k == ls || src[k - 1] != '\\') {
+				if end_q < 0 {
+					end_q = k
+				} else {
+					prev_str = src[k + 1 : end_q]
+					break
+				}
+			} else if src[k] == '(' {
+				break
+			}
+		}
+	}
+
+	return _Call_Arg_Context{
+		kind            = kind,
+		callee          = strings.clone(tip.callee, allocator),
+		prefix          = prefix,
+		rep_start       = rep_start,
+		in_quotes       = in_q,
+		has_close_quote = has_close,
+		prev_str_arg    = prev_str,
+		expected_type   = strings.clone(param_type, allocator),
+	}, true
+}
+
+@(private = "file")
+_sanitize_callback_ident :: proc(raw: string, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(0, len(raw) + 4, allocator)
+	for i in 0 ..< len(raw) {
+		ch := raw[i]
+		if ch >= 'A' && ch <= 'Z' {
+			strings.write_byte(&b, ch + 32)
+		} else if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			strings.write_byte(&b, ch)
+		} else {
+			strings.write_byte(&b, '_')
+		}
+	}
+	res := strings.trim(strings.to_string(b), "_")
+	if len(res) == 0 do return ""
+	if res[0] >= '0' && res[0] <= '9' {
+		return fmt.aprintf("on_%s", res, allocator = allocator)
+	}
+	return res
+}
+
+@(private = "file")
+_hot_api_intent_boost :: proc(norm_pref, pkg_alias, proc_name: string) -> int {
+	switch norm_pref {
+	case "print", "print_string", "print_str", "printstr", "printf", "println":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "print":    return 440
+			case "print_3d": return 400
+			case "log_info": return 220
+			}
+		}
+	case "print3d", "print_3d", "print_world", "world_print":
+		if pkg_alias == "hot" {
+			if proc_name == "print_3d" do return 460
+			if proc_name == "print"    do return 300
+		}
+	case "bind_input", "bind_input_action":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "bind_input":     return 680
+			case "bind_inputs":    return 380
+			case "bind_move":      return 350
+			case "bind_look":      return 345
+			case "bind_action":    return 320
+			case "bind_delegate":  return 300
+			case "bind_debug_key": return 280
+			}
+		}
+	case "bind_action":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "bind_action":    return 680
+			case "bind_input":     return 380
+			case "bind_inputs":    return 340
+			case "bind_delegate":  return 310
+			}
+		}
+	case "bind", "input", "action":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "bind_input":     return 660
+			case "bind_action":    return 620
+			case "bind_inputs":    return 360
+			case "bind_move":      return 340
+			case "bind_look":      return 335
+			case "bind_vector":    return 330
+			case "bind_delegate":  return 320
+			case "bind_debug_key": return 300
+			}
+		} else if pkg_alias == "phys" {
+			if proc_name == "bind_on_hit" || proc_name == "bind_on_overlap" do return 290
+		}
+	case "key", "keyboard", "rebind":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "bind_debug_key":    return 440
+			case "rebind_action_key": return 410
+			case "bind_input":        return 360
+			case "is_action_pressed": return 340
+			case "is_action_down":    return 330
+			}
+		}
+	case "save", "checkpoint":
+		if pkg_alias == "save" {
+			switch proc_name {
+			case "begin_slot":  return 440
+			case "commit_slot": return 420
+			case "set_int":     return 360
+			case "get_int":     return 350
+			}
+		}
+	case "camera", "shake", "fov":
+		if pkg_alias == "cam" {
+			switch proc_name {
+			case "add_shake":         return 440
+			case "set_fov":           return 420
+			case "active":            return 400
+			case "set_cursor_locked": return 380
+			}
+		}
+	case "component", "field":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "has_component": return 440
+			case "get_comp_f32":  return 410
+			case "set_comp_f32":  return 405
+			case "get_comp_vec3": return 400
+			case "set_comp_vec3": return 395
+			}
+		}
+	case "delegate", "bind_delegate", "bind_custom_delegate", "callback":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "bind_delegate":      return 450
+			case "broadcast_delegate": return 390
+			case "bind_action":        return 360
+			}
+		}
+	case "spawn", "instantiate":
+		if pkg_alias == "hot" && proc_name == "spawn_prefab"  do return 420
+		if pkg_alias == "vfx" && proc_name == "emitter_spawn" do return 340
+	case "raycast", "ray", "trace":
+		if pkg_alias == "phys" {
+			switch proc_name {
+			case "raycast":       return 520
+			case "line_of_sight": return 440
+			case "sphere_cast":   return 420
+			case "capsule_cast":  return 400
+			case "raycast_all":   return 380
+			}
+		}
+	case "impulse", "force", "velocity", "torque":
+		if pkg_alias == "phys" {
+			switch proc_name {
+			case "add_impulse":        return 520
+			case "add_force_at_point": return 450
+			case "set_velocity":       return 430
+			case "add_torque":         return 410
+			}
+		}
+	case "sound", "audio", "sfx":
+		if pkg_alias == "audio" {
+			if proc_name == "play_spatial_3d" do return 520
+			if proc_name == "set_bus_send"    do return 380
+		}
+	case "particle", "particles", "vfx", "burst":
+		if pkg_alias == "vfx" {
+			switch proc_name {
+			case "emitter_spawn":           return 500
+			case "emit_burst":              return 480
+			case "spawn_on_entity_surface": return 430
+			case "set_rate":                return 380
+			case "set_color":               return 360
+			}
+		}
+	case "async", "job", "jobs", "thread", "parallel", "worker", "io":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "async_for":        return 520
+			case "async_dispatch":   return 500
+			case "async_read_file":  return 440
+			case "async_write_file": return 420
+			case "async_poll_read":  return 380
+			case "async_free_read":  return 350
+			}
+		}
+	case "stamp", "carve", "csg", "destruct", "impact", "slice":
+		if pkg_alias == "csg" {
+			switch proc_name {
+			case "mesh_stamp":        return 520
+			case "mesh_stamp_impact": return 490
+			case "stamp_entity":      return 440
+			case "slice_entity":      return 420
+			case "bend":              return 380
+			case "dent":              return 360
+			case "slice":             return 350
+			}
+		}
+	case "event", "emit", "tag", "surface":
+		if pkg_alias == "hot" {
+			switch proc_name {
+			case "emit_event":         return 480
+			case "emit_event_delayed": return 460
+			case "bind_on_event":      return 440
+			case "get_surface_tag":    return 420
+			case "tag_matches":        return 400
+			}
+		} else if pkg_alias == "vfx" && proc_name == "spawn_on_entity_surface" {
+			return 360
+		}
+	case "water", "ripple":
+		if pkg_alias == "vfx" && proc_name == "water_add_ripple" do return 500
+	case "move", "slide", "walk", "character", "controller":
+		if pkg_alias == "move" {
+			switch proc_name {
+			case "collide_and_slide": return 540
+			case "probe_surface":     return 480
+			case "apply_wish_accel":  return 450
+			case "apply_friction":    return 430
+			case "try_step_up":       return 410
+			case "stick_to_surface":  return 390
+			case "depenetrate":       return 370
+			}
+		}
+	case "jump", "coyote":
+		if pkg_alias == "move" && proc_name == "step_jump_timers" do return 520
+	}
+	return 0
 }
 
 // If the background worker hasn't indexed yet (e.g., in headless unit tests), falls back cleanly
@@ -1940,6 +1479,7 @@ query_autocomplete_suggestions :: proc(
 	force_open:   bool               = false,
 	is_scoped:    bool               = true,
 	allocator     := context.temp_allocator,
+	active_file:  string             = "",
 ) -> (
 	items:         []Autocomplete_Item,
 	replace_start: int,
@@ -1965,7 +1505,7 @@ query_autocomplete_suggestions :: proc(
 		return cands[:lim], attr_rep
 	}
 
-	if dir_items, dir_rep, is_dir_or_tag := query_directive_or_tag_completions(src, cursor_pos, allocator); is_dir_or_tag {
+	if dir_items, dir_rep, is_dir_or_tag := query_directive_or_tag_completions(src, cursor_pos, allocator, force_open); is_dir_or_tag {
 		return dir_items, dir_rep
 	}
 
@@ -1985,6 +1525,9 @@ query_autocomplete_suggestions :: proc(
 			}
 			sc := len(imp_q) == 0 ? base_score : fuzzy_match_score(imp_q, pkg)
 			if sc > 0 {
+				if len(imp_q) > 0 && base_score > 900 {
+					sc += (base_score - 840) / 2
+				}
 				append(cands, Autocomplete_Item{
 					label       = strings.clone(pkg, alloc),
 					insert_text = _format_import_insert_text(pkg, in_quotes, has_close, has_al, alloc),
@@ -1995,10 +1538,16 @@ query_autocomplete_suggestions :: proc(
 			}
 		}
 
+		// Always seed curated beginner-essential imports immediately (0ms even before async worker warms up!)
+		for cur in _CURATED_IMPORT_PRIORITY {
+			prio, cur_det := _import_starter_priority(cur[0])
+			k_cur: Completion_Kind = cur[0] == "haati:engine/hot_api" ? .Hot_API : .Type_Sym
+			_push_imp_cand(&cands, cur[0], cur_det != "" ? cur_det : cur[1], imp_q, prio, k_cur, in_quotes, has_close, has_al, allocator)
+		}
 		for dyn in _get_cached_dynamic_import_packages(context.temp_allocator) {
-			prio := dyn[0] == "haati:engine/hot_api" ? 900 : (strings.has_prefix(dyn[0], "core:") ? 840 : 800)
+			prio, cur_det := _import_starter_priority(dyn[0])
 			k_imp: Completion_Kind = dyn[0] == "haati:engine/hot_api" ? .Hot_API : .Type_Sym
-			_push_imp_cand(&cands, dyn[0], dyn[1], imp_q, prio, k_imp, in_quotes, has_close, has_al, allocator)
+			_push_imp_cand(&cands, dyn[0], cur_det != "" ? cur_det : dyn[1], imp_q, prio, k_imp, in_quotes, has_close, has_al, allocator)
 		}
 		slice.sort_by(cands[:], proc(a, b: Autocomplete_Item) -> bool {
 			if a.score != b.score do return a.score > b.score
@@ -2008,8 +1557,10 @@ query_autocomplete_suggestions :: proc(
 		return cands[:lim], imp_rep
 	}
 
+	arg_ctx, is_arg_ctx := _detect_call_arg_completion_context(src, cursor_pos, context.temp_allocator)
+
 	receiver, prefix, rep_start := extract_completion_context(src, cursor_pos)
-	replace_start = rep_start
+	replace_start = is_arg_ctx ? arg_ctx.rep_start : rep_start
 
 	// Support call/indexed dot expressions like `get_outer().|` or `arr[0].|`
 	after_chain_dot := false
@@ -2030,13 +1581,88 @@ query_autocomplete_suggestions :: proc(
 			is_imp_dot = false
 		}
 	}
-	lit_struct := receiver == "" && !is_imp_dot ? _detect_struct_literal_type(src, replace_start) : ""
+	lit_struct := receiver == "" && !is_imp_dot && !is_arg_ctx ? _detect_struct_literal_type(src, replace_start) : ""
 	scope := receiver == "" ? _analyze_cursor_scope(src, replace_start) : _Cursor_Scope_Info{}
 	top_level_decl_trigger := !is_scoped && scope.brace_depth == 0 && (scope.after_double_colon || scope.immediate_single_colon)
 
-	// Open automatically after `.`, implicit enum `.`, struct literal `{`, at top-level `:` / `::`
-	// declaration sites, or once >= 1 identifier character is typed (or on `Ctrl+Space` `force_open`).
-	if !force_open && receiver == "" && !after_chain_dot && !is_imp_dot && lit_struct == "" && len(prefix) == 0 && !top_level_decl_trigger {
+	// Inside a proc body, typing `for ` immediately suggests runnable Odin loop idioms!
+	if (is_scoped || scope.brace_depth > 0) && receiver == "" && !is_arg_ctx && !is_imp_dot {
+		if is_for_ln, for_q, for_rep := _line_for_statement_context(src, cursor_pos); is_for_ln {
+			Loop_Tmpl :: struct { lbl, ins, det: string, prio: int }
+			loop_tmpls := [?]Loop_Tmpl{
+				{"for i in 0 ..< 10",           "i in 0 ..< 10 {\n\t\n}",           "Range loop (0 to 9)",                1100},
+				{"for i in 0 ..= 10",           "i in 0 ..= 10 {\n\t\n}",           "Inclusive range loop (0 to 10)",     1060},
+				{"for elem in items",           "elem in items {\n\t\n}",           "For-each over slice/array",          1020},
+				{"for elem, idx in items",      "elem, idx in items {\n\t\n}",      "For-each with index",                990},
+				{"for i := 0; i < 10; i += 1",  "i := 0; i < 10; i += 1 {\n\t\n}",  "C-style counter loop",               960},
+				{"for cond { ... }",            "cond {\n\t\n}",                    "While-style condition loop",         930},
+				{"for { ... } (infinite)",      "{\n\tbreak\n}",                    "Infinite loop (WolfGuard protected)", 900},
+			}
+			lcands := make([dynamic]Autocomplete_Item, 0, len(loop_tmpls), allocator)
+			for lt in loop_tmpls {
+				sc := len(for_q) == 0 ? lt.prio : fuzzy_match_score(for_q, lt.lbl)
+				if sc <= 0 do continue
+				append(&lcands, Autocomplete_Item{
+					label       = strings.clone(lt.lbl, allocator),
+					insert_text = strings.clone(lt.ins, allocator),
+					detail      = strings.clone(lt.det, allocator),
+					kind        = .Keyword,
+					score       = sc,
+				})
+			}
+			if len(lcands) > 0 {
+				slice.sort_by(lcands[:], proc(a, b: Autocomplete_Item) -> bool {
+					if a.score != b.score do return a.score > b.score
+					return a.label < b.label
+				})
+				return lcands[:], for_rep
+			}
+		}
+	}
+
+	// At file scope, typing `Name :: bit_field |` (before `{`) suggests valid integer backing types!
+	if !is_scoped && scope.brace_depth == 0 && receiver == "" && !is_arg_ctx && !is_imp_dot {
+		ln_start := replace_start
+		for ln_start > 0 && src[ln_start - 1] != '\n' do ln_start -= 1
+		before_tok := strings.trim_right_space(src[ln_start:replace_start])
+		if strings.has_suffix(before_tok, "bit_field") && (len(before_tok) == len("bit_field") || !is_odin_ident_char(before_tok[len(before_tok) - len("bit_field") - 1])) {
+			Bf_Back :: struct { lbl, ins, det: string, prio: int }
+			bf_backs := [?]Bf_Back{
+				{"u8  { ... }",  "u8 {\n\t${1:flag}: ${2:bool} | ${3:1},\n}",  "8-bit unsigned bit_field backing type (1 byte)",  1200},
+				{"u16 { ... }",  "u16 {\n\t${1:flag}: ${2:bool} | ${3:1},\n}", "16-bit unsigned bit_field backing type (2 bytes)", 1160},
+				{"u32 { ... }",  "u32 {\n\t${1:flag}: ${2:bool} | ${3:1},\n}", "32-bit unsigned bit_field backing type (4 bytes)", 1140},
+				{"u64 { ... }",  "u64 {\n\t${1:flag}: ${2:bool} | ${3:1},\n}", "64-bit unsigned bit_field backing type (8 bytes)", 1100},
+				{"uint { ... }", "uint {\n\t${1:flag}: ${2:bool} | ${3:1},\n}","Pointer-sized unsigned bit_field backing type",    1060},
+				{"u8",           "u8 ",                                        "8-bit unsigned backing integer",                   1040},
+				{"u16",          "u16 ",                                       "16-bit unsigned backing integer",                  1020},
+				{"u32",          "u32 ",                                       "32-bit unsigned backing integer",                  1000},
+				{"u64",          "u64 ",                                       "64-bit unsigned backing integer",                  980},
+			}
+			bfc := make([dynamic]Autocomplete_Item, 0, len(bf_backs), allocator)
+			for b in bf_backs {
+				sc := len(prefix) == 0 ? b.prio : fuzzy_match_score(prefix, b.lbl)
+				if sc <= 0 do continue
+				append(&bfc, Autocomplete_Item{
+					label       = strings.clone(b.lbl, allocator),
+					insert_text = strings.clone(b.ins, allocator),
+					detail      = strings.clone(b.det, allocator),
+					kind        = .Type_Sym,
+					score       = sc,
+				})
+			}
+			if len(bfc) > 0 {
+				slice.sort_by(bfc[:], proc(a, b: Autocomplete_Item) -> bool {
+					if a.score != b.score do return a.score > b.score
+					return a.label < b.label
+				})
+				return bfc[:], replace_start
+			}
+		}
+	}
+
+	// Open automatically inside delegate/action call args, after `.`, implicit enum `.`, struct literal `{`,
+	// at top-level `:` / `::` declaration sites, or once >= 1 identifier character is typed (or `Ctrl+Space`).
+	if !force_open && !is_arg_ctx && receiver == "" && !after_chain_dot && !is_imp_dot && lit_struct == "" && len(prefix) == 0 && !top_level_decl_trigger {
 		return nil, replace_start
 	}
 
@@ -2065,17 +1691,36 @@ query_autocomplete_suggestions :: proc(
 		alloc: runtime.Allocator,
 		extra_boost: int = 0,
 		auto_import_pkg: string = "",
+		replace_bare_keyword: bool = false,
 	) {
-		if lbl == "" || (lbl in seen^) do return
+		if lbl == "" do return
 		sc := max(fuzzy_match_score(prefix, lbl), _decl_keyword_typo_score(prefix, lbl))
 		if sc <= 0 do return
+		total_sc := sc + kind_boost(k) + extra_boost
+		if lbl in seen^ {
+			if replace_bare_keyword {
+				// Upgrade bare keyword entries (e.g. `bit_field` -> `bit_field ${1:u8} { ... }`) seeded by `odin_intel`
+				for &existing in cands^ {
+					if existing.label == lbl && existing.kind == .Keyword && existing.insert_text == existing.label {
+						existing.insert_text     = strings.clone(ins, alloc)
+						existing.detail          = strings.clone(det, alloc)
+						existing.score           = max(existing.score, total_sc)
+						if auto_import_pkg != "" {
+							existing.auto_import_pkg = strings.clone(auto_import_pkg, alloc)
+						}
+						return
+					}
+				}
+			}
+			return
+		}
 		seen^[lbl] = true
 		append(cands, Autocomplete_Item{
 			label           = strings.clone(lbl, alloc),
 			insert_text     = strings.clone(ins, alloc),
 			detail          = strings.clone(det, alloc),
 			kind            = k,
-			score           = sc + kind_boost(k) + extra_boost,
+			score           = total_sc,
 			auto_import_pkg = auto_import_pkg != "" ? strings.clone(auto_import_pkg, alloc) : "",
 		})
 	}
@@ -2094,7 +1739,11 @@ query_autocomplete_suggestions :: proc(
 		}
 	}
 
+	cur_pkg_dir := ""
 	sync.mutex_lock(&_ac.mu)
+	if _ac.req_pkg_dir != "" {
+		cur_pkg_dir = strings.clone(_ac.req_pkg_dir, context.temp_allocator)
+	}
 	if len(_ac.bp_vars) > 0 {
 		tv := make([dynamic]Scoped_Pin_Badge, 0, len(_ac.bp_vars), context.temp_allocator)
 		for v in _ac.bp_vars {
@@ -2120,21 +1769,6 @@ query_autocomplete_suggestions :: proc(
 		for s in _ac.bp_spaces do append(&ts, strings.clone(s, context.temp_allocator))
 		bp_spaces = ts[:]
 	}
-	if _ac.started && _ac.pub_revision > 0 {
-		tmp_b := make([dynamic]Indexed_Symbol, 0, len(_ac.buf_symbols), context.temp_allocator)
-		for s in _ac.buf_symbols do append(&tmp_b, _clone_indexed_symbol(s, context.temp_allocator))
-		buf_syms = tmp_b[:]
-
-		tmp_p := make([dynamic]Indexed_Symbol, 0, len(_ac.pkg_symbols), context.temp_allocator)
-		for s in _ac.pkg_symbols do append(&tmp_p, _clone_indexed_symbol(s, context.temp_allocator))
-		pkg_syms = tmp_p[:]
-
-		if rec_type == "" && receiver != "" {
-			if lt, ok := _ac.local_types[receiver]; ok {
-				rec_type = strings.clone(lt, context.temp_allocator)
-			}
-		}
-	}
 	sync.mutex_unlock(&_ac.mu)
 
 	has_space :: proc(spaces: []string, want: string) -> bool {
@@ -2154,6 +1788,29 @@ query_autocomplete_suggestions :: proc(
 		}
 	}
 
+	// Always merge syntax-error-resilient top-level declarations (`On_jumpPressed :: proc(...)`, `State :: struct`, etc.)
+	// so half-typed statements on earlier lines NEVER blind autocomplete to custom events or structs below!
+	if !is_scoped && len(src) > 0 {
+		fast_syms := scan_buffer_top_decls_fast(src, context.temp_allocator)
+		if len(fast_syms) > 0 {
+			merged := make([dynamic]Indexed_Symbol, 0, len(buf_syms) + len(fast_syms), context.temp_allocator)
+			have := make(map[string]bool, len(buf_syms) + len(fast_syms), context.temp_allocator)
+			for s in buf_syms {
+				append(&merged, s)
+				k := s.receiver != "" ? fmt.tprintf("%s.%s", s.receiver, s.name) : s.name
+				have[k] = true
+			}
+			for fs in fast_syms {
+				k := fs.receiver != "" ? fmt.tprintf("%s.%s", fs.receiver, fs.name) : fs.name
+				if !(k in have) {
+					have[k] = true
+					append(&merged, fs)
+				}
+			}
+			buf_syms = merged[:]
+		}
+	}
+
 	// Helper: resolve identifier type from pins, local_types, bp_vars, or sync_ltypes
 	resolve_ident_type :: proc(name: string, pins: []Scoped_Pin_Badge, bp_vars: []Scoped_Pin_Badge, sync_lt: map[string]string) -> string {
 		if name == "" do return ""
@@ -2161,11 +1818,6 @@ query_autocomplete_suggestions :: proc(
 		for bv in bp_vars do if bv.name == name do return bv.odin_type
 		if sync_lt != nil {
 			if lt, ok := sync_lt[name]; ok do return lt
-		}
-		if _ac.started {
-			sync.mutex_lock(&_ac.mu)
-			defer sync.mutex_unlock(&_ac.mu)
-			if lt, ok := _ac.local_types[name]; ok do return strings.clone(lt, context.temp_allocator)
 		}
 		return ""
 	}
@@ -2178,6 +1830,347 @@ query_autocomplete_suggestions :: proc(
 		}
 	}
 
+	// --- CASE A_ARG: Context-Aware Delegate Callback & Action-Name Call-Argument Completion ---
+	if is_arg_ctx {
+		format_str_ins :: proc(val: string, in_q, has_close: bool, alloc: mem.Allocator) -> string {
+			if in_q {
+				return has_close ? strings.clone(val, alloc) : fmt.aprintf("%s\"", val, allocator = alloc)
+			}
+			return fmt.aprintf("%q", val, allocator = alloc)
+		}
+		arg_p := arg_ctx.prefix
+		switch arg_ctx.kind {
+		case .Callback_Proc:
+			existing_procs := make(map[string]bool, 16, context.temp_allocator)
+			push_cb_proc :: proc(
+				cands: ^[dynamic]Autocomplete_Item, seen: ^map[string]bool, existing: ^map[string]bool,
+				pname, detail, arg_p: string, in_q, has_close: bool, boost: int, alloc: mem.Allocator,
+			) {
+				if pname == "" || (pname in seen^) do return
+				existing^[pname] = true
+				sc := len(arg_p) == 0 ? 900 : fuzzy_match_score(arg_p, pname)
+				if sc <= 0 do return
+				seen^[pname] = true
+				append(cands, Autocomplete_Item{
+					label       = fmt.aprintf("\"%s\"", pname, allocator = alloc),
+					insert_text = format_str_ins(pname, in_q, has_close, alloc),
+					detail      = strings.clone(detail, alloc),
+					kind        = .Hot_API,
+					score       = sc + boost,
+				})
+			}
+			for bproc in bp_procs {
+				push_cb_proc(&candidates, &seen, &existing_procs, bproc, "[Blueprint Callback Proc]", arg_p, arg_ctx.in_quotes, arg_ctx.has_close_quote, 760, allocator)
+			}
+			for s in buf_syms {
+				if s.kind == .Procedure && s.receiver == "" {
+					is_life := s.name == "on_init" || s.name == "on_tick" || s.name == "on_destroy"
+					if is_life && len(arg_p) == 0 do continue
+					b_val := is_life ? 420 : 740
+					det := s.detail != "" ? fmt.tprintf("[Callback] %s", s.detail) : "[File Callback Proc]"
+					push_cb_proc(&candidates, &seen, &existing_procs, s.name, det, arg_p, arg_ctx.in_quotes, arg_ctx.has_close_quote, b_val, allocator)
+				}
+			}
+			// Always offer 1-click `+ Create callback proc` scaffolding a ready-to-run custom event stub!
+			new_name := ""
+			if len(arg_p) > 0 {
+				new_name = _sanitize_callback_ident(arg_p, context.temp_allocator)
+			} else if arg_ctx.prev_str_arg != "" {
+				san_act := _sanitize_callback_ident(arg_ctx.prev_str_arg, context.temp_allocator)
+				if san_act != "" {
+					new_name = strings.has_prefix(san_act, "on_") ? san_act : fmt.tprintf("on_%s", san_act)
+				}
+			}
+			if new_name == "" {
+				switch arg_ctx.callee {
+				case "bind_move":                             new_name = "on_move"
+				case "bind_look":                             new_name = "on_look"
+				case "bind_vector", "bind_input_vector":      new_name = "on_move_vector"
+				case "bind_debug_key":                        new_name = "on_debug_key"
+				case "bind_delegate", "bind_custom_delegate", "subscribe_delegate": new_name = "on_delegate"
+				case "bind_on_event", "bind_on_gameplay_event":                     new_name = "on_gameplay_event"
+				case "bind_on_hit":                                                 new_name = "on_hit_event"
+				case "bind_on_overlap":                                             new_name = "on_overlap_event"
+				case "bind_contact", "vfx_bind_contact":                            new_name = "on_vfx_contact"
+				case:                                                               new_name = "on_action"
+				}
+			}
+			if new_name != "" && !(new_name in existing_procs) {
+				stub_params := ""
+				switch arg_ctx.callee {
+				case "bind_move", "bind_look", "bind_vector", "bind_input_vector":
+					stub_params = "vec: [2]f32"
+				case "bind_delegate", "bind_custom_delegate", "subscribe_delegate":
+					stub_params = "payload: f32"
+				case "bind_on_event", "bind_on_gameplay_event":
+					stub_params = "sender: hot.Hot_Entity, target: hot.Hot_Entity, tag: hot.Hot_Gameplay_Tag, vec: [4]f32, flags: u32"
+				case "bind_on_hit":
+					stub_params = "other: hot.Hot_Entity, point: [3]f32, normal: [3]f32, impulse: f32"
+				case "bind_on_overlap":
+					stub_params = "other: hot.Hot_Entity, entered: bool"
+				}
+				stub_comment := arg_ctx.prev_str_arg != "" \
+					? fmt.tprintf("// Event callback for %q", arg_ctx.prev_str_arg) \
+					: fmt.tprintf("// Callback for %s", arg_ctx.callee)
+				stub_decl := fmt.aprintf("@(event = \"custom\")\n%s :: proc(%s) {{\n\t%s\n}}", new_name, stub_params, stub_comment, allocator = allocator)
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("+ Create callback proc '%s'", new_name, allocator = allocator),
+					insert_text = format_str_ins(new_name, arg_ctx.in_quotes, arg_ctx.has_close_quote, allocator),
+					detail      = fmt.aprintf("Appends @(event = \"custom\") %s :: proc(%s)", new_name, stub_params, allocator = allocator),
+					kind        = .Hot_API,
+					score       = len(arg_p) > 0 ? 1580 : 1480,
+					append_decl = stub_decl,
+				})
+			}
+
+		case .Tag_Name:
+			seen_tags := make(map[string]bool, 16, context.temp_allocator)
+			for gt in engine.gameplay_tag_list_all(context.temp_allocator) {
+				tnm := engine.gameplay_tag_name(gt)
+				if tnm == "" || (tnm in seen_tags) do continue
+				seen_tags[tnm] = true
+				sc := len(arg_p) == 0 ? 920 : fuzzy_match_score(arg_p, tnm)
+				if sc <= 0 do continue
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("\"%s\"", tnm, allocator = allocator),
+					insert_text = format_str_ins(tnm, arg_ctx.in_quotes, arg_ctx.has_close_quote, allocator),
+					detail      = strings.clone("Registered Gameplay Tag", allocator),
+					kind        = .Hot_API,
+					score       = sc + 640,
+				})
+			}
+			std_tags := [?]string{"Combat.Damage", "Combat.Kill", "Interact.Use", "Door.Unlock", "Game.WaveCleared", "Enemy.Alert"}
+			for tn in std_tags {
+				if tn in seen_tags do continue
+				seen_tags[tn] = true
+				sc := len(arg_p) == 0 ? 820 : fuzzy_match_score(arg_p, tn)
+				if sc <= 0 do continue
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("\"%s\"", tn, allocator = allocator),
+					insert_text = format_str_ins(tn, arg_ctx.in_quotes, arg_ctx.has_close_quote, allocator),
+					detail      = strings.clone("Gameplay Tag Starter", allocator),
+					kind        = .Hot_API,
+					score       = sc + 500,
+				})
+			}
+
+		case .Action_Name:
+			seen_act := make(map[string]bool, 16, context.temp_allocator)
+			// Live registered project Input Manager actions first
+			for act in engine.visual_script_list_input_actions(context.temp_allocator) {
+				if act == "" || (act in seen_act) do continue
+				seen_act[act] = true
+				sc := len(arg_p) == 0 ? 920 : fuzzy_match_score(arg_p, act)
+				if sc <= 0 do continue
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("\"%s\"", act, allocator = allocator),
+					insert_text = format_str_ins(act, arg_ctx.in_quotes, arg_ctx.has_close_quote, allocator),
+					detail      = strings.clone("Project Input Action", allocator),
+					kind        = .Hot_API,
+					score       = sc + 620,
+				})
+			}
+			std_actions := [?]string{"Jump", "Fire", "Interact", "Sprint", "Crouch", "Dash", "Attack", "Pause", "Reload"}
+			for act in std_actions {
+				if act in seen_act do continue
+				seen_act[act] = true
+				sc := len(arg_p) == 0 ? 850 : fuzzy_match_score(arg_p, act)
+				if sc <= 0 do continue
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("\"%s\"", act, allocator = allocator),
+					insert_text = format_str_ins(act, arg_ctx.in_quotes, arg_ctx.has_close_quote, allocator),
+					detail      = strings.clone("Input Action Name", allocator),
+					kind        = .Hot_API,
+					score       = sc + 500,
+				})
+			}
+
+		case .Delegate_Name:
+			std_dels := [?]string{"On_Triggered", "On_Interact", "On_Damage", "On_Death", "On_Complete"}
+			for dn in std_dels {
+				sc := len(arg_p) == 0 ? 850 : fuzzy_match_score(arg_p, dn)
+				if sc <= 0 do continue
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("\"%s\"", dn, allocator = allocator),
+					insert_text = format_str_ins(dn, arg_ctx.in_quotes, arg_ctx.has_close_quote, allocator),
+					detail      = strings.clone("Custom Delegate Event", allocator),
+					kind        = .Hot_API,
+					score       = sc + 500,
+				})
+			}
+
+		case .Entity_Arg:
+			// Suggest valid in-scope `Hot_Entity` expressions so beginners inside 0-arg `on_init :: proc()`
+			// are guided straight to `hot.self()` (never stranded with undeclared `self`!).
+			has_hot_imp := strings.contains(src, "\"haati:engine/hot_api\"")
+			hot_imp_line := has_hot_imp ? "" : "hot \"haati:engine/hot_api\""
+			seen_ent := make(map[string]bool, 8, context.temp_allocator)
+
+			// 1. In-scope Scoped Node pins of type `Hot_Entity` (e.g. `self` in Scoped Node mode)
+			for p in pins {
+				if !strings.contains(p.odin_type, "Hot_Entity") || (p.name in seen_ent) do continue
+				sc := len(arg_p) == 0 ? 960 : fuzzy_match_score(arg_p, p.name)
+				if sc <= 0 do continue
+				seen_ent[p.name] = true
+				append(&candidates, Autocomplete_Item{
+					label       = strings.clone(p.name, allocator),
+					insert_text = strings.clone(p.name, allocator),
+					detail      = fmt.aprintf("[Pin] %s", p.odin_type, allocator = allocator),
+					kind        = .Pin_Copy,
+					score       = sc + 660,
+				})
+			}
+
+			// 2. Enclosing proc's own `Hot_Entity` parameters (e.g. `self: hot.Hot_Entity` in native `@(hot_proc)` procs)
+			{
+				prefix_src := src[:clamp(arg_ctx.rep_start, 0, len(src))]
+				if proc_pos := strings.last_index(prefix_src, ":: proc"); proc_pos >= 0 {
+					rem_hdr := prefix_src[proc_pos:]
+					if op := strings.index_byte(rem_hdr, '('); op >= 0 {
+						if cp := strings.index_byte(rem_hdr[op + 1:], ')'); cp >= 0 {
+							param_list := rem_hdr[op + 1 : op + 1 + cp]
+							for part in strings.split(param_list, ",", context.temp_allocator) {
+								if !strings.contains(part, "Hot_Entity") do continue
+								if col := strings.index_byte(part, ':'); col > 0 {
+									for pn_raw in strings.split(part[:col], ",", context.temp_allocator) {
+										pn := strings.trim_space(pn_raw)
+										if pn == "" || (pn in seen_ent) do continue
+										sc := len(arg_p) == 0 ? 950 : fuzzy_match_score(arg_p, pn)
+										if sc <= 0 do continue
+										seen_ent[pn] = true
+										append(&candidates, Autocomplete_Item{
+											label       = strings.clone(pn, allocator),
+											insert_text = strings.clone(pn, allocator),
+											detail      = strings.clone("Parameter (Hot_Entity)", allocator),
+											kind        = .Local_Var,
+											score       = sc + 640,
+										})
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// 3. `hot.self()` — always valid inside Clean `.odin` V2 events (`on_init`, `on_tick`, custom events)!
+			{
+				sc_self := len(arg_p) == 0 ? 940 : max(fuzzy_match_score(arg_p, "hot.self"), fuzzy_match_score(arg_p, "self"))
+				if sc_self > 0 {
+					append(&candidates, Autocomplete_Item{
+						label           = strings.clone("hot.self()", allocator),
+						insert_text     = strings.clone("hot.self()", allocator),
+						detail          = strings.clone("Current script entity -> Hot_Entity", allocator),
+						kind            = .Hot_API,
+						score           = sc_self + 620,
+						auto_import_pkg = hot_imp_line != "" ? strings.clone(hot_imp_line, allocator) : "",
+					})
+				}
+			}
+
+			// 4. Local `Hot_Entity` variables declared in buffer
+			for s in buf_syms {
+				if s.kind == .Local_Var && strings.contains(s.detail, "Hot_Entity") && !(s.name in seen_ent) {
+					sc := len(arg_p) == 0 ? 860 : fuzzy_match_score(arg_p, s.name)
+					if sc <= 0 do continue
+					seen_ent[s.name] = true
+					append(&candidates, Autocomplete_Item{
+						label       = strings.clone(s.name, allocator),
+						insert_text = strings.clone(s.name, allocator),
+						detail      = strings.clone(s.detail, allocator),
+						kind        = .Local_Var,
+						score       = sc + 540,
+					})
+				}
+			}
+
+			// 5. Fallback empty entity literal
+			{
+				sc_nil := len(arg_p) == 0 ? 600 : fuzzy_match_score(arg_p, "hot.Hot_Entity")
+				if sc_nil > 0 {
+					append(&candidates, Autocomplete_Item{
+						label           = strings.clone("hot.Hot_Entity{}", allocator),
+						insert_text     = strings.clone("hot.Hot_Entity{}", allocator),
+						detail          = strings.clone("Empty / null Hot_Entity", allocator),
+						kind            = .Type_Sym,
+						score           = sc_nil + 260,
+						auto_import_pkg = hot_imp_line != "" ? strings.clone(hot_imp_line, allocator) : "",
+					})
+				}
+			}
+
+		case .Proc_Delegate:
+			// First-class Odin `proc(...)` delegate argument: suggest matching inline `proc(...) { ... }` stub + file procs!
+			exp_sig := arg_ctx.expected_type != "" ? arg_ctx.expected_type : "proc()"
+			if len(arg_p) == 0 || fuzzy_match_score(arg_p, "proc") > 0 {
+				inline_stub := fmt.aprintf("%s {{\n\t$0\n}}", exp_sig, allocator = allocator)
+				append(&candidates, Autocomplete_Item{
+					label       = fmt.aprintf("+ Inline %s {{ ... }}", exp_sig, allocator = allocator),
+					insert_text = inline_stub,
+					detail      = fmt.aprintf("Generate inline delegate matching %s", exp_sig, allocator = allocator),
+					kind        = .Hot_API,
+					score       = 1600,
+				})
+			}
+			for s in buf_syms {
+				if s.kind == .Procedure && s.receiver == "" {
+					sc := len(arg_p) == 0 ? 900 : fuzzy_match_score(arg_p, s.name)
+					if sc <= 0 do continue
+					append(&candidates, Autocomplete_Item{
+						label       = strings.clone(s.name, allocator),
+						insert_text = strings.clone(s.name, allocator),
+						detail      = s.detail != "" ? strings.clone(s.detail, allocator) : strings.clone("Procedure delegate", allocator),
+						kind        = .Procedure,
+						score       = sc + 560,
+					})
+				}
+			}
+
+		case .None:
+		}
+		if len(candidates) > 0 {
+			slice.sort_by(candidates[:], proc(a, b: Autocomplete_Item) -> bool {
+				if a.score != b.score do return a.score > b.score
+				return a.label < b.label
+			})
+			lim := min(len(candidates), AUTOCOMPLETE_MAX_RESULTS)
+			return candidates[:lim], arg_ctx.rep_start
+		}
+	}
+
+	// --- PRIMARY ENGINE: AST + Package_Index `odin_intel` FIRST for complete Odin files ---
+	// Runs BEFORE legacy token scanners so block-scoped locals, chained selectors (`a.b[i].c().|`),
+	// pointer auto-deref, cross-package `using`, implicit `.Enum`/`.BitSet`, composite literal fields,
+	// and first-class inline `proc(...)` delegates NEVER get shadowed or get corrupted `replace_start`!
+	if !is_scoped && odin_source_has_package_decl(src) {
+		intel_items, intel_rep, intel_is_member, intel_is_implicit := query_odin_intel_completions(src, cursor_pos, active_file, context.temp_allocator)
+		if len(intel_items) > 0 {
+			replace_start = intel_rep
+			for it in intel_items {
+				if it.label in seen do continue
+				seen[it.label] = true
+				append(&candidates, Autocomplete_Item{
+					label           = strings.clone(it.label, allocator),
+					insert_text     = strings.clone(it.insert_text, allocator),
+					detail          = strings.clone(it.detail, allocator),
+					kind            = it.kind,
+					score           = it.score,
+					auto_import_pkg = it.auto_import_pkg != "" ? strings.clone(it.auto_import_pkg, allocator) : "",
+				})
+			}
+			// For AST-resolved member (`a.b.|`) and implicit `.Enum` completions, return authoritative results directly
+			// (avoids legacy flat-`local_types` collisions or wrong `replace_start`)!
+			if intel_is_member || intel_is_implicit {
+				slice.sort_by(candidates[:], proc(a, b: Autocomplete_Item) -> bool {
+					if a.score != b.score do return a.score > b.score
+					return a.label < b.label
+				})
+				lim := min(len(candidates), AUTOCOMPLETE_MAX_RESULTS)
+				return candidates[:lim], replace_start
+			}
+		}
+	}
+
 	// --- CASE A0: Odin Implicit-Dot Enum Shorthand (`mode == .|`, `case .|`, `bind_action(..., .|)`) ---
 	if is_imp_dot {
 		enum_type := _clean_type_name(resolve_ident_type(imp_dot_lhs, pins, bp_vars, sync_ltypes_map))
@@ -2186,10 +2179,9 @@ query_autocomplete_suggestions :: proc(
 				enum_type = inf_et
 			}
 		}
-		// Collect enum type names declared in buffer/package so we only suggest real enum variants
+		// Collect enum type names declared in buffer so we only suggest real enum variants
 		enum_names := make(map[string]bool, 8, context.temp_allocator)
 		for s in buf_syms do if s.kind == .Type_Sym && s.detail == "enum" do enum_names[s.name] = true
-		for s in pkg_syms do if s.kind == .Type_Sym && s.detail == "enum" do enum_names[s.name] = true
 
 		for s in buf_syms {
 			if s.kind == .Field && s.receiver != "" && (s.receiver in enum_names) {
@@ -2199,12 +2191,10 @@ query_autocomplete_suggestions :: proc(
 				}
 			}
 		}
-		for s in pkg_syms {
-			if s.kind == .Field && s.receiver != "" && (s.receiver in enum_names) {
-				if enum_type == "" || s.receiver == enum_type {
-					boost := s.receiver == enum_type ? 620 : 220
-					push_candidate(&candidates, &seen, prefix, s.name, s.name, fmt.tprintf(".%s (%s)", s.name, s.receiver), .Field, allocator, extra_boost = boost)
-				}
+		// Dynamic engine / hot_api / stdlib enum variants from `Proc_Catalog` (e.g. `Hot_Trigger_Edge` -> `.Pressed`, `.Released`, `.Held`, `.Both`)!
+		if enum_type != "" {
+			for cf in engine.proc_catalog_find_type_fields(enum_type, "", context.temp_allocator) {
+				push_candidate(&candidates, &seen, prefix, cf.name, cf.name, fmt.tprintf(".%s (%s)", cf.name, enum_type), .Field, allocator, extra_boost = 640)
 			}
 		}
 		slice.sort_by(candidates[:], proc(a, b: Autocomplete_Item) -> bool {
@@ -2243,10 +2233,17 @@ query_autocomplete_suggestions :: proc(
 				ckind = .Local_Var
 			}
 			auto_imp := ""
-			if !is_imported && ce.import_path != "" && !strings.contains(src, fmt.tprintf("%q", ce.import_path)) {
-				auto_imp = ce.import_path == "haati:engine/hot_api" \
-					? "hot \"haati:engine/hot_api\"" \
-					: fmt.tprintf("%q", ce.import_path)
+			if !is_imported && ce.import_path != "" {
+				if _, already_imp := resolve_existing_import_alias(src, ce.import_path, "", context.temp_allocator); !already_imp {
+					path_leaf := _default_alias_for_import_path(ce.import_path)
+					if ce.import_path == "haati:engine/hot_api" {
+						auto_imp = "hot \"haati:engine/hot_api\""
+					} else if ce.import_alias != "" && ce.import_alias != path_leaf {
+						auto_imp = fmt.tprintf("%s %q", ce.import_alias, ce.import_path)
+					} else {
+						auto_imp = fmt.tprintf("%q", ce.import_path)
+					}
+				}
 			}
 			push_candidate(&candidates, &seen, prefix, ce.name, ins_s, ce.sig, ckind, allocator, auto_import_pkg = auto_imp)
 		}
@@ -2266,11 +2263,6 @@ query_autocomplete_suggestions :: proc(
 
 		struct_key := rec_type != "" ? _clean_type_name(rec_type) : receiver
 		for s in buf_syms {
-			if s.receiver != "" && (s.receiver == receiver || s.receiver == struct_key) {
-				push_candidate(&candidates, &seen, prefix, s.name, s.insert_text, s.detail, s.kind, allocator)
-			}
-		}
-		for s in pkg_syms {
 			if s.receiver != "" && (s.receiver == receiver || s.receiver == struct_key) {
 				push_candidate(&candidates, &seen, prefix, s.name, s.insert_text, s.detail, s.kind, allocator)
 			}
@@ -2300,28 +2292,25 @@ query_autocomplete_suggestions :: proc(
 					push_candidate(&candidates, &seen, prefix, s.name, ins_fld, fmt.tprintf("[field] %s", s.detail), .Field, allocator, extra_boost = 620)
 				}
 			}
-			for s in pkg_syms {
-				if s.kind == .Field && s.receiver == lit_struct {
-					ins_fld := fmt.tprintf("%s = ", s.name)
-					push_candidate(&candidates, &seen, prefix, s.name, ins_fld, fmt.tprintf("[field] %s", s.detail), .Field, allocator, extra_boost = 620)
-				}
-			}
 		}
 
 		if is_top_decl_double {
-			// File-scope `Name :: |` -> prioritize valid Odin declaration keywords & snippets!
-			push_candidate(&candidates, &seen, prefix, "struct",   "struct {\n\t\n}",        "struct { field: Type } — Odin data type",    .Keyword, allocator, 540)
-			push_candidate(&candidates, &seen, prefix, "proc",     "proc() {\n\t\n}",        "proc(args) -> Ret { ... } — Odin procedure", .Keyword, allocator, 535)
-			push_candidate(&candidates, &seen, prefix, "enum",     "enum u8 {\n\t\n}",       "enum u8 { A, B } — Odin enumeration",        .Keyword, allocator, 530)
-			push_candidate(&candidates, &seen, prefix, "union",    "union {\n\t\n}",         "union { TypeA, TypeB } — tagged union",      .Keyword, allocator, 525)
-			push_candidate(&candidates, &seen, prefix, "bit_set",  "bit_set[]",              "bit_set[My_Enum] — compact bitflags",        .Keyword, allocator, 520)
-			push_candidate(&candidates, &seen, prefix, "distinct", "distinct ",              "distinct Base_Type — strong typedef",        .Keyword, allocator, 515)
+			// File-scope `Name :: |` -> prioritize valid Odin declaration keywords & tabstop templates!
+			push_candidate(&candidates, &seen, prefix, "struct",    "struct {\n\t$0\n}",                                "struct { field: Type } — Odin data type",               .Keyword, allocator, 540, replace_bare_keyword = true)
+			push_candidate(&candidates, &seen, prefix, "proc",      "proc($1) {\n\t$0\n}",                              "proc(args) -> Ret { ... } — Odin procedure",            .Keyword, allocator, 535, replace_bare_keyword = true)
+			push_candidate(&candidates, &seen, prefix, "enum",      "enum ${1:u8} {\n\t$0\n}",                          "enum u8 { A, B } — Odin enumeration",                   .Keyword, allocator, 530, replace_bare_keyword = true)
+			push_candidate(&candidates, &seen, prefix, "union",     "union {\n\t$0\n}",                                 "union { TypeA, TypeB } — tagged union",                 .Keyword, allocator, 525, replace_bare_keyword = true)
+			push_candidate(&candidates, &seen, prefix, "bit_field", "bit_field ${1:u8} {\n\t${2:flag}: ${3:bool} | ${4:1},\n}", "bit_field u8 { flag: bool | 1 } — packed bit fields", .Keyword, allocator, 522, replace_bare_keyword = true)
+			push_candidate(&candidates, &seen, prefix, "bit_set",   "bit_set[${1:My_Enum}; ${2:u8}]",                   "bit_set[Enum; u8] — compact enum bitflags",             .Keyword, allocator, 520, replace_bare_keyword = true)
+			push_candidate(&candidates, &seen, prefix, "distinct",  "distinct ",                                        "distinct Base_Type — strong typedef",                   .Keyword, allocator, 515, replace_bare_keyword = true)
 		} else if is_top_decl_single {
 			// File-scope `Name:|` -> offer `::` constant declaration upgrades right alongside field/var types!
-			push_candidate(&candidates, &seen, "", ":: struct", ": struct {\n\t\n}",  "Constant struct declaration (adds 2nd ':')", .Keyword, allocator, 540)
-			push_candidate(&candidates, &seen, "", ":: proc",   ": proc() {\n\t\n}",  "Constant proc declaration (adds 2nd ':')",   .Keyword, allocator, 535)
-			push_candidate(&candidates, &seen, "", ":: enum",   ": enum u8 {\n\t\n}", "Constant enum declaration (adds 2nd ':')",   .Keyword, allocator, 530)
-			push_candidate(&candidates, &seen, "", ":: union",  ": union {\n\t\n}",   "Constant union declaration (adds 2nd ':')",  .Keyword, allocator, 525)
+			push_candidate(&candidates, &seen, "", ":: struct",    ": struct {\n\t$0\n}",                                "Constant struct declaration (adds 2nd ':')",    .Keyword, allocator, 540)
+			push_candidate(&candidates, &seen, "", ":: proc",      ": proc($1) {\n\t$0\n}",                              "Constant proc declaration (adds 2nd ':')",      .Keyword, allocator, 535)
+			push_candidate(&candidates, &seen, "", ":: enum",      ": enum ${1:u8} {\n\t$0\n}",                          "Constant enum declaration (adds 2nd ':')",      .Keyword, allocator, 530)
+			push_candidate(&candidates, &seen, "", ":: union",     ": union {\n\t$0\n}",                                 "Constant union declaration (adds 2nd ':')",     .Keyword, allocator, 525)
+			push_candidate(&candidates, &seen, "", ":: bit_field", ": bit_field ${1:u8} {\n\t${2:flag}: ${3:bool} | ${4:1},\n}", "Constant bit_field declaration (adds 2nd ':')", .Keyword, allocator, 522)
+			push_candidate(&candidates, &seen, "", ":: bit_set",   ": bit_set[${1:My_Enum}; ${2:u8}]",                   "Constant bit_set declaration (adds 2nd ':')",   .Keyword, allocator, 520)
 		}
 
 		if !is_type_pos && !is_top_decl_double {
@@ -2345,6 +2334,17 @@ query_autocomplete_suggestions :: proc(
 				for bproc in bp_procs {
 					push_candidate(&candidates, &seen, prefix, bproc, fmt.tprintf("\"%s\"", bproc), "[Blueprint Proc]", .Hot_API, allocator)
 				}
+			} else if !is_scoped && scope.brace_depth > 0 && len(bp_procs) > 0 {
+				for bproc in bp_procs {
+					det := "[Blueprint Event]"
+					for s in buf_syms {
+						if s.receiver == "" && s.name == bproc && s.detail != "" {
+							det = fmt.tprintf("[Blueprint Event] %s", s.detail)
+							break
+						}
+					}
+					push_candidate(&candidates, &seen, prefix, bproc, fmt.tprintf("%s(", bproc), det, .Hot_API, allocator, extra_boost = 160)
+				}
 			}
 
 			// Active `using math` / `using linalg` unqualified symbol injection from live Proc_Catalog!
@@ -2362,13 +2362,106 @@ query_autocomplete_suggestions :: proc(
 			}
 		}
 
-		// Package aliases from imported buffer statements & discovered packages
-		if !is_top_decl_double {
+		is_file_top_stmt := !is_scoped && scope.brace_depth == 0 && !is_top_decl_double && !is_top_decl_single && !is_type_pos
+
+		// File top-level (`brace_depth == 0`) zero-knowledge scaffolds:
+		// Suggest valid Odin & Haati Blueprint declarations (`import hot`, `@(event = "init") on_init`,
+		// `@(event = "tick") on_tick`, `State :: struct`, custom procs) — NEVER illegal top-level function calls!
+		if is_file_top_stmt {
+			Top_Scaffold :: struct {
+				label:   string,
+				insert:  string,
+				detail:  string,
+				aliases: []string,
+				kind:    Completion_Kind,
+				boost:   int,
+			}
+			has_hot_imp_top := strings.contains(src, "\"haati:engine/hot_api\"")
+			scaffolds := [?]Top_Scaffold{
+				{
+					label   = "import hot \"haati:engine/hot_api\"",
+					insert  = "import hot \"haati:engine/hot_api\"",
+					detail  = "Import Haati Hot API (print, input, physics, spawn)",
+					aliases = {"import", "imp", "hot", "api"},
+					kind    = .Hot_API,
+					boost   = has_hot_imp_top ? 220 : 680,
+				},
+				{
+					label   = "on_init :: proc()  [BeginPlay]",
+					insert  = "@(event = \"init\")\non_init :: proc() {\n\t\n}",
+					detail  = "Runs once when entity spawns (BeginPlay)",
+					aliases = {"on_init", "on", "init", "begin", "beginplay", "start", "event"},
+					kind    = .Hot_API,
+					boost   = 660,
+				},
+				{
+					label   = "on_tick :: proc(dt: f32)  [Update]",
+					insert  = "@(event = \"tick\")\non_tick :: proc(dt: f32) {\n\t\n}",
+					detail  = "Runs every frame with delta time `dt`",
+					aliases = {"on_tick", "on", "tick", "update", "frame", "event"},
+					kind    = .Hot_API,
+					boost   = 640,
+				},
+				{
+					label   = "on_destroy :: proc()  [Cleanup]",
+					insert  = "@(event = \"destroy\")\non_destroy :: proc() {\n\t\n}",
+					detail  = "Runs when entity is destroyed",
+					aliases = {"on_destroy", "on", "destroy", "cleanup", "event"},
+					kind    = .Hot_API,
+					boost   = 600,
+				},
+				{
+					label   = "on_custom :: proc()  [Callback / Delegate]",
+					insert  = "@(event = \"custom\")\non_custom :: proc() {\n\t\n}",
+					detail  = "Custom input/delegate callback procedure",
+					aliases = {"on_custom", "on", "custom", "callback", "delegate", "event"},
+					kind    = .Hot_API,
+					boost   = 590,
+				},
+				{
+					label   = "State :: struct { ... }",
+					insert  = "State :: struct {\n\t\n}",
+					detail  = "Persistent component fields for this script",
+					aliases = {"State", "state", "struct", "fields", "vars", "data"},
+					kind    = .Type_Sym,
+					boost   = 620,
+				},
+				{
+					label   = "my_proc :: proc() { ... }",
+					insert  = "my_proc :: proc() {\n\t\n}",
+					detail  = "Declare a helper Odin procedure",
+					aliases = {"proc", "func", "fn", "function", "def", "my_proc"},
+					kind    = .Procedure,
+					boost   = 560,
+				},
+			}
+			lo_pref := strings.to_lower(prefix, context.temp_allocator)
+			for sc in scaffolds {
+				best_s := len(prefix) == 0 ? 900 : fuzzy_match_score(prefix, sc.label)
+				if len(prefix) > 0 {
+					for al in sc.aliases {
+						best_s = max(best_s, fuzzy_match_score(lo_pref, al))
+					}
+				}
+				if best_s <= 0 || (sc.label in seen) do continue
+				seen[sc.label] = true
+				append(&candidates, Autocomplete_Item{
+					label       = strings.clone(sc.label, allocator),
+					insert_text = strings.clone(sc.insert, allocator),
+					detail      = strings.clone(sc.detail, allocator),
+					kind        = sc.kind,
+					score       = best_s + kind_boost(sc.kind) + sc.boost,
+				})
+			}
+		}
+
+		// Package aliases from imported buffer statements & discovered packages (inside procs/types, not blank file top!)
+		if !is_top_decl_double && !is_file_top_stmt {
 			imp_map := _extract_buffer_import_alias_map(src, context.temp_allocator)
 			for alias, spec_path in imp_map {
 				push_candidate(&candidates, &seen, prefix, alias, fmt.tprintf("%s.", alias), spec_path, .Type_Sym, allocator)
 			}
-			for pk in engine.proc_catalog_list_packages(context.temp_allocator) {
+			for pk in engine.proc_catalog_match_package_aliases(prefix, context.temp_allocator) {
 				if pk.alias != "" {
 					k_pk: Completion_Kind = pk.source == .Hot_API ? .Hot_API : .Type_Sym
 					push_candidate(&candidates, &seen, prefix, pk.alias, fmt.tprintf("%s.", pk.alias), pk.import_path, k_pk, allocator)
@@ -2377,19 +2470,232 @@ query_autocomplete_suggestions :: proc(
 		}
 
 		for s in buf_syms {
-			if s.receiver == "" && s.name != prefix && ((!is_type_pos && !is_top_decl_double) || s.kind == .Type_Sym) {
+			if s.receiver == "" && (s.name != prefix || s.kind == .Procedure || s.kind == .Hot_API) && ((!is_type_pos && !is_top_decl_double) || s.kind == .Type_Sym) {
 				push_candidate(&candidates, &seen, prefix, s.name, s.insert_text, s.detail, s.kind, allocator)
 			}
 		}
-
-		for s in pkg_syms {
-			if s.receiver == "" && s.name != prefix && ((!is_type_pos && !is_top_decl_double) || s.kind == .Type_Sym) {
-				push_candidate(&candidates, &seen, prefix, s.name, s.insert_text, s.detail, s.kind, allocator)
-			}
-		}
-		if !is_type_pos && !is_top_decl_double {
+		if !is_type_pos && !is_top_decl_double && !is_file_top_stmt {
 			for he in engine.hot_proc_entries() {
+				if _is_internal_codegen_hot_proc(he.name) do continue
 				push_candidate(&candidates, &seen, prefix, he.name, fmt.tprintf("%s(", he.name), "@(hot_proc)", .Hot_API, allocator)
+			}
+			// Bare-word `hot.*` completion (`print`, `bind_input`, `bind_action`, `spawn`, `custom_hot_print`, etc.)
+			// PLUS instant top gameplay calls on empty-line `Ctrl+Space` inside a proc body,
+			// with automatic `hot "haati:engine/hot_api"` import injection (honoring existing custom alias
+			// AND disambiguating collisions like `import hot "project:lib/heat"` -> `hot_2`!)
+			hot_al, has_hot_imp := resolve_existing_import_alias(src, "haati:engine/hot_api", "", context.temp_allocator)
+			eff_hot_al := ""
+			hot_auto_imp := ""
+			if has_hot_imp {
+				eff_hot_al = hot_al != "" ? hot_al : "hot"
+			} else {
+				eff_hot_al = "hot"
+				if is_import_alias_taken_by_other(src, eff_hot_al, "haati:engine/hot_api") {
+					for sfx in 2 ..< 32 {
+						cand_al := fmt.tprintf("hot_%d", sfx)
+						if !is_import_alias_taken_by_other(src, cand_al, "haati:engine/hot_api") {
+							eff_hot_al = cand_al
+							break
+						}
+					}
+				}
+				hot_auto_imp = fmt.tprintf("%s \"haati:engine/hot_api\"", eff_hot_al)
+			}
+			if len(prefix) == 0 && force_open {
+				Starter_Call :: struct { pkg, alias, name: string, boost: int }
+				starters := [?]Starter_Call{
+					{"haati:engine/hot_api", "hot",   "print",             520},
+					{"haati:engine/hot_api", "hot",   "bind_input",        515},
+					{"haati:engine/hot_api", "hot",   "bind_action",       500},
+					{"haati:engine/hot_api", "hot",   "bind_move",         480},
+					{"haati:engine/hot_api", "hot",   "print_3d",          470},
+					{"haati:engine/hot_api", "hot",   "bind_debug_key",    450},
+					{"haati:engine/hot_api", "hot",   "bind_delegate",     440},
+					{"haati:engine/hot_api", "hot",   "emit_event",        435},
+					{"haati:engine/hot_api", "hot",   "bind_on_event",     430},
+					{"haati:engine/hot_api", "hot",   "poll_events",       425},
+					{"haati:engine/hot_api", "hot",   "spawn_prefab",      420},
+					{"haati:engine/move",    "move",  "collide_and_slide", 410},
+					{"haati:engine/phys",    "phys",  "raycast",           400},
+					{"haati:engine/phys",    "phys",  "line_of_sight",     395},
+					{"haati:engine/phys",    "phys",  "sphere_cast",       390},
+					{"haati:engine/hot_api", "hot",   "debug_draw_line",   385},
+					{"haati:engine/hot_api", "hot",   "debug_draw_sphere", 382},
+					{"haati:engine/hot_api", "hot",   "log_info",          380},
+				}
+				for stc in starters {
+					eff_al := stc.alias
+					auto_imp := ""
+					if stc.pkg == "haati:engine/hot_api" {
+						eff_al = eff_hot_al
+						auto_imp = hot_auto_imp
+					} else if ex_al, has_im := resolve_existing_import_alias(src, stc.pkg, "", context.temp_allocator); has_im {
+						eff_al = ex_al != "" ? ex_al : stc.alias
+					} else {
+						auto_imp = fmt.tprintf("%q", stc.pkg)
+					}
+					lbl := fmt.tprintf("%s.%s", eff_al, stc.name)
+					if lbl in seen do continue
+					det := "Haati Gameplay API"
+					if ce, ok_ce := engine.proc_catalog_find_entry(stc.pkg, stc.name, context.temp_allocator); ok_ce && ce.sig != "" {
+						det = ce.sig
+					}
+					seen[lbl] = true
+					append(&candidates, Autocomplete_Item{
+						label           = strings.clone(lbl, allocator),
+						insert_text     = fmt.aprintf("%s.%s(", eff_al, stc.name, allocator = allocator),
+						detail          = strings.clone(det, allocator),
+						kind            = .Hot_API,
+						score           = 900 + kind_boost(.Hot_API) + stc.boost,
+						auto_import_pkg = auto_imp != "" ? strings.clone(auto_imp, allocator) : "",
+					})
+				}
+			} else if len(prefix) >= 2 {
+				norm_pref := strings.to_lower(prefix, context.temp_allocator)
+				if strings.has_prefix(norm_pref, "custom_hot_") {
+					norm_pref = norm_pref[len("custom_hot_"):]
+				} else if strings.has_prefix(norm_pref, "hot_") {
+					norm_pref = norm_pref[len("hot_"):]
+				}
+
+				// Single O(1)-indexed catalog query across all 6 L0 Gameplay API packages (`hot_api`,
+				// `move`, `phys`, `csg`, `vfx`, `audio`), Project Libraries (`project:lib/*`),
+				// and per-project Pinned Packages (zero deep-cloning, zero non-pinned scan!).
+				cur_file_pkg, _, _ := engine.extract_odin_package_name(src, context.temp_allocator)
+				lo_pref_xp := strings.to_lower(prefix, context.temp_allocator)
+				_XP_Alias_Cache :: struct {
+					eff_al:   string,
+					auto_imp: string,
+					skip:     bool,
+				}
+				xp_alias_cache := make(map[string]_XP_Alias_Cache, 16, context.temp_allocator)
+
+				for ce in engine.proc_catalog_query_ac_procs(prefix, context.temp_allocator) {
+					if ce.source == .Hot_API {
+						eff_al := eff_hot_al
+						auto_imp := hot_auto_imp
+						if ce.import_path != "haati:engine/hot_api" {
+							ac_inf, cached := xp_alias_cache[ce.import_path]
+							if !cached {
+								ex_al, already_imp := resolve_existing_import_alias(src, ce.import_path, "", context.temp_allocator)
+								path_leaf := _default_alias_for_import_path(ce.import_path)
+								if already_imp {
+									ac_inf = _XP_Alias_Cache{eff_al = ex_al != "" ? ex_al : path_leaf}
+								} else {
+									want_al := ce.alias != "" ? ce.alias : (ce.package_name != "" ? ce.package_name : path_leaf)
+									c_al := want_al
+									need_ex := c_al != "" && c_al != path_leaf
+									if is_import_alias_taken_by_other(src, c_al, ce.import_path) {
+										need_ex = true
+										for sfx in 2 ..< 32 {
+											cand_al := fmt.tprintf("%s_%d", want_al, sfx)
+											if !is_import_alias_taken_by_other(src, cand_al, ce.import_path) {
+												c_al = cand_al
+												break
+											}
+										}
+									}
+									a_imp := need_ex && c_al != "" \
+										? fmt.tprintf("%s %q", c_al, ce.import_path) \
+										: fmt.tprintf("%q", ce.import_path)
+									ac_inf = _XP_Alias_Cache{eff_al = c_al, auto_imp = a_imp}
+								}
+								xp_alias_cache[ce.import_path] = ac_inf
+							}
+							eff_al   = ac_inf.eff_al
+							auto_imp = ac_inf.auto_imp
+						}
+
+						lbl := fmt.tprintf("%s.%s", eff_al, ce.name)
+						if lbl in seen do continue
+						sc := max(fuzzy_match_score(prefix, ce.name), fuzzy_match_score(norm_pref, ce.name))
+						sc = max(sc, fuzzy_match_score(prefix, lbl))
+						intent_b := _hot_api_intent_boost(norm_pref, ce.alias != "" ? ce.alias : eff_al, ce.name)
+						if sc <= 0 && intent_b > 0 {
+							sc = 620
+						}
+						if sc <= 0 && ce.doc != "" && strings.contains(strings.to_lower(ce.doc, context.temp_allocator), norm_pref) {
+							sc = 260
+						}
+						if sc <= 0 do continue
+						seen[lbl] = true
+						append(&candidates, Autocomplete_Item{
+							label           = strings.clone(lbl, allocator),
+							insert_text     = fmt.aprintf("%s.%s(", eff_al, ce.name, allocator = allocator),
+							detail          = strings.clone(ce.sig, allocator),
+							kind            = .Hot_API,
+							score           = sc + kind_boost(.Hot_API) + intent_b + 120,
+							auto_import_pkg = auto_imp != "" ? strings.clone(auto_imp, allocator) : "",
+						})
+						continue
+					}
+
+					ac_inf, cached := xp_alias_cache[ce.import_path]
+					if !cached {
+						// Never suggest cyclic self-imports for the file's own project directory;
+						// distinct folders sharing the same `package` name MUST remain importable!
+						is_self_pkg := false
+						if ce.source == .Project {
+							if cur_pkg_dir != "" && ce.dir_path != "" {
+								is_self_pkg = engine.paths_equal(cur_pkg_dir, ce.dir_path)
+							} else if cur_file_pkg != "" && cur_file_pkg == ce.package_name {
+								is_self_pkg = true
+							}
+						}
+						if is_self_pkg {
+							ac_inf = _XP_Alias_Cache{skip = true}
+						} else {
+							ex_al, already_imp := resolve_existing_import_alias(src, ce.import_path, "", context.temp_allocator)
+							path_leaf := _default_alias_for_import_path(ce.import_path)
+							eff_al := ""
+							auto_imp := ""
+							if already_imp {
+								eff_al = ex_al != "" ? ex_al : path_leaf
+							} else {
+								want_al := ce.alias != "" ? ce.alias : (ce.package_name != "" ? ce.package_name : path_leaf)
+								eff_al = want_al
+								need_ex := eff_al != "" && eff_al != path_leaf
+								if is_import_alias_taken_by_other(src, eff_al, ce.import_path) {
+									need_ex = true
+									for sfx in 2 ..< 32 {
+										cand_al := fmt.tprintf("%s_%d", want_al, sfx)
+										if !is_import_alias_taken_by_other(src, cand_al, ce.import_path) {
+											eff_al = cand_al
+											break
+										}
+									}
+								}
+								auto_imp = need_ex && eff_al != "" \
+									? fmt.tprintf("%s %q", eff_al, ce.import_path) \
+									: fmt.tprintf("%q", ce.import_path)
+							}
+							ac_inf = _XP_Alias_Cache{eff_al = eff_al, auto_imp = auto_imp}
+						}
+						xp_alias_cache[ce.import_path] = ac_inf
+					}
+					if ac_inf.skip do continue
+
+					lbl := ac_inf.eff_al != "" ? fmt.tprintf("%s.%s", ac_inf.eff_al, ce.name) : ce.name
+					if lbl in seen do continue
+					sc := max(fuzzy_match_score(prefix, ce.name), fuzzy_match_score(prefix, lbl))
+					if sc <= 0 && len(lo_pref_xp) >= 3 && ce.doc != "" && strings.contains(strings.to_lower(ce.doc, context.temp_allocator), lo_pref_xp) {
+						sc = 460
+					}
+					if sc <= 0 do continue
+					seen[lbl] = true
+					pkg_boost := ce.is_library ? 155 : 55
+					det := ce.is_library \
+						? fmt.tprintf("[lib] %s", ce.sig != "" ? ce.sig : ce.import_path) \
+						: (ce.sig != "" ? ce.sig : ce.import_path)
+					append(&candidates, Autocomplete_Item{
+						label           = strings.clone(lbl, allocator),
+						insert_text     = fmt.aprintf("%s(", lbl, allocator = allocator),
+						detail          = strings.clone(det, allocator),
+						kind            = .Procedure,
+						score           = sc + kind_boost(.Procedure) + pkg_boost,
+						auto_import_pkg = ac_inf.auto_imp != "" ? strings.clone(ac_inf.auto_imp, allocator) : "",
+					})
+				}
 			}
 		}
 
@@ -2397,23 +2703,24 @@ query_autocomplete_suggestions :: proc(
 		if !is_type_pos && len(prefix) >= 2 {
 			for sn in user_snippets_snapshot(context.temp_allocator) {
 				if sn.trigger == "" do continue
-				if is_top_decl_double && sn.trigger != "struct" && sn.trigger != "enum" && sn.trigger != "union" && sn.trigger != "proc" {
+				if is_top_decl_double && sn.trigger != "struct" && sn.trigger != "enum" && sn.trigger != "union" && sn.trigger != "proc" && sn.trigger != "bit_field" && sn.trigger != "bit_set" {
 					continue
 				}
 				det := sn.is_builtin ? fmt.tprintf("Template: %s", sn.name) : fmt.tprintf("Custom Snippet: %s", sn.name)
 				boost := sn.is_builtin ? 140 : 210
-				push_candidate(&candidates, &seen, prefix, sn.trigger, sn.body, det, .Keyword, allocator, extra_boost = boost)
+				push_candidate(&candidates, &seen, prefix, sn.trigger, sn.body, det, .Keyword, allocator, extra_boost = boost, replace_bare_keyword = true)
 			}
 		}
 
 		for b in _BUILTIN_ENTRIES {
 			if b.receiver == "" {
+				if is_file_top_stmt && (b.name == "bp" || b.name == "self") do continue
 				if is_top_decl_double {
-					if b.kind == .Type_Sym || b.name == "proc" || b.name == "struct" || b.name == "enum" {
-						push_candidate(&candidates, &seen, prefix, b.name, b.insert, b.detail, b.kind, allocator)
+					if b.kind == .Type_Sym || b.name == "proc" || b.name == "struct" || b.name == "enum" || b.name == "union" || b.name == "bit_field" || b.name == "bit_set" {
+						push_candidate(&candidates, &seen, prefix, b.name, b.insert, b.detail, b.kind, allocator, replace_bare_keyword = true)
 					}
-				} else if !is_type_pos || b.kind == .Type_Sym || strings.has_suffix(b.insert, ".") || b.name == "proc" || b.name == "struct" || b.name == "enum" {
-					push_candidate(&candidates, &seen, prefix, b.name, b.insert, b.detail, b.kind, allocator)
+				} else if !is_type_pos || b.kind == .Type_Sym || strings.has_suffix(b.insert, ".") || b.name == "proc" || b.name == "struct" || b.name == "enum" || b.name == "union" || b.name == "bit_field" || b.name == "bit_set" {
+					push_candidate(&candidates, &seen, prefix, b.name, b.insert, b.detail, b.kind, allocator, replace_bare_keyword = true)
 				}
 			}
 		}
@@ -2426,172 +2733,4 @@ query_autocomplete_suggestions :: proc(
 
 	limit := min(len(candidates), AUTOCOMPLETE_MAX_RESULTS)
 	return candidates[:limit], replace_start
-}
-
-// =============================================================================
-// V3: Zero-Cost Inline Signature Call-Tip Hints & Hover Symbol Type Peek
-// =============================================================================
-
-Call_Tip_Info :: struct {
-	callee:          string,
-	receiver:        string,
-	signature:       string,
-	params:          []string,
-	active_param:    int,
-	overloads:       []string,
-	active_overload: int,
-}
-
-// Scans backward on the current expression from `cursor_pos` to detect an enclosing `callee(arg0, |)` call!
-extract_call_tip_info :: proc(src: string, cursor_pos: int, allocator := context.temp_allocator, overload_idx: int = 0) -> (tip: Call_Tip_Info, ok: bool) {
-	pos := clamp(cursor_pos, 0, len(src))
-	if pos == 0 do return {}, false
-
-	depth_paren   := 0
-	depth_bracket := 0
-	depth_brace   := 0
-	commas        := 0
-	in_str        := false
-	open_paren_at := -1
-
-	// Bounded backward scan (`<= 320` chars keeps worst-case cost `< 0.002 ms`!)
-	min_scan := max(pos - 320, 0)
-	for i := pos - 1; i >= min_scan; i -= 1 {
-		c := src[i]
-		if c == '"' && (i == 0 || src[i - 1] != '\\') {
-			in_str = !in_str
-			continue
-		}
-		if in_str do continue
-
-		switch c {
-		case ')': depth_paren   += 1
-		case ']': depth_bracket += 1
-		case '}': depth_brace   += 1
-		case '[':
-			if depth_bracket > 0 do depth_bracket -= 1
-		case '{':
-			if depth_brace > 0 do depth_brace -= 1
-			else do return {}, false // Hit enclosing statement block `{` before any call `(`
-		case ';':
-			if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 do return {}, false
-		case ',':
-			if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 {
-				commas += 1
-			}
-		case '(':
-			if depth_paren > 0 {
-				depth_paren -= 1
-			} else {
-				open_paren_at = i
-				break
-			}
-		}
-		if open_paren_at >= 0 do break
-	}
-
-	if open_paren_at <= 0 do return {}, false
-
-	// Extract `callee` and optional `receiver.` before `(`
-	fn_end := open_paren_at
-	for fn_end > 0 && (src[fn_end - 1] == ' ' || src[fn_end - 1] == '\t') {
-		fn_end -= 1
-	}
-	fn_start := fn_end
-	for fn_start > 0 && is_odin_ident_char(src[fn_start - 1]) {
-		fn_start -= 1
-	}
-	if fn_end <= fn_start do return {}, false
-	callee := src[fn_start:fn_end]
-	if callee == "if" || callee == "for" || callee == "switch" || callee == "proc" do return {}, false
-
-	rec := extract_dot_receiver_before(src, fn_start)
-
-	buf_snap: []Indexed_Symbol = nil
-	pkg_snap: []Indexed_Symbol = nil
-	if _ac.started {
-		sync.mutex_lock(&_ac.mu)
-		bs := make([dynamic]Indexed_Symbol, 0, len(_ac.buf_symbols), context.temp_allocator)
-		for s in _ac.buf_symbols do append(&bs, _clone_indexed_symbol(s, context.temp_allocator))
-		ps := make([dynamic]Indexed_Symbol, 0, len(_ac.pkg_symbols), context.temp_allocator)
-		for s in _ac.pkg_symbols do append(&ps, _clone_indexed_symbol(s, context.temp_allocator))
-		buf_snap = bs[:]
-		pkg_snap = ps[:]
-		sync.mutex_unlock(&_ac.mu)
-	}
-	overloads := collect_call_overloads(callee, rec, buf_snap, pkg_snap, allocator)
-	if len(overloads) == 0 do return {}, false
-
-	act_ov := ((overload_idx % len(overloads)) + len(overloads)) % len(overloads)
-	sig := overloads[act_ov]
-
-	p_open  := strings.index_byte(sig, '(')
-	p_close := strings.index_byte(sig, ')')
-	params := make([dynamic]string, 0, 6, allocator)
-	if p_open >= 0 && p_close > p_open {
-		inner := strings.trim_space(sig[p_open + 1:p_close])
-		if inner != "" {
-			for part in strings.split(inner, ",", allocator) {
-				append(&params, strings.trim_space(part))
-			}
-		}
-	}
-
-	return Call_Tip_Info{
-		callee          = callee,
-		receiver        = rec,
-		signature       = sig,
-		params          = params[:],
-		active_param    = commas,
-		overloads       = overloads,
-		active_overload = act_ov,
-	}, true
-}
-
-// Resolves a type / signature summary for an identifier hovered in the code surface (`0 ms`).
-resolve_symbol_hover_info :: proc(ident: string, receiver: string, pins: []Scoped_Pin_Badge = nil, allocator := context.temp_allocator) -> string {
-	if ident == "" do return ""
-	for p in pins {
-		if p.name == ident {
-			mode_s := p.is_output ? "-> Output Pin" : (p.pass_mode == .By_Reference ? "[Ref Pin ^Ptr]" : "[Value Copy Pin]")
-			return fmt.tprintf("%s `%s`: %s", mode_s, p.name, p.odin_type)
-		}
-	}
-	for b in _BUILTIN_ENTRIES {
-		if b.name == ident && (b.receiver == receiver || receiver == "") {
-			if b.receiver != "" {
-				return fmt.tprintf("%s.%s — %s", b.receiver, b.name, b.detail)
-			}
-			return fmt.tprintf("%s — %s", b.name, b.detail)
-		}
-	}
-	if ce, ok_cat := engine.proc_catalog_find_entry(receiver, ident, context.temp_allocator); ok_cat {
-		if ce.doc != "" {
-			return fmt.tprintf("%s — %s", ce.sig, ce.doc)
-		}
-		return strings.clone(ce.sig, allocator)
-	}
-	sync.mutex_lock(&_ac.mu)
-	defer sync.mutex_unlock(&_ac.mu)
-	for bv in _ac.bp_vars {
-		if bv.name == ident {
-			return fmt.tprintf("[Blueprint `using self`] %s: %s", bv.name, bv.odin_type)
-		}
-	}
-	if _ac.started {
-		if lt, has_lt := _ac.local_types[ident]; has_lt {
-			return fmt.tprintf("local `%s`: %s", ident, lt)
-		}
-		for s in _ac.buf_symbols {
-			if s.name == ident && (s.receiver == receiver || receiver == "") {
-				return fmt.tprintf("%s — %s", s.name, s.detail)
-			}
-		}
-		for s in _ac.pkg_symbols {
-			if s.name == ident && (s.receiver == receiver || receiver == "") {
-				return fmt.tprintf("%s — %s", s.name, s.detail)
-			}
-		}
-	}
-	return ""
 }

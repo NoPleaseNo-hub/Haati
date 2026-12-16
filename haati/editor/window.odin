@@ -14,7 +14,9 @@ import wnd "window"
 import "haati:editor/handles"
 import "../engine"
 import "../engine/log"
-import control_rig_editor "haati:packages/control_rig/editor"
+import hooks "haati:editor/plugin_hooks"
+import cs "haati:editor/code_studio"
+import vs "haati:editor/visual_script"
 
 WINDOW_TITLE :: "Haati Editor"
 VERSION :: #load("../version", string)
@@ -38,6 +40,7 @@ EditorSettings :: struct {
     height:                   i32,
     x:                        i32,
     y:                        i32,
+    maximized:                bool,
     theme:                    menu.Theme,
     theme_id:                 string,
     ui_density:               thm.UI_Density,
@@ -51,15 +54,16 @@ EditorSettings :: struct {
     open_scene_paths:         [dynamic]string,          // File paths of open scenes (for non-asset or external scenes)
     recent_scene_guids:       [dynamic]string,          // File/Recent Scenes, newest first (recent_scenes.odin)
     open_window_ids:          [dynamic]string,          // plugin editor windows open last session (window/window.odin)
-    popped_window_ids:        [dynamic]string,          // panels popped out into their own OS window (window/viewports.odin)
+    popped_window_ids:        [dynamic]string,          // popped-out OS viewport window titles (window/viewports.odin)
+    focused_window_id:        string,                   // last focused registered window id for seamless relaunch restore
+    has_open_windows:         bool,                     // true once open_window_ids has been explicitly captured (prevents closed windows reopening from imgui.ini)
     play_mode:                Play_Mode,                // what the Play button does (simulate_view.odin)
     show_console:             bool,
     show_scene:               bool,
+    show_scene_2d:            bool,
     show_game:                bool,
     show_output:              bool,
     show_history:             bool,
-    show_animation:           bool,
-    show_playable_graph:      bool,
     has_view_state:           bool,
     scene_overlays:           [dynamic]Overlay_Setting, // dockable overlay placement (dock.odin)
     grid:                     Grid_Settings,            // scene grid (view_scene.odin)
@@ -67,7 +71,6 @@ EditorSettings :: struct {
     run_config:               string,                   // Play button's selected run config (view_toolbar.odin), "pkg/name"
     sim_host:                 string,                   // Simulate's host package name (simulate.odin), e.g. "app"
     project_settings_tab:     string,                   // Project Settings window's selected section (project_settings.odin)
-    project_zoom:             f32,                      // project view zoom: 0 = list, >0 = thumbnail grid (view_project.odin)
     scene_ortho:              bool,                     // scene view projection (view_scene.odin)
     scene_2d:                 bool,                     // scene view 2D mode (view_scene.odin)
     scene_2d_angle:           Scene_2D_Angle,           // scene view 2D orthographic angle (Front, Back, Right, Left, Top, Bottom)
@@ -76,8 +79,8 @@ EditorSettings :: struct {
     gizmo_mode:               Gizmo_Mode,               // active transform tool (Q/W/E/R/T)
     gizmo_space:              Gizmo_Space,              // Global vs Local gizmo orientation
     gizmo_pivot:              Gizmo_Pivot,              // Pivot vs Center gizmo origin
-    viewport_mode:            control_rig_editor.Scene_Viewport_Mode, // Default Scene vs Control Rig workspace
-    char_edit_mode:           control_rig_editor.Character_Edit_Mode, // Bone Mode / Rig Controls / Hand Poses / Colliders
+    viewport_mode:            hooks.Scene_Viewport_Mode, // Default Scene vs Control Rig workspace
+    char_edit_mode:           hooks.Character_Edit_Mode, // Bone Mode / Rig Controls / Hand Poses / Colliders
     game_size_index:          int,                      // game view size list entry (view_game.odin)
     game_scale:               f32,                      // game view zoom (view_game.odin)
     game_size_flipped:        bool,                     // game view size width/height swap (view_game.odin)
@@ -97,6 +100,9 @@ EditorSettings :: struct {
     scene_views:              map[string]SceneCameraView, // Persisted camera state per scene path
     dock_drawers:             [4]Dock_Drawer_Edge_Setting, // Persistent Left/Right/Bottom/Top drawer compact & expanded sizes
     bp_dock_drawers:          [4]Dock_Drawer_Edge_Setting, // Persistent Blueprint Studio nested dockspace drawer sizes
+    last_blueprint_path:      string,                      // Last active Blueprint / .odin script open in Blueprint Studio
+    code_studio_tabs:         [dynamic]cs.Studio_Tab_Session, // Open Odin Micro-Studio script tabs (restored on restart/relaunch)
+    code_studio_active_tab:   string,                         // Active tab path in Odin Micro-Studio
 }
 
 Dock_Drawer_Edge_Setting :: wnd.Dock_Drawer_Edge_Setting
@@ -112,23 +118,8 @@ SceneCameraView :: struct {
     angle_2d: Scene_2D_Angle,
 }
 
-NO_SAVED_WINDOW_POS :: i32(-32000)
-
-// Pure bounds check factored out so dual-monitor and minimized-window cases can be unit-tested without SDL displays.
-window_rect_visible_in_bounds :: proc(x, y, w, h: i32, usable_bounds: []sdl.Rect) -> bool {
-    if x == NO_SAVED_WINDOW_POS || y == NO_SAVED_WINDOW_POS do return false
-    if w < 100 || h < 100 do return false
-    for bounds in usable_bounds {
-        ix0 := max(x, bounds.x)
-        iy0 := max(y, bounds.y)
-        ix1 := min(x + w, bounds.x + bounds.w)
-        iy1 := min(y + h, bounds.y + bounds.h)
-        if ix1 - ix0 >= 64 && iy1 - iy0 >= 64 {
-            return true
-        }
-    }
-    return false
-}
+NO_SAVED_WINDOW_POS :: wnd.NO_SAVED_WINDOW_POS
+window_rect_visible_in_bounds :: wnd.window_rect_visible_in_bounds
 
 window_rect_visible_on_any_display :: proc(x, y, w, h: i32) -> bool {
     if x == NO_SAVED_WINDOW_POS || y == NO_SAVED_WINDOW_POS || w < 100 || h < 100 {
@@ -185,8 +176,8 @@ load_editor_settings :: proc() -> (w, h, x, y: i32) {
                 gizmo_mode = editor_settings.gizmo_mode
                 gizmo_space = editor_settings.gizmo_space
                 gizmo_pivot = editor_settings.gizmo_pivot
-                control_rig_editor.scene_viewport_mode = editor_settings.viewport_mode
-                control_rig_editor.character_edit_mode = editor_settings.char_edit_mode
+                hooks.rig_set_viewport_mode(editor_settings.viewport_mode)
+                hooks.rig_set_char_edit_mode(editor_settings.char_edit_mode)
             }
             game_size_index = editor_settings.game_size_index
             // Zero = the field predates this setting; keep the 1x default.
@@ -210,11 +201,10 @@ load_editor_settings :: proc() -> (w, h, x, y: i32) {
             if editor_settings.has_view_state {
                 menu.show_console           = editor_settings.show_console
                 menu.show_scene             = editor_settings.show_scene
+                menu.show_scene_2d          = editor_settings.show_scene_2d
                 menu.show_game              = editor_settings.show_game
                 menu.show_output            = editor_settings.show_output
                 menu.show_history           = editor_settings.show_history
-                menu.show_animation         = editor_settings.show_animation
-                menu.show_playable_graph    = editor_settings.show_playable_graph
             }
             if editor_settings.main_scale > 0.1 {
                 wnd.set_main_scale(editor_settings.main_scale)
@@ -224,6 +214,9 @@ load_editor_settings :: proc() -> (w, h, x, y: i32) {
             }
             dock_apply_drawer_settings(editor_settings.dock_drawers)
             wnd.dock_drawer_apply_settings(&wnd.bp_studio_dock_drawers, editor_settings.bp_dock_drawers)
+            if editor_settings.last_blueprint_path != "" {
+                vs.set_startup_blueprint_path(editor_settings.last_blueprint_path)
+            }
             if len(editor_settings.scene_views) > 0 {
                 clean_views := make(map[string]SceneCameraView)
                 for k, v in editor_settings.scene_views {
@@ -234,11 +227,6 @@ load_editor_settings :: proc() -> (w, h, x, y: i32) {
                 }
                 delete(editor_settings.scene_views)
                 editor_settings.scene_views = clean_views
-            }
-            if len(editor_settings.popped_window_ids) > 0 {
-                // Clear legacy persisted NoAutoMerge locks so every floating panel stays dockable.
-                for s in editor_settings.popped_window_ids do delete(s)
-                clear(&editor_settings.popped_window_ids)
             }
             if editor_settings.width > 0 && editor_settings.height > 0 {
                 return editor_settings.width, editor_settings.height, editor_settings.x, editor_settings.y
@@ -272,6 +260,7 @@ _last_settings_fnv: u64
 _settings_dir_ready: bool
 
 save_editor_settings :: proc() {
+    if engine.is_project_hub_startup() do return
     prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
     defer context.allocator = prev_alloc
@@ -280,10 +269,13 @@ save_editor_settings :: proc() {
         _settings_dir_ready = true
     }
     if w := gfx.window(); w != nil && .MINIMIZED not_in sdl.GetWindowFlags(w) && !engine.is_project_hub_startup() {
+        win_flags := sdl.GetWindowFlags(w)
+        is_max := .MAXIMIZED in win_flags
+        editor_settings.maximized = is_max
         vd := sdl.GetCurrentVideoDriver()
         is_wayland := vd != nil && string(vd) == "wayland"
         size := gfx.window_size()
-        if size.x > 0 && size.y > 0 {
+        if size.x > 0 && size.y > 0 && (!is_max || editor_settings.width <= 0 || editor_settings.height <= 0) {
             editor_settings.width  = size.x
             editor_settings.height = size.y
             if !is_wayland {
@@ -302,11 +294,10 @@ save_editor_settings :: proc() {
     editor_settings.use_custom_accent, editor_settings.custom_accent = thm.custom_accent_state()
     editor_settings.show_console           = menu.show_console
     editor_settings.show_scene             = menu.show_scene
+    editor_settings.show_scene_2d          = menu.show_scene_2d
     editor_settings.show_game              = menu.show_game
     editor_settings.show_output            = menu.show_output
     editor_settings.show_history           = menu.show_history
-    editor_settings.show_animation         = menu.show_animation
-    editor_settings.show_playable_graph    = menu.show_playable_graph
     editor_settings.has_view_state         = true
 
     // Plugin windows: imgui.ini keeps their dock and size, not whether they
@@ -317,16 +308,40 @@ save_editor_settings :: proc() {
     for id in wnd.open_ids(context.temp_allocator) {
         append(&editor_settings.open_window_ids, strings.clone(id))
     }
-
-    // Panels popped out into their own OS window (NoAutoMerge is per-session
-    // state imgui does not save; imgui.ini keeps only their position).
     for s in editor_settings.popped_window_ids do delete(s)
     delete(editor_settings.popped_window_ids)
     editor_settings.popped_window_ids = make([dynamic]string)
-    for id in wnd.popped_ids(context.temp_allocator) {
-        // Lifted out only for a "New Window" run: it goes back on Stop.
-        if game_popped_for_play && id == "Game" do continue
-        append(&editor_settings.popped_window_ids, strings.clone(id))
+    for pid in wnd.popped_ids(context.temp_allocator) {
+        append(&editor_settings.popped_window_ids, strings.clone(pid))
+    }
+    if editor_settings.focused_window_id != "" {
+        delete(editor_settings.focused_window_id)
+        editor_settings.focused_window_id = ""
+    }
+    if fid := wnd.last_focused_id(); fid != "" {
+        editor_settings.focused_window_id = strings.clone(fid)
+    }
+    editor_settings.has_open_windows = true
+
+    // Persist open Code Studio script tabs (including core scripts) across restarts & Relaunches
+    for ts in editor_settings.code_studio_tabs do delete(ts.path)
+    delete(editor_settings.code_studio_tabs)
+    editor_settings.code_studio_tabs = make([dynamic]cs.Studio_Tab_Session)
+    if editor_settings.code_studio_active_tab != "" {
+        delete(editor_settings.code_studio_active_tab)
+        editor_settings.code_studio_active_tab = ""
+    }
+    snap_tabs, snap_act := cs.snapshot_open_tabs(context.temp_allocator)
+    for st in snap_tabs {
+        append(&editor_settings.code_studio_tabs, cs.Studio_Tab_Session{
+            path       = strings.clone(st.path),
+            line       = st.line,
+            cursor_pos = st.cursor_pos,
+            scroll_y   = st.scroll_y,
+        })
+    }
+    if snap_act != "" {
+        editor_settings.code_studio_active_tab = strings.clone(snap_act)
     }
 
     // Window scale persistence (main scale + per-window zooms)
@@ -341,6 +356,13 @@ save_editor_settings :: proc() {
     overlays_capture_settings()
     editor_settings.dock_drawers = dock_capture_drawer_settings()
     editor_settings.bp_dock_drawers = wnd.dock_drawer_capture_settings(&wnd.bp_studio_dock_drawers)
+    if editor_settings.last_blueprint_path != "" {
+        delete(editor_settings.last_blueprint_path)
+        editor_settings.last_blueprint_path = ""
+    }
+    if cur_bp := vs.active_blueprint_path(); cur_bp != "" {
+        editor_settings.last_blueprint_path = strings.clone(cur_bp)
+    }
     editor_settings.grid = grid_settings
     editor_settings.snap = snap_settings
     editor_settings.scene_ortho = _pre_2d_ortho if scene_2d_mode else scene_cam_ortho
@@ -351,8 +373,8 @@ save_editor_settings :: proc() {
     editor_settings.gizmo_mode = gizmo_mode
     editor_settings.gizmo_space = gizmo_space
     editor_settings.gizmo_pivot = gizmo_pivot
-    editor_settings.viewport_mode = control_rig_editor.scene_viewport_mode
-    editor_settings.char_edit_mode = control_rig_editor.character_edit_mode
+    editor_settings.viewport_mode = hooks.rig_get_viewport_mode()
+    editor_settings.char_edit_mode = hooks.rig_get_char_edit_mode()
     editor_settings.game_size_index = game_size_index
     editor_settings.game_scale = game_scale
     editor_settings.game_size_flipped = game_size_flipped
@@ -448,6 +470,10 @@ editor_settings_shutdown :: proc() {
     if editor_settings.run_config != "" do delete(editor_settings.run_config)
     if editor_settings.sim_host != "" do delete(editor_settings.sim_host)
     if editor_settings.project_settings_tab != "" do delete(editor_settings.project_settings_tab)
+    if editor_settings.last_blueprint_path != "" do delete(editor_settings.last_blueprint_path)
+    if editor_settings.code_studio_active_tab != "" do delete(editor_settings.code_studio_active_tab)
+    for ts in editor_settings.code_studio_tabs do delete(ts.path)
+    delete(editor_settings.code_studio_tabs)
 
     for s in editor_settings.open_scene_guids do delete(s)
     delete(editor_settings.open_scene_guids)
@@ -459,6 +485,7 @@ editor_settings_shutdown :: proc() {
     delete(editor_settings.open_window_ids)
     for s in editor_settings.popped_window_ids do delete(s)
     delete(editor_settings.popped_window_ids)
+    if editor_settings.focused_window_id != "" do delete(editor_settings.focused_window_id)
     for s in editor_settings.scene_overlays do delete(s.id)
     delete(editor_settings.scene_overlays)
     for s in editor_settings.gizmo_hidden_icons do delete(s)

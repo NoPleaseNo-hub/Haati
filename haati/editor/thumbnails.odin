@@ -46,7 +46,7 @@ _THUMB_JOBS_PER_FRAME :: 2
 _THUMB_LAYER :: u32(1) << 31
 
 _THUMB_CACHE_DIR :: "library/thumbnails"
-_THUMB_FILE_MAGIC :: u32(0x4254484D) // "MHTB"
+_THUMB_FILE_MAGIC :: u32(0x42545448) // "HTTB"
 // Bump when the render style changes — every disk entry invalidates.
 _THUMB_FILE_VERSION :: u32(2) // v2: mesh-part thumbs lit
 
@@ -84,17 +84,34 @@ _Thumb_File_Header :: struct #packed {
 	height:  i32,
 }
 
+_Thumb_Disk_Read :: struct {
+	key:   _Thumb_Key,
+	mtime: i64,
+	path:  string, // owned (default_allocator)
+	req:   ^engine.Async_Read_Result,
+}
+
+_Thumb_Render_Job :: struct {
+	key:   _Thumb_Key,
+	mtime: i64,
+	path:  string, // owned (default_allocator)
+}
+
 @(private = "file") _thumbs: map[_Thumb_Key]_Thumb
 @(private = "file") _thumb_queue: [dynamic]_Thumb_Key
 @(private = "file") _thumb_queued: map[_Thumb_Key]bool
+@(private = "file") _thumb_disk_reads: [dynamic]_Thumb_Disk_Read
+@(private = "file") _thumb_render_queue: [dynamic]_Thumb_Render_Job
 @(private = "file") _thumb_saves: [dynamic]_Thumb_Save
 @(private = "file") _thumb_downloads: [dynamic]_Thumb_Download
 @(private = "file") _thumb_pruned: bool
 @(private = "file") _thumb_rt: ^gfx.Render_Target
 
+_THUMB_DISK_DISPATCH_PER_FRAME :: 6
+
 _thumb_supported :: proc(path: string) -> bool {
-	switch filepath.ext(path) {
-	case ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".gif", ".scene", ".mat":
+	switch strings.to_lower(filepath.ext(path), context.temp_allocator) {
+	case ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".gif", ".dds", ".webp", ".scene", ".mat", ".glb", ".gltf", ".obj", ".fbx":
 		return true
 	}
 	return false
@@ -105,7 +122,15 @@ _thumb_supported :: proc(path: string) -> bool {
 // type icon this frame. While regenerating, the previous texture keeps showing.
 thumbnail_get :: proc(path: string) -> (id: rawptr, ok: bool) {
 	if !_thumb_supported(path) do return nil, false
-	return _thumb_lookup(path, 0)
+	tid, tok, _ := _thumb_lookup(path, 0, priority = false)
+	return tid, tok
+}
+
+// Extended lazy thumbnail query supporting sub-assets (mesh parts / clips),
+// hover-priority queue front-loading, and a `pending` flag for non-blocking UI spinners.
+thumbnail_get_ex :: proc(path: string, sub: engine.Local_ID = 0, priority: bool = false) -> (id: rawptr, ok: bool, pending: bool) {
+	if !_thumb_supported(path) do return nil, false, false
+	return _thumb_lookup(path, sub, priority)
 }
 
 // The preview for a SUB-ASSET, as a texture region. A sub-asset that carries
@@ -116,37 +141,51 @@ thumbnail_get_sub :: proc(path: string, sub: subassets.Sub_Asset) -> (id: rawptr
 	if sub.image != nil {
 		return sub.image, sub.uv0, sub.uv1, true
 	}
-	tid, tok := _thumb_lookup(path, sub.id)
+	tid, tok, _ := _thumb_lookup(path, sub.id, priority = false)
 	return tid, {0, 0}, {1, 1}, tok
 }
 
 @(private = "file")
-_thumb_lookup :: proc(path: string, sub: engine.Local_ID) -> (id: rawptr, ok: bool) {
+_thumb_lookup :: proc(path: string, sub: engine.Local_ID, priority: bool) -> (id: rawptr, ok: bool, pending: bool) {
 	raw_guid, gok := engine.asset_db_get_guid(path)
-	if !gok do return nil, false
+	if !gok do return nil, false, false
 	key := _Thumb_Key{engine.Asset_GUID(raw_guid), sub}
 	stamp, sok := engine.asset_db_get_stamp(path)
-	if !sok do return nil, false
+	if !sok do return nil, false, false
 	mtime := stamp.mtime._nsec
 
 	th, has := _thumbs[key]
-	if !has || th.mtime != mtime {
+	needs_load := !has || th.mtime != mtime
+	if needs_load {
 		if !(key in _thumb_queued) {
 			prev := context.allocator
 			context.allocator = runtime.default_allocator()
 			defer context.allocator = prev
 			_thumb_queued[key] = true
-			append(&_thumb_queue, key)
+			if priority {
+				inject_at(&_thumb_queue, 0, key)
+			} else {
+				append(&_thumb_queue, key)
+			}
+		} else if priority && len(_thumb_queue) > 1 {
+			// Promote hovered/focused asset to front of queue for responsive side-pane preview.
+			for i in 1 ..< len(_thumb_queue) {
+				if _thumb_queue[i] == key {
+					ordered_remove(&_thumb_queue, i)
+					inject_at(&_thumb_queue, 0, key)
+					break
+				}
+			}
 		}
 	}
 	if has && th.tex != nil {
-		return gfx.texture_imgui_id(th.tex), true
+		return gfx.texture_imgui_id(th.tex), true, needs_load
 	}
-	return nil, false
+	return nil, false, needs_load
 }
 
 thumbnails_has_pending_work :: proc() -> bool {
-	return len(_thumb_queue) > 0 || len(_thumb_saves) > 0 || len(_thumb_downloads) > 0
+	return len(_thumb_queue) > 0 || len(_thumb_disk_reads) > 0 || len(_thumb_render_queue) > 0 || len(_thumb_saves) > 0 || len(_thumb_downloads) > 0
 }
 
 // Budgeted generation, called once per frame before any view draws (the frame
@@ -155,9 +194,9 @@ thumbnails_tick :: proc() {
 	prev := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev
-	if !_thumb_pruned {
+	if !_thumb_pruned && len(engine.asset_db.guid_to_path) > 0 {
 		_thumb_pruned = true
-		_thumb_disk_prune()
+		_thumb_dispatch_disk_prune_async()
 	}
 
 	// Finished readbacks hit the disk, then LAST tick's renders submit theirs —
@@ -184,30 +223,78 @@ thumbnails_tick :: proc() {
 	}
 	clear(&_thumb_saves)
 
-	for _ in 0 ..< _THUMB_JOBS_PER_FRAME {
+	// 1. Poll completed non-blocking background disk-cache reads (`engine.async_io_read_file`):
+	//    valid blobs upload straight to GPU with zero main-thread disk I/O; misses queue GPU render.
+	for i := 0; i < len(_thumb_disk_reads); {
+		dr := _thumb_disk_reads[i]
+		st := engine.async_io_read_state(dr.req)
+		if st == .Pending {
+			i += 1
+			continue
+		}
+		tex: ^gfx.Texture
+		loaded := false
+		if st == .Ready && dr.req != nil && dr.req.data != nil {
+			tex, loaded = _thumb_disk_decode(dr.req.data, dr.mtime)
+		}
+		engine.async_io_read_free(dr.req)
+		if loaded {
+			if prev_th, has := _thumbs[dr.key]; has && prev_th.tex != nil {
+				gfx.texture_destroy(prev_th.tex)
+			}
+			_thumbs[dr.key] = _Thumb{tex = tex, mtime = dr.mtime}
+			delete_key(&_thumb_queued, dr.key)
+			delete(dr.path)
+		} else {
+			append(&_thumb_render_queue, _Thumb_Render_Job{key = dr.key, mtime = dr.mtime, path = dr.path})
+		}
+		unordered_remove(&_thumb_disk_reads, i)
+	}
+
+	// 2. Dispatch a small batch of queued requests to background async disk read
+	for _ in 0 ..< _THUMB_DISK_DISPATCH_PER_FRAME {
 		if len(_thumb_queue) == 0 do break
 		key := _thumb_queue[0]
 		ordered_remove(&_thumb_queue, 0)
-		delete_key(&_thumb_queued, key)
 
 		path, pok := engine.asset_db_get_path(uuid.Identifier(key.guid))
-		if !pok do continue // deleted since the request
+		if !pok {
+			delete_key(&_thumb_queued, key)
+			continue
+		}
 		stamp, sok := engine.asset_db_get_stamp(path)
-		if !sok do continue
+		if !sok {
+			delete_key(&_thumb_queued, key)
+			continue
+		}
 		mtime := stamp.mtime._nsec
+		disk_p := _thumb_disk_path(key)
+		req := engine.async_io_read_file(disk_p, use_vfs = false)
+		append(&_thumb_disk_reads, _Thumb_Disk_Read{
+			key   = key,
+			mtime = mtime,
+			path  = strings.clone(path),
+			req   = req,
+		})
+	}
 
-		tex, from_disk := _thumb_disk_load(key, mtime)
-		if !from_disk {
-			if _thumb_rt == nil do _thumb_rt = gfx.rt_create(_THUMB_SIZE, _THUMB_SIZE)
-			tex = _thumb_render(key, path)
-			if tex != nil {
-				append(&_thumb_saves, _Thumb_Save{key = key, mtime = mtime, tex = tex})
-			}
+	// 3. Budgeted GPU thumbnail renders (max `_THUMB_JOBS_PER_FRAME` per frame)
+	for _ in 0 ..< _THUMB_JOBS_PER_FRAME {
+		if len(_thumb_render_queue) == 0 do break
+		job := _thumb_render_queue[0]
+		ordered_remove(&_thumb_render_queue, 0)
+		defer delete(job.path)
+		delete_key(&_thumb_queued, job.key)
+
+		if _thumb_rt == nil do _thumb_rt = gfx.rt_create(_THUMB_SIZE, _THUMB_SIZE)
+		tex := _thumb_render(job.key, job.path)
+		if tex != nil {
+			append(&_thumb_saves, _Thumb_Save{key = job.key, mtime = job.mtime, tex = tex})
 		}
-		if prev, has := _thumbs[key]; has && prev.tex != nil {
-			gfx.texture_destroy(prev.tex)
+		if prev_th, has := _thumbs[job.key]; has && prev_th.tex != nil {
+			gfx.texture_destroy(prev_th.tex)
 		}
-		_thumbs[key] = _Thumb{tex = tex, mtime = mtime}
+		_thumbs[job.key] = _Thumb{tex = tex, mtime = job.mtime}
 	}
 }
 
@@ -215,6 +302,17 @@ thumbnails_shutdown :: proc() {
 	prev := context.allocator
 	context.allocator = runtime.default_allocator()
 	defer context.allocator = prev
+	for dr in _thumb_disk_reads {
+		engine.async_io_read_free(dr.req)
+		delete(dr.path)
+	}
+	delete(_thumb_disk_reads)
+	_thumb_disk_reads = nil
+	for rj in _thumb_render_queue {
+		delete(rj.path)
+	}
+	delete(_thumb_render_queue)
+	_thumb_render_queue = nil
 	for _, th in _thumbs {
 		if th.tex != nil do gfx.texture_destroy(th.tex)
 	}
@@ -240,11 +338,12 @@ thumbnails_shutdown :: proc() {
 
 @(private = "file")
 _thumb_render :: proc(key: _Thumb_Key, path: string) -> ^gfx.Texture {
+	ext := strings.to_lower(filepath.ext(path), context.temp_allocator)
 	if key.sub != 0 {
 		// The only rendered sub-asset today is a model's part (sprite slices
 		// preview as crops of the resident texture, no render).
-		switch filepath.ext(path) {
-		case ".glb", ".gltf":
+		switch ext {
+		case ".glb", ".gltf", ".obj", ".fbx":
 			if _, is_part := engine.mesh_part_index(key.guid, key.sub); is_part {
 				return _thumb_render_mesh_part(key.guid, key.sub)
 			}
@@ -252,11 +351,13 @@ _thumb_render :: proc(key: _Thumb_Key, path: string) -> ^gfx.Texture {
 		}
 		return nil
 	}
-	switch filepath.ext(path) {
+	switch ext {
 	case ".scene":
 		return _thumb_render_scene(key.guid)
 	case ".mat":
 		return _thumb_render_material(key.guid)
+	case ".glb", ".gltf", ".obj", ".fbx":
+		return _thumb_render_mesh(key.guid, 0)
 	case:
 		return _thumb_render_image(key.guid)
 	}
@@ -290,14 +391,16 @@ _thumb_disk_write :: proc(key: _Thumb_Key, mtime: i64, pixels: []u8) {
 	_ = engine.async_io_write_file(path, blob, ensure_dir = true, atomic = true)
 }
 
-// A valid disk entry with a matching stamp uploads straight to a texture.
+// Decodes a validated disk-cache `.thumb` blob (read asynchronously by `engine.async_io_read_file`)
+// directly into a GPU texture with zero synchronous disk I/O on the main thread.
 @(private = "file")
-_thumb_disk_load :: proc(key: _Thumb_Key, mtime: i64) -> (^gfx.Texture, bool) {
-	blob, rerr := os.read_entire_file(_thumb_disk_path(key), context.temp_allocator)
-	if rerr != nil do return nil, false
+_thumb_disk_decode :: proc(blob: []u8, mtime: i64) -> (^gfx.Texture, bool) {
 	if len(blob) <= size_of(_Thumb_File_Header) do return nil, false
 	header := (^_Thumb_File_Header)(raw_data(blob))^
 	if header.magic != _THUMB_FILE_MAGIC || header.version != _THUMB_FILE_VERSION || header.mtime != mtime {
+		return nil, false
+	}
+	if header.width <= 0 || header.height <= 0 || header.width > 1024 || header.height > 1024 {
 		return nil, false
 	}
 	pixels := blob[size_of(_Thumb_File_Header):]
@@ -307,28 +410,39 @@ _thumb_disk_load :: proc(key: _Thumb_Key, mtime: i64) -> (^gfx.Texture, bool) {
 }
 
 // Entries whose guid left the asset db (deleted assets) and unparseable files
-// are removed — changed assets overwrite their entry in place, so this is the
-// only staleness the guid-keyed layout can accumulate.
+// are removed asynchronously on a worker job using a snapshot of valid GUIDs
+// so startup never stalls the main UI thread or races with `engine.asset_db`.
 @(private = "file")
-_thumb_disk_prune :: proc() {
+_Thumb_Prune_Job :: struct {
+	live_guids: map[uuid.Identifier]bool,
+}
+
+@(private = "file")
+_thumb_prune_worker :: proc(user_data: rawptr) {
+	job := cast(^_Thumb_Prune_Job)user_data
+	if job == nil do return
+	defer {
+		delete(job.live_guids)
+		free(job, runtime.default_allocator())
+	}
 	dir, derr := os.open(_THUMB_CACHE_DIR)
 	if derr != nil do return
-	subdirs, srerr := os.read_dir(dir, -1, context.temp_allocator)
+	subdirs, srerr := os.read_dir(dir, -1, runtime.default_allocator())
 	os.close(dir)
 	if srerr != nil do return
+	defer os.file_info_slice_delete(subdirs, runtime.default_allocator())
 	for sub in subdirs {
 		if sub.type != .Directory do continue
 		sub_path := fmt.tprintf("%s/%s", _THUMB_CACHE_DIR, sub.name)
 		sd, sderr := os.open(sub_path)
 		if sderr != nil do continue
-		files, frerr := os.read_dir(sd, -1, context.temp_allocator)
+		files, frerr := os.read_dir(sd, -1, runtime.default_allocator())
 		os.close(sd)
 		if frerr != nil do continue
+		defer os.file_info_slice_delete(files, runtime.default_allocator())
 		for f in files {
 			path := fmt.tprintf("%s/%s", sub_path, f.name)
 			name := strings.trim_suffix(f.name, ".thumb")
-			// Sub-asset entries carry a _s<id> suffix — the owning guid
-			// decides staleness for them too.
 			if us := strings.index(name, "_s"); us >= 0 {
 				name = name[:us]
 			}
@@ -337,11 +451,21 @@ _thumb_disk_prune :: proc() {
 				os.remove(path)
 				continue
 			}
-			if _, ok := engine.asset_db_get_path(raw_guid); !ok {
+			if !(raw_guid in job.live_guids) {
 				os.remove(path)
 			}
 		}
 	}
+}
+
+@(private = "file")
+_thumb_dispatch_disk_prune_async :: proc() {
+	job := new(_Thumb_Prune_Job, runtime.default_allocator())
+	job.live_guids = make(map[uuid.Identifier]bool, len(engine.asset_db.guid_to_path), runtime.default_allocator())
+	for id in engine.asset_db.guid_to_path {
+		job.live_guids[id] = true
+	}
+	engine.job_dispatch(_thumb_prune_worker, job)
 }
 
 // stb rows are top-down: v=1 on the bottom corners (matches render_execute).
@@ -398,34 +522,43 @@ _thumb_render_scene :: proc(guid: engine.Asset_GUID) -> ^gfx.Texture {
 	return _thumb_render_framed(spawned)
 }
 
-// A model's part rendered alone, lit with a camera headlight (the same look
-// as the inspector's live mesh preview) — drawn directly, no scene spawn.
+// Renders a whole 3D mesh (`part == 0`) or a single mesh part (`part > 0`) lit with
+// a 3/4 studio key + cool rim fill — drawn directly into `_thumb_rt`, no scene spawn.
 @(private = "file")
-_thumb_render_mesh_part :: proc(guid: engine.Asset_GUID, sub: engine.Local_ID) -> ^gfx.Texture {
-	idx, iok := engine.mesh_part_index(guid, sub)
-	if !iok do return nil
-	mesh, mok := engine.mesh_load(guid, idx + 1)
-	if !mok do return nil
+_thumb_render_mesh :: proc(guid: engine.Asset_GUID, part: i32) -> ^gfx.Texture {
+	mesh, mok := engine.mesh_load(guid, part)
+	if !mok || mesh == nil || mesh.gpu.index_count == 0 do return nil
 
 	center := (mesh.aabb_min + mesh.aabb_max) * 0.5
 	radius := max(linalg.length(mesh.aabb_max - mesh.aabb_min) * 0.5, 0.01)
 	forward := linalg.normalize([3]f32{-1, -0.7, -1})
 	fov := math.to_radians(f32(35))
-	dist := radius / math.sin(fov * 0.5) * 1.05
+	dist := radius / math.sin(fov * 0.5) * 1.08
 	eye := center - forward * dist
 	view := linalg.matrix4_look_at_f32(eye, center, [3]f32{0, 1, 0})
-	proj := gfx.matrix4_perspective_z01(fov, 1, max(dist - radius * 2, 0.01), dist + radius * 2)
+	proj := gfx.matrix4_perspective_z01(fov, 1, max(dist - radius * 2.5, 0.01), dist + radius * 2.5)
 	rv := engine.render_view_make(view, proj, _THUMB_SIZE, _THUMB_SIZE, _THUMB_LAYER, .Preview)
 
-	gfx.set_lights([]gfx.Light{{kind = .Directional, direction = forward, color = {1, 1, 1}, intensity = 1}}, 0.35)
-	gfx.pass_begin_target(_thumb_rt, [4]f32{0.16, 0.16, 0.18, 1})
+	lights := [2]gfx.Light{
+		{kind = .Directional, direction = forward, color = {1.0, 0.98, 0.94}, intensity = 2.6},
+		{kind = .Directional, direction = linalg.normalize([3]f32{0.8, 0.3, 0.7}), color = {0.55, 0.72, 1.0}, intensity = 0.75},
+	}
+	gfx.set_lights(lights[:], 0.30)
+	gfx.pass_begin_target(_thumb_rt, [4]f32{0.14, 0.15, 0.18, 1})
 	gfx.set_view_proj(rv.view_proj, rv.cam_pos)
 	for s in mesh.submeshes {
-		gfx.draw_mesh(mesh.gpu, nil, linalg.MATRIX4F32_IDENTITY, {1, 1, 1, 1}, "lit", s.first_index, s.index_count, nil, nil)
+		gfx.draw_mesh(mesh.gpu, nil, linalg.MATRIX4F32_IDENTITY, {0.92, 0.94, 0.97, 1}, "lit", s.first_index, s.index_count, nil, nil)
 	}
 	gfx.pass_end()
 	gfx.set_lights_default()
 	return gfx.rt_snapshot(_thumb_rt)
+}
+
+@(private = "file")
+_thumb_render_mesh_part :: proc(guid: engine.Asset_GUID, sub: engine.Local_ID) -> ^gfx.Texture {
+	idx, iok := engine.mesh_part_index(guid, sub)
+	if !iok do return nil
+	return _thumb_render_mesh(guid, idx + 1)
 }
 
 // Frames `tH`'s bounds with a perspective camera (front-on when the content

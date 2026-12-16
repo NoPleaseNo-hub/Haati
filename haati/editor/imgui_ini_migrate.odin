@@ -11,6 +11,7 @@ package editor
 
 import "core:os"
 import "core:strings"
+import engine "../engine"
 import wnd "window"
 
 @(private = "file") _IMGUI_INI :: "imgui.ini"
@@ -82,7 +83,7 @@ migrate_imgui_ini :: proc() {
 		strings.write_string(&out, b.body)
 		strings.write_byte(&out, '\n')
 	}
-	_ = os.write_entire_file(_IMGUI_INI, transmute([]u8)strings.to_string(out))
+	_ = engine.os_write_file_atomic(_IMGUI_INI, transmute([]u8)strings.to_string(out))
 }
 
 // Scans imgui.ini and returns every window id that is currently docked in a dock node.

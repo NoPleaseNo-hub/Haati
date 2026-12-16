@@ -20,6 +20,7 @@ Transform :: struct {
     rotation: [4]f32,
     scale:    [3]f32,
     render_layer: u32,
+    tags:     Gameplay_Tag_Set `inspect:"-"`,
     scene: ^Scene `json:"-"`,
     parent:   Ref `inspect:"-"`,
     children: [dynamic]Ref `inspect:"-"`,
@@ -127,6 +128,13 @@ transform_destroy :: proc(tH: Transform_Handle) {
     delete(t.children)
 
     transform_destroy_components(tH)
+    // Clean up any entity-keyed script state blobs, input bindings, and cross-entity
+    // delegate subscriptions (even for entities without a VisualScriptRunner or `t.scene`),
+    // gated on live-world identity so preview/thumbnail worlds never collide with live state.
+    if ctx_is_live_world(w) {
+        hot_input_unbind_all_for_entity(tH, count_as_pruned = true)
+        visual_script_destroy_entity_state(tH)
+    }
     // The scene's local_ids entry is deliberately NOT removed here. The
     // nested-resolve machinery is stale-tolerant by design — entries are
     // re-pointed on the next resolve/registration, and eager removal breaks
@@ -135,6 +143,7 @@ transform_destroy :: proc(tH: Transform_Handle) {
     delete(t.name)
     t^ = {}
     pool_destroy(&w.transforms, Handle(tH))
+    intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
     wg_mark_transform_dirty(Handle(tH))
 }
 
@@ -249,9 +258,9 @@ transform_set_parent :: proc(tH: Transform_Handle, new_parent: Transform_Handle,
         if pool_valid(&w.transforms, Handle(new_parent)) {
             p := transform_world(new_parent)
             safe := [3]f32{
-                p.scale.x != 0 ? p.scale.x : 1,
-                p.scale.y != 0 ? p.scale.y : 1,
-                p.scale.z != 0 ? p.scale.z : 1,
+                abs(p.scale.x) > 1e-6 ? p.scale.x : 1,
+                abs(p.scale.y) > 1e-6 ? p.scale.y : 1,
+                abs(p.scale.z) > 1e-6 ? p.scale.z : 1,
             }
             inv_rot := linalg.quaternion_inverse(quat_to_native(p.rotation))
             t.position = linalg.quaternion128_mul_vector3(inv_rot, tw.position - p.position) / safe
@@ -267,6 +276,7 @@ transform_set_parent :: proc(tH: Transform_Handle, new_parent: Transform_Handle,
 
 transform_active_in_hierarchy :: proc(tH: Transform_Handle) -> bool {
     w := ctx_world()
+    if w == nil || !pool_valid(&w.transforms, Handle(tH)) do return false
     current := tH
     for _ in 0 ..< 4096 {
         if !pool_valid(&w.transforms, Handle(current)) do break
@@ -344,6 +354,15 @@ _transform_store_cache :: proc(
     intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
 }
 
+@(private = "file")
+_trs_cache_matches :: #force_inline proc(t: ^Transform, local_ts: f32, local_ignore: bool) -> bool {
+    return transmute([3]u32)t.position == transmute([3]u32)t._cached_local_pos &&
+           transmute([4]u32)t.rotation == transmute([4]u32)t._cached_local_rot &&
+           transmute([3]u32)t.scale    == transmute([3]u32)t._cached_local_scl &&
+           transmute(u32)local_ts      == transmute(u32)t._cached_local_time_scale &&
+           local_ignore                == t._cached_local_ignore_ts
+}
+
 _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle, depth := 0) -> (Transform_World, u32) {
     if w == nil do return {{}, QUAT_IDENTITY, {1, 1, 1}}, 0
     t := pool_get(&w.transforms, Handle(tH))
@@ -358,11 +377,7 @@ _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle, depth := 0) -
     if !has_parent {
         if t._world_ver != 0 &&
            t._cached_parent_raw == 0 &&
-           t.position == t._cached_local_pos &&
-           t.rotation == t._cached_local_rot &&
-           t.scale == t._cached_local_scl &&
-           local_ts == t._cached_local_time_scale &&
-           local_ignore == t._cached_local_ignore_ts {
+           _trs_cache_matches(t, local_ts, local_ignore) {
             return t._cached_world, t._world_ver
         }
         tw := Transform_World{_vec3_safe(t.position), _quat_safe(t.rotation), _scale_safe(t.scale)}
@@ -378,11 +393,7 @@ _transform_world_with_ver :: proc(w: ^World, tH: Transform_Handle, depth := 0) -
     if t._world_ver != 0 &&
        t._cached_parent_raw == parent_raw &&
        t._cached_parent_ver == p_ver &&
-       t.position == t._cached_local_pos &&
-       t.rotation == t._cached_local_rot &&
-       t.scale == t._cached_local_scl &&
-       local_ts == t._cached_local_time_scale &&
-       local_ignore == t._cached_local_ignore_ts {
+       _trs_cache_matches(t, local_ts, local_ignore) {
         return t._cached_world, t._world_ver
     }
 
@@ -426,11 +437,7 @@ _transform_update_node_from_parent :: proc(w: ^World, h: Handle) {
     if !has_parent {
         if t._world_ver != 0 &&
            t._cached_parent_raw == 0 &&
-           t.position == t._cached_local_pos &&
-           t.rotation == t._cached_local_rot &&
-           t.scale == t._cached_local_scl &&
-           local_ts == t._cached_local_time_scale &&
-           local_ignore == t._cached_local_ignore_ts {
+           _trs_cache_matches(t, local_ts, local_ignore) {
             return
         }
         tw := Transform_World{_vec3_safe(t.position), _quat_safe(t.rotation), _scale_safe(t.scale)}
@@ -585,6 +592,8 @@ transform_set_world_position :: proc(tH: Transform_Handle, world_pos: [3]f32) {
 
     if !pool_valid(&w.transforms, t.parent.handle) {
         t.position = world_pos
+        intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
+        wg_mark_transform_dirty(Handle(tH))
         return
     }
 
@@ -597,6 +606,8 @@ transform_set_world_position :: proc(tH: Transform_Handle, world_pos: [3]f32) {
         p.scale.z != 0 ? p.scale.z : 1,
     }
     t.position = local / safe_scale
+    intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
+    wg_mark_transform_dirty(Handle(tH))
 }
 
 // Writes a WORLD rotation into the parent-relative t.rotation:
@@ -608,6 +619,8 @@ transform_set_world_rotation :: proc(tH: Transform_Handle, world_rot: [4]f32) {
 
     if !pool_valid(&w.transforms, t.parent.handle) {
         t.rotation = _quat_safe(world_rot)
+        intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
+        wg_mark_transform_dirty(Handle(tH))
         return
     }
 
@@ -615,6 +628,8 @@ transform_set_world_rotation :: proc(tH: Transform_Handle, world_rot: [4]f32) {
     inv_parent := linalg.quaternion_inverse(quat_to_native(_quat_safe(p.rotation)))
     local := inv_parent * quat_to_native(_quat_safe(world_rot))
     t.rotation = quat_from_native(linalg.quaternion_normalize(local))
+    intrinsics.atomic_add_explicit(&_transform_mutation_gen, 1, .Relaxed)
+    wg_mark_transform_dirty(Handle(tH))
 }
 
 _transform_append_name_suffix :: proc(tH: Transform_Handle, suffix: string) {

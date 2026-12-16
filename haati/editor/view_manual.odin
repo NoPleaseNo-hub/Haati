@@ -32,92 +32,93 @@ _Manual_Chapter :: struct {
 @(private = "file")
 _MANUAL_CHAPTERS := [7]_Manual_Chapter{
 	{
-		title    = "1. How a Game Is Constructed",
-		subtitle = "Scenes, Entities, Purpose-Built Components, and Play vs Hot-Swap",
-		keywords = "game architecture scene entity component pawn spawner play simulate f7 relaunch",
+		title    = "1. Project Hub & Game Structure",
+		subtitle = "Isolated Projects, Core Modules vs Plugins, Scenes, and Play/Package",
+		keywords = "project hub game architecture scene entity component core_components plugin play simulate package",
 		bullets  = {
-			"1. Greybox & Carve Arena: Enter CAD Mode on Scene3D's top strip and block out floors, ramps, and cover using Destructible CSGVolume brushes.",
-			"2. Dress Visuals (Faker Hybrid): Keep lightweight CSGVolume hulls as the authoritative 3D physics & destruction shell while attaching detailed visual meshes.",
-			"3. Drop Gameplay Pawns & Plugins: Keep your game project in its own plugin folder (`plugins/<your_game>/`) and place custom @(component) pawns, spawners, and props.",
-			"4. Wire Gameplay Logic: Attach a VisualScriptRunner (.bodin Blueprint) for event-driven switches/doors/abilities, or write pure .odin @(hot_proc) systems.",
-			"5. Iterate Live: Press Play/Simulate in the center bar to test immediately; press F7 (~240 ms) to hot-swap gameplay logic without restarting!",
+			"1. Create an Isolated Project: Launch with --project-hub (or hold Shift) to create or open a project in its own folder (`haati.project` + `assets/`). Use the collapsible PROJECT / ENGINE Quick Access sections in File Explorer to browse either tree cleanly.",
+			"2. Core Modules vs Optional Plugins: Always-on engine subsystems (CAD/CSG, Physics 3D/SDF, Audio, Motion, Input, Text, Sprites) live in `core_components/`; optional add-ons and demos live in `plugins/` and can be toggled in Project Settings -> Plugins.",
+			"3. Build Scenes (`HTSCN001`): Compose entities with `@(component)` structs in Scene3D, greybox with Destructible `CSGVolume` brushes, and layer art meshes, lights, audio sources, and `ArmatureDeformedMesh` rigs.",
+			"4. Author Gameplay Logic: Store project scripts in `assets/scripts/` as paired `<name>.odin` + `<name>.bodin` (visual graph + pure Odin) or pure `.odin` modules using domain packages (`hot.`, `csg.`, `phys.`, `vfx.`, `audio.`, `anim.`, `move.`).",
+			"5. Iterate & Ship: Press Play/Simulate to test live; Blueprint VM swaps in <0.1 ms, Hot Reload v2.5 patches native Odin proc bodies in-place, and the Package toolbar button exports a standalone `.pak` build.",
 		},
-		tip = "Rule of Thumb: F7 hot-swaps .bodin / @(hot_proc) gameplay logic in ~240 ms. Only use the far-right Relaunch button when you edit core engine struct layouts.",
+		tip = "Use File Explorer's collapsible PROJECT and ENGINE headers to keep engine internals tucked away while working on your game assets.",
 	},
 	{
-		title    = "2. CAD & Destructible CSG Blockout",
-		subtitle = "Tools 1-7, Right-Click Booleans, Editable Brush Stack, and Pivot Tools",
-		keywords = "cad csg boolean union subtract intersect right click join brush stack pivot ground snap",
+		title    = "2. CAD, Faker CSG & SDF Physics",
+		subtitle = "Destructible Blockout, Right-Click Booleans, Mesh Stamps & Macklin SDF Physics",
+		keywords = "cad csg boolean union subtract intersect join brush stack faker mesh stamp impact sdf physics macklin pivot",
 		bullets  = {
-			"Tools 1-7: Switch to CAD Mode to draw Boxes, Cylinders, Wedges, Polygon Extrusions (angle-locked from your previous vertex!), Stairs, and Arches.",
-			"Right-Click CSG & Mesh Booleans: Select 2+ CSG or Mesh objects with Ctrl+Click and Right-Click anywhere in Scene3D to Union (A+B), Subtract (A-B), Intersect (A&B), or Join Brushes Non-Destructively!",
-			"No More 'Ghost Tool B': Subtract/Union automatically deletes Tool B by default so carved doorways are immediately open (uncheck 'Delete Tool B' or use 'Boolean & Keep Tool B' when stamping repeats).",
-			"Brush Stack Order Matters: '-' Subtract brushes carve '+' Additive brushes above them in the stack. Use [Up]/[Down], [Dup], or [Move '-' Cuts Last] anytime.",
-			"Pivot & Ground Utilities: Right-click any CSGVolume (or use Drawer 1) for 'Center Pivot to Geometry' (zero world drift!) and 'Drop Bottom to Y=0'.",
+			"CAD Blockout Tools: Switch to CAD Mode in Scene3D to draw Boxes, Cylinders, Wedges, Polygon Extrusions, Stairs, and Arches as `CSGVolume` brushes.",
+			"Right-Click Booleans: Ctrl+Click 2+ CSG objects and Right-Click in Scene3D to Union (A+B), Subtract (A-B), Intersect (A&B), or Join Brushes Non-Destructively. Subtract consumes Tool B by default (use 'Keep Tool B' for repeat stamping).",
+			"Brush Stack & Pivots: '-' Subtract brushes carve '+' Additive brushes above them. Use [Up]/[Down]/[Dup]/[Move '-' Cuts Last], 'Center Pivot to Geometry', and 'Drop Bottom to Y=0' from the CAD panel or context menu.",
+			"Faker CSG Hybrid & Mesh Stamps: Lightweight convex half-space CSG + 64^3 voxel SDF hulls drive collision and runtime carving (`csg.mesh_stamp` / `csg.mesh_stamp_impact`), while visual meshes deform or swap cleanly without non-manifold slivers.",
+			"Pure-Odin Physics: `core_components/physics_sdf` implements Macklin local-optimization SDF collision and XPBD/SI solvers; `core_components/physics3d` wraps 3D rigidbodies, colliders, ropes, gravity fields, and composable movement helpers (`move.`).",
 		},
-		tip = "Want editable brushes after joining two CSG objects? Pick 'Join Brushes into CSG A (Keep Editable Stack)' in the Scene3D right-click menu!",
+		tip = "Use 'Smart Clean & Simplify' before baking static background architecture that never needs runtime destruction.",
 	},
 	{
-		title    = "3. The Faker CSG Hybrid System",
-		subtitle = "Why Haati Splits Visual Art (Mesh A) from Destructible Physics (CSG B)",
-		keywords = "faker csg hybrid destruction geomod crater deformation sdf physics ghoul",
+		title    = "3. Blueprint Studio (.odin + .bodin V3)",
+		subtitle = "Zero-JSON V3 Sidecar, Register Bytecode VM, Compound Expand & Delegates",
+		keywords = "bodin blueprint visual script compound expand bubble shift click delegate input bind tick variables",
 		bullets  = {
-			"Why Not Jack-of-All-Trades Mesh Destruction? Cutting arbitrary 50k-tri artist FBX meshes in real time causes non-manifold slivers and physics spikes.",
-			"The Faker Solution: Convex half-space CSG hulls and native SDF volumes handle collision + sub-millisecond boolean craters cleanly, while visual meshes/stamps deform or swap on top.",
-			"Soft Deformation Stamps: Non-penetrating impacts write into a 64x64 RGBA8 offset map (p' = p0 + delta_p) while static colliders stay 0.00 ms untouched.",
-			"Skeletal / Ghoul Carve: Multi-CSG booleans also recognize character bone CSG hierarchies so high-caliber hits carve limb volumes cleanly.",
+			"Paired Source + Zero-JSON Sidecar: Each visual script lives in `assets/scripts/` as pure `<name>.odin` source plus a compact binary `<name>.bodin` (`HTBDN003`) layout sidecar — zero JSON parse tax and clean Git diffs on your `.odin` code.",
+			"Sub-Millisecond Live VM: Visual graphs compile to the in-engine Register Bytecode VM in <0.1 ms, while native `@(hot_proc)` builds compile the exact same `.odin` file directly into native x64 machine code.",
+			"In-Place Compound Expand: Click `+` on a helper proc call node to expand its body inside a collapsible comment bubble right in the graph (or `Shift+Click` to open it in a free-space pocket); click `-` to collapse it back cleanly.",
+			"Zero-Cost Idle & Explicit Delegates: `Event_Tick` is opt-in (0.00 ms when absent). Wire `Event_Init -> Bind_Input_Action` with a cyan Delegate pin to bind/unbind actions dynamically mid-gameplay.",
+			"Studio Interop: Ctrl-drag a struct field or proc name from Odin Micro-Studio straight onto the Blueprint canvas to spawn its node, or press F12 to jump between the `.odin` text and its Visual Graph.",
 		},
-		tip = "Use 'Smart Clean & Simplify' before 'Bake CSG -> Static Mesh' when retiring finished background architecture that never needs runtime destruction.",
+		tip = "Keep heavy math or low-level loops in small pure `.odin` helper procs and compose gameplay flow cleanly in Blueprint Studio.",
 	},
 	{
-		title    = "4. .bodin Blueprints & Odin Delegates",
-		subtitle = "3-Column Unreal Layout + Zero-Overhead Odin Delegate Event Binding",
-		keywords = "bodin mhgraph blueprint visual script delegate input bind unbind tick init variables",
+		title    = "4. Odin Micro-Studio & Hot Reload v2.5",
+		subtitle = "Embedded Odin IDE, Struct Padding Inspector, Drum Focus & 2-Tier Hot Reload",
+		keywords = "odin micro studio ide autocomplete padding align drum focus range smart fold hot reload v2.5 obj relaunch",
 		bullets  = {
-			"What Is .bodin ('Blueprint Odin')? One unified file in assets/scripts/<name>.bodin containing valid Data-Oriented Odin code on top AND // @BODIN_GRAPH_V1 visual node layout at the bottom!",
-			"Zero-Cost Idle (0.00 ms): Unlike traditional Blueprint VMs, Event_Tick is 100% opt-in. A Blueprint without Event_Tick emits zero per-frame tick code.",
-			"Odin Delegate Workflow: Wire Event_Init -> Bind_Input_Action (or Bind_Debug_Key) and connect the cyan diamond Delegate pin from a Custom Procedure (e.g. On_Jump).",
-			"Dynamic Rebinding: Because bindings are explicit nodes, you can Unbind_Input_Action and Bind_Input_Action to a different procedure mid-combat (e.g. Dash vs Grapple state)!",
-			"3-Column Layout: Left = My Blueprint (Events, Variables with Eye icon for per-entity Inspector sliders, Delegates). Center = Graph. Right = Details Inspector.",
+			"Embedded Odin IDE: Includes syntax highlighting, async background `odin check` diagnostics, Ctrl+Space autocomplete, Find/Replace, symbol outline, Smart Fold / Collapse All, and Call-Site navigation.",
+			"Struct Layout & Alignment Lens: Hover any struct header to inspect exact byte offsets, alignment, and internal/tail padding bytes, or click Auto-Align to pack fields by descending alignment automatically.",
+			"Drum Focus & Ergonomics: Toggle Drum Focus and tune the Focus (up to 3.0x) and Range sliders to magnify active lines, use `Ctrl+Wheel` for smooth vector font zoom, and press `F11` for Zen Enlarge.",
+			"Editable Core Scripts (With Guardrail): Engine and `core_components/` files open unlocked with a visible `[Core Script]` warning banner so you can tune or extend engine behavior directly at your discretion.",
+			"Hot Reload v2.5 (2-Tier): Tier 1 compiles only the edited package to a tiny `.obj` and hot-patches proc bodies in RAM without restarting Vulkan; Tier 2 (SHM Relaunch) handles struct layout / signature changes while preserving editor camera, selection, and scene state.",
 		},
-		tip = "Click the '.bodin' button in Blueprint Studio's top bar to inspect the exact Odin struct & @(hot_proc) code inside Odin Micro-Studio!",
+		tip = "Use `F7` (or the toolbar Reload button) after editing scripts — Visual VM updates instantly, and native Odin reloads route automatically to the safest tier.",
 	},
 	{
-		title    = "5. Odin Micro-Studio & Using Spaces",
-		subtitle = "Pure .odin vs .bodin, Scoped Popup IDE, Async Autocomplete, and Zoom",
-		keywords = "odin micro studio ide autocomplete ctrl wheel zoom f11 using self math linalg hot_proc",
+		title    = "5. Materials, GI, Motion & Spatial Audio",
+		subtitle = "Material Shader Graph v2, Dual GI Solvers, Control Rig Motion & Audio Mixer",
+		keywords = "material shader graph glsl lumen sdfgi brickmap shadow atlas motion control rig curve audio mixer occlusion",
 		bullets  = {
-			"How .odin and .bodin Coexist: Write core math, AI, and shared helpers in pure .odin files (haati/hot_scripts/*.odin). Mark any C-ABI function @(hot_proc) and it becomes callable from .bodin graphs — no fragile reverse-decompilation into spaghetti wires!",
-			"Scoped Popup IDE: Click any Odin Function Node in a Blueprint to edit just that function's body with locked Copy (T) vs ^Ref (^T) pin badges.",
-			"Using / Spaces Selector: Click 'Using (N)' in Blueprint Studio or Odin Micro-Studio to toggle 'using self' (direct variable access without bp. prefix!), 'using math', 'using linalg', 'ease', or 'rand'.",
-			"IDE Ergonomics: Ctrl + MouseWheel zooms vector fonts smoothly (65%-240%), F11 (or header button) toggles Zen Enlarge, Ctrl+Space opens async autocomplete, Ctrl+F opens Find/Replace.",
+			"Material Shader Graph (`material_editor`): Author PBR and custom fragment shaders visually alongside live preview meshes and inspectable shader code; click any material slot in Inspector to jump straight to its graph.",
+			"Lighting & Dual Real-Time GI: Lights default to `ambient = 0.0` (use Scene3D `[Unlit]` or `[FakeLight]` when blocking out dark rooms). Switch between **Screen-Probe Lumen** and **Cascaded SDFGI** backed by a 0.20 m sparse voxel Brickmap, 2-cascade World SDF, 4096x4096 Shadow Atlas, GTAO/DFAO, and wall-occluded SSR + ReflectionProbes.",
+			"Motion & Curve Studio (`haati_motion_studio`): Inspect imported skeletal rigs (`ArmatureDeformedMesh`), edit animation curves, and map humanoid clips onto Control Rig controls regardless of bone naming.",
+			"Spatial Audio Mixer (`haati_audio_mixer`): Mix Master/SFX/Music/Voice buses, tune 3D rolloff attenuation, and enable ray-traced obstacle occlusion + low-pass filtering against scene geometry (reverb DSP planned post-0.1).",
 		},
-		tip = "Both pure .odin and .bodin compile into the exact same native x64 machine code inside hot_cartridge.dll!",
+		tip = "In Inspector, asset dropdowns load thumbnails asynchronously in the background so browsing large texture/mesh libraries never stalls the UI.",
 	},
 	{
-		title    = "6. Overwatch Recorder & TimeScale",
-		subtitle = "Out-of-Process Crash/Spike Flight Recorder & Harmonic Time Layers",
-		keywords = "overwatch recorder crash spike performance corner button timescale slowmo",
+		title    = "6. Wolf Guard V4, Overwatch & Packaging",
+		subtitle = "Proactive Crash Isolation, Privacy-Safe Telemetry & Standalone .pak Export",
+		keywords = "wolf guard overwatch recorder crash hang privacy redaction package pak standalone exe app",
 		bullets  = {
-			"Why Out-of-Process? A crash log only shows the final stack trace. Clicking the red [ Record ] dot in the top-right corner island launches builds/Haati_Overwatch.exe over OS Shared Memory.",
-			"Zero Cost When Off: When stopped, engine telemetry hooks are retracted (0 ns overhead). When active, Overwatch records frame-phase spikes + what you clicked, selected, and hot-swapped right up to any freeze or crash!",
-			"Right-Click the Record Dot: Drop manual bookmark markers or open haati/logs/overwatch/overwatch_latest.md directly in Odin Micro-Studio.",
-			"Harmonic TimeScale: Gameplay scripts read api.get_object_dt(self, raw_dt) so player slow-mo / dive bullet-time scales world projectiles cleanly while keeping responsive player feel.",
+			"Wolf Guard V4 ('Bodyguard, Not Necromancer'): Quarantines faulting editor surfaces in-process, clamps NaN/Inf transforms proactively, and snapshots unsaved scenes asynchronously into a 32 MB double-buffered binary Shared-Memory Vault (`HTWG0004`).",
+			"Overwatch Flight Recorder: Click the red Record dot in the top-right corner to launch out-of-process `builds/Haati_Overwatch.exe`. Captures frame-phase timings, worker thread utilization, and click breadcrumbs with 0 ns cost when stopped.",
+			"Privacy-Redacted Diagnostics: Crash dumps, hang stack traces, and recovery metadata strip host OS user paths (`C:\\Users\\<name>`) to `<engine>/...`, `<project>/...`, or `<user>/...` before writing logs.",
+			"Standalone Packaging (`Package` / `haati package`): Packs your boot scene, project scenes, transitive asset dependencies, and `packages/essentials/*` into a `.pak` archive alongside a standalone player executable (automatically falling back to precompiled `haati.res` when Windows `rc.exe` is absent).",
 		},
-		tip = "Before reproducing a tricky physics spike or crash, click the red Record dot in the top-right corner island first!",
+		tip = "Right-click the Overwatch Record dot to drop manual timeline markers or open `logs/overwatch/overwatch_latest.md` in Odin Micro-Studio.",
 	},
 	{
-		title    = "7. Rubber-Duck Audit & Shortcuts",
-		subtitle = "Workflows Simplified While Writing This Manual + Essential Keybindings",
-		keywords = "rubber duck audit shortcuts hotkeys f1 f7 ctrl click undo",
+		title    = "7. Essential Shortcuts & Quick Reference",
+		subtitle = "Viewport, Blueprint Studio, Odin Micro-Studio & Build CLI Commands",
+		keywords = "shortcuts hotkeys f1 f7 f11 f12 ctrl click shift click undo cli haati.bat haati.sh",
 		bullets  = {
-			"Rubber-Duck Fix #1 (Right-Click Booleans): Selecting 2 CSGs and right-clicking previously showed no Boolean items. Fixed: Scene3D right-click now surfaces Join Brushes, Union, Subtract, and Intersect at the very top.",
-			"Rubber-Duck Fix #2 (Ghost Cutter B): Subtracting B from A previously left B sitting inside the hole, making the cut look broken! Fixed: Booleans now consume Tool B by default (with a 'Keep Tool B' option).",
-			"Rubber-Duck Fix #3 (Split .mhgraph + .odin): Explaining two separate files for one visual script felt redundant. Fixed: .bodin unifies native Odin source + @BODIN_GRAPH_V1 layout in one Git-friendly file.",
-			"Rubber-Duck Fix #4 (Subtract Order & Off-Center Pivots): Added [Move '-' Cuts Last], [Up]/[Down]/[Dup] in the Brush Stack, 'Center Pivot to Geometry', and 'Drop Bottom to Y=0'.",
-			"Essential Keys: [F1] Manual | [F7] Bake & Hot-Swap DLL | [Q/W/E/R] Pick/Move/Rotate/Scale | [F] Frame Selected | [Ctrl+Click] Multi-Select for Booleans | [Ctrl+Wheel] Code Zoom.",
+			"Global & Panels: `[F1]` Manual | `[F7]` VM Compile / Hot Reload | `[Ctrl+1..5]` Scene3D / Game / Inspector / Hierarchy / File Explorer | `[Ctrl+S]` Save | `[Ctrl+Z / Ctrl+Y]` Undo / Redo.",
+			"Scene3D Viewport: `[Q/W/E/R]` Select / Move / Rotate / Scale | `[F]` Frame Selected | `[Ctrl+Click]` Multi-Select for CSG Booleans | Right-Click -> Boolean / Pivot tools.",
+			"Blueprint Studio: `[F12]` Toggle Odin <-> Visual Graph | `[+]` / `[-]` Compound Expand / Collapse in-place | `[Shift+Click]` Expand into free-space pocket | Right-Click canvas -> Add Node.",
+			"Odin Micro-Studio: `[Ctrl+Space]` Autocomplete | `[Ctrl+F]` Find & Replace | `[Ctrl+Wheel]` Smooth Font Zoom | `[F11]` Zen Enlarge | `[Ctrl+Drag]` Drag symbol to Blueprint or reorder code.",
+			"CLI (`haati.bat` / `./haati.sh`): `setup`, `run [--project-hub]`, `check`, `test [--adversarial|--stress]`, `build`, `overwatch`, `package --project=<dir>`, `scene-info <file.scene>`.",
 		},
-		tip = "If any workflow ever takes more than 2 clicks to explain out loud to a rubber duck, simplify the tool rather than lengthening the manual!",
+		tip = "Run `haati.bat check` and `haati.bat test` inside `Haati_Engine/` before tagging a build to verify zero `-vet-unused` warnings and zero allocator leaks.",
 	},
 }
 
@@ -129,10 +130,10 @@ _manual_state: struct {
 
 @(toolbar={zone="right", order=19})
 _toolbar_manual_button :: proc() {
-	if im.Button(icons.ICON_MD_HELP + "###ToolbarManualBtn", _toolbar_button_size(BUTTON_PLAY_TEXT)) {
+	if widgets.icon_button_centered(icons.ICON_MD_HELP, "###ToolbarManualBtn", _toolbar_button_size(BUTTON_PLAY_TEXT)) {
 		wnd.open("engine_manual")
 	}
-	widgets.tooltip("Haati Engine & Game Manual (F1)\nQuick guide to CAD/CSG, Faker Hybrid Destruction, .bodin Blueprints, Odin Studio & Overwatch")
+	widgets.tooltip("Haati Engine & Game Manual (F1)\nQuick guide to Project Hub, CAD/Faker CSG, Blueprint Studio, Odin Micro-Studio, Materials/Audio, Overwatch & Packaging")
 }
 
 @(menu_item={path="Help/Haati Engine & Game Manual", order=0, shortcut="F1"})
@@ -162,7 +163,7 @@ engine_manual_window_draw :: proc() {
 	p := thm.palette()
 
 	// Header & Instant Filter Bar
-	im.TextColored(p.accent, icons.ICON_MD_MENU_BOOK + "  Haati Engine — Simplistic User & Game Construction Manual")
+	im.TextColored(p.accent, icons.ICON_MD_MENU_BOOK + "  Haati Engine v0.1.0-alpha — User & Game Construction Manual")
 	im.SameLine()
 	avail_hdr := im.GetContentRegionAvail().x
 	if avail_hdr > 170 {
@@ -180,7 +181,7 @@ engine_manual_window_draw :: proc() {
 
 	sr := widgets.search_bar(_manual_state.search_buf[:], widgets.Search_Bar_Opts{
 		id    = "##manual_search",
-		hint  = "Filter manual topics (e.g. boolean, .bodin, delegate, using, overwatch, pivot)...",
+		hint  = "Filter manual topics (e.g. boolean, .bodin, expand, hot reload, material, audio, package, overwatch)...",
 		mode  = .Toolbar,
 		width = max(120.0, im.GetContentRegionAvail().x),
 	})
@@ -244,29 +245,49 @@ engine_manual_window_draw :: proc() {
 			im.Separator()
 			im.TextDisabled("Quick Jump:")
 			switch ch_idx {
-			case 0, 1, 2:
+			case 0:
+				if im.Button(fmt.ctprintf("%s Open File Explorer", icons.ICON_MD_FOLDER)) {
+					wnd.open("file_explorer")
+				}
+				im.SameLine()
+				if im.Button(fmt.ctprintf("%s Project Settings", icons.ICON_MD_SETTINGS)) {
+					wnd.open("project_settings")
+				}
+			case 1:
 				if im.Button(fmt.ctprintf("%s Open CAD & CSG Panel", icons.ICON_MD_ARCHITECTURE)) {
 					wnd.open("cad_csg_panel")
 				}
 				im.SameLine()
-				if im.Button(fmt.ctprintf("%s Open Blueprint Studio", icons.ICON_MD_ACCOUNT_TREE)) {
-					wnd.open("mh_visual_script")
+				if im.Button(fmt.ctprintf("%s Macklin Physics Lab", icons.ICON_MD_TUNE)) {
+					wnd.open("physics_sdf_lab")
 				}
-			case 3:
+			case 2:
 				if im.Button(fmt.ctprintf("%s Open Blueprint Studio (.bodin)", icons.ICON_MD_ACCOUNT_TREE)) {
-					wnd.open("mh_visual_script")
+					wnd.open("haati_visual_script")
 				}
 				im.SameLine()
 				if im.Button(fmt.ctprintf("%s Open Input Manager", icons.ICON_MD_KEYBOARD)) {
 					wnd.open("input_manager")
 				}
-			case 4:
+			case 3:
 				if im.Button(fmt.ctprintf("%s Open Odin Micro-Studio", icons.ICON_MD_CODE)) {
 					wnd.open("odin_micro_studio")
 				}
 				im.SameLine()
-				if im.Button(fmt.ctprintf("%s Hot-Swap Cartridge (F7)", icons.ICON_MD_PLAY_ARROW)) {
-					engine.hot_cartridge_trigger_async_build(true)
+				if im.Button(fmt.ctprintf("%s Hot Reload / Rebuild (F7)", icons.ICON_MD_PLAY_ARROW)) {
+					trigger_unified_hot_swap()
+				}
+			case 4:
+				if im.Button(fmt.ctprintf("%s Material Shader Graph", icons.ICON_MD_PALETTE)) {
+					wnd.open("material_editor")
+				}
+				im.SameLine()
+				if im.Button(fmt.ctprintf("%s Audio Mixer", icons.ICON_MD_VOLUME_UP)) {
+					wnd.open("haati_audio_mixer")
+				}
+				im.SameLine()
+				if im.Button(fmt.ctprintf("%s Motion & Curve Studio", icons.ICON_MD_MOVIE)) {
+					wnd.open("haati_motion_studio")
 				}
 			case 5, 6:
 				if im.Button(fmt.ctprintf("%s Toggle Overwatch Recorder", icons.ICON_MD_RECORD)) {
@@ -278,7 +299,7 @@ engine_manual_window_draw :: proc() {
 				}
 				im.SameLine()
 				if im.Button(fmt.ctprintf("%s Open Blueprint Studio", icons.ICON_MD_ACCOUNT_TREE)) {
-					wnd.open("mh_visual_script")
+					wnd.open("haati_visual_script")
 				}
 			}
 		}

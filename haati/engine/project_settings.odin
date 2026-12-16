@@ -41,60 +41,61 @@ project_settings_set_tiered_mode :: proc(enabled: bool) {
     _tiers_force_enabled = enabled
 }
 
+@(private = "file")
+_ps_alloc :: #force_inline proc() -> runtime.Allocator {
+    return runtime.default_allocator()
+}
+
 // Configures isolated custom directories for unit testing the 3-tier cascade without
 // touching real `Haati_Engine/UserSettings` or `ProjectSettings`. Pass `""` to reset.
 project_settings_set_dirs_for_test :: proc(eng_dir, proj_dir: string) {
-    prev := context.allocator
-    context.allocator = runtime.default_allocator()
-    defer context.allocator = prev
+    alloc := _ps_alloc()
     if _test_engine_dir != "" {
-        delete(_test_engine_dir)
+        delete(_test_engine_dir, alloc)
         _test_engine_dir = ""
     }
     if _test_project_dir != "" {
-        delete(_test_project_dir)
+        delete(_test_project_dir, alloc)
         _test_project_dir = ""
     }
-    if eng_dir != "" do _test_engine_dir = strings.clone(eng_dir)
-    if proj_dir != "" do _test_project_dir = strings.clone(proj_dir)
+    if eng_dir != "" do _test_engine_dir = strings.clone(eng_dir, alloc)
+    if proj_dir != "" do _test_project_dir = strings.clone(proj_dir, alloc)
 }
 
 project_settings_shutdown :: proc() {
-    prev := context.allocator
-    context.allocator = runtime.default_allocator()
-    defer context.allocator = prev
+    alloc := _ps_alloc()
     for k, v in _factory_backdrop_json {
-        delete(k)
-        delete(v)
+        delete(k, alloc)
+        delete(v, alloc)
     }
     delete(_factory_backdrop_json)
     _factory_backdrop_json = nil
 
     for k, v in _engine_tier_json {
-        delete(k)
-        delete(v)
+        delete(k, alloc)
+        delete(v, alloc)
     }
     delete(_engine_tier_json)
     _engine_tier_json = nil
 
     for tab_k, fields in _project_overrides {
         for fk, fv in fields {
-            delete(fk)
-            delete(fv)
+            delete(fk, alloc)
+            delete(fv, alloc)
         }
         delete(fields)
-        delete(tab_k)
+        delete(tab_k, alloc)
     }
     delete(_project_overrides)
     _project_overrides = nil
     _overrides_loaded = false
 
     if _test_engine_dir != "" {
-        delete(_test_engine_dir)
+        delete(_test_engine_dir, alloc)
         _test_engine_dir = ""
     }
     if _test_project_dir != "" {
-        delete(_test_project_dir)
+        delete(_test_project_dir, alloc)
         _test_project_dir = ""
     }
     _tiers_force_enabled = false
@@ -108,9 +109,23 @@ _use_tiers :: proc() -> bool {
     return _tiers_force_enabled || application_is_editor()
 }
 
+// Returns true for pure per-user Editor UI / tooling tabs that live strictly in
+// Tier 2 (`UserSettings/EngineSettings/<slug>.json`) and must NEVER accept per-project
+// `[P]` overrides or be mirrored into git-tracked `<project>/ProjectSettings/`.
+project_settings_is_editor_only_tab :: proc(name: string) -> bool {
+    switch name {
+    case "Editor & Appearance", "Code & Script IDE", "File Explorer", "Editor Visuals", "MCP":
+        return true
+    }
+    return false
+}
+
 // Returns the slug filename stem for `name` (e.g. "Physics 2D" -> "physics_2d").
 project_settings_slug :: proc(name: string, allocator := context.temp_allocator) -> string {
-    slug, _ := strings.replace_all(strings.to_lower(name, context.temp_allocator), " ", "_", allocator)
+    slug, was_alloc := strings.replace_all(strings.to_lower(name, context.temp_allocator), " ", "_", allocator)
+    if !was_alloc {
+        slug = strings.clone(slug, allocator)
+    }
     return slug
 }
 
@@ -180,10 +195,7 @@ _write_canonical_obj :: proc(path: string, obj: json.Object) -> bool {
 @(private = "file")
 _parse_json_obj :: proc(bytes: []byte, allocator := context.temp_allocator) -> (json.Object, bool) {
     if len(bytes) == 0 do return nil, false
-    prev := context.allocator
-    context.allocator = allocator
-    defer context.allocator = prev
-    v, err := json.parse(bytes, .JSON, true)
+    v, err := json.parse(bytes, .JSON, true, allocator)
     if err != nil do return nil, false
     obj, is_obj := v.(json.Object)
     return obj, is_obj
@@ -191,19 +203,17 @@ _parse_json_obj :: proc(bytes: []byte, allocator := context.temp_allocator) -> (
 
 @(private = "file")
 _set_cached_json :: proc(m: ^map[string][]byte, key: string, bytes: []byte) {
-    prev := context.allocator
-    context.allocator = runtime.default_allocator()
-    defer context.allocator = prev
+    alloc := _ps_alloc()
     if m^ == nil {
-        m^ = make(map[string][]byte)
+        m^ = make(map[string][]byte, alloc)
     }
-    cpy := make([]byte, len(bytes))
+    cpy := make([]byte, len(bytes), alloc)
     copy(cpy, bytes)
     if existing, has := m^[key]; has {
-        delete(existing)
+        delete(existing, alloc)
         m^[key] = cpy
     } else {
-        m^[strings.clone(key)] = cpy
+        m^[strings.clone(key, alloc)] = cpy
     }
 }
 
@@ -213,11 +223,9 @@ _ensure_overrides_loaded :: proc() {
     _ = async_io_flush()
     _overrides_loaded = true
 
-    prev := context.allocator
-    context.allocator = runtime.default_allocator()
-    defer context.allocator = prev
+    alloc := _ps_alloc()
     if _project_overrides == nil {
-        _project_overrides = make(map[string]map[string][]byte)
+        _project_overrides = make(map[string]map[string][]byte, alloc)
     }
 
     ovr_path := _overrides_file_path(context.temp_allocator)
@@ -230,18 +238,18 @@ _ensure_overrides_loaded :: proc() {
     for tab_name, tab_val in root_obj {
         fields_obj, is_obj := tab_val.(json.Object)
         if !is_obj || len(fields_obj) == 0 do continue
-        fmap := make(map[string][]byte)
+        fmap := make(map[string][]byte, alloc)
         for fname, fval in fields_obj {
             opts := json.Marshal_Options{spec = .JSON, sort_maps_by_key = true}
             if raw_f, merr := json.marshal(fval, opts, context.temp_allocator); merr == nil {
                 canon := json_canonicalize_floats(raw_f, context.temp_allocator)
-                fc := make([]byte, len(canon))
+                fc := make([]byte, len(canon), alloc)
                 copy(fc, canon)
-                fmap[strings.clone(fname)] = fc
+                fmap[strings.clone(fname, alloc)] = fc
             }
         }
         if len(fmap) > 0 {
-            _project_overrides[strings.clone(tab_name)] = fmap
+            _project_overrides[strings.clone(tab_name, alloc)] = fmap
         } else {
             delete(fmap)
         }
@@ -249,7 +257,19 @@ _ensure_overrides_loaded :: proc() {
 }
 
 @(private = "file")
+_can_write_project_settings_dir :: proc(pdir: string) -> bool {
+    if _test_project_dir != "" do return true
+    if is_project_hub_startup() do return false
+    if has_active_project() do return true
+    return os.is_dir(pdir) && !path_is_readonly_engine_asset(pdir)
+}
+
+@(private = "file")
 _save_overrides_file :: proc() -> bool {
+    pdir := _project_dir_resolved(context.temp_allocator)
+    if !_can_write_project_settings_dir(pdir) {
+        return false
+    }
     _ensure_overrides_loaded()
     ovr_path := _overrides_file_path(context.temp_allocator)
 
@@ -270,10 +290,7 @@ _save_overrides_file :: proc() -> bool {
         if len(fields) == 0 do continue
         fobj := make(json.Object, context.temp_allocator)
         for fname, fbytes in fields {
-            prev := context.allocator
-            context.allocator = context.temp_allocator
-            v, err := json.parse(fbytes, .JSON, true)
-            context.allocator = prev
+            v, err := json.parse(fbytes, .JSON, true, context.temp_allocator)
             if err == nil {
                 fobj[fname] = v
             }
@@ -320,10 +337,7 @@ _apply_overrides_for_tab :: proc(name: string, v: ^$T) -> bool {
     if !has_ovr || len(ovr_fields) == 0 do return false
     patch_obj := make(json.Object, context.temp_allocator)
     for fname, fbytes in ovr_fields {
-        prev := context.allocator
-        context.allocator = context.temp_allocator
-        parsed_val, perr := json.parse(fbytes, .JSON, true)
-        context.allocator = prev
+        parsed_val, perr := json.parse(fbytes, .JSON, true, context.temp_allocator)
         if perr == nil {
             patch_obj[fname] = parsed_val
         }
@@ -354,15 +368,12 @@ project_settings_file :: proc(name: string) -> string {
 // running inside the editor / tiered mode); standalone binaries load ProjectSettings/<slug>.json.
 project_settings_load :: proc(name: string, v: ^$T) -> bool {
     if v == nil do return false
-    {
-        prev_alloc := context.allocator
-        context.allocator = runtime.default_allocator()
-        register_pointer_type(T)
-        context.allocator = prev_alloc
-    }
+    register_pointer_type(T)
+    is_editor_only := project_settings_is_editor_only_tab(name)
     if !_use_tiers() {
-        loaded := _settings_load_in(_project_dir_resolved(context.temp_allocator), name, v)
-        if _apply_overrides_for_tab(name, v) {
+        dir := engine_settings_dir(context.temp_allocator) if is_editor_only else _project_dir_resolved(context.temp_allocator)
+        loaded := _settings_load_in(dir, name, v)
+        if !is_editor_only && _apply_overrides_for_tab(name, v) {
             loaded = true
         }
         return loaded
@@ -389,7 +400,7 @@ project_settings_load :: proc(name: string, v: ^$T) -> bool {
                 tier2_bytes = lb
                 rerr = nil
                 _ = os.make_directory_all(eng_dir)
-                _ = os.write_entire_file(eng_file, tier2_bytes)
+                _ = os_write_file_atomic(eng_file, tier2_bytes)
                 break
             }
         }
@@ -402,7 +413,7 @@ project_settings_load :: proc(name: string, v: ^$T) -> bool {
         }
     }
 
-    if _apply_overrides_for_tab(name, v) {
+    if !is_editor_only && _apply_overrides_for_tab(name, v) {
         loaded_any = true
     }
     return loaded_any
@@ -412,12 +423,16 @@ project_settings_load :: proc(name: string, v: ^$T) -> bool {
 // Tier 3 `project_overrides.json`, and mirrors resolved values to `ProjectSettings/<slug>.json`.
 project_settings_save :: proc(name: string, ptr: rawptr, tid: typeid) -> bool {
     if ptr == nil || tid == nil do return false
+    is_editor_only := project_settings_is_editor_only_tab(name)
     if !_use_tiers() {
-        return _settings_save_in(_project_dir_resolved(context.temp_allocator), name, ptr, tid)
+        dir := engine_settings_dir(context.temp_allocator) if is_editor_only else _project_dir_resolved(context.temp_allocator)
+        return _settings_save_in(dir, name, ptr, tid)
     }
 
     project_settings_register_backdrop(name, ptr, tid)
-    _ensure_overrides_loaded()
+    if !is_editor_only {
+        _ensure_overrides_loaded()
+    }
 
     cur_bytes, ok := _marshal_canonical_any(ptr, tid, context.temp_allocator)
     if !ok do return false
@@ -441,6 +456,7 @@ project_settings_save :: proc(name: string, ptr: rawptr, tid: typeid) -> bool {
     }
 
     ovr_fields, has_ovr := &_project_overrides[name]
+    if is_editor_only do has_ovr = false
     ovr_dirty := false
     for fname, cur_val in cur_obj {
         if has_ovr && (fname in ovr_fields^) {
@@ -448,17 +464,15 @@ project_settings_save :: proc(name: string, ptr: rawptr, tid: typeid) -> bool {
             if raw_f, merr := json.marshal(cur_val, opts, context.temp_allocator); merr == nil {
                 canon := json_canonicalize_floats(raw_f, context.temp_allocator)
                 if existing, ok_e := ovr_fields^[fname]; !ok_e || !slice.equal(existing, canon) {
-                    prev := context.allocator
-                    context.allocator = runtime.default_allocator()
-                    if ok_e do delete(existing)
-                    ncpy := make([]byte, len(canon))
+                    alloc := _ps_alloc()
+                    if ok_e do delete(existing, alloc)
+                    ncpy := make([]byte, len(canon), alloc)
                     copy(ncpy, canon)
                     if !ok_e {
-                        ovr_fields^[strings.clone(fname)] = ncpy
+                        ovr_fields^[strings.clone(fname, alloc)] = ncpy
                     } else {
                         ovr_fields^[fname] = ncpy
                     }
-                    context.allocator = prev
                     ovr_dirty = true
                 }
             }
@@ -467,26 +481,40 @@ project_settings_save :: proc(name: string, ptr: rawptr, tid: typeid) -> bool {
         }
     }
 
+    all_ok := true
     if t2_bytes, t2_ok := _marshal_json_obj_canonical(tier2_obj, context.temp_allocator); t2_ok {
-        _set_cached_json(&_engine_tier_json, name, t2_bytes)
-        _ = os.write_entire_file(eng_file, t2_bytes)
+        if os_write_file_atomic(eng_file, t2_bytes) {
+            _set_cached_json(&_engine_tier_json, name, t2_bytes)
+        } else {
+            all_ok = false
+        }
+    } else {
+        all_ok = false
     }
 
     if ovr_dirty {
-        _ = _save_overrides_file()
+        if !_save_overrides_file() {
+            all_ok = false
+        }
     }
 
     // Always keep resolved ProjectSettings/<slug>.json up to date for standalone builds when
-    // either ProjectSettings/ already exists, an active project is open, or test project dir is set.
-    pdir := _project_dir_resolved(context.temp_allocator)
-    if _test_project_dir != "" || has_active_project() || os.is_dir(pdir) {
-        _ = os.make_directory_all(pdir)
-        _ = os.write_entire_file(_settings_file_in(pdir, name), cur_bytes)
+    // either ProjectSettings/ already exists, an active project is open, or test project dir is set —
+    // EXCEPT for pure per-user Editor UI tabs, which stay strictly in UserSettings/EngineSettings/.
+    if !is_editor_only {
+        pdir := _project_dir_resolved(context.temp_allocator)
+        if _can_write_project_settings_dir(pdir) {
+            _ = os.make_directory_all(pdir)
+            if !os_write_file_atomic(_settings_file_in(pdir, name), cur_bytes) {
+                all_ok = false
+            }
+        }
     }
-    return true
+    return all_ok
 }
 
 project_settings_has_field_override :: proc(tab_name, field_name: string) -> bool {
+    if project_settings_is_editor_only_tab(tab_name) do return false
     _ensure_overrides_loaded()
     fields, has := _project_overrides[tab_name]
     if !has do return false
@@ -494,6 +522,7 @@ project_settings_has_field_override :: proc(tab_name, field_name: string) -> boo
 }
 
 project_settings_tab_override_count :: proc(tab_name: string) -> int {
+    if project_settings_is_editor_only_tab(tab_name) do return 0
     _ensure_overrides_loaded()
     fields, has := _project_overrides[tab_name]
     if !has do return 0
@@ -537,10 +566,13 @@ _apply_single_field_json :: proc(ptr: rawptr, tid: typeid, field_name: string, v
 
 project_settings_set_field_override :: proc(tab_name, field_name: string, enabled: bool, ptr: rawptr, tid: typeid) -> bool {
     if tab_name == "" || field_name == "" || ptr == nil || tid == nil do return false
+    if project_settings_is_editor_only_tab(tab_name) && enabled do return false
+    pdir := _project_dir_resolved(context.temp_allocator)
+    if !_can_write_project_settings_dir(pdir) do return false
     project_settings_register_backdrop(tab_name, ptr, tid)
     _ensure_overrides_loaded()
 
-    prev := context.allocator
+    alloc := _ps_alloc()
     if enabled {
         cur_bytes, ok := _marshal_canonical_any(ptr, tid, context.temp_allocator)
         if !ok do return false
@@ -553,52 +585,49 @@ project_settings_set_field_override :: proc(tab_name, field_name: string, enable
         if merr != nil do return false
         canon := json_canonicalize_floats(raw_f, context.temp_allocator)
 
-        context.allocator = runtime.default_allocator()
         fmap, has_tab := _project_overrides[tab_name]
         if !has_tab {
-            fmap = make(map[string][]byte)
+            fmap = make(map[string][]byte, alloc)
         }
         if old_b, has_k := fmap[field_name]; has_k {
-            delete(old_b)
+            delete(old_b, alloc)
         }
-        fc := make([]byte, len(canon))
+        fc := make([]byte, len(canon), alloc)
         copy(fc, canon)
         if field_name in fmap {
             fmap[field_name] = fc
         } else {
-            fmap[strings.clone(field_name)] = fc
+            fmap[strings.clone(field_name, alloc)] = fc
         }
         if has_tab {
             _project_overrides[tab_name] = fmap
         } else {
-            _project_overrides[strings.clone(tab_name)] = fmap
+            _project_overrides[strings.clone(tab_name, alloc)] = fmap
         }
-        context.allocator = prev
 
-        _ = _save_overrides_file()
-        pdir := _project_dir_resolved(context.temp_allocator)
-        if _test_project_dir != "" || has_active_project() || os.is_dir(pdir) {
+        write_ok := _save_overrides_file()
+        if write_ok && _can_write_project_settings_dir(pdir) {
             _ = os.make_directory_all(pdir)
-            _ = os.write_entire_file(_settings_file_in(pdir, tab_name), cur_bytes)
+            if !os_write_file_atomic(_settings_file_in(pdir, tab_name), cur_bytes) {
+                write_ok = false
+            }
         }
-        return true
+        return write_ok
     } else {
-        context.allocator = runtime.default_allocator()
         if fmap, has_tab := &_project_overrides[tab_name]; has_tab {
             if field_name in fmap {
                 old_k, old_v := delete_key(fmap, field_name)
-                delete(old_k)
-                delete(old_v)
+                delete(old_k, alloc)
+                delete(old_v, alloc)
             }
             if len(fmap^) == 0 {
                 delete(fmap^)
                 if tab_name in _project_overrides {
                     tk, _ := delete_key(&_project_overrides, tab_name)
-                    delete(tk)
+                    delete(tk, alloc)
                 }
             }
         }
-        context.allocator = prev
 
         // Restore live struct field back to Tier 2 Engine Setting (or Factory Backdrop).
         base_bytes: []byte
@@ -612,8 +641,9 @@ project_settings_set_field_override :: proc(tab_name, field_name: string, enable
                 _ = _apply_single_field_json(ptr, tid, field_name, val)
             }
         }
-        _ = _save_overrides_file()
-        return project_settings_save(tab_name, ptr, tid)
+        ovr_ok := _save_overrides_file()
+        save_ok := project_settings_save(tab_name, ptr, tid)
+        return ovr_ok && save_ok
     }
 }
 
@@ -633,18 +663,16 @@ project_settings_reset_tab_to_defaults :: proc(tab_name: string, ptr: rawptr, ti
     if ptr == nil || tid == nil do return false
     _ensure_overrides_loaded()
     if clear_overrides {
-        prev := context.allocator
-        context.allocator = runtime.default_allocator()
+        alloc := _ps_alloc()
         if tab_name in _project_overrides {
             tk, fmap := delete_key(&_project_overrides, tab_name)
             for fk, fv in fmap {
-                delete(fk)
-                delete(fv)
+                delete(fk, alloc)
+                delete(fv, alloc)
             }
             delete(fmap)
-            delete(tk)
+            delete(tk, alloc)
         }
-        context.allocator = prev
         _ = _save_overrides_file()
     }
     if fb, has_fb := _factory_backdrop_json[tab_name]; has_fb {
@@ -652,10 +680,7 @@ project_settings_reset_tab_to_defaults :: proc(tab_name: string, ptr: rawptr, ti
             if !clear_overrides {
                 if ovr_fields, has_ovr := _project_overrides[tab_name]; has_ovr {
                     for fname, fbytes in ovr_fields {
-                        prev := context.allocator
-                        context.allocator = context.temp_allocator
-                        parsed_val, perr := json.parse(fbytes, .JSON, true)
-                        context.allocator = prev
+                        parsed_val, perr := json.parse(fbytes, .JSON, true, context.temp_allocator)
                         if perr == nil {
                             def_obj[fname] = parsed_val
                         }

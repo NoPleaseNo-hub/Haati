@@ -32,6 +32,14 @@ Draw_Proc :: proc()
 // Optional callback wired by editor root to jump to a faulted panel's Odin source.
 on_jump_to_fault_hook: proc(file: string, line: int)
 
+// Optional callback wired by editor root to abort any CPU-open gfx pass after a
+// WolfGuard sandbox `longjmp` unwound past `gfx.pass_end()`.
+on_surface_fault_cleanup_hook: proc()
+
+// Optional close-guard hook: called when the user clicks a registered window's `[X]` button.
+// Return `false` to cancel the immediate close (e.g., to prompt for unsaved script tabs).
+on_window_closing_hook: proc(id: string) -> bool
+
 _Registered :: struct {
 	id:           string,  // stable handle from the attribute
 	plain_title:  string,  // the title as declared, without icon or id
@@ -106,6 +114,9 @@ register :: proc(id: string, title: string, icon: string, draw: Draw_Proc, width
 			return
 		}
 	}
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
 	append(&_registry, _Registered{
 		id           = id,
 		plain_title  = title,
@@ -152,6 +163,9 @@ open_ids :: proc(allocator := context.temp_allocator) -> []string {
 // Reopen the windows named by a previous open_ids — unknown ids (a package
 // that is no longer installed) are skipped quietly, unlike `open`.
 open_saved :: proc(ids: []string) {
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
 	for id in ids {
 		resolved_id := id == "editor_defaults" ? "project_settings" : id
 		for &r, ri in _registry {
@@ -160,6 +174,30 @@ open_saved :: proc(ids: []string) {
 			for &e in _open_windows do if e.reg == ri do already = true
 			if !already do append(&_open_windows, _Open{reg = ri, open = true})
 			break
+		}
+	}
+}
+
+@(private = "file")
+_last_focused_window_id: string
+
+// Most recently focused registered window id (for seamless relaunch/restart focus restoration).
+last_focused_id :: proc() -> string {
+	return _last_focused_window_id
+}
+
+// Requests focus on a currently open registered window by id (no-op if closed/unknown).
+focus_id :: proc(id: string) {
+	if id == "" do return
+	for &r, ri in _registry {
+		if r.id == id {
+			for &e in _open_windows {
+				if e.reg == ri && e.open {
+					_focus_request = ri
+					return
+				}
+			}
+			return
 		}
 	}
 }
@@ -257,6 +295,11 @@ get_main_scale :: proc() -> f32 {
 
 set_main_scale :: proc(scale: f32) {
 	main_scale = math.clamp(scale, 0.6, 2.5)
+	thm.set_ui_scale(main_scale)
+}
+
+sync_main_scale :: proc() {
+	thm.set_ui_scale(main_scale)
 }
 
 get_window_scale :: proc(id: string) -> f32 {
@@ -267,21 +310,33 @@ get_window_scale :: proc(id: string) -> f32 {
 }
 
 set_window_scale :: proc(id: string, scale: f32) {
+	if id == "" do return
+	def_alloc := runtime.default_allocator()
 	if _window_scales == nil {
-		_window_scales = make(map[string]f32)
+		_window_scales = make(map[string]f32, 8, def_alloc)
 	}
-	_window_scales[id] = math.clamp(scale, 0.6, 2.5)
+	clamped := math.clamp(scale, 0.6, 2.5)
+	if id in _window_scales {
+		_window_scales[id] = clamped
+	} else {
+		_window_scales[strings.clone(id, def_alloc)] = clamped
+	}
 }
 
 reset_window_scale :: proc(id: string) {
 	if _window_scales != nil {
-		delete_key(&_window_scales, id)
+		if k, _ := delete_key(&_window_scales, id); len(k) > 0 {
+			delete(k, runtime.default_allocator())
+		}
 	}
 }
 
 reset_all_scales :: proc() {
 	main_scale = 1.0
 	if _window_scales != nil {
+		for k in _window_scales {
+			delete(k, runtime.default_allocator())
+		}
 		clear(&_window_scales)
 	}
 }
@@ -295,13 +350,18 @@ get_all_window_scales :: proc(allocator := context.temp_allocator) -> map[string
 }
 
 set_all_window_scales :: proc(scales: map[string]f32) {
+	def_alloc := runtime.default_allocator()
 	if _window_scales == nil {
-		_window_scales = make(map[string]f32)
+		_window_scales = make(map[string]f32, 8, def_alloc)
+	} else {
+		for k in _window_scales {
+			delete(k, def_alloc)
+		}
+		clear(&_window_scales)
 	}
-	clear(&_window_scales)
 	for k, v in scales {
 		if v > 0.01 {
-			_window_scales[strings.clone(k)] = v
+			_window_scales[strings.clone(k, def_alloc)] = v
 		}
 	}
 }
@@ -344,6 +404,7 @@ Text_Dialog_Opts :: struct {
 
 Rename_Dialog :: struct {
 	open:             bool,
+	wants_popup:      bool,
 	title:            string,
 	prompt:           string,
 	confirm_label:    string,
@@ -383,6 +444,7 @@ show_text_input_dialog :: proc(opts: Text_Dialog_Opts) {
 	defer context.allocator = prev
 	_active_rename = Rename_Dialog{
 		open             = true,
+		wants_popup      = true,
 		title            = strings.clone(opts.title),
 		prompt           = strings.clone(len(opts.prompt) > 0 ? opts.prompt : "New Name:"),
 		confirm_label    = strings.clone(len(opts.confirm_label) > 0 ? opts.confirm_label : "Apply"),
@@ -398,6 +460,11 @@ show_text_input_dialog :: proc(opts: Text_Dialog_Opts) {
 	if copy_len > 0 do copy(_active_rename.buffer[:], name_bytes[:copy_len])
 }
 
+// Returns true while the centralized root Rename / Save-As modal dialog is active.
+is_rename_dialog_open :: proc() -> bool {
+	return _active_rename.open
+}
+
 show_rename_dialog :: proc(title: string, current_name: string, on_apply: proc(string), on_cancel: proc() = nil) {
 	show_text_input_dialog(Text_Dialog_Opts{
 		title        = title,
@@ -408,18 +475,20 @@ show_rename_dialog :: proc(title: string, current_name: string, on_apply: proc(s
 }
 
 close_rename_dialog :: proc() {
-	if _active_rename.open {
-		prev := context.allocator
-		context.allocator = runtime.default_allocator()
-		defer context.allocator = prev
-		delete(_active_rename.title)
-		delete(_active_rename.prompt)
-		delete(_active_rename.confirm_label)
-		delete(_active_rename.cancel_label)
-		_active_rename.open = false
-		_active_rename.on_apply = nil
-		_active_rename.on_cancel = nil
-	}
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+	if len(_active_rename.title) > 0         do delete(_active_rename.title)
+	if len(_active_rename.prompt) > 0        do delete(_active_rename.prompt)
+	if len(_active_rename.confirm_label) > 0 do delete(_active_rename.confirm_label)
+	if len(_active_rename.cancel_label) > 0  do delete(_active_rename.cancel_label)
+	_active_rename.title         = ""
+	_active_rename.prompt        = ""
+	_active_rename.confirm_label = ""
+	_active_rename.cancel_label  = ""
+	_active_rename.open          = false
+	_active_rename.on_apply      = nil
+	_active_rename.on_cancel     = nil
 }
 
 @(private = "file")
@@ -459,10 +528,10 @@ _rename_input_callback :: proc "c" (data: ^im.InputTextCallbackData) -> i32 {
 
 Window_Zoom_Handler :: proc(wheel_delta: f32, reset_to_default: bool)
 
-@(private = "file") _custom_zoom_handlers: map[string]Window_Zoom_Handler
-@(private = "file") _zoom_hud_window_id:   string
-@(private = "file") _zoom_hud_label_buf:   [64]u8
-@(private = "file") _zoom_hud_until_sec:   f64
+@(private = "file") _custom_zoom_handlers:   map[string]Window_Zoom_Handler
+@(private = "file") _zoom_hud_window_id_buf: [128]u8
+@(private = "file") _zoom_hud_label_buf:     [64]u8
+@(private = "file") _zoom_hud_until_sec:     f64
 
 register_window_zoom_handler :: proc(id: string, handler: Window_Zoom_Handler) {
 	if id == "" do return
@@ -480,7 +549,7 @@ register_window_zoom_handler :: proc(id: string, handler: Window_Zoom_Handler) {
 }
 
 notify_zoom_hud :: proc(id: string, scale: f32, custom_label := "") {
-	_zoom_hud_window_id = id
+	widgets.buf_set(_zoom_hud_window_id_buf[:], id)
 	lbl := custom_label != "" ? custom_label : fmt.tprintf("Zoom: %.0f%%  (Ctrl+0)", math.round(scale * 100.0))
 	widgets.buf_set(_zoom_hud_label_buf[:], lbl)
 	if im.GetCurrentContext() != nil {
@@ -518,7 +587,7 @@ uses_independent_pane_zoom :: proc(id: string) -> bool {
 		return true
 	}
 	return id == "odin_micro_studio" ||
-	       id == "mh_visual_script" ||
+	       id == "haati_visual_script" ||
 	       id == "file_explorer" ||
 	       id == "material_editor" ||
 	       id == "sequencer" ||
@@ -534,11 +603,12 @@ Window_Zoom_Scope :: struct {
 	id:            string,
 	has_per_scale: bool,
 	has_eff_scale: bool,
+	scroll_step:   widgets.Scroll_Zoom_Step_Scope,
 }
 
 @(private = "file")
 _draw_zoom_hud_if_active :: proc(id: string) {
-	if id == "" || _zoom_hud_window_id != id do return
+	if id == "" || widgets.buf_str(_zoom_hud_window_id_buf[:]) != id do return
 	now := im.GetTime()
 	rem := _zoom_hud_until_sec - now
 	if rem <= 0 do return
@@ -567,6 +637,7 @@ _draw_zoom_hud_if_active :: proc(id: string) {
 }
 
 end_window_zoom :: proc(scope: Window_Zoom_Scope) {
+	widgets.scroll_zoom_pop_step(scope.scroll_step)
 	if scope.has_eff_scale {
 		im.PopStyleVar(5)
 	}
@@ -590,44 +661,48 @@ scoped_window_zoom :: proc(title_or_id: cstring) -> Window_Zoom_Scope {
 			if reset || delta != 0 {
 				handler(delta, reset)
 			}
-			return Window_Zoom_Scope{id = id}
+			return Window_Zoom_Scope{id = id, scroll_step = widgets.scroll_zoom_push_step(1.0, 1.0)}
 		}
 	}
 
 	indep_zoom := uses_independent_pane_zoom(id)
+	zoom_old := f32(1.0)
+	zoom_new := f32(1.0)
 	if !indep_zoom {
 		delta, reset := consume_ctrl_wheel(hovered, focused, 0.06)
 		if reset {
+			zoom_old = get_window_scale(id)
+			zoom_new = 1.0
 			reset_window_scale(id)
 			notify_zoom_hud(id, 1.0)
+			widgets.apply_mouse_anchored_scroll_zoom(zoom_old, zoom_new)
 		} else if delta != 0 {
-			curr := get_window_scale(id)
-			new_scale := math.clamp(curr + delta, 0.6, 2.5)
-			set_window_scale(id, new_scale)
-			notify_zoom_hud(id, new_scale)
+			zoom_old = get_window_scale(id)
+			zoom_new = math.clamp(zoom_old + delta, 0.6, 2.5)
+			set_window_scale(id, zoom_new)
+			notify_zoom_hud(id, zoom_new)
+			widgets.apply_mouse_anchored_scroll_zoom(zoom_old, zoom_new)
 		}
 	}
+	scroll_step := widgets.scroll_zoom_push_step(zoom_old, zoom_new)
 
 	per_scale := indep_zoom ? f32(1.0) : get_window_scale(id)
-	eff_scale := indep_zoom ? get_main_scale() : get_effective_scale(id)
 	has_per_scale := abs(per_scale - 1.0) > 0.01
-	has_eff_scale := abs(eff_scale - 1.0) > 0.01
 
 	st := im.GetStyle()
 	if has_per_scale {
 		im.PushFontFloat(nil, st.FontSizeBase * per_scale)
-	}
-	if has_eff_scale {
-		im.PushStyleVarImVec2(.FramePadding, {st.FramePadding.x * eff_scale, st.FramePadding.y * eff_scale})
-		im.PushStyleVarImVec2(.ItemSpacing, {st.ItemSpacing.x * eff_scale, st.ItemSpacing.y * eff_scale})
-		im.PushStyleVarImVec2(.ItemInnerSpacing, {st.ItemInnerSpacing.x * eff_scale, st.ItemInnerSpacing.y * eff_scale})
-		im.PushStyleVarImVec2(.CellPadding, {st.CellPadding.x * eff_scale, st.CellPadding.y * eff_scale})
-		im.PushStyleVar(.IndentSpacing, st.IndentSpacing * eff_scale)
+		im.PushStyleVarImVec2(.FramePadding, {st.FramePadding.x * per_scale, st.FramePadding.y * per_scale})
+		im.PushStyleVarImVec2(.ItemSpacing, {st.ItemSpacing.x * per_scale, st.ItemSpacing.y * per_scale})
+		im.PushStyleVarImVec2(.ItemInnerSpacing, {st.ItemInnerSpacing.x * per_scale, st.ItemInnerSpacing.y * per_scale})
+		im.PushStyleVarImVec2(.CellPadding, {st.CellPadding.x * per_scale, st.CellPadding.y * per_scale})
+		im.PushStyleVar(.IndentSpacing, st.IndentSpacing * per_scale)
 	}
 	return Window_Zoom_Scope{
 		id            = id,
 		has_per_scale = has_per_scale,
-		has_eff_scale = has_eff_scale,
+		has_eff_scale = has_per_scale,
+		scroll_step   = scroll_step,
 	}
 }
 
@@ -678,9 +753,10 @@ _find_or_add_guarded_surface :: proc(id: string, label: string) -> ^_Guarded_Sur
 	if _guarded_surface_count >= MAX_GUARDED_SURFACES do return nil
 	s := &_guarded_surfaces[_guarded_surface_count]
 	_guarded_surface_count += 1
+	def_alloc := runtime.default_allocator()
 	s^ = _Guarded_Surface{
-		id    = id,
-		label = label != "" ? label : id,
+		id    = strings.clone(id, def_alloc),
+		label = strings.clone(label != "" ? label : id, def_alloc),
 	}
 	return s
 }
@@ -774,6 +850,7 @@ run_guarded_surface :: proc(id: string, title: cstring, fn: Draw_Proc, draw_reco
 	}
 	if !draw_ok {
 		_recover_imgui_error_state(&err_state)
+		if on_surface_fault_cleanup_hook != nil do on_surface_fault_cleanup_hook()
 		if surf != nil {
 			surf.faulted    = true
 			surf.fault_hits += 1
@@ -847,19 +924,25 @@ jump_to_fault :: proc(file: string, line: int) {
 
 // One call per editor frame, after the built-in views. Removal happens here,
 // the frame after the close button flips `open`.
+// Iterates forward so saved `open_ids()` order matches draw/Z-order identically across relaunches.
 draw_all :: proc() {
-	for i := len(_open_windows) - 1; i >= 0; i -= 1 {
-		e := &_open_windows[i]
-		if !e.open {
-			push_closed(_registry[e.reg].id)
-			ordered_remove(&_open_windows, i)
-			continue
+	for i := 0; i < len(_open_windows); {
+		win_reg := _open_windows[i].reg
+		if !_open_windows[i].open {
+			win_id := _registry[win_reg].id
+			if on_window_closing_hook != nil && !on_window_closing_hook(win_id) {
+				_open_windows[i].open = true
+			} else {
+				push_closed(win_id)
+				ordered_remove(&_open_windows, i)
+				continue
+			}
 		}
-		r := &_registry[e.reg]
+		r := &_registry[win_reg]
 		if r.default_size != {} {
 			im.SetNextWindowSize(r.default_size, .FirstUseEver)
 		}
-		if _focus_request == e.reg {
+		if _focus_request == win_reg {
 			im.SetNextWindowFocus()
 			_focus_request = -1
 		}
@@ -872,9 +955,12 @@ draw_all :: proc() {
 		if per_scale_pre > 1.05 {
 			win_flags += {.HorizontalScrollbar}
 		}
-		if begin(r.title, &e.open, win_flags) {
+		if begin(r.title, &_open_windows[i].open, win_flags) {
+			if im.IsWindowFocused({.RootWindow, .ChildWindows}) {
+				_last_focused_window_id = r.id
+			}
 			if r.faulted {
-				_draw_amputated_panel_card(r, &e.open)
+				_draw_amputated_panel_card(r, &_open_windows[i].open)
 			} else {
 				im_ctx := im.GetCurrentContext()
 				err_state: im.ErrorRecoveryState
@@ -896,6 +982,7 @@ draw_all :: proc() {
 				}
 				if !draw_ok {
 					_recover_imgui_error_state(&err_state)
+					if on_surface_fault_cleanup_hook != nil do on_surface_fault_cleanup_hook()
 					r.faulted    = true
 					r.last_fault = fault
 					log.error(fmt.tprintf("[WolfGuard] Isolated editor panel '%s' (%s:%d): %s",
@@ -906,10 +993,19 @@ draw_all :: proc() {
 				}
 			}
 
-			// Title bar decorations for floating/undocked windows
-			decorate_floating_window(r.title, &e.open)
+			// Re-locate entry by `win_reg` because `r.draw()` may have called `wnd.open(...)`,
+			// reallocating `_open_windows` and invalidating any pointer taken before the draw.
+			open_ptr: ^bool = nil
+			for &ow in _open_windows {
+				if ow.reg == win_reg {
+					open_ptr = &ow.open
+					break
+				}
+			}
+			decorate_floating_window(r.title, open_ptr)
 		}
 		im.End()
+		i += 1
 	}
 
 	// Draw centralized modal dialogs at root viewport level (independent scale, always auto-resizes, no clipping!)
@@ -923,9 +1019,13 @@ draw_all :: proc() {
 		im.SetNextWindowPos(wpos + wsz * 0.5, .Appearing, im.Vec2{0.5, 0.5})
 		modal_flags := im.WindowFlags{.AlwaysAutoResize, .NoSavedSettings}
 		modal_title := strings.clone_to_cstring(fmt.tprintf("%s###CentralRenameModal", _active_rename.title), context.temp_allocator)
-		im.OpenPopup(modal_title)
+		if _active_rename.wants_popup {
+			_active_rename.wants_popup = false
+			im.OpenPopup(modal_title)
+		}
 
-		if im.BeginPopupModal(modal_title, &_active_rename.open, modal_flags) {
+		keep_open := true
+		if im.BeginPopupModal(modal_title, &keep_open, modal_flags) {
 			io := im.GetIO()
 			if io.KeyCtrl && io.MouseWheel != 0 {
 				set_modal_scale(modal_scale + io.MouseWheel * 0.05)
@@ -955,46 +1055,76 @@ draw_all :: proc() {
 			im.Separator()
 			im.Spacing()
 
-			if im.Button(fmt.ctprintf("%s  %s", icons.ICON_MD_CHECK, _active_rename.confirm_label), {110, 30}) || enter_pressed {
+			confirmed := im.Button(fmt.ctprintf("%s  %s", icons.ICON_MD_CHECK, _active_rename.confirm_label), {110, 30}) || enter_pressed
+			im.SameLine(0, 15)
+			cancelled := !confirmed && (im.Button(fmt.ctprintf("%s  %s", icons.ICON_MD_CLOSE, _active_rename.cancel_label), {110, 30}) || im.IsKeyPressed(.Escape) || !keep_open)
+			if confirmed {
 				name := strings.string_from_null_terminated_ptr(raw_data(_active_rename.buffer[:]), len(_active_rename.buffer))
 				cb := _active_rename.on_apply
 				close_rename_dialog()
 				im.CloseCurrentPopup()
 				if cb != nil do cb(name)
-			}
-			im.SameLine(0, 15)
-			if im.Button(fmt.ctprintf("%s  %s", icons.ICON_MD_CLOSE, _active_rename.cancel_label), {110, 30}) || im.IsKeyPressed(.Escape) || !_active_rename.open {
+			} else if cancelled {
 				cb := _active_rename.on_cancel
 				close_rename_dialog()
 				im.CloseCurrentPopup()
 				if cb != nil do cb()
 			}
 			im.EndPopup()
+		} else if !keep_open {
+			cb := _active_rename.on_cancel
+			close_rename_dialog()
+			if cb != nil do cb()
+		} else if _active_rename.open && !im.IsPopupOpen("", im.PopupFlags_AnyPopupId) {
+			_active_rename.wants_popup = true
 		}
 		if has_modal_font do im.PopFont()
 	}
 }
 
 shutdown :: proc() {
+	def_alloc := runtime.default_allocator()
 	close_confirm_dialog()
 	close_rename_dialog()
+	for &r in _registry {
+		if r.title != nil {
+			delete(r.title, def_alloc)
+			r.title = nil
+		}
+	}
 	delete(_registry)
 	_registry = nil
 	delete(_open_windows)
 	_open_windows = nil
 	for id in _closed_window_ids {
-		delete(id, runtime.default_allocator())
+		delete(id, def_alloc)
 	}
 	delete(_closed_window_ids)
 	_closed_window_ids = nil
 	if _window_scales != nil {
+		for k in _window_scales {
+			delete(k, def_alloc)
+		}
 		delete(_window_scales)
 		_window_scales = nil
 	}
+	if _custom_zoom_handlers != nil {
+		for k in _custom_zoom_handlers {
+			delete(k, def_alloc)
+		}
+		delete(_custom_zoom_handlers)
+		_custom_zoom_handlers = nil
+	}
 	if len(_pending_settings_tab) > 0 {
-		delete(_pending_settings_tab, runtime.default_allocator())
+		delete(_pending_settings_tab, def_alloc)
 		_pending_settings_tab = ""
 	}
+	for i in 0 ..< _guarded_surface_count {
+		delete(_guarded_surfaces[i].id, def_alloc)
+		delete(_guarded_surfaces[i].label, def_alloc)
+		_guarded_surfaces[i] = {}
+	}
+	_guarded_surface_count = 0
 	viewports_shutdown()
 }
 

@@ -1,19 +1,27 @@
 package engine
 
 // Unity-style Material asset (docs/Materials.md): picks a shader (built-in
-// enum or a custom .glsl asset) and supplies its property block — texture,
-// color, and named properties for custom shaders. Materials are JSON files
-// under assets/ ("Assets/Create/Material" writes New Material.mat) and
-// cached by guid like textures/meshes. MeshRenderer references one by guid;
-// no material = plain white, lit on a mesh and unlit on a quad (mirrors
-// Unity's default material, lit, and its sprite default, unlit).
+// enum or a custom .glsl / .shader.glsl asset) and supplies its property block —
+// texture, color, blend mode, and named properties for custom shaders.
+// Materials are Zero-JSON binary TLV files (`HTMAT001`) under assets/
+// ("Assets/Create/Material" writes New Material.mat) and cached by guid like
+// textures/meshes. MeshRenderer references one by guid; no material = plain
+// white, lit on a mesh and unlit on a quad.
 
 import gfx "gfx"
 import "base:runtime"
-import "core:encoding/json"
+import "core:encoding/endian"
 import "core:encoding/uuid"
-import "core:os"
+import "core:hash"
+import "core:math"
 import "core:strings"
+
+MATERIAL_BINARY_MAGIC   :: "HTMAT001"
+MATERIAL_BINARY_VERSION :: u32(1)
+MATERIAL_BINARY_HDR_SZ  :: 24
+MATERIAL_TYPE_GUID_STR  :: "4d201ba5-2097-48bb-abd3-1a79e4f6f6f4"
+
+Material_Blend_Mode :: gfx.Blend_Mode
 
 // Built-in shaders — a fixed enum keeps the common case dropdown-simple.
 // Custom .glsl shaders come in through Material.custom_shader instead.
@@ -41,7 +49,8 @@ Material_Texture :: struct {
 @(typ_guid={guid = "4d201ba5-2097-48bb-abd3-1a79e4f6f6f4", menu_assets_create = {menu_name = "Material", file_name = "New Material.mat", order = -6}})
 Material :: struct {
 	shader:             Material_Shader,
-	custom_shader:      Asset_GUID `ext:"glsl"`, // user .glsl asset; overrides `shader` when set
+	blend_mode:         Material_Blend_Mode,
+	custom_shader:      Asset_GUID `ext:"glsl"`, // user .glsl / .shader.glsl asset; overrides `shader` when set
 	texture:            Asset_GUID `ext:"png,jpg,jpeg,bmp,dds"`,
 	color:              [4]f32 `decor:color()`,
 	double_sided:       bool,
@@ -55,10 +64,11 @@ Material :: struct {
 	emission_color:     [3]f32 `decor:color()`,
 	emission_intensity: f32 `decor:range(0, 64)`,
 	alpha_cutoff:       f32 `decor:range(0, 1)`,
+	surface_tag:        string `decor:tooltip(desc="Open-ended Gameplay Tag describing this physical surface (e.g. 'Surface.Wood', 'Surface.Metal').")`,
 	properties:         [dynamic]Material_Property, // custom-shader property block values
 	textures:           [dynamic]Material_Texture,  // custom-shader extra sampler assignments
-	graph_json:         string `inspect:"-"`,       // serialized Material Shader Graph document
-	lit_ubo_bytes:      [48]u8 `json:"-" inspect:"-"`,
+	_surface_tag_owned: bool `json:"-" inspect:"-"`,
+	_surface_tag_alloc: runtime.Allocator `json:"-" inspect:"-"`,
 }
 
 // 48-byte uniform block pushed at set=3, binding=1 for the built-in "lit" shader.
@@ -73,6 +83,7 @@ Lit_Material_UBO :: struct {
 reset_Material :: proc(m: ^Material) {
 	cleanup_Material(m)
 	m.shader = .Lit
+	m.blend_mode = .Opaque
 	m.color = {1, 1, 1, 1}
 	m.double_sided = false
 	m.metallic = 0.0
@@ -105,6 +116,19 @@ material_pack_lit_emission :: proc(emission_color: [3]f32, emission_intensity: f
 	return {lin.x, lin.y, lin.z, i}
 }
 
+// Effective alpha cutoff threshold for fragment discard & cutout shadows.
+material_effective_alpha_cutoff :: #force_inline proc(mat: Material) -> f32 {
+	switch mat.blend_mode {
+	case .Alpha_Cutout:
+		return mat.alpha_cutoff > 0.001 ? clamp(mat.alpha_cutoff, f32(0.0), f32(1.0)) : f32(0.5)
+	case .Opaque:
+		return clamp(mat.alpha_cutoff, f32(0.0), f32(1.0))
+	case .Alpha_Blend, .Additive:
+		return 0.0
+	}
+	return 0.0
+}
+
 // Packs the full 48-byte PBR + HDR emission UBO for the built-in "lit" shader.
 material_pack_lit_ubo :: proc(mat: Material, has_normal, has_orm, has_emissive: bool) -> Lit_Material_UBO {
 	return Lit_Material_UBO{
@@ -119,7 +143,7 @@ material_pack_lit_ubo :: proc(mat: Material, has_normal, has_orm, has_emissive: 
 			has_normal ? 1.0 : 0.0,
 			has_orm ? 1.0 : 0.0,
 			has_emissive ? 1.0 : 0.0,
-			clamp(mat.alpha_cutoff, f32(0.0), f32(1.0)),
+			material_effective_alpha_cutoff(mat),
 		},
 	}
 }
@@ -147,48 +171,93 @@ material_shader_name :: proc(shader: Material_Shader) -> string {
 // one gfx.draw_quad call needs. The returned slices are cached by the material
 // system — do not free.
 material_resolve_draw :: proc(guid: Asset_GUID) -> (shader: string, tex: ^gfx.Texture, color: [4]f32, material_data: []u8, extra_textures: []^gfx.Texture) {
-	s, t, c, d, e, _ := _resolve_material_ex(guid)
+	s, t, c, d, e, _, _, _ := _resolve_material_ex(guid)
 	return s, t, c, d, e
 }
 
 material_resolve_draw_ex :: proc(guid: Asset_GUID) -> (shader: string, tex: ^gfx.Texture, color: [4]f32, material_data: []u8, extra_textures: []^gfx.Texture, double_sided: bool) {
-	return _resolve_material_ex(guid)
+	s, t, c, d, e, ds, _, _ := _resolve_material_ex(guid)
+	return s, t, c, d, e, ds
+}
+
+material_resolve_draw_full :: proc(guid: Asset_GUID, fallback := Material_Shader.Lit) -> (shader: string, tex: ^gfx.Texture, color: [4]f32, material_data: []u8, extra_textures: []^gfx.Texture, double_sided: bool, blend_mode: Material_Blend_Mode, alpha_cutoff: f32) {
+	return _resolve_material_ex(guid, fallback)
 }
 
 _resolve_material :: proc(guid: Asset_GUID, fallback := Material_Shader.Unlit) -> (shader: string, tex: ^gfx.Texture, color: [4]f32, material_data: []u8, extra_textures: []^gfx.Texture) {
-	s, t, c, d, e, _ := _resolve_material_ex(guid, fallback)
+	s, t, c, d, e, _, _, _ := _resolve_material_ex(guid, fallback)
 	return s, t, c, d, e
 }
 
-_resolve_material_ex :: proc(guid: Asset_GUID, fallback := Material_Shader.Unlit) -> (shader: string, tex: ^gfx.Texture, color: [4]f32, material_data: []u8, extra_textures: []^gfx.Texture, double_sided: bool) {
+@(private = "file")
+_Resolved_Mat_Cache_Entry :: struct {
+	shader:         string,
+	tex:            ^gfx.Texture,
+	color:          [4]f32,
+	material_data:  []u8,
+	extra_textures: []^gfx.Texture,
+	double_sided:   bool,
+	blend_mode:     Material_Blend_Mode,
+	alpha_cutoff:   f32,
+}
+
+@(private = "file")
+_mat_frame_cache: map[Asset_GUID]_Resolved_Mat_Cache_Entry
+@(private = "file")
+_mat_frame_cache_idx: u64 = max(u64)
+@(private = "file")
+_mat_frame_cache_gen: u64 = 0
+
+material_resolve_cache_invalidate :: proc() {
+	_mat_frame_cache_gen += 1
+	if _mat_frame_cache != nil {
+		clear(&_mat_frame_cache)
+	}
+	_mat_frame_cache_idx = max(u64)
+}
+
+@(private = "file")
+_mat_frame_cache_gen_seen: u64 = 0
+
+_resolve_material_ex :: proc(guid: Asset_GUID, fallback := Material_Shader.Unlit) -> (shader: string, tex: ^gfx.Texture, color: [4]f32, material_data: []u8, extra_textures: []^gfx.Texture, double_sided: bool, blend_mode: Material_Blend_Mode, alpha_cutoff: f32) {
 	shader = material_shader_name(fallback)
 	color = {1, 1, 1, 1}
+	blend_mode = .Opaque
 	if guid == {} do return
+
+	// Cache resolved UBO + extra_textures slices ONCE per unique material GUID per live frame so
+	// repeated draws sharing a material reuse identical slice pointers (enabling pass.odin
+	// batching & sampler fast-skip without risking dangling interior pointers across map rehash).
+	cur_f := gfx.frame_index
+	use_frame_cache := cur_f > 0
+	if use_frame_cache {
+		if _mat_frame_cache == nil {
+			_mat_frame_cache = make(map[Asset_GUID]_Resolved_Mat_Cache_Entry, 32, runtime.default_allocator())
+		}
+		if _mat_frame_cache_idx != cur_f || _mat_frame_cache_gen_seen != _mat_frame_cache_gen {
+			clear(&_mat_frame_cache)
+			_mat_frame_cache_idx = cur_f
+			_mat_frame_cache_gen_seen = _mat_frame_cache_gen
+		} else if cached, hit := _mat_frame_cache[guid]; hit {
+			return cached.shader, cached.tex, cached.color, cached.material_data, cached.extra_textures, cached.double_sided, cached.blend_mode, cached.alpha_cutoff
+		}
+	}
+
 	mat, ok := material_load(guid)
 	if !ok do return
 	shader = material_shader_name(mat.shader)
 	double_sided = mat.double_sided
+	blend_mode = mat.blend_mode
+	alpha_cutoff = material_effective_alpha_cutoff(mat^)
 	used_custom := false
 	if mat.custom_shader != {} {
 		// Unresolvable custom shader (missing toolchain, compile error) keeps
-		// the built-in fallback instead of dropping the draw. Also auto-upgrade
-		// legacy `_graph.glsl` shaders predating DDGI (`num_samplers <= DDGI_IRRADIANCE_SLOT`)
-		// so older scenes get full PBR + DDGI + HDR emissive without manual recompile.
+		// the built-in fallback instead of dropping the draw.
 		if sr, sr_ok := shader_load(mat.custom_shader); sr_ok {
-			skip_legacy_graph := false
-			if sr.num_samplers <= gfx.DDGI_IRRADIANCE_SLOT {
-				if sp, sp_ok := asset_db_get_path(uuid.Identifier(mat.custom_shader)); sp_ok && len(sp) > 0 {
-					if strings.has_suffix(strings.to_lower(sp, context.temp_allocator), "_graph.glsl") {
-						skip_legacy_graph = true
-					}
-				}
-			}
-			if !skip_legacy_graph {
-				shader = sr.name
-				material_data = _material_pack_properties(mat, sr)
-				extra_textures = _material_resolve_textures(mat, sr)
-				used_custom = true
-			}
+			shader = sr.name
+			material_data = _material_pack_properties(mat, sr)
+			extra_textures = _material_resolve_textures(mat, sr)
+			used_custom = true
 		}
 	}
 	if !used_custom && shader == "lit" {
@@ -212,13 +281,26 @@ _resolve_material_ex :: proc(guid: Asset_GUID, fallback := Material_Shader.Unlit
 			extra_textures = extra
 		}
 		ubo := material_pack_lit_ubo(mat^, n_tex != nil, orm_tex != nil, em_tex != nil)
-		runtime.mem_copy_non_overlapping(raw_data(mat.lit_ubo_bytes[:]), &ubo, size_of(Lit_Material_UBO))
-		material_data = mat.lit_ubo_bytes[:]
+		ubo_buf := make([]u8, size_of(Lit_Material_UBO), context.temp_allocator)
+		runtime.mem_copy_non_overlapping(raw_data(ubo_buf), &ubo, size_of(Lit_Material_UBO))
+		material_data = ubo_buf
 	}
 	color = mat.color
 	if mat.texture != {} {
 		if t, t_ok := texture_load(mat.texture); t_ok {
 			tex = t.gfx
+		}
+	}
+	if use_frame_cache {
+		_mat_frame_cache[guid] = _Resolved_Mat_Cache_Entry{
+			shader         = shader,
+			tex            = tex,
+			color          = color,
+			material_data  = material_data,
+			extra_textures = extra_textures,
+			double_sided   = double_sided,
+			blend_mode     = blend_mode,
+			alpha_cutoff   = alpha_cutoff,
 		}
 	}
 	return
@@ -274,15 +356,17 @@ material_sync_properties :: proc(mat: ^Material) -> bool {
 	changed := false
 	if mat.custom_shader == {} {
 		if len(mat.properties) > 0 {
+			prop_alloc := mat.properties.allocator if mat.properties.allocator.procedure != nil else context.allocator
 			for &mp in mat.properties {
-				delete(mp.name)
+				delete(mp.name, prop_alloc)
 			}
 			clear(&mat.properties)
 			changed = true
 		}
 		if len(mat.textures) > 0 {
+			tex_alloc := mat.textures.allocator if mat.textures.allocator.procedure != nil else context.allocator
 			for &mt in mat.textures {
-				delete(mt.name)
+				delete(mt.name, tex_alloc)
 			}
 			clear(&mat.textures)
 			changed = true
@@ -304,7 +388,8 @@ material_sync_properties :: proc(mat: ^Material) -> bool {
 			i += 1
 			continue
 		}
-		delete(mat.properties[i].name)
+		mat_alloc := mat.properties.allocator.procedure != nil ? mat.properties.allocator : context.allocator
+		delete(mat.properties[i].name, mat_alloc)
 		ordered_remove(&mat.properties, i)
 		changed = true
 	}
@@ -312,7 +397,8 @@ material_sync_properties :: proc(mat: ^Material) -> bool {
 		for &mp in mat.properties {
 			if mp.name == sp.name do continue outer
 		}
-		append(&mat.properties, Material_Property{name = strings.clone(sp.name)})
+		mat_alloc := mat.properties.allocator.procedure != nil ? mat.properties.allocator : context.allocator
+		append(&mat.properties, Material_Property{name = strings.clone(sp.name, mat_alloc)})
 		changed = true
 	}
 
@@ -330,7 +416,8 @@ material_sync_properties :: proc(mat: ^Material) -> bool {
 			i += 1
 			continue
 		}
-		delete(mat.textures[i].name)
+		tex_alloc := mat.textures.allocator.procedure != nil ? mat.textures.allocator : context.allocator
+		delete(mat.textures[i].name, tex_alloc)
 		ordered_remove(&mat.textures, i)
 		changed = true
 	}
@@ -339,7 +426,8 @@ material_sync_properties :: proc(mat: ^Material) -> bool {
 		for &mt in mat.textures {
 			if mt.name == st.name do continue tex_outer
 		}
-		append(&mat.textures, Material_Texture{name = strings.clone(st.name)})
+		tex_alloc := mat.textures.allocator.procedure != nil ? mat.textures.allocator : context.allocator
+		append(&mat.textures, Material_Texture{name = strings.clone(st.name, tex_alloc)})
 		changed = true
 	}
 	return changed
@@ -366,6 +454,9 @@ material_cache_init :: proc() {
 }
 
 material_cache_shutdown :: proc() {
+	material_resolve_cache_invalidate()
+	delete(_mat_frame_cache)
+	_mat_frame_cache = nil
 	alloc := runtime.default_allocator()
 	for &pc in _pending_mat_commits {
 		_material_destroy_with(&pc.mat, alloc)
@@ -447,6 +538,7 @@ material_load :: proc(guid: Asset_GUID) -> (^Material, bool) {
 }
 
 material_unload :: proc(guid: Asset_GUID) {
+	material_resolve_cache_invalidate()
 	if mat, ok := &material_cache[guid]; ok {
 		alloc := material_cache.allocator if material_cache.allocator.procedure != nil else runtime.default_allocator()
 		_material_destroy_with(mat, alloc)
@@ -465,6 +557,7 @@ material_preview :: proc(guid: Asset_GUID, mat: Material) {
 		_material_destroy_with(existing, alloc)
 	}
 	material_cache[guid] = _material_clone(mat, alloc)
+	material_resolve_cache_invalidate()
 }
 
 // Cache invalidation for external file changes, called from asset_db_refresh
@@ -476,25 +569,33 @@ material_path_changed :: proc(path: string) {
 	}
 }
 
-_material_destroy_with :: proc(mat: ^Material, alloc := context.allocator) {
+material_destroy_with :: proc(mat: ^Material, alloc := context.allocator) {
+	if mat == nil do return
+	tag_alloc := mat._surface_tag_alloc if mat._surface_tag_alloc.procedure != nil else (mat.properties.allocator if mat.properties.allocator.procedure != nil else (mat.textures.allocator if mat.textures.allocator.procedure != nil else alloc))
+	if mat._surface_tag_owned && len(mat.surface_tag) > 0 {
+		delete(mat.surface_tag, tag_alloc)
+	}
+	prop_alloc := mat.properties.allocator if mat.properties.allocator.procedure != nil else alloc
 	for &prop in mat.properties {
-		delete(prop.name, alloc)
+		delete(prop.name, prop_alloc)
 	}
 	delete(mat.properties)
+	tex_alloc := mat.textures.allocator if mat.textures.allocator.procedure != nil else alloc
 	for &tex in mat.textures {
-		delete(tex.name, alloc)
+		delete(tex.name, tex_alloc)
 	}
 	delete(mat.textures)
-	if len(mat.graph_json) > 0 {
-		delete(mat.graph_json, alloc)
-	}
 	mat^ = {}
+}
+
+_material_destroy_with :: proc(mat: ^Material, alloc := context.allocator) {
+	material_destroy_with(mat, alloc)
 }
 
 // Frees what a material owns and leaves it zeroed (docs/Components.md,
 // "Lifecycle procs").
 cleanup_Material :: proc(mat: ^Material) {
-	_material_destroy_with(mat, context.allocator)
+	material_destroy_with(mat, context.allocator)
 }
 
 material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
@@ -503,6 +604,15 @@ material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
 
 _material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
 	cloned := mat
+	if len(mat.surface_tag) > 0 {
+		cloned.surface_tag = strings.clone(mat.surface_tag, alloc)
+		cloned._surface_tag_owned = true
+		cloned._surface_tag_alloc = alloc
+	} else {
+		cloned.surface_tag = ""
+		cloned._surface_tag_owned = false
+		cloned._surface_tag_alloc = {}
+	}
 	cloned.properties = make([dynamic]Material_Property, 0, len(mat.properties), alloc)
 	for prop in mat.properties {
 		append(&cloned.properties, Material_Property{name = strings.clone(prop.name, alloc), value = prop.value})
@@ -511,16 +621,15 @@ _material_clone :: proc(mat: Material, alloc := context.allocator) -> Material {
 	for tex in mat.textures {
 		append(&cloned.textures, Material_Texture{name = strings.clone(tex.name, alloc), texture = tex.texture})
 	}
-	cloned.graph_json = strings.clone(mat.graph_json, alloc) if len(mat.graph_json) > 0 else ""
 	return cloned
 }
 
 _material_equal :: proc(a, b: Material) -> bool {
-	if a.shader != b.shader || a.custom_shader != b.custom_shader || a.texture != b.texture || a.color != b.color do return false
+	if a.shader != b.shader || a.blend_mode != b.blend_mode || a.custom_shader != b.custom_shader || a.texture != b.texture || a.color != b.color do return false
 	if a.double_sided != b.double_sided || a.emission_color != b.emission_color || a.emission_intensity != b.emission_intensity do return false
 	if a.metallic != b.metallic || a.roughness != b.roughness || a.normal_map != b.normal_map || a.normal_scale != b.normal_scale do return false
 	if a.orm_map != b.orm_map || a.ao_strength != b.ao_strength || a.emissive_map != b.emissive_map || a.alpha_cutoff != b.alpha_cutoff do return false
-	if a.graph_json != b.graph_json do return false
+	if a.surface_tag != b.surface_tag do return false
 	if len(a.properties) != len(b.properties) do return false
 	for prop, i in a.properties {
 		if prop.name != b.properties[i].name || prop.value != b.properties[i].value do return false
@@ -532,78 +641,169 @@ _material_equal :: proc(a, b: Material) -> bool {
 	return true
 }
 
-// Repairs legacy `.mat` JSON where `"texture"` was written as `"texture": ""` or `"texture": "[...]"`
-// so both custom `asset_guid_unmarshal` and raw `[16]u8` unmarshalers succeed.
-material_sanitize_legacy_json :: proc(data: []byte, alloc := context.temp_allocator) -> ([]byte, bool) {
-	s := string(data)
-	changed := false
-	if strings.contains(s, "\"texture\": \"\"") {
-		s, _ = strings.replace_all(s, "\"texture\": \"\"", "\"texture\": \"00000000-0000-0000-0000-000000000000\"", alloc)
-		changed = true
-	}
-	if strings.contains(s, "\"texture\": \"[") {
-		s, _ = strings.replace_all(s, "\"texture\": \"[", "\"texture\": [", alloc)
-		s, _ = strings.replace_all(s, "]\",", "],", alloc)
-		changed = true
-	}
-	return transmute([]byte)s, changed
+// Fast prefix check for Zero-JSON `HTMAT001` binary material files.
+material_bytes_is_binary :: #force_inline proc(data: []u8) -> bool {
+	return len(data) >= 8 && string(data[:8]) == MATERIAL_BINARY_MAGIC
 }
 
-// Writes a `Material` struct to `filepath` with the canonical `__type_guid` header and `json.marshal` format.
-material_save_to_file :: proc(filepath: string, mat: Material) -> bool {
-	if len(filepath) == 0 do return false
-	opts := json.Marshal_Options{
-		spec       = .JSON,
-		pretty     = true,
-		use_spaces = true,
-		spaces     = 2,
-	}
-	raw_bytes, err := json.marshal(mat, opts, context.temp_allocator)
-	if err != nil || len(raw_bytes) < 2 do return false
-	data_bytes := json_canonicalize_floats(raw_bytes, context.temp_allocator)
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, "{\n  \"__type_guid\": \"4d201ba5-2097-48bb-abd3-1a79e4f6f6f4\"")
-	brace_idx := -1
-	for bi := 0; bi < len(data_bytes); bi += 1 {
-		if data_bytes[bi] == '{' {
-			brace_idx = bi
-			break
-		}
-	}
-	tail := ""
-	if brace_idx >= 0 {
-		after_brace := strings.trim_left_space(string(data_bytes[brace_idx + 1:]))
-		if len(after_brace) > 0 && after_brace != "}" {
-			tail = after_brace
-		}
-	}
-	if tail != "" {
-		strings.write_string(&b, ",\n  ")
-		strings.write_string(&b, tail)
-	} else {
-		strings.write_string(&b, "\n}")
-	}
-	full_str := strings.to_string(b)
-	return os.write_entire_file(filepath, transmute([]byte)full_str) == nil
+// Encodes a `Material` struct into Zero-JSON binary TLV (`HTMAT001`) with CRC32 integrity
+// and embedded `__type_guid` + hyphenated ASCII UUIDs for catalog/dependency harvesting.
+material_encode_binary :: proc(mat: Material, allocator := context.temp_allocator) -> ([]u8, bool) {
+	m := mat
+	on_validate_Material(&m)
+	payload, ok := tlv_encode_any(&m, typeid_of(Material), context.temp_allocator, "__type_guid", MATERIAL_TYPE_GUID_STR)
+	if !ok || len(payload) == 0 do return nil, false
+
+	out := make([]u8, MATERIAL_BINARY_HDR_SZ + len(payload), allocator)
+	copy(out[0:8], MATERIAL_BINARY_MAGIC)
+	endian.put_u32(out[8:12], .Little, MATERIAL_BINARY_VERSION)
+	endian.put_u32(out[12:16], .Little, 0) // flags reserved
+	endian.put_u32(out[16:20], .Little, u32(len(payload)))
+	endian.put_u32(out[20:24], .Little, hash.crc32(payload))
+	copy(out[MATERIAL_BINARY_HDR_SZ:], payload)
+	return out, true
 }
 
-// The serializer writes {"__type_guid": ..., fields...}; unmarshal ignores
-// the unknown key. Fields absent from the file keep the defaults set here.
-_material_parse :: proc(data: []byte, alloc := context.allocator) -> (Material, bool) {
-	// Pre-populate legacy-missing PBR defaults before JSON unmarshal; explicit zeroes in JSON still overwrite cleanly.
+// Decodes strict Zero-JSON `HTMAT001` binary TLV bytes into `Material`.
+// Rejects truncated headers, unknown format versions, corrupted CRC32, or legacy JSON.
+material_decode_binary :: proc(data: []u8, alloc := context.allocator) -> (Material, bool) {
+	if !material_bytes_is_binary(data) || len(data) < MATERIAL_BINARY_HDR_SZ do return {}, false
+	ver, vok := endian.get_u32(data[8:12], .Little)
+	plen, lok := endian.get_u32(data[16:20], .Little)
+	expected_crc, cok := endian.get_u32(data[20:24], .Little)
+	if !vok || !lok || !cok || ver != MATERIAL_BINARY_VERSION do return {}, false
+	if plen == 0 || int(plen) != len(data) - MATERIAL_BINARY_HDR_SZ do return {}, false
+
+	payload := data[MATERIAL_BINARY_HDR_SZ:]
+	if hash.crc32(payload) != expected_crc do return {}, false
+	if !tlv_validate_full(payload) do return {}, false
+
 	mat := Material{
 		shader         = .Lit,
+		blend_mode     = .Opaque,
 		color          = {1, 1, 1, 1},
 		roughness      = 0.65,
 		normal_scale   = 1.0,
 		ao_strength    = 1.0,
 		emission_color = {1, 1, 1},
 	}
-	use_data, _ := material_sanitize_legacy_json(data, context.temp_allocator)
-	if json.unmarshal(use_data, &mat, .JSON, alloc) != nil {
+	if !tlv_decode_over_reset(payload, &mat, typeid_of(Material), alloc) {
+		mat._surface_tag_owned = len(mat.surface_tag) > 0
+		mat._surface_tag_alloc = mat._surface_tag_owned ? alloc : {}
 		_material_destroy_with(&mat, alloc)
 		return {}, false
 	}
+	mat._surface_tag_owned = len(mat.surface_tag) > 0
+	mat._surface_tag_alloc = mat._surface_tag_owned ? alloc : {}
 	on_validate_Material(&mat)
 	return mat, true
+}
+
+// =============================================================================
+// OPEN-ENDED ENTITY SURFACE TAG & WORLD BOUNDS RESOLUTION HOOKS
+// =============================================================================
+
+Entity_Surface_Tag_Hook :: proc(ent: Transform_Handle) -> Gameplay_Tag
+Entity_Bounds_Hook      :: proc(ent: Transform_Handle) -> (center: [3]f32, radius: f32, ok: bool)
+
+@(private = "file") _surface_tag_hooks: [8]Entity_Surface_Tag_Hook
+@(private = "file") _surface_tag_hook_count: int
+@(private = "file") _bounds_hooks: [8]Entity_Bounds_Hook
+@(private = "file") _bounds_hook_count: int
+
+entity_register_surface_tag_hook :: proc(fn: Entity_Surface_Tag_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _surface_tag_hook_count {
+		if _surface_tag_hooks[i] == fn do return
+	}
+	if _surface_tag_hook_count < len(_surface_tag_hooks) {
+		_surface_tag_hooks[_surface_tag_hook_count] = fn
+		_surface_tag_hook_count += 1
+	}
+}
+
+entity_register_bounds_hook :: proc(fn: Entity_Bounds_Hook) {
+	if fn == nil do return
+	for i in 0 ..< _bounds_hook_count {
+		if _bounds_hooks[i] == fn do return
+	}
+	if _bounds_hook_count < len(_bounds_hooks) {
+		_bounds_hooks[_bounds_hook_count] = fn
+		_bounds_hook_count += 1
+	}
+}
+
+// Resolves an entity's open-ended physical surface Gameplay_Tag via:
+//   1. Plugin hooks (e.g. `CSGVolume.surface_tag` / custom material)
+//   2. `MeshRenderer` primary material `surface_tag`
+//   3. Direct `"Surface.*"` gameplay tag on the entity itself
+entity_resolve_surface_tag :: proc(ent: Transform_Handle) -> Gameplay_Tag {
+	w := ctx_world()
+	if w == nil || ent == {} || !pool_valid(&w.transforms, Handle(ent)) do return GAMEPLAY_TAG_NONE
+
+	for i in 0 ..< _surface_tag_hook_count {
+		if fn := _surface_tag_hooks[i]; fn != nil {
+			if tag := fn(ent); tag != GAMEPLAY_TAG_NONE do return tag
+		}
+	}
+	if _, mr := transform_get_comp(ent, MeshRenderer); mr != nil {
+		for mguid in mr.materials {
+			if mguid == {} do continue
+			if mat, ok := material_load(mguid); ok && mat != nil && mat.surface_tag != "" {
+				return gameplay_tag_make(mat.surface_tag)
+			}
+		}
+	}
+	if surf_root, ok_sr := gameplay_tag_find("Surface"); ok_sr {
+		if t := pool_get(&w.transforms, Handle(ent)); t != nil {
+			n_tags := int(min(t.tags.count, TRANSFORM_MAX_TAGS))
+			for ti in 0 ..< n_tags {
+				tag := t.tags.tags[ti]
+				if gameplay_tag_matches(tag, surf_root) do return tag
+			}
+		}
+	}
+	return GAMEPLAY_TAG_NONE
+}
+
+// Resolves an entity's approximate world bounding sphere (for surface VFX spreading & spatial queries).
+entity_resolve_world_bounds :: proc(ent: Transform_Handle) -> (center: [3]f32, radius: f32, ok: bool) {
+	w := ctx_world()
+	if w == nil || ent == {} || !pool_valid(&w.transforms, Handle(ent)) do return {}, 0, false
+
+	for i in 0 ..< _bounds_hook_count {
+		if fn := _bounds_hooks[i]; fn != nil {
+			if c, r, bok := fn(ent); bok do return c, r, true
+		}
+	}
+	tw := transform_world(ent)
+	if _, mf := transform_get_comp(ent, MeshFilter); mf != nil && mf.mesh.guid != {} {
+		if mesh, mok := mesh_load_filter(mf); mok && mesh != nil && mesh.aabb_min != mesh.aabb_max {
+			lctr := (mesh.aabb_min + mesh.aabb_max) * 0.5
+			lhalf := (mesh.aabb_max - mesh.aabb_min) * 0.5
+			m := trs_matrix(tw.position, tw.rotation, tw.scale)
+			wc := m * [4]f32{lctr.x, lctr.y, lctr.z, 1.0}
+			sx := abs(m[0, 0]) * lhalf.x + abs(m[0, 1]) * lhalf.y + abs(m[0, 2]) * lhalf.z
+			sy := abs(m[1, 0]) * lhalf.x + abs(m[1, 1]) * lhalf.y + abs(m[1, 2]) * lhalf.z
+			sz := abs(m[2, 0]) * lhalf.x + abs(m[2, 1]) * lhalf.y + abs(m[2, 2]) * lhalf.z
+			r := max(sx*sx + sy*sy + sz*sz, 0.0625)
+			return wc.xyz, math.sqrt(r), true
+		}
+	}
+	max_s := max(abs(tw.scale.x), max(abs(tw.scale.y), abs(tw.scale.z)))
+	return tw.position, max(max_s * 0.5, 0.35), true
+}
+
+// Writes a `Material` struct atomically to `filepath` in Zero-JSON `HTMAT001` binary TLV format.
+material_save_to_file :: proc(filepath: string, mat: Material) -> bool {
+	if len(filepath) == 0 do return false
+	if !path_is_writable_in_active_project(filepath) do return false
+	blob, ok := material_encode_binary(mat, context.temp_allocator)
+	if !ok || len(blob) == 0 do return false
+	return os_write_file_atomic(filepath, blob)
+}
+
+// Strict Zero-JSON `HTMAT001` binary parser front door.
+_material_parse :: proc(data: []u8, alloc := context.allocator) -> (Material, bool) {
+	return material_decode_binary(data, alloc)
 }

@@ -17,16 +17,15 @@ Reflection_Probe_Update_Mode :: enum u8 {
 @(typ_guid={guid = "8f4b2c71-6e93-4d18-a5c2-1b7e904d3a62"})
 ReflectionProbe :: struct {
 	using base: CompData,
-
+	box_extents:      [3]f32                     `decor:min(0.5)`,
 	intensity:        f32                        `decor:min(0)`,
 	influence_radius: f32                        `decor:min(0.5)`,
-	box_projection:   bool,
-	box_extents:      [3]f32                     `decor:min(0.5)`,
 	priority:         i32,
-	update_mode:      Reflection_Probe_Update_Mode,
 	diffuse_gi_boost: f32                        `decor:range(0, 4)`,
 	near_clip:        f32                        `decor:range(0.05, 2.0)`,
 	far_clip:         f32                        `decor:range(5.0, 250.0)`,
+	box_projection:   bool,
+	update_mode:      Reflection_Probe_Update_Mode,
 }
 
 reset_ReflectionProbe :: proc(comp: ^ReflectionProbe) {

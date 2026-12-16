@@ -14,14 +14,14 @@ import "haati:engine/gizmos"
 import "core:strings"
 import "haati:editor/icons"
 import thm "haati:editor/theme"
-import file_explorer_editor "haati:editor/file_explorer/editor"
+import hierarchy "haati:editor/hierarchy"
 import "haati:editor/widgets"
 import "core:fmt"
 import "core:encoding/uuid"
 import wnd "haati:editor/window"
 import editor_visuals "haati:editor/editor_visuals"
 import "haati:editor/handles"
-import cad_csg_editor "haati:packages/cad_csg/editor"
+import hooks "haati:editor/plugin_hooks"
 import "undo"
 import "haati:editor/preview"
 
@@ -51,6 +51,7 @@ _fly_pitch_target: f32
 _fly_vel: [3]f32
 
 _orbit_active: bool
+_pan_active:   bool
 _orbit_pivot: [3]f32
 
 scene_view_hovered: bool
@@ -309,11 +310,17 @@ init_scene_view :: proc() {
 }
 
 shutdown_scene_view :: proc() {
+	if len(_last_active_scene_path) > 0 {
+		delete(_last_active_scene_path, runtime.default_allocator())
+		_last_active_scene_path = ""
+	}
 	_scene_cached_labels_clear()
 	gizmo_shutdown()
 	_band_shutdown()
 	delete(_pick_menu)
 	_pick_menu = nil
+	delete(_ruler_pinned)
+	_ruler_pinned = nil
 	overlays_shutdown()
 	gfx.rt_destroy(scene_rt)
 	scene_rt = nil
@@ -665,9 +672,11 @@ scene_render_view :: proc(w, h: f32, unclipped_ortho := false) -> engine.Render_
 	return engine.render_view_make(view, proj, w, h, ~u32(0), .SceneView) // editor sees all layers
 }
 
-render_scene_rt :: proc(w, h: i32) {
+render_scene_rt :: proc(w, h: i32, logical_w: f32 = 0, logical_h: f32 = 0) {
 	if w < 1 || h < 1 do return
 	gfx.rt_resize(scene_rt, w, h)
+	view_w := logical_w > 0 ? logical_w : f32(w)
+	view_h := logical_h > 0 ? logical_h : f32(h)
 
 	cam_fwd, _, _ := _scene_cam_basis()
 	engine.render_set_scene_camera_forward(cam_fwd)
@@ -675,7 +684,7 @@ render_scene_rt :: proc(w, h: i32) {
 	engine.reflection_probes_step_and_capture(scene_cam_pos, .SceneView, cam_fwd, gfx.delta_time())
 
 	gfx.pass_begin_target(scene_rt, [4]f32{0.15, 0.15, 0.15, 1})
-	view := scene_render_view(f32(w), f32(h), unclipped_ortho = false)
+	view := scene_render_view(view_w, view_h, unclipped_ortho = false)
 	pfx := engine.camera_post_fx_config(nil)
 	if !scene_2d_mode {
 		pfx.proj = view.proj
@@ -686,9 +695,18 @@ render_scene_rt :: proc(w, h: i32) {
 		pfx.has_world_xform = true
 		pfx.cam_pos = view.cam_pos
 		sky_t, sky_h, void_i := engine.lumen_void_sky_params(.SceneView)
-		pfx.sky_top = sky_t
-		pfx.sky_horizon = sky_h
-		pfx.void_mode = void_i != 0
+		pfx.void_mode = void_i == 0
+		if pfx.void_mode {
+			pfx.sky_top = sky_t
+			pfx.sky_horizon = sky_h
+		} else {
+			pfx.sky_top = engine.graphics_settings.sky_zenith_color
+			pfx.sky_horizon = engine.graphics_settings.sky_horizon_color
+		}
+		pfx.sky_ground = engine.graphics_settings.sky_ground_color
+		pfx.skybox_enabled = engine.graphics_settings.skybox_enabled && !pfx.void_mode
+		pfx.fxaa_enabled = engine.graphics_settings.fxaa_enabled
+		pfx.fog_enabled = engine.graphics_settings.fog_enabled
 		if pfx.lumen_mode != 0 {
 			emit_dyn := make([dynamic]gfx.Lumen_Emitter, 0, gfx.LUMEN_MAX_EMITTERS, context.temp_allocator)
 			engine.lumen_collect_dynamic_emitters(view.cam_pos, &emit_dyn)
@@ -706,6 +724,9 @@ render_scene_rt :: proc(w, h: i32) {
 		pfx.ao_enabled = false
 		pfx.sscs_enabled = false
 		pfx.lumen_mode = 0
+		pfx.fxaa_enabled = false
+		pfx.skybox_enabled = false
+		pfx.fog_enabled = false
 	}
 	gfx.set_post_fx(pfx)
 	gfx.set_view_proj(view.view_proj, view.cam_pos)
@@ -729,8 +750,8 @@ render_scene_rt :: proc(w, h: i32) {
 	// and the frame it rendered in. Keep near_clip at SCENE_CAM_NEAR so passing through a mesh
 	// clips wireframes and gizmos behind the camera cleanly.
 	_scene_rendered_frame = gfx.frame_index
-	_scene_view_size = {f32(w), f32(h)}
-	gizmo_view := scene_render_view(f32(w), f32(h), unclipped_ortho = false)
+	_scene_view_size = {view_w, view_h}
+	gizmo_view := scene_render_view(view_w, view_h, unclipped_ortho = false)
 	if scene_2d_mode {
 		gfx.set_view_proj(gizmo_view.view_proj, gizmo_view.cam_pos)
 	}
@@ -744,13 +765,14 @@ render_scene_rt :: proc(w, h: i32) {
 @(private = "file")
 _Scene_Visual_Cache :: struct {
 	frame_idx:            u64,
-	frame_will_render:    bool,
 	last_key:             u64,
-	last_w, last_h:       i32,
 	last_render_ns:       u64,
+	last_key_events:      u64,
 	settle_frames:        int,
-	valid:                bool,
 	last_mouse_in_scene:  im.Vec2,
+	last_w, last_h:       i32,
+	frame_will_render:    bool,
+	valid:                bool,
 }
 
 @(private = "file")
@@ -810,6 +832,9 @@ scene_view_invalidate_rt :: proc() {
 @(private = "file")
 _compute_scene_visual_key :: proc(w, h: i32) -> (key: u64, must_flush: bool, continuous_live: bool) {
 	scene_active_ui := scene_view_focused || scene_view_hovered
+	cad_interactive := hooks.cad_is_tool_busy() ||
+	                   hooks.cad_is_bool_preview_active() ||
+	                   (scene_active_ui && (hooks.cad_is_tool_active() || hooks.cad_mesh_editor_owns_viewport()))
 	if handles.dragging() ||
 	   scene_flythrough_active ||
 	   _frame_tween_active ||
@@ -823,6 +848,7 @@ _compute_scene_visual_key :: proc(w, h: i32) -> (key: u64, must_flush: bool, con
 	   engine.gpu_vfx_has_active_work() ||
 	   engine.reflection_probes_has_pending_work() ||
 	   engine.world_sdf_has_pending_work() ||
+	   engine.nav_tiled_has_pending_work() ||
 	   thumbnails_has_pending_work() ||
 	   preview.is_frame_active() ||
 	   _speed_hud_timer > 0 ||
@@ -830,7 +856,7 @@ _compute_scene_visual_key :: proc(w, h: i32) -> (key: u64, must_flush: bool, con
 		continuous_live = true
 	}
 
-	if scene_view_hovered {
+	if scene_view_hovered || hooks.cad_is_tool_busy() {
 		mp := im.GetMousePos()
 		io := im.GetIO()
 		if mp.x != _scene_vis_cache.last_mouse_in_scene.x ||
@@ -840,6 +866,28 @@ _compute_scene_visual_key :: proc(w, h: i32) -> (key: u64, must_flush: bool, con
 		   io.MouseWheel != 0 {
 			_scene_vis_cache.last_mouse_in_scene = mp
 			must_flush = true
+		}
+	}
+
+	// Flush gizmo_pass + Scene3D on keyboard input while Scene3D or an interactive CAD
+	// tool is active so stationary-mouse commits (Enter, Space, numeric dimensions,
+	// Backspace, Escape, X/C/1..6) are never skipped by the idle RT cache!
+	if scene_active_ui || cad_interactive {
+		k_down, k_up, _, _ := input.debug_counters()
+		k_sum := k_down + k_up
+		if k_sum != _scene_vis_cache.last_key_events {
+			_scene_vis_cache.last_key_events = k_sum
+			must_flush = true
+		}
+		if im.GetCurrentContext() != nil {
+			io := im.GetIO()
+			if io.InputQueueCharacters.Size > 0 ||
+			   im.IsKeyPressed(.Enter, false) || im.IsKeyPressed(.KeypadEnter, false) ||
+			   im.IsKeyPressed(.Space, false) || im.IsKeyPressed(.Escape, false) ||
+			   im.IsKeyPressed(.Backspace, false) || im.IsKeyPressed(.Delete, false) ||
+			   im.IsKeyPressed(.Tab, false) {
+				must_flush = true
+			}
 		}
 	}
 
@@ -875,6 +923,7 @@ _compute_scene_visual_key :: proc(w, h: i32) -> (key: u64, must_flush: bool, con
 
 	// World, assets, scripts & undo generations
 	kh = _fnv_mix_u64(kh, engine.transform_mutation_generation())
+	kh = _fnv_mix_u64(kh, engine.navmesh_active_version())
 	kh = _fnv_mix_u64(kh, engine.wg_dirty_generation())
 	kh = _fnv_mix_u64(kh, undo.current_scene_mutation_seq())
 	kh = _fnv_mix_u64(kh, u64(len(engine.mesh_cache)))
@@ -938,8 +987,20 @@ scene_view_should_render_rt :: proc(w, h: i32) -> bool {
 	         scene_rt.height != h
 
 	now_ns := sdl.GetTicksNS()
+	is_unfocused := !scene_view_focused && !scene_view_hovered && !handles.dragging() && !scene_flythrough_active
+	mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
+	size_or_flush := !_scene_vis_cache.valid ||
+	                 must_flush ||
+	                 w != _scene_vis_cache.last_w ||
+	                 h != _scene_vis_cache.last_h ||
+	                 scene_rt == nil ||
+	                 scene_rt.width != w ||
+	                 scene_rt.height != h
+	throttled_unfocused := sim_is_active() && is_unfocused && (
+		mode == .Strict_Idle ||
+		(mode == .Smart_30Hz && _scene_vis_cache.last_render_ns != 0 && (now_ns - _scene_vis_cache.last_render_ns) < 33_333_333))
 	should := false
-	if dirty {
+	if size_or_flush || (dirty && !throttled_unfocused) {
 		_scene_vis_cache.last_key       = key
 		_scene_vis_cache.last_w         = w
 		_scene_vis_cache.last_h         = h
@@ -948,13 +1009,12 @@ scene_view_should_render_rt :: proc(w, h: i32) -> bool {
 		_scene_vis_cache.settle_frames  = 2
 		should = true
 	} else if continuous_live {
-		is_unfocused := !scene_view_focused && !scene_view_hovered && !handles.dragging() && !scene_flythrough_active
-		mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
 		if !is_unfocused || mode == .Always_Live {
 			_scene_vis_cache.last_render_ns = now_ns
 			should = true
 		} else if mode == .Smart_30Hz {
 			if _scene_vis_cache.last_render_ns == 0 || now_ns - _scene_vis_cache.last_render_ns >= 33_333_333 {
+				_scene_vis_cache.last_key       = key
 				_scene_vis_cache.last_render_ns = now_ns
 				should = true
 			}
@@ -1150,12 +1210,13 @@ _check_scene_view_switch :: proc() {
 	cur_path := active != nil ? active.path : ""
 	if cur_path != _last_active_scene_path {
 		if len(_last_active_scene_path) > 0 {
+			def_alloc := runtime.default_allocator()
 			if editor_settings.scene_views == nil {
-				editor_settings.scene_views = make(map[string]SceneCameraView)
+				editor_settings.scene_views = make(map[string]SceneCameraView, 8, def_alloc)
 			}
 			key_to_use := _last_active_scene_path
 			if !(_last_active_scene_path in editor_settings.scene_views) {
-				key_to_use = strings.clone(_last_active_scene_path)
+				key_to_use = strings.clone(_last_active_scene_path, def_alloc)
 			}
 			editor_settings.scene_views[key_to_use] = SceneCameraView{
 				has_pos  = true,
@@ -1168,8 +1229,10 @@ _check_scene_view_switch :: proc() {
 				angle_2d = scene_2d_angle,
 			}
 		}
-		delete(_last_active_scene_path)
-		_last_active_scene_path = strings.clone(cur_path)
+		if len(_last_active_scene_path) > 0 {
+			delete(_last_active_scene_path, runtime.default_allocator())
+		}
+		_last_active_scene_path = len(cur_path) > 0 ? strings.clone(cur_path, runtime.default_allocator()) : ""
 		if len(cur_path) > 0 && editor_settings.scene_views != nil {
 			if v, ok := editor_settings.scene_views[cur_path]; ok && v.has_pos {
 				_scene_2d_pending = false
@@ -1255,10 +1318,17 @@ draw_scene_view :: proc() {
 		if w > 0 && h > 0 {
 			_scene_visible_frame = gfx.frame_index
 			_scene_view_size     = {f32(w), f32(h)}
+			vp := im.GetWindowViewport()
+			dpi_scale := (vp != nil && vp.DpiScale > 0.5) ? vp.DpiScale : 1.0
+			fb_scale := im.GetIO().DisplayFramebufferScale
+			eff_scale := max(dpi_scale, max(fb_scale.x, fb_scale.y))
+			rt_w := max(i32(math.round(f32(w) * eff_scale)), 1)
+			rt_h := max(i32(math.round(f32(h) * eff_scale)), 1)
+			_scene_rt_size = {rt_w, rt_h}
 			rendered_now := false
-			if !viewport_should_skip_rt_render(im.GetWindowViewport(), scene_rt, w, h) &&
-			   scene_view_should_render_rt(w, h) {
-				render_scene_rt(w, h)
+			if !viewport_should_skip_rt_render(vp, scene_rt, rt_w, rt_h) &&
+			   scene_view_should_render_rt(rt_w, rt_h) {
+				render_scene_rt(rt_w, rt_h, f32(w), f32(h))
 				rendered_now = true
 			}
 			tex_id := im.TextureID(uintptr(gfx.rt_imgui_id(scene_rt)))
@@ -1270,9 +1340,39 @@ draw_scene_view :: proc() {
 			}
 			_scene_img_min = im.GetItemRectMin()
 			if im.BeginDragDropTarget() {
-				if payload := im.AcceptDragDropPayload("ASSET_PATH", {}); payload != nil && payload.Data != nil && payload.DataSize > 0 {
-					path := strings.trim_right_null(string(([^]byte)(payload.Data)[:payload.DataSize]))
-					editor_drop_asset_in_scene(path, im.GetMousePos())
+				if preview_pl := im.AcceptDragDropPayload("ASSET_PATH", {.AcceptBeforeDelivery, .AcceptNoDrawDefaultRect}); preview_pl != nil && preview_pl.Data != nil && preview_pl.DataSize > 0 {
+					path := strings.trim_right_null(string(([^]byte)(preview_pl.Data)[:preview_pl.DataSize]))
+					if preview_pl.Delivery {
+						editor_drop_asset_in_scene(path, im.GetMousePos())
+					} else {
+						// Live hover badge when dragging a `.mat` or image texture over 3D geometry
+						lo_p := strings.to_lower(path, context.temp_allocator)
+						is_mat_or_img := strings.has_suffix(lo_p, ".mat") || strings.has_suffix(lo_p, ".png") ||
+							strings.has_suffix(lo_p, ".jpg") || strings.has_suffix(lo_p, ".jpeg") ||
+							strings.has_suffix(lo_p, ".bmp") || strings.has_suffix(lo_p, ".tga") ||
+							strings.has_suffix(lo_p, ".dds") || strings.has_suffix(lo_p, ".webp")
+						if is_mat_or_img {
+							mp := im.GetMousePos()
+							hov_tH, hov_hit := scene_view_pick(_scene_view_last, mp.x - _scene_img_min.x, mp.y - _scene_img_min.y)
+							fname := inspector.filepath_base(path)
+							pal_d := thm.palette()
+							badge_txt: cstring
+							badge_accent := pal_d.text_muted
+							if hov_hit && hov_tH != {} {
+								badge_txt = fmt.ctprintf("%s Apply %s -> %s", icons.ICON_MD_PALETTE, fname, _get_transform_name(hov_tH))
+								badge_accent = pal_d.status_success
+							} else {
+								badge_txt = fmt.ctprintf("%s Drop %s onto a 3D mesh", icons.ICON_MD_PALETTE, fname)
+							}
+							fg_dl := im.GetForegroundDrawList()
+							bsz := im.CalcTextSize(badge_txt)
+							bp0 := im.Vec2{mp.x + 16.0, mp.y + 18.0}
+							bp1 := im.Vec2{bp0.x + bsz.x + 14.0, bp0.y + bsz.y + 10.0}
+							im.DrawList_AddRectFilled(fg_dl, bp0, bp1, im.GetColorU32ImVec4(thm.with_alpha(pal_d.bg_elevated, 0.94)), 6.0)
+							im.DrawList_AddRect(fg_dl, bp0, bp1, im.GetColorU32ImVec4(badge_accent), 6.0, 1.4)
+							im.DrawList_AddText(fg_dl, {bp0.x + 7.0, bp0.y + 5.0}, im.GetColorU32ImVec4(badge_accent), badge_txt)
+						}
+					}
 				} else if payload_pptr := im.AcceptDragDropPayload("ASSET_PPTR", {}); payload_pptr != nil && payload_pptr.Data != nil && int(payload_pptr.DataSize) == size_of(engine.PPtr) {
 					pptr := (cast(^engine.PPtr)payload_pptr.Data)^
 					if p_str, p_ok := engine.asset_db_get_path(uuid.Identifier(pptr.guid)); p_ok && len(p_str) > 0 {
@@ -1301,7 +1401,9 @@ draw_scene_view :: proc() {
 			}
 			overlays_draw(_scene_img_min, _scene_img_min + avail, content_min, content_max)
 			tl_off, tr_off := overlays_side_top_offsets()
-			cad_csg_editor.draw_cad_left_drawer(_scene_img_min, _scene_img_min + avail, tl_off, tr_off)
+			if hooks.cad.draw_left_drawer != nil {
+				hooks.cad.draw_left_drawer(_scene_img_min, _scene_img_min + avail, tl_off, tr_off)
+			}
 			_draw_cad_ruler_overlay(dl, _scene_img_min, _scene_img_min + avail)
 			if scene_2d_mode {
 				_draw_2d_cad_hud(dl, _scene_img_min, _scene_img_min + avail)
@@ -1322,9 +1424,9 @@ draw_scene_view :: proc() {
 		if (!scene_view_hovered && im.IsMouseClicked(.Left)) || (overlay_wants_mouse() && !handles.dragging()) {
 			gizmo_end_drag_if_any()
 		}
-		// Flythrough is hover-independent once latched: the captured cursor
-		// is pinned, so hover can't be trusted mid-flight.
-		if scene_view_hovered || scene_flythrough_active {
+		// Keep camera orbit/pan, ruler, flythrough, and gizmo drags alive even if the cursor
+		// leaves the viewport bounds mid-drag.
+		if scene_view_hovered || scene_flythrough_active || _orbit_active || _pan_active || _ruler_dragging || handles.dragging() {
 			handle_scene_input()
 		}
 		// Band tracking is hover-independent: the drag keeps working when the
@@ -1343,7 +1445,7 @@ draw_scene_view :: proc() {
 			view_sa := scene_render_view(f32(w), f32(h))
 			mp_sa := im.GetMousePos()
 			_, _scene_spawn_pos = _scene_pick_or_ground_pos(view_sa, mp_sa.x - _scene_img_min.x, mp_sa.y - _scene_img_min.y)
-			file_explorer_editor.unified_catalog_open_spawn_at_pos({}, _scene_spawn_pos)
+			hierarchy.unified_catalog_open_spawn_at_pos({}, _scene_spawn_pos)
 		}
 	}
 	im.End()
@@ -1434,7 +1536,7 @@ _draw_scene_context_menu :: proc() {
 		trigger_first := sr.submitted || (sr.active && (im.IsKeyPressed(.Enter) || im.IsKeyPressed(.KeypadEnter)))
 		match_count := 0
 
-		if cad_csg_editor.draw_scene_context_menu_cad_items_filtered(_ctx_menu_target, terms, &match_count, trigger_first) {
+		if hooks.cad.draw_context_menu_filtered != nil && hooks.cad.draw_context_menu_filtered(_ctx_menu_target, terms, &match_count, trigger_first) {
 			im.CloseCurrentPopup()
 			return
 		}
@@ -1459,7 +1561,9 @@ _draw_scene_context_menu :: proc() {
 		return
 	}
 
-	cad_csg_editor.draw_scene_context_menu_cad_items(_ctx_menu_target)
+	if hooks.cad.draw_context_menu != nil {
+		hooks.cad.draw_context_menu(_ctx_menu_target)
+	}
 
 	if has_target {
 		if target_t != nil {
@@ -1468,16 +1572,16 @@ _draw_scene_context_menu :: proc() {
 		}
 
 		if im.MenuItem(fmt.ctprintf("%s  Add Child Node...", icons.ICON_MD_ADD)) {
-			file_explorer_editor.unified_catalog_open_spawn_at_pos(_ctx_menu_target, _scene_spawn_pos)
+			hierarchy.unified_catalog_open_spawn_at_pos(_ctx_menu_target, _scene_spawn_pos)
 			im.CloseCurrentPopup()
 		}
 		if im.MenuItem(fmt.ctprintf("%s  Spawn Sibling at Surface (%.1f, %.1f, %.1f)...", icons.ICON_MD_TRIP_ORIGIN, _scene_spawn_pos.x, _scene_spawn_pos.y, _scene_spawn_pos.z)) {
 			parentH := target_t != nil ? engine.Transform_Handle(target_t.parent.handle) : engine.Transform_Handle{}
-			file_explorer_editor.unified_catalog_open_spawn_at_pos(parentH, _scene_spawn_pos)
+			hierarchy.unified_catalog_open_spawn_at_pos(parentH, _scene_spawn_pos)
 			im.CloseCurrentPopup()
 		}
 		if im.MenuItem(fmt.ctprintf("%s  Add Component to '%s'...", icons.ICON_MD_WIDGETS, target_t != nil ? target_t.name : "Node")) {
-			file_explorer_editor.unified_catalog_open_attach(_ctx_menu_target)
+			hierarchy.unified_catalog_open_attach(_ctx_menu_target)
 			im.CloseCurrentPopup()
 		}
 
@@ -1491,11 +1595,11 @@ _draw_scene_context_menu :: proc() {
 		im.Separator()
 
 		if im.MenuItem(fmt.ctprintf("%s  Spawn Node / Bundle / Level... (Shift+A)", icons.ICON_MD_WIDGETS)) {
-			file_explorer_editor.unified_catalog_open_spawn_at_pos({}, _scene_spawn_pos)
+			hierarchy.unified_catalog_open_spawn_at_pos({}, _scene_spawn_pos)
 			im.CloseCurrentPopup()
 		}
 		if im.MenuItem(fmt.ctprintf("%s  Empty Node at Cursor", icons.ICON_MD_ACCOUNT_TREE)) {
-			_ = file_explorer_editor.catalog_spawn_node("Node", nil, {}, true, true, _scene_spawn_pos)
+			_ = hierarchy.catalog_spawn_node("Node", nil, {}, true, true, _scene_spawn_pos)
 			im.CloseCurrentPopup()
 		}
 
@@ -1543,6 +1647,17 @@ _draw_pick_menu :: proc() {
 	im.EndPopup()
 }
 
+@(private = "file")
+_scene_logical_size :: proc() -> (w, h: f32) {
+	if _scene_view_size.x > 0 && _scene_view_size.y > 0 {
+		return _scene_view_size.x, _scene_view_size.y
+	}
+	if scene_rt != nil {
+		return max(f32(scene_rt.width), 1), max(f32(scene_rt.height), 1)
+	}
+	return 1, 1
+}
+
 _update_rubber_band :: proc() {
 	if !im.IsMouseDown(.Left) {
 		_band_active = false // released: the tracker records the final set
@@ -1553,7 +1668,8 @@ _update_rubber_band :: proc() {
 	rmax := im.Vec2{max(mp.x, _band_anchor.x), max(mp.y, _band_anchor.y)}
 
 	if scene_rt != nil {
-		view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height))
+		lw, lh := _scene_logical_size()
+		view := scene_render_view(lw, lh)
 		vmin := [2]f32{rmin.x - _scene_img_min.x, rmin.y - _scene_img_min.y}
 		vmax := [2]f32{rmax.x - _scene_img_min.x, rmax.y - _scene_img_min.y}
 		hits := scene_view_band_query(view, vmin, vmax)
@@ -1654,7 +1770,7 @@ _draw_ruler_right_click_settings :: proc() {
 // toggles + universal 3D/2D Ruler (mutually exclusive with Move/Rotate/Scale and CAD tools).
 @(scene_overlay={id="Tools", order=0})
 draw_tools_overlay :: proc(vertical: bool) {
-	cad_active := cad_csg_editor.is_cad_tool_active()
+	cad_active := hooks.cad_is_tool_active()
 
 	mode_button :: proc(icon: cstring, tooltip: cstring, mode: Gizmo_Mode, vertical: bool, cad_active: bool, impl: runtime.Source_Code_Location, impl_label: string, first := false, loc := #caller_location) {
 		if !vertical && !first do im.SameLine()
@@ -1663,14 +1779,20 @@ draw_tools_overlay :: proc(vertical: bool) {
 			gizmo_mode = mode
 			scene_2d_ruler_active = false
 			_ruler_dragging = false
-			cad_csg_editor.deactivate_cad_tool()
+			hooks.cad_deactivate_tool()
 		}
 	}
+	in_rig_mode := (hooks.rig_get_viewport_mode() == .Control_Rig)
+	move_tip: cstring = "Move (W): Translate selected rig control / bone / collider along 3D axes." if in_rig_mode else "Move (W): Translate the selected object.\nIn CAD Mesh Editor: moves the selected vertices / edge / faces (also G)."
+	rot_tip:  cstring = "Rotate (E): Rotate selected rig control, roll toe hinge, or rotate bone / collider." if in_rig_mode else "Rotate (E): Rotate the selected object.\nIn CAD Mesh Editor: rotates the selected vertices / edge / faces around their center."
+	scl_tip:  cstring = "Scale (R): Resize selected 3D rig control visual shape or collider bounds." if in_rig_mode else "Scale (R): Scale the selected object.\nIn CAD Mesh Editor: scales the selected vertices / edge / faces around their center."
+	hnd_tip:  cstring = "Free Drag / Handles (T): Click and drag directly on any 3D rig control contour in screen-plane without axis arrows." if in_rig_mode else "Handles (T): show the selection's own component handles (collider sizes, rect tool, light range...) instead of the transform gizmo"
+
 	mode_button(icons.ICON_MD_ARROW_SELECTOR, "Picker (Q / 1): Select objects in Scene3D (click = select, Ctrl+Click = toggle, drag = box select)", .Picker, vertical, cad_active, #location(scene_view_pick), "Scene Viewport Picking (scene_view_pick)", first = true)
-	mode_button(icons.ICON_MD_OPEN_WITH, "Move (W): Translate the selected object.\nIn CAD Mesh Editor: moves the selected vertices / edge / faces (also G).", .Translate, vertical, cad_active, #location(gizmo_tool_frame), "3D Move/Rotate/Scale Gizmo (gizmo_tool_frame)")
-	mode_button(icons.ICON_MD_ROTATE_RIGHT, "Rotate (E): Rotate the selected object.\nIn CAD Mesh Editor: rotates the selected vertices / edge / faces around their center.", .Rotate, vertical, cad_active, #location(gizmo_tool_frame), "3D Move/Rotate/Scale Gizmo (gizmo_tool_frame)")
-	mode_button(icons.ICON_MD_OPEN_IN_FULL, "Scale (R): Scale the selected object.\nIn CAD Mesh Editor: scales the selected vertices / edge / faces around their center.", .Scale, vertical, cad_active, #location(gizmo_tool_frame), "3D Move/Rotate/Scale Gizmo (gizmo_tool_frame)")
-	mode_button(icons.ICON_MD_CROP_FREE + "##handles_tool", "Handles (T): show the selection's own component handles (collider sizes, rect tool, light range...) instead of the transform gizmo", .Handles, vertical, cad_active, #location(gizmo_pass), "Component Scene Handles Pass (gizmo_pass)")
+	mode_button(icons.ICON_MD_OPEN_WITH, move_tip, .Translate, vertical, cad_active, #location(gizmo_tool_frame), "3D Move/Rotate/Scale Gizmo (gizmo_tool_frame)")
+	mode_button(icons.ICON_MD_ROTATE_RIGHT, rot_tip, .Rotate, vertical, cad_active, #location(gizmo_tool_frame), "3D Move/Rotate/Scale Gizmo (gizmo_tool_frame)")
+	mode_button(icons.ICON_MD_OPEN_IN_FULL, scl_tip, .Scale, vertical, cad_active, #location(gizmo_tool_frame), "3D Move/Rotate/Scale Gizmo (gizmo_tool_frame)")
+	mode_button(icons.ICON_MD_CROP_FREE + "##handles_tool", hnd_tip, .Handles, vertical, cad_active, #location(gizmo_pass), "Component Scene Handles Pass (gizmo_pass)")
 
 	// Universal 3D & 2D Ruler Tool (M) — lives directly in the Move/Rotate/Scale group in ALL modes!
 	// Selecting Ruler unselects Move/Rotate/Scale and CAD tools so clicks measure cleanly without gizmo conflicts.
@@ -1679,7 +1801,7 @@ draw_tools_overlay :: proc(vertical: bool) {
 	if overlay_tool_button(icons.ICON_MD_STRAIGHTEN, "3D & 2D Ruler (M) (Right-Click for Mode/Angle Dropdowns & Code): Measure object heights, wall spawn clearance, World X/Y/Z axis-locked distances, and angles (deg/rad/quat)", scene_2d_ruler_active) {
 		scene_2d_ruler_active = !scene_2d_ruler_active
 		if scene_2d_ruler_active {
-			cad_csg_editor.deactivate_cad_tool()
+			hooks.cad_deactivate_tool()
 		} else {
 			_ruler_dragging = false
 			_ruler_has_measurement = false
@@ -1688,7 +1810,7 @@ draw_tools_overlay :: proc(vertical: bool) {
 	if _ruler_has_measurement || len(_ruler_pinned) > 0 {
 		if !vertical do im.SameLine(0, 2)
 		widgets.ui_tool_script_loc(#location(_draw_cad_ruler_overlay), "3D Ruler Overlay (_draw_cad_ruler_overlay)", _draw_ruler_right_click_settings)
-		if overlay_tool_button(icons.ICON_MD_DELETE, "Clear Ruler Measurements (active and pinned)", false, width = OVERLAY_BUTTON_SIZE) {
+		if overlay_tool_button(icons.ICON_MD_DELETE, "Clear Ruler Measurements (active and pinned)", false, width = overlay_button_size()) {
 			_ruler_dragging = false
 			_ruler_has_measurement = false
 			clear(&_ruler_pinned)
@@ -1702,7 +1824,8 @@ draw_tools_overlay :: proc(vertical: bool) {
 		proj_label = scene_cam_ortho ? "Ort" : "Prs"
 	}
 	widgets.ui_tool_script_loc(#location(scene_render_view), "Scene Camera & Projection (scene_render_view)")
-	if overlay_tool_button(proj_label, "Toggle Perspective vs Orthographic Projection", scene_cam_ortho, width = vertical ? OVERLAY_BUTTON_SIZE : 44.0) {
+	proj_w := vertical ? max(overlay_split_width(), math.ceil(im.CalcTextSize(proj_label).x + im.GetStyle().FramePadding.x)) : f32(0)
+	if overlay_tool_button(proj_label, "Toggle Perspective vs Orthographic Projection", scene_cam_ortho, width = proj_w) {
 		scene_cam_ortho = !scene_cam_ortho
 		update_scene_camera()
 	}
@@ -1717,12 +1840,13 @@ draw_view_overlay :: proc(vertical: bool) {
 	@(static) cam_popup_pos: im.Vec2
 	@(static) fake_light_popup_pos: im.Vec2
 
-	if overlay_tool_button("2D", "2D planar view (use the top-right 3D Orientation gizmo to snap to Front/Back/Left/Right/Top/Bottom; Wheel moves depth, WASD/MMB/RMB pans)", scene_2d_mode, width = vertical ? OVERLAY_BUTTON_SIZE : 28.0) {
+	v_w := vertical ? overlay_split_width() : f32(0)
+	if overlay_tool_button("2D", "2D planar view (use the top-right 3D Orientation gizmo to snap to Front/Back/Left/Right/Top/Bottom; Wheel moves depth, WASD/MMB/RMB pans)", scene_2d_mode, width = v_w) {
 		scene_set_2d(!scene_2d_mode)
 	}
 
 	if !vertical do im.SameLine(0, 2)
-	if overlay_tool_button("3D", "3D free camera view (RMB + WASDQE fly, Alt+LMB orbit, MMB pan)", !scene_2d_mode, width = vertical ? OVERLAY_BUTTON_SIZE : 28.0) {
+	if overlay_tool_button("3D", "3D free camera view (RMB + WASDQE fly, Alt+LMB orbit, MMB pan)", !scene_2d_mode, width = v_w) {
 		scene_set_2d(false)
 	}
 
@@ -1732,12 +1856,13 @@ draw_view_overlay :: proc(vertical: bool) {
 		light_mode = .FakeLight
 	}
 	if !vertical do im.SameLine(0, 4)
-	if overlay_tool_button("Lit", "Real-time Lit view (0 lights = true pitch black, 16-tile GPU shadow atlas)", light_mode == .Lit, width = vertical ? OVERLAY_BUTTON_SIZE : 28.0) {
+	if overlay_tool_button("Lit", "Real-time Lit view (0 lights = true pitch black, 16-tile GPU shadow atlas)", light_mode == .Lit, width = v_w) {
 		engine.render_set_scene_lighting_mode(.Lit)
 	}
 
 	if !vertical do im.SameLine(0, 2)
-	if overlay_tool_button("FakeLight", "Scene-view Studio FakeLight (Left-click: enable | Right-click: Light Direction Joystick & Shadow Toggle; Game View stays true Lit)", light_mode == .FakeLight, width = vertical ? OVERLAY_BUTTON_SIZE : 62.0) {
+	fl_lbl: cstring = vertical ? "FL" : "FakeLight"
+	if overlay_tool_button(fl_lbl, "Scene-view Studio FakeLight (Left-click: enable | Right-click: Light Direction Joystick & Shadow Toggle; Game View stays true Lit)", light_mode == .FakeLight, width = v_w) {
 		engine.render_set_scene_lighting_mode(.FakeLight)
 	}
 	if im.IsItemClicked(.Right) {
@@ -1989,8 +2114,10 @@ _ruler_object_world_aabb :: proc(tH: engine.Transform_Handle) -> (lo, hi: [3]f32
 		}
 	}
 	// Fallback: check CSGVolume or general object bounds
-	if blo, bhi, bok := cad_csg_editor.get_object_world_aabb_for_ruler(tH); bok {
-		return blo, bhi, true
+	if hooks.cad.get_object_world_aabb_for_ruler != nil {
+		if blo, bhi, bok := hooks.cad.get_object_world_aabb_for_ruler(tH); bok {
+			return blo, bhi, true
+		}
 	}
 	return tw.position - {0.5, 0.5, 0.5}, tw.position + {0.5, 0.5, 0.5}, false
 }
@@ -2151,7 +2278,8 @@ _ruler_update_wall_clearance :: proc(view: engine.Render_View, start_pt, end_pt:
 @(private = "file")
 _2d_screen_to_world_plane :: proc(screen_pos: im.Vec2, snap: bool, is_end_point := false) -> [3]f32 {
 	if scene_rt == nil do return {}
-	view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height))
+	lw, lh := _scene_logical_size()
+	view := scene_render_view(lw, lh)
 	ray := engine.render_view_screen_ray(view, screen_pos.x - _scene_img_min.x, screen_pos.y - _scene_img_min.y)
 
 	if !scene_2d_mode {
@@ -2500,9 +2628,10 @@ _draw_cad_ruler_overlay :: proc(dl: ^im.DrawList, img_min, img_max: im.Vec2) {
 
 	bar_pos := im.Vec2{img_min.x + 12, img_max.y - (scene_2d_mode ? 64.0 : 34.0)}
 	im.SetCursorScreenPos(bar_pos)
-	im.PushStyleColorImVec4(.Button, {0.13, 0.14, 0.18, 0.92})
-	im.PushStyleColorImVec4(.ButtonHovered, {0.24, 0.28, 0.36, 0.98})
-	im.PushStyleColorImVec4(.ButtonActive, {0.30, 0.36, 0.48, 1.0})
+	rp := thm.palette()
+	im.PushStyleColorImVec4(.Button, thm.with_alpha(rp.bg_elevated, 0.92))
+	im.PushStyleColorImVec4(.ButtonHovered, rp.bg_hover)
+	im.PushStyleColorImVec4(.ButtonActive, rp.bg_active)
 	im.PushStyleVarImVec2(.FramePadding, {6, 3})
 	im.PushStyleVar(.FrameRounding, 4.0)
 
@@ -2651,16 +2780,18 @@ _draw_2d_cad_hud :: proc(dl: ^im.DrawList, img_min, img_max: im.Vec2) {
 
 	hud_pos := im.Vec2{img_min.x + 12, img_max.y - 34}
 	im.SetCursorScreenPos(hud_pos)
-	im.PushStyleColorImVec4(.Button, {0.11, 0.12, 0.15, 0.88})
-	im.PushStyleColorImVec4(.ButtonHovered, {0.22, 0.26, 0.33, 0.95})
-	im.PushStyleColorImVec4(.ButtonActive, {0.28, 0.34, 0.44, 1.0})
+	hp := thm.palette()
+	im.PushStyleColorImVec4(.Button, thm.with_alpha(hp.bg_elevated, 0.90))
+	im.PushStyleColorImVec4(.ButtonHovered, hp.bg_hover)
+	im.PushStyleColorImVec4(.ButtonActive, hp.bg_active)
 	im.PushStyleVarImVec2(.FramePadding, {6, 3})
 	im.PushStyleVar(.FrameRounding, 4.0)
 
 	// Interactive Depth Slice DragFloat + Reset Button (Plain Mouse Wheel or drag left/right moves along depth axis through origin/mesh)
 	depth_drag := depth_from_origin
 	im.SetNextItemWidth(165)
-	depth_fmt := fmt.ctprintf("Depth (%s): %%+.2f m [%s]", axis_char, origin_name)
+	safe_origin, _ := strings.replace_all(origin_name, "%", "%%", context.temp_allocator)
+	depth_fmt := fmt.ctprintf("Depth (%s): %%+.2f m [%s]", axis_char, safe_origin)
 	if im.DragFloat("##2d_depth_drag", &depth_drag, 0.02, -500.0, 500.0, depth_fmt) {
 		rel := scene_cam_pos - origin_pos
 		pan_h := linalg.dot(rel, r)
@@ -2730,7 +2861,7 @@ draw_pivot_overlay :: proc(vertical: bool) {
 	} else {
 		pivot_label = gizmo_pivot == .Pivot ? icons.ICON_MD_TRIP_ORIGIN + " Pivot" : icons.ICON_MD_CENTER_FOCUS + "Center"
 	}
-	if overlay_tool_button(pivot_label, "Gizmo position: active object's pivot vs the selection center", false, width = vertical ? OVERLAY_SPLIT_WIDTH : 0) {
+	if overlay_tool_button(pivot_label, "Gizmo position: active object's pivot vs the selection center", false, width = vertical ? overlay_split_width() : 0) {
 		gizmo_pivot = gizmo_pivot == .Pivot ? .Center : .Pivot
 	}
 
@@ -2741,7 +2872,7 @@ draw_pivot_overlay :: proc(vertical: bool) {
 	} else {
 		label = gizmo_space == .Global ? icons.ICON_MD_PUBLIC + " World" : icons.ICON_MD_DEPLOYED_CODE + " Local"
 	}
-	if overlay_tool_button(label, "Gizmo orientation: world axes vs the object's axes (scale is always local)", false, width = vertical ? OVERLAY_SPLIT_WIDTH : 0) {
+	if overlay_tool_button(label, "Gizmo orientation: world axes vs the object's axes (scale is always local)", false, width = vertical ? overlay_split_width() : 0) {
 		gizmo_space = gizmo_space == .Global ? .Local : .Global
 	}
 }
@@ -2770,7 +2901,7 @@ draw_grid_overlay :: proc(vertical: bool) {
 		}
 	}
 	if arrow do im.OpenPopup("##grid_settings")
-	im.SetNextWindowPos({im.GetItemRectMin().x - OVERLAY_BUTTON_SIZE - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
+	im.SetNextWindowPos({im.GetItemRectMin().x - overlay_button_size() - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
 	if im.BeginPopup("##grid_settings") {
 		im.SeparatorText("Planes")
 		im.Checkbox("XZ", &gs.show_xz)
@@ -2808,7 +2939,7 @@ draw_snap_overlay :: proc(vertical: bool) {
 	toggled, arrow := overlay_split_button("snap", icons.ICON_MD_SNAP, "Toggle snap (hold Ctrl / Cmd on mac to invert while dragging)", snap_settings.enabled)
 	if toggled do snap_settings.enabled = !snap_settings.enabled
 	if arrow do im.OpenPopup("##snap_settings")
-	im.SetNextWindowPos({im.GetItemRectMin().x - OVERLAY_BUTTON_SIZE - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
+	im.SetNextWindowPos({im.GetItemRectMin().x - overlay_button_size() - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
 	if im.BeginPopup("##snap_settings") {
 		ss := &snap_settings
 		im.SetNextItemWidth(110)
@@ -2848,7 +2979,8 @@ handle_scene_input :: proc() {
 	// pointer. It takes the click from the flythrough.
 	if cmd && im.IsMouseClicked(.Right) && !alt_down && !overlay_wants_mouse() && scene_rt != nil {
 		mp := im.GetMousePos()
-		view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height), unclipped_ortho = true)
+		lw, lh := _scene_logical_size()
+		view := scene_render_view(lw, lh, unclipped_ortho = true)
 		_pick_menu_open(view, mp.x - _scene_img_min.x, mp.y - _scene_img_min.y)
 	}
 
@@ -2859,10 +2991,11 @@ handle_scene_input :: proc() {
 	//   immediately enters Screen Rotate / Move Mode (3D fly in 3D mode, 2D planar pan in 2D mode).
 	if im.IsMouseClicked(.Right) && !cmd && !alt_down && !overlay_wants_mouse() && scene_rt != nil {
 		mp := im.GetMousePos()
+		lw, lh := _scene_logical_size()
 		_ctx_click_pos = {mp.x - _scene_img_min.x, mp.y - _scene_img_min.y}
 		_ctx_click_travel = 0
 		_ctx_click_hold_time = 0
-		_ctx_click_pending = _ctx_click_pos.x >= 0 && _ctx_click_pos.y >= 0 && _ctx_click_pos.x < f32(scene_rt.width) && _ctx_click_pos.y < f32(scene_rt.height)
+		_ctx_click_pending = _ctx_click_pos.x >= 0 && _ctx_click_pos.y >= 0 && _ctx_click_pos.x < lw && _ctx_click_pos.y < lh
 	}
 	wasd_held := input.key_down(.W) || im.IsKeyDown(.W) || im.IsKeyDown(.UpArrow) ||
 	             input.key_down(.S) || im.IsKeyDown(.S) || im.IsKeyDown(.DownArrow) ||
@@ -2889,7 +3022,8 @@ handle_scene_input :: proc() {
 			input.set_mouse_relative(false)
 		}
 		if scene_rt != nil {
-			view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height), unclipped_ortho = true)
+			lw, lh := _scene_logical_size()
+			view := scene_render_view(lw, lh, unclipped_ortho = true)
 			_scene_context_menu_open(view, _ctx_click_pos.x, _ctx_click_pos.y)
 		}
 		return
@@ -2923,9 +3057,10 @@ handle_scene_input :: proc() {
 		_, r, u := _scene_cam_basis()
 		delta := io.MouseDelta
 		if (delta.x != 0 || delta.y != 0) && scene_rt != nil {
+			_, lh := _scene_logical_size()
 			fov_rad := math.to_radians(scene_cam_effective_fov_deg())
-			units_per_px := (2 * max(scene_cam_dist, 0.5) * math.tan(fov_rad * 0.5)) / max(f32(scene_rt.height), 1)
-			if scene_cam_ortho do units_per_px = 2 * scene_cam_half_height() / max(f32(scene_rt.height), 1)
+			units_per_px := (2 * max(scene_cam_dist, 0.5) * math.tan(fov_rad * 0.5)) / max(lh, 1)
+			if scene_cam_ortho do units_per_px = 2 * scene_cam_half_height() / max(lh, 1)
 			scene_cam_pos += r * (-delta.x * units_per_px) + u * (delta.y * units_per_px)
 		}
 		move_2d := [3]f32{0, 0, 0}
@@ -3019,33 +3154,34 @@ handle_scene_input :: proc() {
 	// Q = Picker, W = Move (.Translate), E = Rotate (.Rotate), R = Scale (.Scale), T = Handles (.Handles)
 	// Camera WASD flythrough requires holding Right Mouse Button (handled above).
 	if scene_view_hovered && !rmb_down && !io.WantTextInput && !cmd && !alt_down && !sim_is_active() && im.GetTopMostPopupModal() == nil {
-		in_cad := cad_csg_editor.is_in_cad_mode()
-		allow_xform_keys := !in_cad || (cad_csg_editor.are_transform_tool_hotkeys_enabled() && !cad_csg_editor.is_cad_tool_busy() && !(io.KeyShift && cad_csg_editor.mesh_editor_owns_viewport()))
+		in_cad := hooks.cad_is_in_mode()
+		xform_ok := hooks.cad.are_transform_tool_hotkeys_enabled == nil || hooks.cad.are_transform_tool_hotkeys_enabled()
+		allow_xform_keys := !in_cad || (xform_ok && !hooks.cad_is_tool_busy() && !(io.KeyShift && hooks.cad_mesh_editor_owns_viewport()))
 		if allow_xform_keys {
 			if im.IsKeyPressed(.Q) {
 				gizmo_mode = .Picker
 				scene_2d_ruler_active = false
-				if in_cad do cad_csg_editor.deactivate_cad_tool()
+				if in_cad do hooks.cad_deactivate_tool()
 			}
 			if im.IsKeyPressed(.W) {
 				gizmo_mode = .Translate
 				scene_2d_ruler_active = false
-				if in_cad do cad_csg_editor.deactivate_cad_tool()
+				if in_cad do hooks.cad_deactivate_tool()
 			}
 			if im.IsKeyPressed(.E) {
 				gizmo_mode = .Rotate
 				scene_2d_ruler_active = false
-				if in_cad do cad_csg_editor.deactivate_cad_tool()
+				if in_cad do hooks.cad_deactivate_tool()
 			}
 			if im.IsKeyPressed(.R) {
 				gizmo_mode = .Scale
 				scene_2d_ruler_active = false
-				if in_cad do cad_csg_editor.deactivate_cad_tool()
+				if in_cad do hooks.cad_deactivate_tool()
 			}
 			if im.IsKeyPressed(.T) {
 				gizmo_mode = .Handles
 				scene_2d_ruler_active = false
-				if in_cad do cad_csg_editor.deactivate_cad_tool()
+				if in_cad do hooks.cad_deactivate_tool()
 			}
 		}
 	}
@@ -3054,8 +3190,9 @@ handle_scene_input :: proc() {
 	if scene_view_hovered && !rmb_down && !io.WantTextInput && !sim_is_active() && !scene_tools_consume_mouse() && im.GetTopMostPopupModal() == nil {
 		// In CAD Mesh Editor, 1 / 2 / 3 pick Vertex / Edge / Face and Delete removes sub-objects
 		// (routed through Edit -> Delete), so don't also switch tools / delete the whole object here.
-		mesh_owns := cad_csg_editor.mesh_editor_owns_viewport()
-		if !mesh_owns && (!cad_csg_editor.is_in_cad_mode() || cad_csg_editor.are_subtool_number_hotkeys_enabled()) {
+		mesh_owns := hooks.cad_mesh_editor_owns_viewport()
+		subtool_num_ok := hooks.cad.are_subtool_number_hotkeys_enabled == nil || hooks.cad.are_subtool_number_hotkeys_enabled()
+		if !mesh_owns && (!hooks.cad_is_in_mode() || subtool_num_ok) {
 			if im.IsKeyPressed(._1) { gizmo_mode = .Picker;    scene_2d_ruler_active = false }
 			if im.IsKeyPressed(._2) { gizmo_mode = .Translate; scene_2d_ruler_active = false }
 			if im.IsKeyPressed(._3) { gizmo_mode = .Rotate;    scene_2d_ruler_active = false }
@@ -3063,11 +3200,10 @@ handle_scene_input :: proc() {
 			if im.IsKeyPressed(._5) { gizmo_mode = .Handles;   scene_2d_ruler_active = false }
 		}
 		if im.IsKeyPressed(.F) && !mesh_owns do scene_frame_selected()
-		if im.IsKeyPressed(.Delete) && !mesh_owns do hierarchy_delete_menu()
 		if im.IsKeyPressed(.M) {
 			scene_2d_ruler_active = !scene_2d_ruler_active
 			if scene_2d_ruler_active {
-				cad_csg_editor.deactivate_cad_tool()
+				hooks.cad_deactivate_tool()
 			} else {
 				_ruler_dragging = false
 				_ruler_has_measurement = false
@@ -3111,20 +3247,38 @@ handle_scene_input :: proc() {
 			}
 		}
 
+		@(static) _ruler_cache_valid:     bool
+		@(static) _ruler_cache_mp:        im.Vec2
+		@(static) _ruler_cache_cam_pos:   [3]f32
+		@(static) _ruler_cache_vp0:       [4]f32
+		@(static) _ruler_cache_scene_seq: u64
+		@(static) _ruler_cache_drag_end:  [3]f32
+
 		snap_now := snap_settings.enabled != cmd
 		mp := im.GetMousePos()
 		if scene_rt != nil {
-			view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height))
-			ray := engine.render_view_screen_ray(view, mp.x - _scene_img_min.x, mp.y - _scene_img_min.y)
-			if hp, _, htH, hok := _ruler_raycast_ray(view, ray, include_ground = true); hok {
-				_ruler_hover_valid = true
-				_ruler_hover_world = hp
-				_ruler_hover_tH    = htH
-				if !_ruler_dragging && !_ruler_has_measurement {
-					_ruler_update_wall_clearance(view, hp, hp)
+			lw, lh := _scene_logical_size()
+			view := scene_render_view(lw, lh)
+			cur_seq := engine.wg_dirty_generation()
+			mp_moved := abs(mp.x - _ruler_cache_mp.x) > 0.25 || abs(mp.y - _ruler_cache_mp.y) > 0.25
+			cam_moved := linalg.length2(view.cam_pos - _ruler_cache_cam_pos) > 1e-8 || view.view_proj[0] != _ruler_cache_vp0
+			if !_ruler_cache_valid || mp_moved || cam_moved || cur_seq != _ruler_cache_scene_seq {
+				_ruler_cache_valid     = true
+				_ruler_cache_mp        = mp
+				_ruler_cache_cam_pos   = view.cam_pos
+				_ruler_cache_vp0       = view.view_proj[0]
+				_ruler_cache_scene_seq = cur_seq
+				ray := engine.render_view_screen_ray(view, mp.x - _scene_img_min.x, mp.y - _scene_img_min.y)
+				if hp, _, htH, hok := _ruler_raycast_ray(view, ray, include_ground = true); hok {
+					_ruler_hover_valid = true
+					_ruler_hover_world = hp
+					_ruler_hover_tH    = htH
+					if !_ruler_dragging && !_ruler_has_measurement {
+						_ruler_update_wall_clearance(view, hp, hp)
+					}
+				} else {
+					_ruler_hover_valid = false
 				}
-			} else {
-				_ruler_hover_valid = false
 			}
 		}
 
@@ -3133,17 +3287,22 @@ handle_scene_input :: proc() {
 			_ruler_has_measurement = true
 			_ruler_start_world = _2d_screen_to_world_plane(mp, snap_now, is_end_point = false)
 			_ruler_end_world = _ruler_start_world
+			_ruler_cache_drag_end = _ruler_end_world
 			if scene_rt != nil {
-				view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height))
+				lw, lh := _scene_logical_size()
+				view := scene_render_view(lw, lh)
 				_ruler_update_wall_clearance(view, _ruler_start_world, _ruler_end_world)
 			}
 			_scene_click_pending = false
 		}
 		if _ruler_dragging {
 			if im.IsMouseDown(.Left) {
-				_ruler_end_world = _2d_screen_to_world_plane(mp, snap_now, is_end_point = true)
-				if scene_rt != nil {
-					view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height))
+				new_end := _2d_screen_to_world_plane(mp, snap_now, is_end_point = true)
+				_ruler_end_world = new_end
+				if scene_rt != nil && linalg.length2(new_end - _ruler_cache_drag_end) > 1e-6 {
+					_ruler_cache_drag_end = new_end
+					lw, lh := _scene_logical_size()
+					view := scene_render_view(lw, lh)
 					_ruler_update_wall_clearance(view, _ruler_start_world, _ruler_end_world)
 				}
 				return
@@ -3174,8 +3333,11 @@ handle_scene_input :: proc() {
 	// Escape drops the selection (not mid-drag: the drag teardown in
 	// gizmo_tool_frame would leave its undo step open). During a
 	// band it cancels the band and restores the pre-band selection instead.
-	if im.IsKeyPressed(.Escape) && !scene_tools_dragging() {
-		if cad_csg_editor.is_csg_bool_preview_active() || cad_csg_editor.csg_bool_preview_consumed_escape() {
+	if im.IsKeyPressed(.Escape) && !scene_tools_dragging() &&
+		!im.GetIO().WantTextInput && im.GetTopMostPopupModal() == nil &&
+		!im.IsPopupOpen(nil, im.PopupFlags_AnyPopupId | im.PopupFlags_AnyPopupLevel) {
+		if (hooks.cad.is_bool_preview_active != nil && hooks.cad.is_bool_preview_active()) ||
+		   (hooks.cad.bool_preview_consumed_escape != nil && hooks.cad.bool_preview_consumed_escape()) {
 			// Active CSG Boolean confirmation bar owns Escape to restore A/B untouched.
 		} else if _ruler_has_measurement || scene_2d_ruler_active || len(_ruler_pinned) > 0 {
 			_ruler_dragging = false
@@ -3234,7 +3396,8 @@ handle_scene_input :: proc() {
 					_ = scene_rig_controls_clear_if_any()
 				}
 			} else {
-				view := scene_render_view(f32(scene_rt.width), f32(scene_rt.height), unclipped_ortho = true)
+				lw, lh := _scene_logical_size()
+				view := scene_render_view(lw, lh, unclipped_ortho = true)
 				px := mp.x - _scene_img_min.x
 				py := mp.y - _scene_img_min.y
 				// cmd/ctrl-click toggles the picked object in/out of the
@@ -3280,20 +3443,23 @@ handle_scene_input :: proc() {
 	_orbit_active = false
 
 	// Pan: middle drag, and in 2D also right drag and alt-drag (no orbit there).
-	if mmb_dragging || (scene_2d_mode && scene_view_hovered && (rmb_dragging || (alt_down && lmb_dragging))) {
+	if mmb_dragging || (scene_2d_mode && (scene_view_hovered || _pan_active) && (rmb_dragging || (alt_down && lmb_dragging))) {
+		_pan_active = true
 		delta := io.MouseDelta
 		_, r, u := _scene_cam_basis()
 
 		// Distance/viewport scaling keeps the grabbed point under the cursor
-		// at any zoom level and window size.
+		// at any zoom level and window size (logical ImGui points matching MouseDelta).
+		view_h := _scene_view_size.y > 0 ? _scene_view_size.y : max(f32(scene_rt.height), 1)
 		fov_rad := math.to_radians(scene_cam_effective_fov_deg())
-		units_per_px := (2 * max(scene_cam_dist, 0.5) * math.tan(fov_rad * 0.5)) / max(f32(scene_rt.height), 1)
-		if scene_cam_ortho do units_per_px = 2 * scene_cam_half_height() / max(f32(scene_rt.height), 1)
+		units_per_px := (2 * max(scene_cam_dist, 0.5) * math.tan(fov_rad * 0.5)) / max(view_h, 1)
+		if scene_cam_ortho do units_per_px = 2 * scene_cam_half_height() / max(view_h, 1)
 		pan := r * (-delta.x * units_per_px) + u * (delta.y * units_per_px)
 		scene_cam_pos += pan
 		update_scene_camera()
 		return
 	}
+	_pan_active = false
 
 	wheel := io.MouseWheel
 	if wheel != 0 {

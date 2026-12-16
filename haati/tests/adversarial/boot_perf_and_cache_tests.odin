@@ -13,6 +13,7 @@ package adversarial_tests
 //   3. Binary `Proc_Catalog` (`HTPCAT01`) save/load roundtrip parity, 0ms
 //      deferred static bank readiness, and fingerprint mismatch rejection.
 
+import "base:runtime"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:mem"
@@ -73,10 +74,10 @@ test_binary_asset_db_and_artifact_index_caches_roundtrip :: proc(t: ^testing.T) 
 		common.teardown(tc)
 	}
 
-	eng_r := engine.engine_root(context.temp_allocator)
-	tmp_dir, _ := filepath.join({eng_r, "builds", fmt.tprintf("_adv_cache_rt_%d", os.get_pid())}, context.temp_allocator)
+	base_tmp, _ := os.temp_directory(context.temp_allocator)
+	tmp_dir, _ := filepath.join({base_tmp, fmt.tprintf("_haati_adv_cache_rt_%d", os.get_pid())}, context.temp_allocator)
 	_ = os.make_directory_all(tmp_dir)
-	defer _ = os.remove_all(tmp_dir)
+	defer common.remove_tree(tmp_dir)
 
 	adb_bin, _ := filepath.join({tmp_dir, "asset_db_test.bin"}, context.temp_allocator)
 	idx_bin, _ := filepath.join({tmp_dir, "artifact_db_test.bin"}, context.temp_allocator)
@@ -88,30 +89,31 @@ test_binary_asset_db_and_artifact_index_caches_roundtrip :: proc(t: ^testing.T) 
 	base_guid := engine.Asset_GUID{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x03}
 
 	hero_path := "assets/meshes/test_hero.glb"
-	engine.asset_db.guid_to_path[uuid.Identifier(hero_guid)] = strings.clone(hero_path)
+	db_alloc := runtime.default_allocator()
+	engine.asset_db.guid_to_path[uuid.Identifier(hero_guid)] = strings.clone(hero_path, db_alloc)
 	engine.asset_db.path_to_guid[engine.asset_db.guid_to_path[uuid.Identifier(hero_guid)]] = uuid.Identifier(hero_guid)
-	engine.asset_db.file_state[strings.clone(hero_path)] = engine.Asset_File_Stamp{
+	engine.asset_db.file_state[strings.clone(hero_path, db_alloc)] = engine.Asset_File_Stamp{
 		mtime      = time.Time{_nsec = 123456789},
 		size       = 4096,
 		meta_mtime = time.Time{_nsec = 987654321},
 		meta_size  = 512,
 	}
 	if engine.asset_db.subs == nil {
-		engine.asset_db.subs = make(map[uuid.Identifier]engine.Sub_Asset_Ref)
+		engine.asset_db.subs = make(map[uuid.Identifier]engine.Sub_Asset_Ref, db_alloc)
 	}
-	engine.asset_db.guid_to_path[uuid.Identifier(sub_guid)] = strings.clone(hero_path)
+	engine.asset_db.guid_to_path[uuid.Identifier(sub_guid)] = strings.clone(hero_path, db_alloc)
 	engine.asset_db.subs[uuid.Identifier(sub_guid)] = engine.Sub_Asset_Ref{
 		owner = hero_guid,
 		id    = 77,
-		kind  = "anim",
+		kind  = "motion",
 	}
 	engine.asset_db.root_info[hero_guid] = engine.Asset_Root_Info{
 		root_local_id = 1001,
-		root_name     = strings.clone("TestHeroRoot"),
+		root_name     = strings.clone("TestHeroRoot", db_alloc),
 		is_variant    = true,
 		base_prefab   = base_guid,
 	}
-	arr := make([dynamic]engine.PPtr)
+	arr := make([dynamic]engine.PPtr, db_alloc)
 	append(&arr, engine.PPtr{local_id = 1001, guid = hero_guid})
 	engine.asset_db.assets_by_type[.Transform] = arr
 
@@ -125,7 +127,7 @@ test_binary_asset_db_and_artifact_index_caches_roundtrip :: proc(t: ^testing.T) 
 	got_stamp, ok_stamp := engine.asset_db_get_stamp(hero_path)
 	testing.expect(t, ok_stamp && got_stamp.size == 4096 && got_stamp.meta_size == 512, "HTADB001 must restore file stamps")
 	got_sub, ok_sub := engine.asset_db_get_sub(sub_guid)
-	testing.expect(t, ok_sub && got_sub.owner == hero_guid && got_sub.id == 77 && got_sub.kind == "anim", "HTADB001 must restore sub-assets")
+	testing.expect(t, ok_sub && got_sub.owner == hero_guid && got_sub.id == 77 && got_sub.kind == "motion", "HTADB001 must restore sub-assets")
 	got_ri, ok_ri := engine.asset_db_get_root_info(hero_guid)
 	testing.expect(t, ok_ri && got_ri.root_name == "TestHeroRoot" && got_ri.is_variant && got_ri.base_prefab == base_guid, "HTADB001 must restore root_info")
 	pptrs := engine.asset_db_assets_with_root_type(.Transform)
@@ -179,7 +181,6 @@ test_binary_proc_catalog_cache_roundtrip_and_fingerprint :: proc(t: ^testing.T) 
 		line         = 42,
 		doc          = "Test doc",
 		sig          = "sample_fast_proc(offset: [3]f32) -> f32",
-		search_hay   = "sample_fast_proc hot_api",
 		is_pure      = true,
 		params       = sample_params[:],
 		results      = sample_results[:],

@@ -24,7 +24,6 @@ package inspector
 //   Bytes handed to undo use the caller's allocator, like every undo entry.
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:slice"
@@ -74,6 +73,9 @@ import_settings_apply :: proc(doc: ^Asset_Doc) -> bool {
 	if doc == nil || doc.data.data == nil do return false
 	path, known := engine.asset_db_get_path(uuid.Identifier(doc.guid))
 	if !known do return false
+	if engine.has_active_project() && engine.path_is_readonly_engine_asset(path) {
+		return false
+	}
 	if path != doc.path {
 		delete(doc.path)
 		doc.path = strings.clone(path)
@@ -90,22 +92,21 @@ import_settings_apply :: proc(doc: ^Asset_Doc) -> bool {
 	return true
 }
 
-// Revert: back to the .meta, as one undo step. The replaced instance is not
-// freed: the caller may be drawing it this frame (a Revert button inside the
-// drawer), the same reason undo leaves the old instance of an asset document.
+// Revert: back to the .meta, as one undo step. The replaced instance is queued
+// for end-of-frame release so the caller drawing it this frame never dangles.
 import_settings_revert :: proc(doc: ^Asset_Doc) {
 	if doc == nil do return
 	settings, ok := engine.asset_pipeline_get_settings(doc.path, runtime.default_allocator())
 	if !ok do return
 	before := _settings_json(doc.data, context.allocator)
-	doc_data_release(doc.data)
+	_doc_data_defer_release(doc.data)
 	doc.data = settings
 	after := _settings_json(doc.data, context.allocator)
 	undo.push_value(undo.get(), undo.make_asset_target(doc.guid, doc.data.id, .Import_Settings), before, after, "Revert Import Settings")
 	_import_settings_rebaseline(doc)
 }
 
-// After any reimport of the asset. The replaced instance is not freed, for the
+// After any reimport of the asset. Old instance is deferred-released for the
 // same reason as in Revert.
 @(private = "file")
 _import_settings_reimported :: proc(guid: engine.Asset_GUID) {
@@ -114,7 +115,7 @@ _import_settings_reimported :: proc(guid: engine.Asset_GUID) {
 	if !found || doc.dirty do return
 	settings, ok := engine.asset_pipeline_get_settings(doc.path)
 	if !ok do return
-	doc_data_release(doc.data)
+	_doc_data_defer_release(doc.data)
 	doc.data = settings
 	delete(doc.applied)
 	doc.applied = _settings_json(doc.data)
@@ -133,6 +134,7 @@ _import_settings_register :: proc "contextless" () {
 // step. Without it nothing is compared, and the shown documents wait for the
 // next compare.
 import_settings_track :: proc(check: bool) {
+	asset_docs_flush_deferred_releases()
 	if !check do return
 	for _, doc in _docs {
 		if doc.kind != .Import_Settings || !doc.touched do continue
@@ -164,18 +166,22 @@ _import_settings_apply_json :: proc(guid: engine.Asset_GUID, json_bytes: []byte)
 	}
 	tid := doc.data.id
 	fresh := engine.create_zero_instance_by_guid(engine.get_guid_by_typeid(tid))
-	_, ptr_ok := engine.get_pointer_typeid_by_typeid(tid)
-	if fresh.data == nil || !ptr_ok {
+	if fresh.data == nil {
 		log.error(fmt.tprintf("import settings: cannot rebuild %v", tid))
 		return false
 	}
-	if err := engine.unmarshal_over_reset(json_bytes, fresh.data, tid); err != nil {
-		log.error(fmt.tprintf("import settings: unmarshal failed for %s: %v", doc.path, err))
+	applied := false
+	defer if !applied do doc_data_release(fresh)
+
+	if !engine.binary_snapshot_is_tagged(json_bytes) ||
+	   !engine.binary_snapshot_decode_tagged(json_bytes, fresh.data, tid, false, context.allocator) {
+		log.error(fmt.tprintf("import settings: binary snapshot decode failed for %s", doc.path))
 		return false
 	}
 	engine.type_on_validate_by_typeid(tid, fresh.data)
-	doc_data_release(doc.data)
+	_doc_data_defer_release(doc.data)
 	doc.data = fresh
+	applied = true
 	_import_settings_rebaseline(doc)
 	return true
 }
@@ -185,16 +191,16 @@ _import_settings_rebaseline :: proc(doc: ^Asset_Doc) {
 	context.allocator = runtime.default_allocator()
 	delete(doc.baseline)
 	doc.baseline = _settings_json(doc.data)
-	doc.dirty = string(doc.baseline) != string(doc.applied)
+	doc.dirty = !slice.equal(doc.baseline, doc.applied)
 }
 
-// Sorted map keys: a clip's settings are a JSON object, and without sorting the
-// same value could marshal in a different order and read as a change.
+// Canonical zero-JSON binary reflection snapshot (maps are encoded in sorted order
+// so identical settings always produce byte-identical snapshots).
 @(private = "file")
 _settings_json :: proc(settings: any, allocator := context.allocator) -> []byte {
-	data, err := json.marshal(settings, {spec = .JSON, sort_maps_by_key = true}, allocator)
-	if err != nil {
-		log.error(fmt.tprintf("import settings: marshal failed for %v: %v", settings.id, err))
+	data, ok := engine.binary_snapshot_encode_tagged(settings.data, settings.id, false, allocator)
+	if !ok {
+		log.error(fmt.tprintf("import settings: binary snapshot encode failed for %v", settings.id))
 		return nil
 	}
 	return data

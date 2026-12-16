@@ -1,16 +1,18 @@
 package engine
 
 import "core:sync"
+import "core:time"
 import "log"
 
 DEBUG_PRINT_MAX_ENTRIES    :: 24
 DEBUG_PRINT_3D_MAX_ENTRIES :: 32
+DEBUG_PRINT_LOG_BURST_CAP  :: 64
 
 Debug_Print_Entry :: struct {
 	key_id:     u64,
 	text_buf:   [256]u8,
 	text_len:   int,
-	color:      [4]f32,
+	color:      [3]u8, // Pure RGB 0..255 (alpha derived directly from `remaining` fade!)
 	font_scale: f32,
 	remaining:  f32,
 	total:      f32,
@@ -21,7 +23,7 @@ Debug_Print_3D_Entry :: struct {
 	world_pos:  [3]f32,
 	text_buf:   [256]u8,
 	text_len:   int,
-	color:      [4]f32,
+	color:      [3]u8, // Pure RGB 0..255 (alpha derived directly from `remaining` fade!)
 	font_scale: f32,
 	remaining:  f32,
 	total:      f32,
@@ -29,15 +31,39 @@ Debug_Print_3D_Entry :: struct {
 
 @(private = "file")
 _Debug_Print_HUD :: struct {
-	mu:         sync.Mutex,
-	entries:    [DEBUG_PRINT_MAX_ENTRIES]Debug_Print_Entry,
-	count:      int,
-	entries_3d: [DEBUG_PRINT_3D_MAX_ENTRIES]Debug_Print_3D_Entry,
-	count_3d:   int,
+	mu:              sync.Mutex,
+	entries:         [DEBUG_PRINT_MAX_ENTRIES]Debug_Print_Entry,
+	count:           int,
+	entries_3d:      [DEBUG_PRINT_3D_MAX_ENTRIES]Debug_Print_3D_Entry,
+	count_3d:        int,
+	log_burst_count: int,
+	log_burst_start: time.Tick,
 }
 
 @(private = "file")
 _debug_print_hud: _Debug_Print_HUD
+
+// Caps synchronous console log spam (e.g. accidental `for { hot.print("spam") }` infinite loops)
+// so WolfGuard's loop fuse trips in <5 ms instead of stalling >500 ms on 10,000 stdout writes.
+@(private = "file")
+_debug_print_take_log_budget :: proc() -> (allow: bool, emit_notice: bool) {
+	sync.mutex_lock(&_debug_print_hud.mu)
+	defer sync.mutex_unlock(&_debug_print_hud.mu)
+	now := time.tick_now()
+	if _debug_print_hud.log_burst_count == 0 || time.tick_since(_debug_print_hud.log_burst_start) >= 50 * time.Millisecond {
+		_debug_print_hud.log_burst_start = now
+		_debug_print_hud.log_burst_count = 1
+		return true, false
+	}
+	_debug_print_hud.log_burst_count += 1
+	if _debug_print_hud.log_burst_count <= DEBUG_PRINT_LOG_BURST_CAP {
+		return true, false
+	}
+	if _debug_print_hud.log_burst_count == DEBUG_PRINT_LOG_BURST_CAP + 1 {
+		return false, true
+	}
+	return false, false
+}
 
 debug_print_entry_text :: proc(e: ^Debug_Print_Entry) -> string {
 	if e == nil || e.text_len <= 0 do return ""
@@ -68,14 +94,18 @@ _clamp_debug_font_scale :: #force_inline proc(s: f32) -> f32 {
 // Non-zero `key_id` coalesces in-place so per-tick debug readouts don't spam the screen.
 print_screen :: proc(
 	msg:        string,
-	duration:   f32    = 3.0,
-	color:      [4]f32 = {0.20, 0.86, 1.0, 1.0},
-	key_id:     u64    = 0,
-	also_log:   bool   = true,
-	font_scale: f32    = 1.0,
+	duration:   f32   = 3.0,
+	color:      [3]u8 = {51, 219, 255},
+	key_id:     u64   = 0,
+	also_log:   bool  = true,
+	font_scale: f32   = 1.0,
 ) {
 	if also_log {
-		log.infof("[Print] %s", msg)
+		if allow, notice := _debug_print_take_log_budget(); allow {
+			log.infof("[Print] %s", msg)
+		} else if notice {
+			log.infof("[Print] (rate-limited: suppressing console log burst spam this frame)")
+		}
 	}
 	if duration <= 0 do return
 
@@ -83,7 +113,7 @@ print_screen :: proc(
 	defer sync.mutex_unlock(&_debug_print_hud.mu)
 
 	fscale := _clamp_debug_font_scale(font_scale)
-	write_slot := proc(dst: ^Debug_Print_Entry, text: string, dur: f32, col: [4]f32, kid: u64, fs: f32) {
+	write_slot := proc(dst: ^Debug_Print_Entry, text: string, dur: f32, col: [3]u8, kid: u64, fs: f32) {
 		dst.key_id     = kid
 		dst.remaining  = dur
 		dst.total      = dur
@@ -122,14 +152,18 @@ print_screen :: proc(
 print_world_3d :: proc(
 	msg:        string,
 	world_pos:  [3]f32,
-	duration:   f32    = 3.0,
-	color:      [4]f32 = {1.0, 0.92, 0.35, 1.0},
-	font_scale: f32    = 1.0,
-	key_id:     u64    = 0,
-	also_log:   bool   = true,
+	duration:   f32   = 3.0,
+	color:      [3]u8 = {255, 235, 89},
+	font_scale: f32   = 1.0,
+	key_id:     u64   = 0,
+	also_log:   bool  = true,
 ) {
 	if also_log {
-		log.infof("[Print3D @(%.2f, %.2f, %.2f)] %s", world_pos.x, world_pos.y, world_pos.z, msg)
+		if allow, notice := _debug_print_take_log_budget(); allow {
+			log.infof("[Print3D @(%.2f, %.2f, %.2f)] %s", world_pos.x, world_pos.y, world_pos.z, msg)
+		} else if notice {
+			log.infof("[Print3D] (rate-limited: suppressing console log burst spam this frame)")
+		}
 	}
 	if duration <= 0 do return
 
@@ -137,7 +171,7 @@ print_world_3d :: proc(
 	defer sync.mutex_unlock(&_debug_print_hud.mu)
 
 	fscale := _clamp_debug_font_scale(font_scale)
-	write_slot := proc(dst: ^Debug_Print_3D_Entry, text: string, pos: [3]f32, dur: f32, col: [4]f32, kid: u64, fs: f32) {
+	write_slot := proc(dst: ^Debug_Print_3D_Entry, text: string, pos: [3]f32, dur: f32, col: [3]u8, kid: u64, fs: f32) {
 		dst.key_id     = kid
 		dst.world_pos  = pos
 		dst.remaining  = dur
@@ -197,6 +231,7 @@ debug_print_hud_tick :: proc(dt: f32) {
 		}
 	}
 	_debug_print_hud.count_3d = write_3d
+	_debug_print_hud.log_burst_count = 0
 }
 
 debug_print_hud_clear :: proc() {
@@ -204,6 +239,7 @@ debug_print_hud_clear :: proc() {
 	defer sync.mutex_unlock(&_debug_print_hud.mu)
 	_debug_print_hud.count = 0
 	_debug_print_hud.count_3d = 0
+	_debug_print_hud.log_burst_count = 0
 }
 
 debug_print_hud_total_count :: proc() -> int {

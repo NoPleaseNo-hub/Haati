@@ -128,7 +128,7 @@ generate :: proc(w: ^db.World) -> bool {
 	gen_facts.write_gen_header(&b, &imports, {pkg_name = _PKG_NAME, gen_name = "scene_overlay_gen"})
 	strings.write_string(&b, "_register_scene_overlays :: proc() {\n")
 	for e in entries {
-		fmt.sbprintf(&b, "\toverlay_add_item(\"%s\", %s, %d, origin = %q)\n",
+		fmt.sbprintf(&b, "\toverlay_add_item(%q, %s, %d, origin = %q)\n",
 			e.id, gen_facts.qualified_ident(_PKG_NAME, e.source_pkg, e.name), e.order, e.origin)
 	}
 	strings.write_string(&b, "}\n")

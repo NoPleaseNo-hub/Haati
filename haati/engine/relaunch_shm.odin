@@ -8,6 +8,7 @@ package engine
 // scene bytes, 3D camera state, and entity selection across processes in RAM.
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "core:time"
@@ -51,6 +52,7 @@ Relaunch_SHM_Header :: struct {
 
 Relaunch_SHM_Snapshot :: struct {
 	has_scene_bytes: bool,
+	scene_dirty:     bool,
 	cam_pos:         [3]f32,
 	cam_yaw:         f32,
 	cam_pitch:       f32,
@@ -101,7 +103,7 @@ relaunch_shm_create :: proc(shm_name: string, snap: Relaunch_SHM_Snapshot) -> (R
 	hdr.total_bytes     = u32(total_sz)
 	hdr.bridged         = 0
 	hdr.consumed        = 0
-	hdr.has_scene_bytes = 1 if snap.has_scene_bytes else 0
+	hdr.has_scene_bytes = (snap.has_scene_bytes ? u32(1) : u32(0)) | (snap.scene_dirty ? u32(2) : u32(0))
 	hdr.cam_pos         = snap.cam_pos
 	hdr.cam_yaw         = snap.cam_yaw
 	hdr.cam_pitch       = snap.cam_pitch
@@ -128,7 +130,7 @@ relaunch_shm_create :: proc(shm_name: string, snap: Relaunch_SHM_Snapshot) -> (R
 		mem.copy(rawptr(base + uintptr(path_sz)), raw_data(snap.scene_bytes), bytes_sz)
 	}
 
-	box := new(_Relaunch_SHM_Box)
+	box := new(_Relaunch_SHM_Box, runtime.default_allocator())
 	box.mapping = m
 	return Relaunch_SHM_Handle(box), true
 }
@@ -162,11 +164,15 @@ relaunch_shm_read :: proc(shm_name: string, allocator := context.allocator) -> (
 	hdr_peek := (cast(^Relaunch_SHM_Header)hdr_map.view)^
 	ow.raw_shm_close(&hdr_map)
 
-	if hdr_peek.magic != RELAUNCH_SHM_MAGIC || int(hdr_peek.total_bytes) < size_of(Relaunch_SHM_Header) {
+	RELAUNCH_SHM_MAX_BYTES :: u32(256 * 1024 * 1024)
+	if hdr_peek.magic != RELAUNCH_SHM_MAGIC ||
+	   hdr_peek.total_bytes < u32(size_of(Relaunch_SHM_Header)) ||
+	   hdr_peek.total_bytes > RELAUNCH_SHM_MAX_BYTES {
 		return {}, false
 	}
+	mapped_len := int(hdr_peek.total_bytes)
 
-	full_map, fok := ow.raw_shm_open(shm_name, uint(hdr_peek.total_bytes))
+	full_map, fok := ow.raw_shm_open(shm_name, uint(mapped_len))
 	if !fok || full_map.view == nil {
 		return {}, false
 	}
@@ -176,14 +182,21 @@ relaunch_shm_read :: proc(shm_name: string, allocator := context.allocator) -> (
 	}
 
 	hdr := cast(^Relaunch_SHM_Header)full_map.view
-	hdr_sz   := size_of(Relaunch_SHM_Header)
-	path_sz  := int(hdr.scene_path_len)
-	bytes_sz := int(hdr.scene_bytes_len)
-	if hdr_sz + path_sz + bytes_sz > int(hdr.total_bytes) {
+	if hdr.magic != RELAUNCH_SHM_MAGIC || hdr.total_bytes != hdr_peek.total_bytes {
 		return {}, false
 	}
+	hdr_sz   := size_of(Relaunch_SHM_Header)
+	path_u   := u64(hdr.scene_path_len)
+	bytes_u  := u64(hdr.scene_bytes_len)
+	avail    := u64(mapped_len - hdr_sz)
+	if path_u > avail || bytes_u > avail - path_u {
+		return {}, false
+	}
+	path_sz  := int(path_u)
+	bytes_sz := int(bytes_u)
 
-	snap.has_scene_bytes = hdr.has_scene_bytes != 0
+	snap.has_scene_bytes = (hdr.has_scene_bytes & 1) != 0
+	snap.scene_dirty     = (hdr.has_scene_bytes & 2) != 0
 	snap.cam_pos         = hdr.cam_pos
 	snap.cam_yaw         = hdr.cam_yaw
 	snap.cam_pitch       = hdr.cam_pitch
@@ -215,9 +228,15 @@ relaunch_shm_read :: proc(shm_name: string, allocator := context.allocator) -> (
 	return snap, true
 }
 
-relaunch_shm_close :: proc(h: Relaunch_SHM_Handle) {
+relaunch_shm_close :: proc(h: Relaunch_SHM_Handle, unlink_if_owner := false) {
 	if h == nil do return
 	box := cast(^_Relaunch_SHM_Box)h
-	ow.raw_shm_close(&box.mapping)
-	free(box)
+	ow.raw_shm_close(&box.mapping, unlink_if_owner)
+	free(box, runtime.default_allocator())
+}
+
+// Cross-platform OS process liveness check reusing `overwatch_ipc.is_pid_alive`,
+// used by pre-warming Doppelganger children to exit cleanly if the parent editor closes.
+relaunch_pid_is_alive :: proc(pid: u32) -> (alive: bool, exit_code: u32) {
+	return ow.is_pid_alive(pid)
 }

@@ -105,7 +105,9 @@ shelf_pull_tab :: proc(
 	tooltip_text: cstring = "",
 ) -> bool {
 	is_vert := edge == .Left || edge == .Right
-	sz := im.Vec2{SHELF_TAB_THICKNESS, SHELF_TAB_LENGTH} if is_vert else im.Vec2{SHELF_TAB_LENGTH, SHELF_TAB_THICKNESS}
+	t_thick := thm.px(SHELF_TAB_THICKNESS)
+	t_len   := thm.px(SHELF_TAB_LENGTH)
+	sz := im.Vec2{t_thick, t_len} if is_vert else im.Vec2{t_len, t_thick}
 
 	im.SetCursorScreenPos(pos)
 	clicked := im.InvisibleButton(id, sz)
@@ -163,19 +165,21 @@ shelf_pull_tab_strip :: proc(
 	height:       f32,
 	tooltip_text: cstring = "",
 ) -> bool {
-	h := max(height, SHELF_TAB_LENGTH + 4.0)
+	t_thick := thm.px(SHELF_TAB_THICKNESS)
+	t_len   := thm.px(SHELF_TAB_LENGTH)
+	h := max(height, t_len + 4.0)
 	pos := im.GetCursorScreenPos()
 	im.BeginGroup()
 	im.PushStyleVarImVec2(.ItemSpacing, {0, 0})
-	im.Dummy({SHELF_TAB_THICKNESS, h})
+	im.Dummy({t_thick, h})
 	im.PopStyleVar()
 
 	p := thm.palette()
 	dl := im.GetWindowDrawList()
-	mid_x := pos.x + SHELF_TAB_THICKNESS * 0.5
+	mid_x := pos.x + t_thick * 0.5
 	im.DrawList_AddLine(dl, {mid_x, pos.y + 4.0}, {mid_x, pos.y + h - 4.0}, im.GetColorU32ImVec4(thm.with_alpha(p.border_subtle, 0.55)), 1.0)
 
-	tab_pos := im.Vec2{pos.x, pos.y + max((h - SHELF_TAB_LENGTH) * 0.5, 2.0)}
+	tab_pos := im.Vec2{pos.x, pos.y + max((h - t_len) * 0.5, 2.0)}
 	clicked := shelf_pull_tab(id, edge, collapsed, tab_pos, tooltip_text)
 	im.EndGroup()
 	return clicked

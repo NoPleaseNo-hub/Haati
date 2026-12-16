@@ -1,16 +1,18 @@
 package inspector
 
 import "core:fmt"
-import "core:slice"
 import "core:strings"
 import "core:encoding/uuid"
 import im "haati:external/odin-imgui"
 import "../../engine"
-import "haati:editor/widgets"
 
 @(property_drawer={type = engine.Asset_GUID, priority = 0})
 draw_asset_guid_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
     guid_ptr := cast(^engine.Asset_GUID)ptr
+    if _ext_is_image_filter() {
+        draw_texture_swatch_property(guid_ptr, label)
+        return
+    }
     guid_val := uuid.Identifier(guid_ptr^)
     has_value := guid_val != (uuid.Identifier{})
 
@@ -66,32 +68,24 @@ draw_asset_guid_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
         }
     }
 
+    im.SetNextWindowSizeConstraints({520, 340}, {660, 480})
     if im.BeginPopup(popup_id) {
         search := _picker_search_bar()
-        // Single Project tab: a plain guid can only name an asset (engine.Ref
-        // fields are the ones with both sources).
+        // Single Project/Asset tab (engine.Ref handles Scene+Project tabs).
         if im.BeginTabBar("##picker_tabs") {
-            if im.BeginTabItem("Project") {
-                if im.Selectable("None (Clear)") {
+            if im.BeginTabItem("Assets") {
+                keys := ref_target_keys(current_field_ref_target)
+                picked, has_picked, cleared, locate := _picker_asset_panel_of_types(
+                    popup_id, keys, search, engine.PPtr{guid = guid_ptr^}, show_none = true, show_locate = has_value,
+                )
+                if cleared {
                     guid_ptr^ = {}
                     mark_inspector_changed()
                 }
-                if has_value {
-                    if im.Selectable("Locate / Ping Current in Project") {
-                        engine.inspector_request_ping_asset(guid_ptr^)
-                    }
-                    if im.Selectable("Open Current Asset") {
-                        engine.inspector_request_open_asset(guid_ptr^)
-                    }
+                if locate && has_value {
+                    engine.inspector_request_ping_asset(guid_ptr^)
                 }
-                im.Separator()
-
-                // With a `ref:` tag: only scene assets whose ROOT carries one of
-                // the admitted components (AssetDB inverted index). Untagged:
-                // every asset.
-                keys := ref_target_keys(current_field_ref_target)
-                picked: engine.PPtr
-                if _picker_asset_rows_of_types(keys, search, &picked) {
+                if has_picked {
                     guid_ptr^ = picked.guid
                     mark_inspector_changed()
                 }
@@ -103,76 +97,82 @@ draw_asset_guid_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
     }
 }
 
-// `_picker_asset_rows` over a set of keys: no keys means every asset, one key
-// is the plain call, several are drawn one after another — an asset whose root
-// carries two admitted components lists once per component, as the scene
-// picker does.
-_picker_asset_rows_of_types :: proc(keys: []engine.TypeKey, search: []string, picked: ^engine.PPtr) -> bool {
-    if len(keys) == 0 do return _picker_asset_rows(engine.INVALID_TYPE_KEY, search, picked)
-    clicked := false
-    for k in keys {
-        if _picker_asset_rows(k, search, picked) do clicked = true
+// Builds `[]Asset_Picker_Item` for `keys` (INVALID_TYPE_KEY = every asset + sub-asset)
+// and renders the unified 2-column non-blocking side-preview picker.
+_picker_asset_panel_of_types :: proc(
+    id:          cstring,
+    keys:        []engine.TypeKey,
+    search:      []string,
+    current:     engine.PPtr = {},
+    show_none:   bool = false,
+    show_locate: bool = false,
+) -> (picked: engine.PPtr, has_picked: bool, cleared: bool, locate: bool) {
+    items := make([dynamic]Asset_Picker_Item, 0, 64, context.temp_allocator)
+    if len(keys) == 0 {
+        _append_picker_asset_items(engine.INVALID_TYPE_KEY, &items)
+    } else {
+        for k in keys {
+            _append_picker_asset_items(k, &items)
+        }
     }
-    return clicked
+    res := draw_asset_picker_panel(id, items[:], search, Asset_Picker_Opts{
+        show_none    = show_none,
+        show_locate  = show_locate,
+        current      = current,
+        default_grid = false,
+        popup_h      = 300,
+    })
+    return res.picked, res.has_picked, res.cleared, res.locate_clicked
 }
 
-// Rows of scene assets whose root carries `key` (INVALID_TYPE_KEY: every
-// asset, pptr local_id 0), name-filtered by `search`. Returns true and writes
-// `picked` when a row is clicked (picked may be nil for display-only lists).
-_picker_asset_rows :: proc(key: engine.TypeKey, search: []string, picked: ^engine.PPtr) -> bool {
-    Candidate :: struct {
-        path:  string, // sort key
-        label: string, // row text: the file name, or "Model / Clip" for a sub-asset
-        kind:  string, // what the ext filter tests: the file's extension, or the sub-asset's kind
-        entry: engine.PPtr,
-    }
-    candidates := make([dynamic]Candidate, context.temp_allocator)
+@(private = "file")
+_append_picker_asset_items :: proc(key: engine.TypeKey, out: ^[dynamic]Asset_Picker_Item) {
     if key != engine.INVALID_TYPE_KEY {
         for entry in engine.asset_db_assets_with_root_type(key) {
             if path, pok := engine.asset_db_get_path(uuid.Identifier(entry.guid)); pok {
-                append(&candidates, Candidate{path = path, label = filepath_base(path), kind = _path_ext(path), entry = entry})
-            }
-        }
-    } else {
-        for path, guid in engine.asset_db.path_to_guid {
-            append(&candidates, Candidate{path = path, label = filepath_base(path), kind = _path_ext(path), entry = {guid = engine.Asset_GUID(guid)}})
-        }
-        // Sub-assets with their own guid (a model's clips) are assignable
-        // wherever their kind is. They sort under their owner's path.
-        for guid, ref in engine.asset_db.subs {
-            if owner_path, clip_name, ok := _sub_asset_parts(engine.Asset_GUID(guid)); ok {
-                append(&candidates, Candidate{
-                    path  = fmt.tprintf("%s/%s", owner_path, clip_name),
-                    label = fmt.tprintf("%s / %s", _stem(owner_path), clip_name),
-                    kind  = ref.kind,
-                    entry = {guid = engine.Asset_GUID(guid)},
+                ext := _path_ext(path)
+                if !_ext_allowed(ext) do continue
+                append(out, Asset_Picker_Item{
+                    path  = path,
+                    label = filepath_base(path),
+                    ext   = ext,
+                    entry = entry,
                 })
             }
         }
+        return
     }
-    slice.sort_by(candidates[:], proc(a, b: Candidate) -> bool { return a.path < b.path })
+    for path, guid in engine.asset_db.path_to_guid {
+        ext := _path_ext(path)
+        if !_ext_allowed(ext) do continue
+        append(out, Asset_Picker_Item{
+            path  = path,
+            label = filepath_base(path),
+            ext   = ext,
+            entry = {guid = engine.Asset_GUID(guid)},
+        })
+    }
+    for guid, ref in engine.asset_db.subs {
+        if !_ext_allowed(ref.kind) do continue
+        if owner_path, clip_name, ok := _sub_asset_parts(engine.Asset_GUID(guid)); ok {
+            append(out, Asset_Picker_Item{
+                path  = owner_path,
+                label = fmt.tprintf("%s / %s", _stem(owner_path), clip_name),
+                ext   = ref.kind,
+                entry = {guid = engine.Asset_GUID(guid)},
+            })
+        }
+    }
+}
 
-    result := false
-    shown := 0
-    for cand in candidates {
-        if !_ext_allowed(cand.kind) do continue
-        name := cand.label
-        if !widgets.search_match(name, search) {
-            continue
-        }
-        shown += 1
-        row := strings.clone_to_cstring(
-            fmt.tprintf("%s##%s", cand.path, cand.path), context.temp_allocator,
-        )
-        if im.Selectable(row) && picked != nil {
-            picked^ = cand.entry
-            result = true
-        }
+// Legacy compatibility wrapper preserving `_picker_asset_rows_of_types` signature.
+_picker_asset_rows_of_types :: proc(keys: []engine.TypeKey, search: []string, picked: ^engine.PPtr) -> bool {
+    p, ok, _, _ := _picker_asset_panel_of_types("##legacy_asset_rows", keys, search)
+    if ok && picked != nil {
+        picked^ = p
+        return true
     }
-    if shown == 0 {
-        im.TextDisabledUnformatted("(no assets with this root component)" if key != engine.INVALID_TYPE_KEY else "(no matches)")
-    }
-    return result
+    return false
 }
 
 // True when `path`'s extension is in the field's `ext:"glb,gltf"` tag (comma

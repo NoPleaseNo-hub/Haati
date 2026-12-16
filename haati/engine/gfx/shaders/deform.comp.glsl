@@ -24,7 +24,7 @@ layout(set = 2, binding = 0) uniform Params {
 };
 
 const uint VERTEX_WORDS = 9u;
-const uint MAX_STAMPS   = 16u;
+const uint MAX_STAMPS   = 32u;
 const float PI          = 3.14159265;
 
 vec3 safe_norm(vec3 v, vec3 fb) {
@@ -77,7 +77,7 @@ vec3 eval_deform_pos(vec3 p0, uint sc, out float out_strain) {
             vec3 h_rot     = cross(b_ax, b_dir);
             if (dot(h_rot, h_rot) > 0.25) {
                 h_rot = normalize(h_rot);
-                float max_ang = clamp(total_d / rad, -1.35, 1.35);
+                float max_ang = clamp(total_d / rad, -2.60, 2.60);
                 vec3 rel = cur - st_pos;
                 float s = dot(rel, b_ax);
                 if (s > 0.0 && abs(max_ang) > 1e-5) {
@@ -171,11 +171,11 @@ void main() {
         vec3 pv = eval_deform_pos(p0 + tv * eps, stamp_count, s_dummy) - (p0 + tv * eps);
         vec3 du = tu + (pu - dp) * (1.0 / eps);
         vec3 dv = tv + (pv - dp) * (1.0 / eps);
+        // `tangent_basis(n0, tu, tv)` is strictly right-handed (`cross(tu, tv) == +n0`), so `cross(du, dv)`
+        // preserves exact outward orientation even for >90-degree beam bends (never flip by `dot(np, n0)`).
         vec3 np = cross(du, dv);
         if (dot(np, np) > 1e-6) {
-            np = normalize(np);
-            if (dot(np, n0) < 0.0) np = -np;
-            n1 = np;
+            n1 = normalize(np);
         }
     }
 

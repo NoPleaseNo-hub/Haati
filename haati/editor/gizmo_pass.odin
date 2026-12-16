@@ -22,12 +22,13 @@ import gfx "../engine/gfx"
 import im "haati:external/odin-imgui"
 import "haati:editor/handles"
 import "haati:engine/gizmos"
-import cad_csg_editor "haati:packages/cad_csg/editor"
+import hooks "haati:editor/plugin_hooks"
 
 // The gfx frame the scene/game views last rendered/were visible in, and their image sizes then.
 _scene_rendered_frame: u64
 _scene_visible_frame:  u64
 _scene_view_size:      [2]f32
+_scene_rt_size:        [2]i32
 _game_visible_frame:   u64
 _game_view_size:       [2]f32
 
@@ -53,7 +54,9 @@ gizmo_pass :: proc() {
 		// The camera's focus animation (F) steps first, so the handles and
 		// the render see the same camera.
 		_update_frame_tween(im.GetIO().DeltaTime)
-		if !scene_view_should_render_rt(i32(_scene_view_size.x), i32(_scene_view_size.y)) {
+		rt_w := _scene_rt_size.x > 0 ? _scene_rt_size.x : i32(_scene_view_size.x)
+		rt_h := _scene_rt_size.y > 0 ? _scene_rt_size.y : i32(_scene_view_size.y)
+		if !scene_view_should_render_rt(rt_w, rt_h) {
 			scene_live = false
 		}
 	}
@@ -97,11 +100,14 @@ gizmo_pass :: proc() {
 		__scene_handles()
 		vec3_owns_gizmo := vec3_gizmo_scene_frame()
 		gizmo_tool_frame(vec3_owns_gizmo)
-		cad_csg_editor.cad_csg_draw_gizmos(gizmo_mode)
+		if hooks.cad.draw_gizmos != nil {
+			hooks.cad.draw_gizmos(gizmo_mode)
+		}
 		engine.eqs_set_debug_capture(nav_debug.show_eqs && scene_gizmos)
 		if scene_gizmos {
 			gizmos.with_channel(.Editor)
 			__draw_gizmos()
+			phase_editor_run(.DebugDraw)
 			nav_debug_draw_overlay(view, is_scene_view = true)
 			probe_debug_draw_overlay(view, is_scene_view = true)
 		}

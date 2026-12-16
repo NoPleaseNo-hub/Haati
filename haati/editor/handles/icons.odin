@@ -128,3 +128,14 @@ _glyph_texture :: proc(glyph: rune) -> ^gfx.Texture {
 	_glyph_textures[glyph] = tex
 	return tex
 }
+
+@(private)
+_icons_shutdown :: proc() {
+	if _glyph_textures != nil {
+		for _, tex in _glyph_textures {
+			if tex != nil do gfx.texture_destroy(tex)
+		}
+		delete(_glyph_textures)
+		_glyph_textures = nil
+	}
+}

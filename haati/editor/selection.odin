@@ -19,18 +19,37 @@ package editor
 // (all pre-multiselect code reads it); the set here follows it.
 //
 // All of it is editor-wide state that outlives the call that changes it, so
-// every proc that grows or frees it pins the default allocator. A caller's
-// allocator (a test's tracking allocator, a temp allocator) would otherwise
-// own part of it, and the next free under another allocator corrupts the heap.
+// its containers and cloned paths explicitly own `runtime.default_allocator()`
+// via `_sel_ensure_init()` instead of mutating `context.allocator`.
 
 import "base:runtime"
 import "core:strings"
 import engine "../engine"
 
+@(private = "file")
+_sel_alloc :: #force_inline proc() -> runtime.Allocator {
+	return runtime.default_allocator()
+}
+
+@(private = "file")
+_sel_ensure_init :: proc() {
+	alloc := _sel_alloc()
+	if _sel_scene == nil      do _sel_scene      = make([dynamic]engine.Transform_Handle, 0, 16, alloc)
+	if _sel_scene_last == nil do _sel_scene_last = make([dynamic]engine.Transform_Handle, 0, 16, alloc)
+	if _sel_proj == nil       do _sel_proj       = make([dynamic]Proj_Sel, 0, 16, alloc)
+}
+
 // --- Scene selection ---------------------------------------------------------
 
 @(private)
 _sel_scene: [dynamic]engine.Transform_Handle // click order; last = active
+
+@(private)
+_sel_revision: u64 = 1
+
+sel_revision :: proc() -> u64 {
+	return _sel_revision
+}
 
 // The scene selection as it was when the project selection took over: what
 // the Inspector keeps showing. Empty while the scene set is live.
@@ -40,7 +59,7 @@ _sel_scene_last: [dynamic]engine.Transform_Handle
 // An explicit clear (Escape, a click on empty space, a delete) empties the
 // Inspector too.
 sel_scene_clear :: proc() {
-	context.allocator = runtime.default_allocator()
+	if len(_sel_scene) > 0 || len(_sel_scene_last) > 0 do _sel_revision += 1
 	clear(&_sel_scene)
 	clear(&_sel_scene_last)
 }
@@ -48,7 +67,6 @@ sel_scene_clear :: proc() {
 // Selecting a scene object deselects every project item.
 @(private = "file")
 _sel_take_scene :: proc() {
-	context.allocator = runtime.default_allocator()
 	clear(&_sel_scene_last)
 	if len(_sel_proj) > 0 || projectViewData.selectedFile != "" {
 		sel_proj_clear()
@@ -60,8 +78,8 @@ _sel_take_scene :: proc() {
 // keeps showing.
 @(private = "file")
 _sel_take_project :: proc() {
-	context.allocator = runtime.default_allocator()
 	if len(_sel_scene) == 0 do return
+	_sel_ensure_init()
 	clear(&_sel_scene_last)
 	append(&_sel_scene_last, .._sel_scene[:])
 	clear(&_sel_scene)
@@ -93,7 +111,7 @@ sel_scene_inspected_active :: proc() -> engine.Transform_Handle {
 // recorded (undo.Selection_State), with no cross-set deselect.
 @(private)
 _sel_restore_begin :: proc() {
-	context.allocator = runtime.default_allocator()
+	_sel_revision += 1
 	clear(&_sel_scene_last)
 	clear(&_sel_scene)
 	sel_proj_clear()
@@ -101,24 +119,27 @@ _sel_restore_begin :: proc() {
 
 @(private)
 _sel_restore_kept :: proc(tH: engine.Transform_Handle) {
-	context.allocator = runtime.default_allocator()
 	if tH == _HANDLE_NONE do return
+	_sel_ensure_init()
 	for h in _sel_scene_last do if h == tH do return
 	append(&_sel_scene_last, tH)
+	_sel_revision += 1
 }
 
 @(private)
 _sel_restore_scene :: proc(tH: engine.Transform_Handle) {
-	context.allocator = runtime.default_allocator()
 	if tH == _HANDLE_NONE || sel_scene_is(tH) do return
+	_sel_ensure_init()
 	append(&_sel_scene, tH)
+	_sel_revision += 1
 }
 
 @(private)
 _sel_restore_proj :: proc(path: string, sub_id: engine.Local_ID) {
-	context.allocator = runtime.default_allocator()
 	if path == "" do return
-	append(&_sel_proj, Proj_Sel{path = strings.clone(path), sub_id = sub_id})
+	_sel_ensure_init()
+	append(&_sel_proj, Proj_Sel{path = strings.clone(path, _sel_alloc()), sub_id = sub_id})
+	_sel_revision += 1
 }
 
 sel_scene_is :: proc(tH: engine.Transform_Handle) -> bool {
@@ -129,23 +150,25 @@ sel_scene_is :: proc(tH: engine.Transform_Handle) -> bool {
 }
 
 sel_scene_only :: proc(tH: engine.Transform_Handle) {
-	context.allocator = runtime.default_allocator()
 	clear(&_sel_scene)
+	_sel_revision += 1
 	if tH == _HANDLE_NONE {
 		clear(&_sel_scene_last)
 		return
 	}
+	_sel_ensure_init()
 	_sel_take_scene()
 	append(&_sel_scene, tH)
 }
 
 sel_scene_set :: proc(handles: []engine.Transform_Handle) {
-	context.allocator = runtime.default_allocator()
 	clear(&_sel_scene)
+	_sel_revision += 1
 	if len(handles) == 0 {
 		clear(&_sel_scene_last)
 		return
 	}
+	_sel_ensure_init()
 	_sel_take_scene()
 	for h in handles {
 		if h != _HANDLE_NONE && !sel_scene_is(h) {
@@ -156,8 +179,8 @@ sel_scene_set :: proc(handles: []engine.Transform_Handle) {
 
 // Add if absent, MOVE to the end (= make active) if present.
 sel_scene_add :: proc(tH: engine.Transform_Handle) {
-	context.allocator = runtime.default_allocator()
 	if tH == _HANDLE_NONE do return
+	_sel_ensure_init()
 	_sel_take_scene()
 	for h, i in _sel_scene {
 		if h == tH {
@@ -166,13 +189,14 @@ sel_scene_add :: proc(tH: engine.Transform_Handle) {
 		}
 	}
 	append(&_sel_scene, tH)
+	_sel_revision += 1
 }
 
 sel_scene_remove :: proc(tH: engine.Transform_Handle) {
-	context.allocator = runtime.default_allocator()
 	for h, i in _sel_scene {
 		if h == tH {
 			ordered_remove(&_sel_scene, i)
+			_sel_revision += 1
 			return
 		}
 	}
@@ -190,9 +214,9 @@ sel_scene_toggle :: proc(tH: engine.Transform_Handle) {
 // Drop handles whose objects no longer exist (deleted, scene unloaded).
 // Views call this once per frame before reading the selection.
 sel_scene_prune :: proc() {
-	context.allocator = runtime.default_allocator()
 	w := engine.ctx_world()
 	if w == nil {
+		if len(_sel_scene) > 0 || len(_sel_scene_last) > 0 do _sel_revision += 1
 		clear(&_sel_scene)
 		clear(&_sel_scene_last)
 		return
@@ -200,6 +224,7 @@ sel_scene_prune :: proc() {
 	for i := 0; i < len(_sel_scene); {
 		if !engine.pool_valid(&w.transforms, engine.Handle(_sel_scene[i])) {
 			ordered_remove(&_sel_scene, i)
+			_sel_revision += 1
 			continue
 		}
 		i += 1
@@ -207,6 +232,7 @@ sel_scene_prune :: proc() {
 	for i := 0; i < len(_sel_scene_last); {
 		if !engine.pool_valid(&w.transforms, engine.Handle(_sel_scene_last[i])) {
 			ordered_remove(&_sel_scene_last, i)
+			_sel_revision += 1
 			continue
 		}
 		i += 1
@@ -263,8 +289,9 @@ Proj_Sel :: struct {
 _sel_proj: [dynamic]Proj_Sel // click order; last = active
 
 sel_proj_clear :: proc() {
-	context.allocator = runtime.default_allocator()
-	for e in _sel_proj do delete(e.path)
+	if len(_sel_proj) > 0 do _sel_revision += 1
+	alloc := _sel_alloc()
+	for e in _sel_proj do delete(e.path, alloc)
 	clear(&_sel_proj)
 }
 
@@ -287,34 +314,38 @@ sel_proj_is_sub :: proc(path: string, sub_id: engine.Local_ID) -> bool {
 // Select-only. Callers go through _project_set_selected (which keeps
 // projectViewData.selectedFile — the active path — in sync).
 sel_proj_only :: proc(path: string, sub_id: engine.Local_ID = 0) {
-	context.allocator = runtime.default_allocator()
 	sel_proj_clear()
 	if path == "" do return
+	_sel_ensure_init()
 	_sel_take_project()
-	append(&_sel_proj, Proj_Sel{path = strings.clone(path), sub_id = sub_id})
+	append(&_sel_proj, Proj_Sel{path = strings.clone(path, _sel_alloc()), sub_id = sub_id})
+	_sel_revision += 1
 }
 
 // Add if absent, move to the end (= active) if present.
 sel_proj_add :: proc(path: string, sub_id: engine.Local_ID = 0) {
-	context.allocator = runtime.default_allocator()
 	if path == "" do return
+	_sel_ensure_init()
 	_sel_take_project()
 	for e, i in _sel_proj {
 		if e.path == path && e.sub_id == sub_id {
 			ordered_remove(&_sel_proj, i)
 			append(&_sel_proj, e) // keep the existing clone
+			_sel_revision += 1
 			return
 		}
 	}
-	append(&_sel_proj, Proj_Sel{path = strings.clone(path), sub_id = sub_id})
+	append(&_sel_proj, Proj_Sel{path = strings.clone(path, _sel_alloc()), sub_id = sub_id})
+	_sel_revision += 1
 }
 
 sel_proj_remove :: proc(path: string, sub_id: engine.Local_ID = 0) {
-	context.allocator = runtime.default_allocator()
+	alloc := _sel_alloc()
 	for e, i in _sel_proj {
 		if e.path == path && e.sub_id == sub_id {
-			delete(e.path)
+			delete(e.path, alloc)
 			ordered_remove(&_sel_proj, i)
+			_sel_revision += 1
 			return
 		}
 	}
@@ -347,9 +378,11 @@ sel_proj_last :: proc() -> string {
 }
 
 selection_shutdown :: proc() {
-	context.allocator = runtime.default_allocator()
 	delete(_sel_scene)
+	_sel_scene = nil
 	delete(_sel_scene_last)
+	_sel_scene_last = nil
 	sel_proj_clear()
 	delete(_sel_proj)
+	_sel_proj = nil
 }

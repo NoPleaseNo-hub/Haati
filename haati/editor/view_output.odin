@@ -106,7 +106,7 @@ draw_output_view :: proc() {
 		output_view_clear()
 	}
 	im.SameLine()
-	filter_toggle_button("Follow", &output_follow_tail)
+	widgets.filter_toggle_button("Follow", &output_follow_tail)
 	im.SameLine()
 	widgets.textf("Last run stdout/stderr (max %d lines)", MAX_OUTPUT_LINES)
 	im.Separator()
@@ -116,7 +116,9 @@ draw_output_view :: proc() {
 	sync.mutex_lock(&_output_mutex)
 	n := len(_output_lines)
 	if _output_cached_rev != _output_revision {
-		context.allocator = runtime.default_allocator()
+		if _output_cached_buf.allocator.procedure == nil {
+			_output_cached_buf = make([dynamic]u8, 0, 256, runtime.default_allocator())
+		}
 		clear(&_output_cached_buf)
 		for line, idx in _output_lines {
 			if idx > 0 do append(&_output_cached_buf, '\n')
@@ -128,7 +130,9 @@ draw_output_view :: proc() {
 	sync.mutex_unlock(&_output_mutex)
 
 	if len(_output_cached_buf) == 0 {
-		context.allocator = runtime.default_allocator()
+		if _output_cached_buf.allocator.procedure == nil {
+			_output_cached_buf = make([dynamic]u8, 0, 16, runtime.default_allocator())
+		}
 		append(&_output_cached_buf, 0)
 	}
 
@@ -139,4 +143,19 @@ draw_output_view :: proc() {
 	}
 	_output_last_count = n
 	widgets.readonly_multiline_buf("##output_text", _output_cached_buf[:], {-1, -1})
+}
+
+output_view_shutdown :: proc() {
+	sync.mutex_lock(&_output_mutex)
+	defer sync.mutex_unlock(&_output_mutex)
+	alloc := runtime.default_allocator()
+	for line in _output_lines {
+		delete(line, alloc)
+	}
+	delete(_output_lines)
+	_output_lines = nil
+	delete(_output_cached_buf)
+	_output_cached_buf = nil
+	_output_last_count = 0
+	_output_cached_rev = 0
 }

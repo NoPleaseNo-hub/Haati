@@ -866,6 +866,18 @@ pick_providers :: proc() -> []Pick_Provider {
 	return _pick_providers[:]
 }
 
+handles_shutdown :: proc() {
+	if _shapes != nil {
+		delete(_shapes)
+		_shapes = nil
+	}
+	if _pick_providers != nil {
+		delete(_pick_providers)
+		_pick_providers = nil
+	}
+	_icons_shutdown()
+}
+
 // Opens `sess` for `targets` and registers an `on_drag_lost` handler so a dropped
 // drag (e.g. target deselected or destroyed) still commits/closes `sess`.
 // `sess` must point to persistent storage (e.g., module-level `@(private="file")`).

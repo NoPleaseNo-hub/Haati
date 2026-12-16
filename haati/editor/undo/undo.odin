@@ -1,6 +1,5 @@
 package undo
 
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:os"
@@ -10,13 +9,15 @@ import "base:builtin"
 import engine "../../engine"
 import "../../engine/log"
 
-MAX_ENTRIES :: 128
+MAX_ENTRIES           :: 128
+MAX_SELECTION_ENTRIES :: 64
 
 Owner_Kind :: enum {
 	None,
 	Pooled,
 	Raw,
 	Asset, // serialized asset document (.mat/.asset), identified by asset guid
+	Scene, // scene-level field resolved by Scene_Ref + offset (survives reload, purges on unload)
 }
 
 // Scene identity that survives scene reloads: the pointer is the fast path
@@ -114,6 +115,7 @@ Remove_Component_Command :: struct {
 	comp_local_id:       engine.Local_ID,
 	payload:             []byte,
 	list_index:          int,
+	nested_owned:        bool,
 }
 
 Reorder_Components_Command :: struct {
@@ -191,9 +193,10 @@ Override_Record_Op :: enum {
 	// created/destroyed by the paired Add_/Remove_Component_Command; these ops
 	// only keep the NestedScene bookkeeping in step, so the edit also survives
 	// the next resolve (which rebuilds the instance from its prefab).
-	Comp_Removed, // apply: removal recorded / undo: retract the removal
-	Comp_Added,   // apply: addition recorded / undo: retract the addition
-	Obj_Removed,  // same, for an OBJECT (transform subtree) the instance lacks
+	Comp_Removed,       // apply: removal recorded / undo: retract the removal
+	Comp_Added,         // apply: addition recorded / undo: retract the addition
+	Comp_Added_Removed, // apply: retract host addition / undo: restore host addition
+	Obj_Removed,        // same, for an OBJECT (transform subtree) the instance lacks
 }
 
 Record_Override_Command :: struct {
@@ -207,10 +210,10 @@ Record_Override_Command :: struct {
 	removed:       []Removed_Override, // owned
 	// .Comp_Added only: what rebuilding the addition record needs on redo. The
 	// live component is re-created by the paired Add_Component_Command; these
-	// carry the data the NestedScene record itself needs.
-	owner_lid:       engine.Local_ID,
-	comp_type_guid:  string, // owned
-	comp_json:       string, // owned
+	// carry the binary TLV data the NestedScene record itself needs.
+	owner_lid:      engine.Local_ID,
+	comp_type_guid: string, // owned
+	comp_data:      []u8,   // owned binary Scene_TLV
 }
 
 Removed_Override :: struct {
@@ -267,10 +270,16 @@ Entry :: struct {
 	in_play: bool, // recorded during the current Play run (play_begin/play_end)
 }
 
+@(private)
+_Pending_Group :: struct {
+	subs:  [dynamic]Command,
+	label: string, // owned
+}
+
 Undo_Stack :: struct {
 	items:      [dynamic]Entry,
 	top:        int,
-	txn_stack:  [dynamic]Group_Command,
+	txn_stack:  [dynamic]_Pending_Group,
 	recording:  bool,
 	applying:   bool,
 	// Set by every stack mutation (push, undo/redo, clear, purge); consumed
@@ -287,7 +296,8 @@ Undo_Stack :: struct {
 	disturbed:  bool,
 	// Between play_begin and play_end: undo and redo move only through
 	// entries recorded in this run (Entry.in_play).
-	playing:           bool,
+	playing:            bool,
+	saved_play_redo:    [dynamic]Entry,
 	scene_mutation_seq: u64,
 }
 
@@ -316,7 +326,7 @@ _mark_wolf_guard_dirty_for_cmd :: proc(cmd: ^Command) {
 			engine.wg_mark_scene_all_dirty()
 			return
 		}
-		if engine.pool_valid(&w.transforms, h) {
+		if h.type_key == .Transform && engine.pool_valid(&w.transforms, h) {
 			engine.wg_mark_transform_dirty(h)
 		} else if raw := engine.world_pool_get(w, h); raw != nil {
 			base := cast(^engine.CompData)raw
@@ -348,7 +358,7 @@ _bump_scene_mutation_seq :: proc(s: ^Undo_Stack, cmd: ^Command) {
 
 init :: proc(s: ^Undo_Stack) {
 	s.items = make([dynamic]Entry)
-	s.txn_stack = make([dynamic]Group_Command)
+	s.txn_stack = make([dynamic]_Pending_Group)
 	s.recording = true
 }
 
@@ -359,9 +369,15 @@ clear :: proc(s: ^Undo_Stack) {
 	}
 	builtin.clear(&s.items)
 	for &g in s.txn_stack {
-		_group_destroy(&g)
+		grp := Group_Command{subs = g.subs}
+		_group_destroy(&grp)
+		delete(g.label)
 	}
 	builtin.clear(&s.txn_stack)
+	for &e in s.saved_play_redo {
+		_entry_destroy(&e)
+	}
+	builtin.clear(&s.saved_play_redo)
 	s.top = 0
 	s.activity = true
 	s.disturbed = true
@@ -373,8 +389,10 @@ destroy :: proc(s: ^Undo_Stack) {
 	clear(s)
 	delete(s.items)
 	delete(s.txn_stack)
+	delete(s.saved_play_redo)
 	s.items = {}
 	s.txn_stack = {}
+	s.saved_play_redo = {}
 	inspector_shutdown()
 }
 
@@ -401,9 +419,71 @@ install :: proc(s: ^Undo_Stack) {
 // Extendable telemetry hook (nil when Overwatch recorder is stopped -> 0ns overhead).
 on_undo_event_hook: proc(action: string, label: string)
 
+@(private = "file")
+_land_entry :: proc(s: ^Undo_Stack, cmd: Command, label: string, hook_action: string) {
+	for i := len(s.items) - 1; i >= s.top; i -= 1 {
+		e := &s.items[i]
+		_entry_destroy(e)
+		ordered_remove(&s.items, i)
+	}
+	// Decouple Selection History cap from real Edit Undo cap so selecting 128 items
+	// NEVER evicts actual edit history entries!
+	_, new_is_sel := cmd.(Selection_Command)
+	if new_is_sel {
+		sel_count := 0
+		for &it in s.items {
+			if _, ok := it.cmd.(Selection_Command); ok do sel_count += 1
+		}
+		for sel_count >= MAX_SELECTION_ENTRIES {
+			evicted := false
+			for idx in 0 ..< len(s.items) {
+				if _, ok := s.items[idx].cmd.(Selection_Command); ok {
+					_entry_destroy(&s.items[idx])
+					ordered_remove(&s.items, idx)
+					if idx < s.top do s.top -= 1
+					sel_count -= 1
+					evicted = true
+					break
+				}
+			}
+			if !evicted do break
+		}
+	} else {
+		edit_count := 0
+		for &it in s.items {
+			if _, ok := it.cmd.(Selection_Command); !ok do edit_count += 1
+		}
+		for edit_count >= MAX_ENTRIES {
+			evicted := false
+			for idx in 0 ..< len(s.items) {
+				if _, ok := s.items[idx].cmd.(Selection_Command); !ok {
+					_entry_destroy(&s.items[idx])
+					ordered_remove(&s.items, idx)
+					if idx < s.top do s.top -= 1
+					edit_count -= 1
+					evicted = true
+					break
+				}
+			}
+			if !evicted do break
+		}
+	}
+	effective_label := label if label != "" else default_label(cmd)
+	append(&s.items, Entry{label = strings.clone(effective_label), cmd = cmd, in_play = s.playing})
+	s.top = len(s.items)
+	s.activity = true
+	s.landed = true
+	_mark_scenes_dirty(&s.items[len(s.items) - 1].cmd)
+	_bump_scene_mutation_seq(s, &s.items[len(s.items) - 1].cmd)
+	if on_undo_event_hook != nil do on_undo_event_hook(hook_action, effective_label != "" ? effective_label : "Group")
+}
+
 push :: proc(s: ^Undo_Stack, cmd: Command, label := "") {
-	if s == nil do return
-	if !s.recording || s.applying do return
+	if s == nil || !s.recording || s.applying {
+		c := cmd
+		_command_destroy(&c)
+		return
+	}
 	s.activity = true
 
 	if len(s.txn_stack) > 0 {
@@ -411,30 +491,7 @@ push :: proc(s: ^Undo_Stack, cmd: Command, label := "") {
 		append(&top_txn.subs, cmd)
 		return
 	}
-	s.landed = true
-
-	for i := len(s.items) - 1; i >= s.top; i -= 1 {
-		e := &s.items[i]
-		_entry_destroy(e)
-		ordered_remove(&s.items, i)
-	}
-
-	for len(s.items) >= MAX_ENTRIES {
-		e := &s.items[0]
-		_entry_destroy(e)
-		ordered_remove(&s.items, 0)
-		if s.top > 0 do s.top -= 1
-	}
-
-	effective_label := label
-	if effective_label == "" {
-		effective_label = default_label(cmd)
-	}
-	append(&s.items, Entry{label = strings.clone(effective_label), cmd = cmd, in_play = s.playing})
-	s.top = len(s.items)
-	_mark_scenes_dirty(&s.items[len(s.items) - 1].cmd)
-	_bump_scene_mutation_seq(s, &s.items[len(s.items) - 1].cmd)
-	if on_undo_event_hook != nil do on_undo_event_hook("Edit", effective_label)
+	_land_entry(s, cmd, label, "Edit")
 }
 
 // Every scene a command touches is edited by it, whether the command is
@@ -448,7 +505,7 @@ _mark_scenes_dirty :: proc(cmd: ^Command) {
 	}
 	switch v in cmd {
 	case Value_Command:
-		if v.target.kind == .Pooled do mark(v.target.scene)
+		if v.target.kind == .Pooled || v.target.kind == .Scene do mark(v.target.scene)
 	case Structural_Command:
 		switch sv in v {
 		case Reparent_Command:                 mark(sv.scene)
@@ -498,6 +555,7 @@ default_label :: proc(cmd: Command) -> string {
 		case .Pooled: return v.target.handle.type_key == .Transform ? "Edit Transform" : "Edit Component"
 		case .Raw:    return "Edit"
 		case .Asset:  return v.target.asset_doc == .Import_Settings ? "Edit Import Settings" : "Edit Asset"
+		case .Scene:  return "Edit Scene"
 		}
 		return "Edit Value"
 	case Dropdown_Revert_Command:
@@ -528,57 +586,49 @@ default_label :: proc(cmd: Command) -> string {
 }
 
 begin_group_command :: proc(s: ^Undo_Stack, label := "") {
-	if s == nil do return
-	if !s.recording || s.applying do return
-	append(&s.txn_stack, Group_Command{subs = make([dynamic]Command)})
+	if s == nil || !s.recording || s.applying do return
+	append(&s.txn_stack, _Pending_Group{
+		subs  = make([dynamic]Command),
+		label = strings.clone(label) if label != "" else "",
+	})
 }
 
 abort_group_command :: proc(s: ^Undo_Stack) {
-	if s == nil do return
+	if s == nil || !s.recording || s.applying do return
 	if len(s.txn_stack) == 0 do return
-	grp := s.txn_stack[len(s.txn_stack) - 1]
-	pop(&s.txn_stack)
+	pg := pop(&s.txn_stack)
+	grp := Group_Command{subs = pg.subs}
 	_group_destroy(&grp)
+	delete(pg.label)
 }
 
 end_group_command :: proc(s: ^Undo_Stack, label := "") {
-	if s == nil do return
+	if s == nil || !s.recording || s.applying do return
 	if len(s.txn_stack) == 0 do return
-	grp := s.txn_stack[len(s.txn_stack) - 1]
-	pop(&s.txn_stack)
+	pg := pop(&s.txn_stack)
+	defer delete(pg.label)
 
-	if len(grp.subs) == 0 {
-		delete(grp.subs)
+	if len(pg.subs) == 0 {
+		delete(pg.subs)
 		return
+	}
+
+	cmd: Command
+	if len(pg.subs) == 1 {
+		cmd = pg.subs[0]
+		delete(pg.subs)
+	} else {
+		cmd = Command(Group_Command{subs = pg.subs})
 	}
 
 	if len(s.txn_stack) > 0 {
 		outer := &s.txn_stack[len(s.txn_stack) - 1]
-		append(&outer.subs, Command(grp))
+		append(&outer.subs, cmd)
 		return
 	}
 
-	for i := len(s.items) - 1; i >= s.top; i -= 1 {
-		e := &s.items[i]
-		_entry_destroy(e)
-		ordered_remove(&s.items, i)
-	}
-	for len(s.items) >= MAX_ENTRIES {
-		e := &s.items[0]
-		_entry_destroy(e)
-		ordered_remove(&s.items, 0)
-		if s.top > 0 do s.top -= 1
-	}
-	// Clone like push() does — _entry_destroy deletes the label, and group
-	// labels are usually string literals.
-	append(&s.items, Entry{label = strings.clone(label), cmd = Command(grp), in_play = s.playing})
-	s.top = len(s.items)
-	s.activity = true
-	s.landed = true
-	// Lands outside push(), so the dirty mark is made here as well.
-	_mark_scenes_dirty(&s.items[len(s.items) - 1].cmd)
-	_bump_scene_mutation_seq(s, &s.items[len(s.items) - 1].cmd)
-	if on_undo_event_hook != nil do on_undo_event_hook("Edit Group", label != "" ? label : "Group")
+	effective_label := label if label != "" else pg.label
+	_land_entry(s, cmd, effective_label, "Edit Group")
 }
 
 can_undo :: proc(s: ^Undo_Stack) -> bool {
@@ -609,6 +659,17 @@ can_redo :: proc(s: ^Undo_Stack) -> bool {
 play_begin :: proc(s: ^Undo_Stack) {
 	if s == nil do return
 	s.playing = true
+	// Stash any pre-Play Edit-mode redo entries so Play-mode edits don't truncate them.
+	for &e in s.saved_play_redo {
+		_entry_destroy(&e)
+	}
+	builtin.clear(&s.saved_play_redo)
+	if s.top < len(s.items) {
+		for i in s.top ..< len(s.items) {
+			append(&s.saved_play_redo, s.items[i])
+		}
+		resize(&s.items, s.top)
+	}
 }
 
 // Play ends, before Stop restores the scene. The run's scene edits go: they
@@ -618,14 +679,33 @@ play_begin :: proc(s: ^Undo_Stack) {
 play_end :: proc(s: ^Undo_Stack) {
 	if s == nil do return
 	s.playing = false
+	kept_play_entries := false
 	for i := len(s.items) - 1; i >= 0; i -= 1 {
 		e := &s.items[i]
 		if !e.in_play do continue
 		e.in_play = false
-		if !_command_refs_scene(&e.cmd, nil, true) do continue
+		_, is_sel := e.cmd.(Selection_Command)
+		if !is_sel && !_command_refs_scene(&e.cmd, nil, true) {
+			kept_play_entries = true
+			continue
+		}
 		_entry_destroy(e)
 		ordered_remove(&s.items, i)
 		if i < s.top do s.top -= 1
+	}
+	// Restore pre-Play Edit-mode redo stack if no persistent asset edits diverged the timeline.
+	if len(s.saved_play_redo) > 0 {
+		if !kept_play_entries && s.top == len(s.items) {
+			for e in s.saved_play_redo {
+				append(&s.items, e)
+			}
+			builtin.clear(&s.saved_play_redo)
+		} else {
+			for &e in s.saved_play_redo {
+				_entry_destroy(&e)
+			}
+			builtin.clear(&s.saved_play_redo)
+		}
 	}
 	s.activity = true
 	s.disturbed = true
@@ -688,6 +768,8 @@ _apply_command :: proc(cmd: ^Command) {
 			_comp_removal_record(v)
 		case .Comp_Added:
 			_comp_addition_record(v)
+		case .Comp_Added_Removed:
+			_comp_addition_retract(v)
 		case .Obj_Removed:
 			_obj_removal_record(v)
 		}
@@ -732,6 +814,10 @@ _revert_command :: proc(cmd: ^Command) {
 			// The paired Add_Component_Command destroyed the component;
 			// retract the addition record with it.
 			_comp_addition_retract(v)
+		case .Comp_Added_Removed:
+			// The paired Remove_Component_Command re-created the host-added
+			// component; restore its Added_Component record so resolve keeps it.
+			_comp_addition_record(v)
 		case .Obj_Removed:
 			// The paired Delete_Subtree_Command restored the subtree; retract
 			// the suppression so a resolve keeps it.
@@ -748,17 +834,26 @@ _revert_command :: proc(cmd: ^Command) {
 _override_host :: proc(v: Record_Override_Command) -> (^engine.Scene, engine.Transform_Handle, bool) {
 	s := resolve_scene(v.scene)
 	if s == nil do return nil, {}, false
-	if h, ok := engine.bimap_get(&s.local_ids, v.host_local_id); ok && h.type_key == .Transform {
-		return s, engine.Transform_Handle(h), true
+	host_tH, ok := _resolve_host_transform_for_ns(s, v.host_local_id)
+	if !ok do return nil, {}, false
+	return s, host_tH, true
+}
+
+@(private)
+_resolve_host_transform_for_ns :: proc(s: ^engine.Scene, host_lid: engine.Local_ID) -> (engine.Transform_Handle, bool) {
+	if s == nil do return {}, false
+	if h, ok := engine.bimap_get(&s.local_ids, host_lid); ok && h.type_key == .Transform {
+		return engine.Transform_Handle(h), true
 	}
-	// A ROOT VARIANT's base content is loaded with lid registration skipped, so
-	// the base root — which IS the scene root — has no bimap entry. Match it
-	// directly rather than failing, or undo of a revert silently does nothing.
-	if rt := engine.pool_get(&engine.ctx_world().transforms, engine.Handle(s.root.handle));
-	   rt != nil && rt.local_id == v.host_local_id {
-		return s, engine.Transform_Handle(s.root.handle), true
+	if w := engine.ctx_world(); w != nil {
+		if rt := engine.pool_get(&w.transforms, engine.Handle(s.root.handle)); rt != nil && rt.local_id == host_lid {
+			return engine.Transform_Handle(s.root.handle), true
+		}
 	}
-	return nil, {}, false
+	if h, ok := _find_transform_for_undo(s, host_lid); ok {
+		return engine.Transform_Handle(h), true
+	}
+	return {}, false
 }
 
 // The NS the dropdown's rows came from. Resolved on each apply/undo rather
@@ -767,9 +862,9 @@ _override_host :: proc(v: Record_Override_Command) -> (^engine.Scene, engine.Tra
 _dropdown_revert_ns :: proc(v: Dropdown_Revert_Command) -> (^engine.Scene, ^engine.NestedScene, bool) {
 	s := resolve_scene(v.scene)
 	if s == nil do return nil, nil, false
-	h, ok := engine.bimap_get(&s.local_ids, v.host_local_id)
-	if !ok || h.type_key != .Transform do return nil, nil, false
-	ns := engine.scene_find_nested_scene_for_host(s, engine.Transform_Handle(h))
+	host_tH, ok := _resolve_host_transform_for_ns(s, v.host_local_id)
+	if !ok do return nil, nil, false
+	ns := engine.scene_find_nested_scene_for_host(s, host_tH)
 	if ns == nil do return nil, nil, false
 	return s, ns, true
 }
@@ -878,10 +973,13 @@ apply_to_prefab :: proc(
 		delete(files)
 		return true
 	}
+	owned_files := make([]engine.Applied_File, len(files))
+	copy(owned_files, files[:])
+	delete(files)
 	push(u, Prefab_Apply_Command{
 		scene         = scene_ref(s),
 		host_local_id = host_lid,
-		files         = files[:],
+		files         = owned_files,
 		before        = before,
 		after         = engine.nested_records_capture(after_ns),
 	})
@@ -892,9 +990,9 @@ apply_to_prefab :: proc(
 _prefab_apply_ns :: proc(r: Scene_Ref, host_lid: engine.Local_ID) -> ^engine.NestedScene {
 	sc := resolve_scene(r)
 	if sc == nil do return nil
-	h, ok := engine.bimap_get(&sc.local_ids, host_lid)
-	if !ok || h.type_key != .Transform do return nil
-	return engine.scene_find_nested_scene_for_host(sc, engine.Transform_Handle(h))
+	host_tH, ok := _resolve_host_transform_for_ns(sc, host_lid)
+	if !ok do return nil
+	return engine.scene_find_nested_scene_for_host(sc, host_tH)
 }
 
 // Puts one side of a Prefab Apply in place: `after` for redo, the state from
@@ -905,16 +1003,24 @@ _prefab_apply_set :: proc(v: Prefab_Apply_Command, after: bool) {
 	// is not overwritten: that would lose the change. The step does nothing.
 	for f in v.files {
 		path, ok := engine.asset_db_get_path(uuid.Identifier(f.guid))
+		if !ok || path == "" {
+			log.error(fmt.tprintf("undo: prefab asset %v missing from AssetDB, Apply step skipped", f.guid))
+			return
+		}
 		cur, err := os.read_entire_file(path, context.temp_allocator)
 		expect := after ? f.before : f.after
-		if !ok || err != nil || string(cur) != string(expect) {
+		if err != nil || string(cur) != string(expect) {
 			log.error(fmt.tprintf("undo: %s changed on disk since the Apply, left as it is", path))
 			return
 		}
 	}
-	for f in v.files {
+	for f, fi in v.files {
 		if !engine.prefab_file_write(f.guid, after ? f.after : f.before) {
-			log.error(fmt.tprintf("undo: could not write prefab %v", f.guid))
+			log.error(fmt.tprintf("undo: could not write prefab %v — rolling back partial apply", f.guid))
+			for rj := fi - 1; rj >= 0; rj -= 1 {
+				rf := v.files[rj]
+				_ = engine.prefab_file_write(rf.guid, after ? rf.before : rf.after)
+			}
 			return
 		}
 	}
@@ -994,7 +1100,7 @@ _comp_addition_record :: proc(v: Record_Override_Command) {
 	root_ns, owner_target, loc_ok := engine.nested_scene_locate_root_override(s, host, v.owner_lid)
 	if !loc_ok || root_ns == nil do return
 	engine.nested_scene_restore_component_added(
-		root_ns, owner_target, v.target_lid, v.comp_type_guid, v.comp_json,
+		root_ns, owner_target, v.target_lid, v.comp_type_guid, v.comp_data,
 	)
 }
 
@@ -1085,15 +1191,15 @@ record_override_created :: proc(
 }
 
 // Attaches "this edit added a component to a prefab instance" to the undo step
-// that just recorded the component add. `type_guid`/`comp_json` let redo rebuild
-// the NestedScene record for the re-created component.
+// that just recorded the component add. `type_guid`/`comp_data` (binary TLV)
+// let redo rebuild the NestedScene record for the re-created component.
 record_component_added_on_instance :: proc(
 	s: ^engine.Scene,
 	host_tH: engine.Transform_Handle,
 	owner_lid: engine.Local_ID,
 	comp_lid: engine.Local_ID,
 	type_guid: string,
-	comp_json: string,
+	comp_data: []u8,
 ) {
 	u := get()
 	if u == nil || !u.recording || u.applying do return
@@ -1107,7 +1213,35 @@ record_component_added_on_instance :: proc(
 		op             = .Comp_Added,
 		owner_lid      = owner_lid,
 		comp_type_guid = strings.clone(type_guid),
-		comp_json      = strings.clone(comp_json),
+		comp_data      = slice.clone(comp_data),
+	})
+}
+
+// Attaches "this edit removed a host-added component from a prefab instance"
+// to the undo step that just recorded the component removal, so undo restores
+// the Added_Component entry (without ever emitting a bogus Removed_Component)
+// and redo retracts the addition again.
+record_added_component_removed_on_instance :: proc(
+	s: ^engine.Scene,
+	host_tH: engine.Transform_Handle,
+	owner_lid: engine.Local_ID,
+	comp_lid: engine.Local_ID,
+	type_guid: string,
+	comp_data: []u8,
+) {
+	u := get()
+	if u == nil || !u.recording || u.applying do return
+	w := engine.ctx_world()
+	ht := engine.pool_get(&w.transforms, engine.Handle(host_tH))
+	if ht == nil do return
+	_override_cmd_attach(u, Record_Override_Command{
+		scene          = scene_ref(s),
+		host_local_id  = ht.local_id,
+		target_lid     = comp_lid,
+		op             = .Comp_Added_Removed,
+		owner_lid      = owner_lid,
+		comp_type_guid = strings.clone(type_guid),
+		comp_data      = slice.clone(comp_data),
 	})
 }
 
@@ -1132,6 +1266,27 @@ record_object_removed_on_instance :: proc(
 	})
 }
 
+// Attaches "this edit removed a prefab-instance component" to the undo step
+// that just recorded the component removal, so undo retracts the removal record
+// along with restoring the component.
+record_component_removed_on_instance :: proc(
+	s: ^engine.Scene,
+	host_tH: engine.Transform_Handle,
+	comp_lid: engine.Local_ID,
+) {
+	u := get()
+	if u == nil || !u.recording || u.applying do return
+	w := engine.ctx_world()
+	ht := engine.pool_get(&w.transforms, engine.Handle(host_tH))
+	if ht == nil do return
+	_override_cmd_attach(u, Record_Override_Command{
+		scene         = scene_ref(s),
+		host_local_id = ht.local_id,
+		target_lid    = comp_lid,
+		op            = .Comp_Removed,
+	})
+}
+
 // Copies the override entries a Revert is about to delete. Call BEFORE
 // nested_scene_revert_override — afterwards they are gone. Hand the result to
 // record_override_removed once the Revert's own undo step has committed.
@@ -1149,7 +1304,7 @@ override_removal_snapshot :: proc(
 		out[i] = Removed_Override{
 			target        = targets[i],
 			property_path = strings.clone(paths[i]),
-			value_json    = slice_clone_bytes(values[i]),
+			value_json    = slice.clone(values[i]),
 		}
 	}
 	return out
@@ -1196,13 +1351,6 @@ record_override_removed :: proc(
 	})
 }
 
-@(private)
-slice_clone_bytes :: proc(src: []byte) -> []byte {
-	out := make([]byte, len(src))
-	copy(out, src)
-	return out
-}
-
 // Attaches override bookkeeping to the CURRENT undo step. Value edits and the
 // Revert menu both push their Value_Command standalone rather than inside a
 // transaction, so this FOLDS the top entry and the bookkeeping into one
@@ -1239,7 +1387,7 @@ _override_cmd_attach :: proc(u: ^Undo_Stack, cmd: Record_Override_Command) {
 _command_destroy_override :: proc(v: ^Record_Override_Command) {
 	delete(v.property_path)
 	delete(v.comp_type_guid)
-	delete(v.comp_json)
+	delete(v.comp_data)
 	for r in v.removed {
 		delete(r.property_path)
 		delete(r.value_json)
@@ -1286,6 +1434,10 @@ resolve_target_ptr :: proc(t: Property_Target) -> rawptr {
 		return rawptr(uintptr(base) + uintptr(t.offset))
 	case .Asset:
 		return nil // applied through the asset hook, never via pointer
+	case .Scene:
+		sc := resolve_scene(t.scene)
+		if sc == nil do return nil
+		return rawptr(uintptr(sc) + uintptr(t.offset))
 	}
 	return nil
 }
@@ -1301,7 +1453,7 @@ resolve_pooled_base :: proc(t: Property_Target) -> (rawptr, engine.Handle, bool)
 		resolved: engine.Handle
 		ok: bool
 		if h.type_key == .Transform {
-			resolved, ok = scene_find_transform_by_local_id(sc, t.local_id)
+			resolved, ok = _find_transform_for_undo(sc, t.local_id)
 		} else {
 			resolved, ok = scene_find_component_by_local_id(sc, t.local_id)
 		}
@@ -1363,19 +1515,34 @@ make_raw_target :: proc(ptr: rawptr, offset: uintptr, tid: typeid) -> Property_T
 	}
 }
 
+make_scene_target :: proc(s: ^engine.Scene, offset: uintptr, tid: typeid) -> Property_Target {
+	return Property_Target{
+		kind = .Scene,
+		scene = scene_ref(s),
+		offset = u32(offset),
+		type_id = tid,
+	}
+}
+
+// Captures a reflected value into a compact tagged binary reflection snapshot (`HTSNP001`).
+// Zero JSON overhead; supports maps (canonical order), slices, dynamic arrays, bit_fields,
+// unions, and structs without requiring pointer-typeid registration.
 capture_json :: proc(ptr: rawptr, tid: typeid, allocator := context.allocator) -> []byte {
 	if ptr == nil || tid == nil do return nil
-	opts := json.Marshal_Options{spec = .JSON, pretty = false}
-	data, err := json.marshal(any{ptr, tid}, opts, allocator)
-	if err != nil {
-		log.error(fmt.tprintf("undo: marshal failed for %v: %v", tid, err))
+	data, ok := engine.binary_snapshot_encode_tagged(ptr, tid, false, allocator)
+	if !ok {
+		log.error(fmt.tprintf("undo: binary snapshot encode failed for %v", tid))
 		return nil
 	}
 	return data
 }
 
 push_value :: proc(s: ^Undo_Stack, t: Property_Target, old_json, new_json: []byte, label := "") {
-	if s == nil do return
+	if s == nil {
+		if old_json != nil do delete(old_json)
+		if new_json != nil do delete(new_json)
+		return
+	}
 	if !s.recording || s.applying {
 		if old_json != nil do delete(old_json)
 		if new_json != nil do delete(new_json)
@@ -1442,44 +1609,36 @@ _value_apply :: proc(vc: Value_Command, json_bytes: []byte) {
 // and reports the refusal itself — a bad value there is input, not a fault.
 write_json_value :: proc(ptr: rawptr, tid: typeid, json_bytes: []byte, s: ^engine.Scene, quiet := false) -> bool {
 	if ptr == nil || tid == nil || json_bytes == nil do return false
-	ptr_tid, ok := engine.get_pointer_typeid_by_typeid(tid)
-	if !ok {
-		log.error(fmt.tprintf("undo: no pointer typeid registered for %v — call engine.register_pointer_type during init", tid))
-		return false
+
+	// Fast zero-JSON binary reflection path (`HTSNP001`): atomically validates on temp scratch,
+	// deeply cleans existing strings/slices/dynamic arrays/maps, and decodes without requiring
+	// pointer-typeid registration (handles `map[K]V`, `[]T`, `[dynamic]T`, `bit_field` cleanly).
+	if engine.binary_snapshot_is_tagged(json_bytes) {
+		if !engine.binary_snapshot_replace_tagged(json_bytes, ptr, tid, false, context.allocator) {
+			if !quiet do log.error(fmt.tprintf("undo: binary snapshot decode failed (tid=%v)", tid))
+			return false
+		}
+		if s != nil {
+			engine._resolve_refs_in_value(ptr, type_info_of(tid), s, nil, false, true)
+		}
+		return true
 	}
 
-	_cleanup_before_unmarshal(ptr, tid)
-
-	target_ptr := ptr
-	target_any := any{data = &target_ptr, id = ptr_tid}
-	if err := json.unmarshal_any(json_bytes, target_any, json.DEFAULT_SPECIFICATION, context.allocator); err != nil {
-		if !quiet do log.error(fmt.tprintf("undo: unmarshal failed (tid=%v): %v", tid, err))
+	// External JSON wire input (e.g. MCP property_set_json): route through Scene_TLV
+	// without pulling `core:encoding/json` or requiring pointer-typeid registration.
+	tlv_bytes, tok := engine.tlv_from_json_bytes(json_bytes, context.temp_allocator)
+	if !tok {
+		if !quiet do log.error(fmt.tprintf("undo: JSON->TLV decode failed (tid=%v)", tid))
 		return false
 	}
-
-	// The payload carries only PPtr data — Handle fields are json:"-", so
-	// unmarshal leaves whatever handle the pre-apply value had (zero after a
-	// load, RESOLVED after a prior undo). Authoritative mode derives handles
-	// entirely from the payload: bound when the lid resolves, cleared when
-	// the payload says none.
+	if !engine.tlv_decode_into_live_field(tlv_bytes, ptr, tid, context.allocator) {
+		if !quiet do log.error(fmt.tprintf("undo: TLV apply failed (tid=%v)", tid))
+		return false
+	}
 	if s != nil {
 		engine._resolve_refs_in_value(ptr, type_info_of(tid), s, nil, false, true)
 	}
 	return true
-}
-
-@(private)
-_cleanup_before_unmarshal :: proc(ptr: rawptr, tid: typeid) {
-	if ptr == nil do return
-	if tid == typeid_of(string) {
-		s := cast(^string)ptr
-		if len(s^) > 0 do delete(s^)
-		s^ = ""
-		return
-	}
-	if key, ok := engine.get_type_key_by_typeid(tid); ok {
-		engine.type_cleanup(key, ptr)
-	}
 }
 
 scene_find_transform_by_local_id :: proc(s: ^engine.Scene, id: engine.Local_ID) -> (engine.Handle, bool) {
@@ -1492,22 +1651,27 @@ scene_find_component_by_local_id :: proc(s: ^engine.Scene, id: engine.Local_ID) 
 	if s == nil || id == 0 do return {}, false
 	w := engine.ctx_world()
 	if w == nil do return {}, false
+	// Pass 1: outer scene objects first (canonical non-nested match).
+	fallback: engine.Handle
+	has_fallback := false
 	it := engine.pool_iterator(&w.transforms)
 	for t, _ in engine.pool_next(&it) {
 		if t.scene != s do continue
-		if t.nested_owned do continue
 		for c in t.components {
 			if c.local_id == id && c.handle.type_key != engine.INVALID_TYPE_KEY {
 				raw := engine.world_pool_get(w, c.handle)
-				if raw != nil {
-					base := cast(^engine.CompData)raw
-					if base.nested_owned do continue
+				is_nested := t.nested_owned || (raw != nil && (cast(^engine.CompData)raw).nested_owned)
+				if !is_nested {
+					return c.handle, true
 				}
-				return c.handle, true
+				if !has_fallback {
+					fallback = c.handle
+					has_fallback = true
+				}
 			}
 		}
 	}
-	return {}, false
+	return fallback, has_fallback
 }
 
 @(private)
@@ -1552,11 +1716,11 @@ _structural_revert :: proc(sc: Structural_Command) {
 
 @(private)
 _do_reparent :: proc(s: ^engine.Scene, node_id: engine.Local_ID, new_parent_id: engine.Local_ID, new_index: int) {
-	node_h, ok := scene_find_transform_by_local_id(s, node_id)
+	node_h, ok := _find_transform_for_undo(s, node_id)
 	if !ok do return
 	parent_h: engine.Handle
 	if new_parent_id != 0 {
-		p, pok := scene_find_transform_by_local_id(s, new_parent_id)
+		p, pok := _find_transform_for_undo(s, new_parent_id)
 		if !pok do return
 		parent_h = p
 	} else {
@@ -1682,8 +1846,9 @@ _paste_subtree_preserve_ids :: proc(payload: []byte, parent: engine.Transform_Ha
 }
 
 @(private)
-_do_add_component :: proc(v: Add_Component_Command) {
-	owner_h, ok := scene_find_transform_by_local_id(resolve_scene(v.scene), v.owner_local_id)
+_do_add_component :: proc(v: Add_Component_Command, restore_nested_owned := false) {
+	sc := resolve_scene(v.scene)
+	owner_h, ok := _find_transform_for_undo(sc, v.owner_local_id)
 	if !ok do return
 	tH := engine.Transform_Handle(owner_h)
 
@@ -1692,19 +1857,12 @@ _do_add_component :: proc(v: Add_Component_Command) {
 
 	if v.payload != nil && len(v.payload) > 0 {
 		tid := engine.get_typeid_by_type_key(v.type_key)
-		ptr_tid, ptr_ok := engine.get_pointer_typeid_by_typeid(tid)
-		if ptr_ok {
-			target_ptr := ptr
-			if err := json.unmarshal_any(v.payload, any{&target_ptr, ptr_tid}, json.DEFAULT_SPECIFICATION, context.allocator); err != nil {
-				log.error(fmt.tprintf("undo: unmarshal component failed: %v", err))
-			}
+		if tid != nil {
+			_ = write_json_value(ptr, tid, v.payload, sc)
 			base := cast(^engine.CompData)ptr
 			base.owner = tH
 			base.local_id = v.comp_local_id
-			// Handles are json:"-" — rebind the payload's Refs (see _value_apply).
-			if s := resolve_scene(v.scene); s != nil {
-				engine._resolve_refs_in_value(ptr, type_info_of(tid), s, nil, false, true)
-			}
+			base.nested_owned = restore_nested_owned
 			engine.type_on_validate(v.type_key, ptr)
 		}
 	}
@@ -1722,12 +1880,23 @@ _do_add_component :: proc(v: Add_Component_Command) {
 
 	base := cast(^engine.CompData)ptr
 	base.local_id = v.comp_local_id
-	// transform_add_comp minted (and registered) a throwaway lid — the restored
-	// component answers to its RECORDED lid, so point the live index at it and
-	// rebind any refs that dangled while the component was gone.
-	if s := resolve_scene(v.scene); s != nil {
-		engine.bimap_insert(&s.local_ids, v.comp_local_id, owned.handle)
-		engine.scene_rebind_unbound_refs(s)
+	base.nested_owned = restore_nested_owned
+	// transform_add_comp minted (and registered) a throwaway lid. Remove that
+	// throwaway entry first, then restore `(v.comp_local_id, owned.handle)` in
+	// `sc.local_ids` for host components, composed prefab lids (`INSTANCE_LID_BIT`),
+	// and dead/vacant root-variant slots — skipping ONLY if an uncomposed nested
+	// lid collides with a still-live outer scene object.
+	if sc != nil {
+		engine.bimap_remove_by_val(&sc.local_ids, owned.handle)
+		prev_h, has_prev := engine.bimap_get(&sc.local_ids, v.comp_local_id)
+		can_insert := !restore_nested_owned ||
+			(v.comp_local_id & engine.INSTANCE_LID_BIT) != 0 ||
+			!has_prev ||
+			!engine.world_pool_valid(w, prev_h)
+		if can_insert {
+			engine.bimap_insert(&sc.local_ids, v.comp_local_id, owned.handle)
+		}
+		engine.scene_rebind_unbound_refs(sc)
 	}
 	if t != nil {
 		for i in 0 ..< len(t.components) {
@@ -1739,23 +1908,42 @@ _do_add_component :: proc(v: Add_Component_Command) {
 	}
 }
 
+@(private = "file")
+_find_owned_comp_for_undo :: proc(sc: ^engine.Scene, owner_h: engine.Handle, comp_lid: engine.Local_ID, type_key: engine.TypeKey) -> (engine.Handle, bool) {
+	if w := engine.ctx_world(); w != nil {
+		if ot := engine.pool_get(&w.transforms, owner_h); ot != nil {
+			fallback: engine.Handle = {}
+			for c in ot.components {
+				if c.local_id == comp_lid && c.handle != {} {
+					if c.handle.type_key == type_key {
+						return c.handle, true
+					}
+					if fallback == {} do fallback = c.handle
+				}
+			}
+			if fallback != {} do return fallback, true
+		}
+	}
+	return scene_find_component_by_local_id(sc, comp_lid)
+}
+
 @(private)
 _undo_add_component :: proc(v: Add_Component_Command) {
 	sc := resolve_scene(v.scene)
-	comp_h, ok := scene_find_component_by_local_id(sc, v.comp_local_id)
-	if !ok do return
-	owner_h, oh_ok := scene_find_transform_by_local_id(sc, v.owner_local_id)
+	owner_h, oh_ok := _find_transform_for_undo(sc, v.owner_local_id)
 	if !oh_ok do return
+	comp_h, ok := _find_owned_comp_for_undo(sc, owner_h, v.comp_local_id, v.type_key)
+	if !ok do return
 	engine.transform_remove_comp(engine.Transform_Handle(owner_h), comp_h)
 }
 
 @(private)
 _do_remove_component :: proc(v: Remove_Component_Command) {
 	sc := resolve_scene(v.scene)
-	comp_h, ok := scene_find_component_by_local_id(sc, v.comp_local_id)
-	if !ok do return
-	owner_h, oh_ok := scene_find_transform_by_local_id(sc, v.owner_local_id)
+	owner_h, oh_ok := _find_transform_for_undo(sc, v.owner_local_id)
 	if !oh_ok do return
+	comp_h, ok := _find_owned_comp_for_undo(sc, owner_h, v.comp_local_id, v.type_key)
+	if !ok do return
 	engine.transform_remove_comp(engine.Transform_Handle(owner_h), comp_h)
 }
 
@@ -1769,29 +1957,26 @@ _undo_remove_component :: proc(v: Remove_Component_Command) {
 		payload = v.payload,
 		list_index = v.list_index,
 	}
-	_do_add_component(add)
+	_do_add_component(add, restore_nested_owned = v.nested_owned)
 }
 
 @(private)
 _do_remove_unknown_component :: proc(v: Remove_Unknown_Component_Command) {
-	owner_h, ok := scene_find_transform_by_local_id(resolve_scene(v.scene), v.owner_local_id)
+	owner_h, ok := _find_transform_for_undo(resolve_scene(v.scene), v.owner_local_id)
 	if !ok do return
 	engine.transform_remove_unknown_comp(engine.Transform_Handle(owner_h), v.comp_local_id)
 }
 
 @(private)
 _undo_remove_unknown_component :: proc(v: Remove_Unknown_Component_Command) {
-	owner_h, ok := scene_find_transform_by_local_id(resolve_scene(v.scene), v.owner_local_id)
+	owner_h, ok := _find_transform_for_undo(resolve_scene(v.scene), v.owner_local_id)
 	if !ok do return
-	val, perr := json.parse(v.payload, .JSON, true, context.temp_allocator)
-	if perr != nil do return
-	// transform_restore_unknown_comp clones `val` — the temp parse dies with the frame.
-	engine.transform_restore_unknown_comp(engine.Transform_Handle(owner_h), v.comp_local_id, val, v.list_index)
+	engine.transform_restore_unknown_comp(engine.Transform_Handle(owner_h), v.comp_local_id, v.payload, v.list_index)
 }
 
 @(private)
 _do_reorder_components :: proc(s: ^engine.Scene, owner_local_id: engine.Local_ID, from, to: int) {
-	owner_h, ok := scene_find_transform_by_local_id(s, owner_local_id)
+	owner_h, ok := _find_transform_for_undo(s, owner_local_id)
 	if !ok do return
 	w := engine.ctx_world()
 	t := engine.pool_get(&w.transforms, owner_h)
@@ -1802,14 +1987,6 @@ _do_reorder_components :: proc(s: ^engine.Scene, owner_local_id: engine.Local_ID
 	entry := t.components[from]
 	ordered_remove(&t.components, from)
 	inject_at(&t.components, to, entry)
-}
-
-capture_transform_subtree :: proc(tH: engine.Transform_Handle) -> []byte {
-	return engine.scene_copy_subtree(tH)
-}
-
-capture_component_json :: proc(ptr: rawptr, tid: typeid) -> []byte {
-	return capture_json(ptr, tid)
 }
 
 // --- Editor hooks -------------------------------------------------------------
@@ -1955,6 +2132,9 @@ _selection_state_refs_scene :: proc(st: Selection_State, ptr: ^engine.Scene, any
 	for it in st.scene {
 		if _scene_ref_matches(it.scene, ptr, any_scene) do return true
 	}
+	for it in st.kept {
+		if _scene_ref_matches(it.scene, ptr, any_scene) do return true
+	}
 	return false
 }
 
@@ -1962,7 +2142,7 @@ _selection_state_refs_scene :: proc(st: Selection_State, ptr: ^engine.Scene, any
 _command_refs_scene :: proc(cmd: ^Command, ptr: ^engine.Scene, any_scene: bool) -> bool {
 	switch v in cmd {
 	case Value_Command:
-		if v.target.kind != .Pooled do return false
+		if v.target.kind != .Pooled && v.target.kind != .Scene do return false
 		return _scene_ref_matches(v.target.scene, ptr, any_scene)
 	case Structural_Command:
 		r: Scene_Ref
@@ -2003,6 +2183,11 @@ _purge :: proc(s: ^Undo_Stack, ptr: ^engine.Scene, any_scene: bool) {
 		_entry_destroy(e)
 		ordered_remove(&s.items, i)
 		if i < s.top do s.top -= 1
+	}
+	for i := len(s.saved_play_redo) - 1; i >= 0; i -= 1 {
+		if !_command_refs_scene(&s.saved_play_redo[i].cmd, ptr, any_scene) do continue
+		_entry_destroy(&s.saved_play_redo[i])
+		ordered_remove(&s.saved_play_redo, i)
 	}
 	s.activity = true
 	s.disturbed = true
@@ -2047,6 +2232,12 @@ purge_asset :: proc(s: ^Undo_Stack, guid: engine.Asset_GUID) {
 		_entry_destroy(&s.items[i])
 		ordered_remove(&s.items, i)
 		if i < s.top do s.top -= 1
+		removed = true
+	}
+	for i := len(s.saved_play_redo) - 1; i >= 0; i -= 1 {
+		if !_command_refs_asset(&s.saved_play_redo[i].cmd, guid) do continue
+		_entry_destroy(&s.saved_play_redo[i])
+		ordered_remove(&s.saved_play_redo, i)
 		removed = true
 	}
 	if removed {

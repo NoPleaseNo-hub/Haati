@@ -12,13 +12,13 @@ package code_studio
 //   - Tokenized Symbol Occurrence Highlighting (Read blue / Write amber)
 //   - Right-edge Scrollbar Diagnostic, Search, Inspection & Occurrence Ticks
 
-import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:odin/ast"
 import "core:odin/tokenizer"
 import "core:slice"
 import "core:strings"
+import intel "haati:editor/odin_intel"
 import thm "haati:editor/theme"
 import "haati:engine"
 import im "haati:external/odin-imgui"
@@ -49,39 +49,317 @@ _ODIN_DIRECTIVE_SUGGESTIONS := [?][3]string{
 	{"#any_int",         "any_int",         "Accept any integer type without explicit cast"},
 }
 
-_ODIN_STRUCT_TAG_SUGGESTIONS := [?][3]string{
-	{`json:"-"`,           `json:"-"`,           "Omit field from JSON marshaling"},
-	{`json:"name"`,        `json:""`,            "Rename field in JSON"},
-	{`inspect:"-"`,        `inspect:"-"`,        "Hide field in Haati Inspector"},
-	{`hide`,               `hide`,               "Hide Blueprint variable from Inspector"},
-	{`default:"0"`,        `default:"0"`,        "Default value hint for Blueprint State"},
-	{`decor:header("...")`,`decor:header("")`,   "Group Inspector section header"},
-	{`decor:range(0, 1)`,  `decor:range(0, 1)`,  "Inspector slider min/max bounds"},
-	{`decor:tooltip("")`,  `decor:tooltip("")`,  "Inspector hover tooltip text"},
+_Struct_Tag_Spec :: struct {
+	label:       string,
+	insert_text: string,
+	detail:      string,
+	type_hint:   string, // "any", "num", "vec3", "vec4", "color", "asset", "handle", "struct"
 }
 
-// Detects `#directive` or struct field backtick tag completion contexts.
-// Returns `mode = 0` (none), `1` (`#directive`), or `2` (`` `tag ``).
-detect_directive_or_tag_context :: proc(src: string, cursor_pos: int) -> (mode: int, query: string, rep_start: int) {
+// Complete Haati struct field tag registry (runtime RTTI + prebuild `decor:*`).
+// Sorted dynamically by field-type relevance + fuzzy score inside struct field declarations.
+_ODIN_STRUCT_TAG_SUGGESTIONS := [?]_Struct_Tag_Spec{
+	// Visibility & Lifetime
+	{`hide`,                         `hide`,                         "[Inspector] Hide field from Inspector (works everywhere)",       "any"},
+	{`inspect:"-"`,                  `inspect:"-"`,                  "[Inspector] Hide field from Inspector (explicit)",               "any"},
+	{`transient`,                    `transient`,                    "[Runtime] Hide from Inspector & skip scene serialization",       "any"},
+	{`readonly`,                     `readonly`,                     "[Inspector] Show read-only / disabled (runtime, no prebuild)",   "any"},
+	{`save:"-"`,                     `save:"-"`,                     "[SaveGame] Exclude field from SaveGame snapshots",               "any"},
+	{`save:"force"`,                 `save:"force"`,                 "[SaveGame] Force-include field in SaveGame snapshots",           "any"},
+
+	// Numeric Bounds & Defaults (Runtime — zero prebuild required)
+	{`range:"0, 10"`,                `range:"0, 10"`,                "[Inspector] Slider [min, max] for f32/int (runtime)",            "num"},
+	{`min:"0"`,                      `min:"0"`,                      "[Inspector] Clamp minimum value for f32/f64/int (runtime)",      "num"},
+	{`default:"0"`,                  `default:"0"`,                  "[Blueprint] Default value hint for Visual Script State",         "any"},
+	{`hot_default:"0"`,              `hot_default:"0"`,              "[Hot Reload] Default value hint for cartridge state",            "any"},
+
+	// Inspector Layout & Docs (Runtime — zero prebuild required)
+	{`header:"Section"`,             `header:"Section"`,             "[Inspector] Draw section header above field (runtime)",          "any"},
+	{`tooltip:"..."`,                `tooltip:""`,                   "[Inspector] Hover tooltip text (runtime)",                       "any"},
+	{`separator`,                    `separator`,                    "[Inspector] Draw horizontal divider above field (runtime)",      "any"},
+	{`inline:""`,                    `inline:""`,                    "[Inspector] Flatten nested struct fields inline",                "struct"},
+
+	// Vector / Color Semantics & 3D Gizmos
+	{`color`,                        `color`,                        "[Color] Render [3]f32/[4]f32 with RGB/RGBA color picker",        "color"},
+	{`pos`,                          `pos`,                          "[Gizmo] 3D position with Scene3D pin gizmo",                     "vec3"},
+	{`dir`,                          `dir`,                          "[Gizmo] 3D direction vector with Scene3D arrow gizmo",          "vec3"},
+	{`rot`,                          `rot`,                          "[Gizmo] Rotation angles or quaternion semantics",                "vec3"},
+	{`scale`,                        `scale`,                        "[Gizmo] Scale vector semantics",                                 "vec3"},
+	{`raw`,                          `raw`,                          "[Gizmo] Disable auto color/vector semantic detection",           "vec3"},
+
+	// Asset, Entity References & Actions
+	{`ext:"mat"`,                    `ext:"mat"`,                    "[Asset] Filter Asset_GUID picker (mat, mesh, tex, scene, wav)",  "asset"},
+	{`expand`,                       `expand`,                       "[Asset] Show inline expand card on Asset_GUID (e.g. material)",  "asset"},
+	{`pick:"asset"`,                 `pick:"asset"`,                 "[Picker] Picker mode: \"asset\", \"scene\", or \"project\"",     "asset"},
+	{`ref:"Transform"`,              `ref:"Transform"`,              "[Ref] Target type for Handle / Ref picker",                      "handle"},
+	{`has:"Component"`,              `has:"Component"`,              "[Ref] Require picked entity to have this component",             "handle"},
+	{`action:"proc_name"`,           `action:""`,                    "[Action] Bind field to a runtime Inspector button proc",         "any"},
+	{`event_proc:"..."`,             `event_proc:""`,                "[Event] Mark field as an event procedure binding",               "any"},
+
+	// Prebuild Decorators (`decor:*`, compiled into static Inspector dispatch)
+	{`decor:range(0, 1)`,            `decor:range(0, 1)`,            "[Prebuild] Slider [min, max] decorator",                         "num"},
+	{`decor:min(0)`,                 `decor:min(0)`,                 "[Prebuild] Clamp minimum value decorator",                       "num"},
+	{`decor:header("...")`,          `decor:header("")`,             "[Prebuild] Inspector section header",                            "any"},
+	{`decor:tooltip(desc="...")`,    `decor:tooltip(desc="")`,       "[Prebuild] Inspector hover tooltip",                             "any"},
+	{`decor:help("...", kind="info")`,`decor:help("", kind="info")`, "[Prebuild] Info/warning/error help box under field",             "any"},
+	{`decor:separator`,              `decor:separator`,              "[Prebuild] Horizontal divider line",                             "any"},
+	{`decor:hide`,                   `decor:hide`,                   "[Prebuild] Hide field from Inspector",                           "any"},
+	{`decor:readonly`,               `decor:readonly`,               "[Prebuild] Disable editing in Inspector",                        "any"},
+	{`decor:color`,                  `decor:color`,                  "[Prebuild] RGB/RGBA color swatch editor",                        "color"},
+	{`decor:color_picker`,           `decor:color_picker`,           "[Prebuild] Full inline color wheel picker",                      "color"},
+	{`decor:euler`,                  `decor:euler`,                  "[Prebuild] Edit [4]f32 quaternion as XYZ Euler degrees",         "vec4"},
+	{`decor:button(my_proc, label="")`,`decor:button(, label="")`,   "[Prebuild] Field-anchored Inspector action button",              "any"},
+}
+
+// Returns true when `offset` sits directly inside a `struct { ... }` block (brace-depth accurate,
+// skipping comments and string literals so raw backtick strings inside procs never trigger tag completion).
+is_offset_inside_struct_block :: proc(src: string, offset: int) -> bool {
+	lim := clamp(offset, 0, len(src))
+	if lim == 0 do return false
+	// Stack of active `{` block kinds: true = `struct {`, false = other `{` (proc/if/for/etc.)
+	stack: [64]bool
+	top := 0
+	in_line_comment := false
+	in_block_comment := 0
+	in_dquote := false
+	in_bquote := false
+	last_kw_struct := false
+	word_start := -1
+
+	for i := 0; i < lim; i += 1 {
+		c := src[i]
+		if in_line_comment {
+			if c == '\n' do in_line_comment = false
+			continue
+		}
+		if in_block_comment > 0 {
+			if c == '/' && i + 1 < lim && src[i + 1] == '*' {
+				in_block_comment += 1; i += 1
+			} else if c == '*' && i + 1 < lim && src[i + 1] == '/' {
+				in_block_comment -= 1; i += 1
+			}
+			continue
+		}
+		if in_dquote {
+			if c == '\\' { i += 1; continue }
+			if c == '"' do in_dquote = false
+			continue
+		}
+		if in_bquote {
+			if c == '`' do in_bquote = false
+			continue
+		}
+		if c == '/' && i + 1 < lim {
+			if src[i + 1] == '/' { in_line_comment = true; word_start = -1; continue }
+			if src[i + 1] == '*' { in_block_comment = 1; i += 1; word_start = -1; continue }
+		}
+		if c == '"' { in_dquote = true; word_start = -1; continue }
+		if c == '`' { in_bquote = true; word_start = -1; continue }
+
+		if is_odin_ident_char(c) {
+			if word_start < 0 do word_start = i
+			continue
+		}
+		if word_start >= 0 {
+			w := src[word_start:i]
+			if w == "struct" {
+				last_kw_struct = true
+			} else if w == "proc" || w == "enum" || w == "union" || w == "bit_field" || w == "switch" || w == "if" || w == "for" {
+				last_kw_struct = false
+			}
+			word_start = -1
+		}
+		if c == '{' {
+			if top < len(stack) {
+				stack[top] = last_kw_struct
+				top += 1
+			}
+			last_kw_struct = false
+		} else if c == '}' {
+			if top > 0 do top -= 1
+			last_kw_struct = false
+		} else if c == ';' || c == '\n' {
+			// Keep `last_kw_struct` across `struct #packed` / `struct #align(16)` until `{` or newline after another token
+			if c == ';' do last_kw_struct = false
+		}
+	}
+	return top > 0 && stack[top - 1]
+}
+
+// Extracts the field type slice from a struct field prefix `name: <type> ...` before a tag.
+@(private = "file")
+_extract_struct_field_type_prefix :: proc(prefix: string) -> (field_type: string, ok: bool) {
+	t := strings.trim_space(prefix)
+	if t == "" || strings.has_prefix(t, "//") || strings.contains(t, "::") || strings.contains(t, ":=") {
+		return "", false
+	}
+	colon := strings.index_byte(t, ':')
+	if colon <= 0 do return "", false
+	lhs := strings.trim_space(t[:colon])
+	rhs := strings.trim_space(t[colon + 1:])
+	if lhs == "" || rhs == "" do return "", false
+	// Reject assignments / `using` without field name check is okay (`using base: CompData` is valid)
+	if strings.has_prefix(rhs, "=") || strings.has_prefix(rhs, ":") do return "", false
+	return rhs, true
+}
+
+// Detects a mistaken single-quoted struct field tag like `speed: f32 'hide',` on `line`.
+detect_single_quoted_struct_field_tag :: proc(src: string, line_start: int, line: string) -> (sq_start, sq_end: int, tag_body: string, ok: bool) {
+	if !is_offset_inside_struct_block(src, line_start) do return 0, 0, "", false
+	// Strip line comment outside quotes
+	code_end := len(line)
+	in_q := byte(0)
+	for i := 0; i < len(line); i += 1 {
+		c := line[i]
+		if in_q != 0 {
+			if c == '\\' && in_q != '`' { i += 1; continue }
+			if c == in_q do in_q = 0
+			continue
+		}
+		if c == '"' || c == '\'' || c == '`' { in_q = c; continue }
+		if c == '/' && i + 1 < len(line) && line[i + 1] == '/' {
+			code_end = i
+			break
+		}
+	}
+	code := line[:code_end]
+	sq := strings.index_byte(code, '\'')
+	if sq < 0 do return 0, 0, "", false
+	// Must follow `<field>: <type> ` with whitespace before `'`
+	before := code[:sq]
+	if len(before) == 0 || (before[len(before) - 1] != ' ' && before[len(before) - 1] != '\t') do return 0, 0, "", false
+	if _, has_ft := _extract_struct_field_type_prefix(before); !has_ft do return 0, 0, "", false
+	sq2_rel := strings.index_byte(code[sq + 1:], '\'')
+	if sq2_rel <= 0 do return 0, 0, "", false
+	sq2 := sq + 1 + sq2_rel
+	body := strings.trim_space(code[sq + 1 : sq2])
+	// Single-char rune literal (`'a'`) can still be a default? Struct field declarations cannot have `=` defaults in Odin —
+	// anything after `<name>: <type> '...'` is ALWAYS a mistaken tag (typically `'hide'`, `'range:"0,10"'`, etc.).
+	if len(body) < 2 do return 0, 0, "", false
+	return sq, sq2 + 1, body, true
+}
+
+@(private = "file")
+_tag_type_relevance_bonus :: proc(hint, field_type: string) -> int {
+	if field_type == "" || hint == "" || hint == "any" do return 0
+	ft := strings.trim_space(field_type)
+	ft_lo := strings.to_lower(ft, context.temp_allocator)
+	switch hint {
+	case "num":
+		if ft_lo == "f32" || ft_lo == "f64" || ft_lo == "int" || ft_lo == "i32" || ft_lo == "i64" || ft_lo == "u32" || ft_lo == "u16" || ft_lo == "u8" {
+			return 220
+		}
+		return -80
+	case "color":
+		if strings.contains(ft_lo, "[3]f32") || strings.contains(ft_lo, "[4]f32") || strings.contains(ft_lo, "vec3") || strings.contains(ft_lo, "vec4") || strings.contains(ft_lo, "color") {
+			return 220
+		}
+		return -90
+	case "vec3":
+		if strings.contains(ft_lo, "[3]f32") || strings.contains(ft_lo, "vec3") {
+			return 210
+		}
+		return -90
+	case "vec4":
+		if strings.contains(ft_lo, "[4]f32") || strings.contains(ft_lo, "vec4") || strings.contains(ft_lo, "quaternion") {
+			return 210
+		}
+		return -90
+	case "asset":
+		if strings.contains(ft_lo, "asset_guid") || strings.contains(ft_lo, "guid") {
+			return 240
+		}
+		return -100
+	case "handle":
+		if strings.contains(ft_lo, "handle") || strings.contains(ft_lo, "ref") {
+			return 240
+		}
+		return -100
+	case "struct":
+		if !strings.has_prefix(ft_lo, "[") && ft_lo != "f32" && ft_lo != "f64" && ft_lo != "int" && ft_lo != "bool" && ft_lo != "string" {
+			return 120
+		}
+		return -80
+	}
+	return 0
+}
+
+// Detects `#directive` or struct field tag completion contexts.
+// Returns `mode = 0` (none), `1` (`#directive`), `2` (inside backtick `` `tag ``),
+// `3` (mistaken single-quote `'tag` on struct field -> inserts backtick-wrapped),
+// or `4` (Ctrl+Space right after struct field type -> inserts backtick-wrapped).
+detect_directive_or_tag_context :: proc(src: string, cursor_pos: int, force_open: bool = false) -> (mode: int, query: string, rep_start: int, field_type: string) {
 	pos := clamp(cursor_pos, 0, len(src))
 	ls := pos
 	for ls > 0 && src[ls - 1] != '\n' do ls -= 1
 	line_pre := src[ls:pos]
 
-	// Backtick tag context: odd number of backticks on current line before caret
-	bt_count := 0
-	last_bt := -1
-	for i := 0; i < len(line_pre); i += 1 {
-		if line_pre[i] == '`' {
-			bt_count += 1
-			last_bt = i
+	// Struct field tag context (ONLY when inside `struct { ... }` and line is `name: <type> ...`)
+	if is_offset_inside_struct_block(src, ls) {
+		// 1. Inside backtick `` `... `` (supports multi-tag: `` `range:"0,10" hi| ``!)
+		bt_count := 0
+		last_bt := -1
+		for i := 0; i < len(line_pre); i += 1 {
+			if line_pre[i] == '`' {
+				bt_count += 1
+				last_bt = i
+			}
 		}
-	}
-	if bt_count % 2 == 1 && last_bt >= 0 {
-		q := strings.trim_left_space(line_pre[last_bt + 1:])
-		if !strings.contains_rune(q, '"') {
-			seg := ls + len(line_pre) - len(q)
-			return 2, q, seg
+		if bt_count % 2 == 1 && last_bt >= 0 {
+			if ft, ok_ft := _extract_struct_field_type_prefix(line_pre[:last_bt]); ok_ft {
+				inside := line_pre[last_bt + 1:]
+				in_dq := false
+				tok_start := 0
+				for i := 0; i < len(inside); i += 1 {
+					if inside[i] == '"' && (i == 0 || inside[i - 1] != '\\') {
+						in_dq = !in_dq
+					} else if !in_dq && (inside[i] == ' ' || inside[i] == '\t') {
+						tok_start = i + 1
+					}
+				}
+				if !in_dq {
+					q := inside[tok_start:]
+					return 2, q, ls + last_bt + 1 + tok_start, ft
+				}
+			}
+		}
+
+		// 2. Single-quote rescue on struct field (`speed: f32 'hi|` -> wraps in backticks!)
+		if bt_count % 2 == 0 {
+			sq_count := 0
+			last_sq := -1
+			for i := 0; i < len(line_pre); i += 1 {
+				if line_pre[i] == '\'' {
+					sq_count += 1
+					last_sq = i
+				}
+			}
+			if sq_count % 2 == 1 && last_sq > 0 && (line_pre[last_sq - 1] == ' ' || line_pre[last_sq - 1] == '\t') {
+				if ft, ok_ft := _extract_struct_field_type_prefix(line_pre[:last_sq]); ok_ft {
+					q := strings.trim_left_space(line_pre[last_sq + 1:])
+					return 3, q, ls + last_sq, ft
+				}
+			}
+
+			// 3. Explicit Ctrl+Space right after `<field>: <type> ` (suggests backtick-wrapped tags!)
+			if force_open && len(line_pre) > 0 && (line_pre[len(line_pre) - 1] == ' ' || line_pre[len(line_pre) - 1] == '\t') && strings.index_byte(line_pre, ',') < 0 {
+				if ft, ok_ft := _extract_struct_field_type_prefix(line_pre); ok_ft {
+					return 4, "", pos, ft
+				}
+			}
+
+			// 4. Bare tag keyword right after `<field>: <type> <prefix>` (e.g. `speed: f32 hi|`) -> auto-wraps in backticks!
+			if len(line_pre) > 0 && strings.index_byte(line_pre, ',') < 0 {
+				w_start := len(line_pre)
+				for w_start > 0 && (is_odin_ident_char(line_pre[w_start - 1]) || line_pre[w_start - 1] == ':') {
+					w_start -= 1
+				}
+				if w_start > 0 && w_start < len(line_pre) && (line_pre[w_start - 1] == ' ' || line_pre[w_start - 1] == '\t') {
+					if ft, ok_ft := _extract_struct_field_type_prefix(line_pre[:w_start]); ok_ft {
+						return 5, line_pre[w_start:], ls + w_start, ft
+					}
+				}
+			}
 		}
 	}
 
@@ -97,34 +375,54 @@ detect_directive_or_tag_context :: proc(src: string, cursor_pos: int) -> (mode: 
 			if src[i] == '"' && (i == ls || src[i - 1] != '\\') do in_q = !in_q
 		}
 		if !in_q {
-			return 1, src[start:pos], start
+			return 1, src[start:pos], start, ""
 		}
 	}
-	return 0, "", pos
+	return 0, "", pos, ""
 }
 
-query_directive_or_tag_completions :: proc(src: string, cursor_pos: int, allocator := context.temp_allocator) -> (items: []Autocomplete_Item, rep_start: int, ok: bool) {
-	mode, q, rs := detect_directive_or_tag_context(src, cursor_pos)
+query_directive_or_tag_completions :: proc(src: string, cursor_pos: int, allocator := context.temp_allocator, force_open: bool = false) -> (items: []Autocomplete_Item, rep_start: int, ok: bool) {
+	mode, q, rs, ft := detect_directive_or_tag_context(src, cursor_pos, force_open)
 	if mode == 0 do return nil, cursor_pos, false
-	cands := make([dynamic]Autocomplete_Item, 0, 16, allocator)
-	table := mode == 1 ? _ODIN_DIRECTIVE_SUGGESTIONS[:] : _ODIN_STRUCT_TAG_SUGGESTIONS[:]
-	for row in table {
+	cands := make([dynamic]Autocomplete_Item, 0, 24, allocator)
+	if mode == 1 {
 		match_q := strings.trim_prefix(q, "#")
-		sc := len(match_q) == 0 ? 850 : fuzzy_match_score(match_q, strings.trim_prefix(row[0], "#"))
-		if sc <= 0 do continue
-		append(&cands, Autocomplete_Item{
-			label       = strings.clone(row[0], allocator),
-			insert_text = strings.clone(row[1], allocator),
-			detail      = strings.clone(row[2], allocator),
-			kind        = .Keyword,
-			score       = sc + 400,
-		})
+		for row in _ODIN_DIRECTIVE_SUGGESTIONS {
+			sc := len(match_q) == 0 ? 850 : fuzzy_match_score(match_q, strings.trim_prefix(row[0], "#"))
+			if sc <= 0 do continue
+			append(&cands, Autocomplete_Item{
+				label       = strings.clone(row[0], allocator),
+				insert_text = strings.clone(row[1], allocator),
+				detail      = strings.clone(row[2], allocator),
+				kind        = .Keyword,
+				score       = sc + 400,
+			})
+		}
+	} else {
+		wrap_backticks := (mode == 3 || mode == 4 || mode == 5)
+		for row in _ODIN_STRUCT_TAG_SUGGESTIONS {
+			sc := len(q) == 0 ? 850 : fuzzy_match_score(q, row.label)
+			if sc <= 0 do continue
+			sc += _tag_type_relevance_bonus(row.type_hint, ft)
+			ins := fmt.aprintf("`%s`", row.insert_text, allocator = allocator) if wrap_backticks else strings.clone(row.insert_text, allocator)
+			append(&cands, Autocomplete_Item{
+				label       = strings.clone(row.label, allocator),
+				insert_text = ins,
+				detail      = strings.clone(row.detail, allocator),
+				kind        = .Keyword,
+				score       = sc + 400,
+			})
+		}
+		if mode == 5 && len(cands) == 0 {
+			return nil, cursor_pos, false
+		}
 	}
 	slice.sort_by(cands[:], proc(a, b: Autocomplete_Item) -> bool {
 		if a.score != b.score do return a.score > b.score
 		return a.label < b.label
 	})
-	lim := min(len(cands), AUTOCOMPLETE_MAX_RESULTS)
+	max_out := 18 if mode >= 2 else AUTOCOMPLETE_MAX_RESULTS
+	lim := min(len(cands), max_out)
 	return cands[:lim], rs, true
 }
 
@@ -142,9 +440,6 @@ _lookup_struct_member_or_using :: proc(
 	for s in buf_syms {
 		if s.kind == .Field && s.receiver == ck && s.name == field_nm do return s.detail
 	}
-	for s in pkg_syms {
-		if s.kind == .Field && s.receiver == ck && s.name == field_nm do return s.detail
-	}
 	if parents, ok_u := usings[ck]; ok_u {
 		for pt in parents {
 			if found := _lookup_struct_member_or_using(pt, field_nm, buf_syms, pkg_syms, usings, depth + 1); found != "" {
@@ -160,16 +455,8 @@ extract_struct_using_map :: proc(src: string, allocator := context.temp_allocato
 	out := make(map[string][]string, 8, allocator)
 	if !strings.contains(src, "using") || !strings.contains(src, "struct") do return out
 	arena: mem.Dynamic_Arena
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
 	mem.dynamic_arena_init(&arena)
-	context.allocator = prev_a
-	defer {
-		pa := context.allocator
-		context.allocator = runtime.default_allocator()
-		mem.dynamic_arena_destroy(&arena)
-		context.allocator = pa
-	}
+	defer mem.dynamic_arena_destroy(&arena)
 	pf, _, used := parse_odin_in_arena(src, "using_map.odin", false, &arena)
 	for decl in pf.decls {
 		vd, ok_v := decl.derived.(^ast.Value_Decl)
@@ -213,12 +500,6 @@ collect_using_inherited_fields :: proc(
 		if t == "" || depth >= 4 do return
 		ck := _clean_type_name(t)
 		for s in buf_s {
-			if s.kind == .Field && s.receiver == ck && !(s.name in seen^) {
-				seen^[s.name] = true
-				append(out, _clone_indexed_symbol(s, alloc))
-			}
-		}
-		for s in pkg_s {
 			if s.kind == .Field && s.receiver == ck && !(s.name in seen^) {
 				seen^[s.name] = true
 				append(out, _clone_indexed_symbol(s, alloc))
@@ -352,23 +633,114 @@ resolve_chained_member_type :: proc(
 	return strings.clone(cur_t, allocator)
 }
 
-// Extracts parameter type names from a signature string `proc(a: f32, b, c: Action_State) -> ...`
-extract_param_types_from_sig :: proc(sig: string, allocator := context.temp_allocator) -> []string {
+// Splits top-level comma-separated parameters from a signature like
+// `foo(a: int, cb: proc(x: f32, y: f32) -> bool, color: [4]f32 = {1, 1, 1, 1}) -> bool`
+// without ever breaking on nested `(...)`, `[...]`, `{...}`, or string/rune literals.
+split_top_level_odin_params :: proc(sig: string, allocator := context.temp_allocator) -> []string {
 	open := strings.index_byte(sig, '(')
-	close := strings.index_byte(sig, ')')
-	if open < 0 || close <= open do return nil
-	inner := strings.trim_space(sig[open + 1:close])
-	if inner == "" do return nil
+	if open < 0 do return nil
 
-	groups := strings.split(inner, ",", context.temp_allocator)
+	depth_p := 1
+	depth_b := 0
+	depth_c := 0
+	in_dq, in_sq, in_bt := false, false, false
+	esc := false
+	close := -1
+
+	out := make([dynamic]string, 0, 6, allocator)
+	part_start := open + 1
+	for i := open + 1; i < len(sig); i += 1 {
+		ch := sig[i]
+		if in_bt {
+			if ch == '`' do in_bt = false
+			continue
+		}
+		if in_dq {
+			if esc { esc = false; continue }
+			if ch == '\\' { esc = true; continue }
+			if ch == '"' do in_dq = false
+			continue
+		}
+		if in_sq {
+			if esc { esc = false; continue }
+			if ch == '\\' { esc = true; continue }
+			if ch == '\'' do in_sq = false
+			continue
+		}
+		switch ch {
+		case '"':  in_dq = true
+		case '\'': in_sq = true
+		case '`':  in_bt = true
+		case '(':  depth_p += 1
+		case ')':
+			depth_p -= 1
+			if depth_p == 0 {
+				close = i
+			}
+		case '[':  depth_b += 1
+		case ']':  if depth_b > 0 do depth_b -= 1
+		case '{':  depth_c += 1
+		case '}':  if depth_c > 0 do depth_c -= 1
+		case ',':
+			if depth_p == 1 && depth_b == 0 && depth_c == 0 {
+				part := strings.trim_space(sig[part_start:i])
+				if part != "" do append(&out, strings.clone(part, allocator))
+				part_start = i + 1
+			}
+		}
+		if close >= 0 {
+			part := strings.trim_space(sig[part_start:close])
+			if part != "" do append(&out, strings.clone(part, allocator))
+			break
+		}
+	}
+	if close < 0 {
+		part := strings.trim_space(sig[part_start:])
+		if part != "" do append(&out, strings.clone(part, allocator))
+	}
+	return out[:]
+}
+
+// Finds first top-level `ch` outside nested parens/brackets/braces/quotes.
+@(private = "file")
+_index_byte_top_level :: proc(s: string, target: byte) -> int {
+	dp, db, dc := 0, 0, 0
+	in_dq, in_sq, in_bt, esc := false, false, false, false
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if in_bt { if c == '`' { in_bt = false }; continue }
+		if in_dq { if esc { esc = false; continue }; if c == '\\' { esc = true; continue }; if c == '"' { in_dq = false }; continue }
+		if in_sq { if esc { esc = false; continue }; if c == '\\' { esc = true; continue }; if c == '\'' { in_sq = false }; continue }
+		switch c {
+		case '"':  in_dq = true
+		case '\'': in_sq = true
+		case '`':  in_bt = true
+		case '(':  dp += 1
+		case ')':  if dp > 0 do dp -= 1
+		case '[':  db += 1
+		case ']':  if db > 0 do db -= 1
+		case '{':  dc += 1
+		case '}':  if dc > 0 do dc -= 1
+		case:
+			if c == target && dp == 0 && db == 0 && dc == 0 do return i
+		}
+	}
+	return -1
+}
+
+// Extracts parameter type names from a signature string `proc(a: f32, b, c: Action_State, cb: proc(x: int) -> bool) -> ...`
+extract_param_types_from_sig :: proc(sig: string, allocator := context.temp_allocator) -> []string {
+	groups := split_top_level_odin_params(sig, context.temp_allocator)
+	if len(groups) == 0 do return nil
+
 	raw_types := make([]string, len(groups), context.temp_allocator)
 	// Walk backwards so grouped params `b, c: Trigger_Edge` inherit `Trigger_Edge`!
 	cur_t := ""
 	for gi := len(groups) - 1; gi >= 0; gi -= 1 {
 		g := strings.trim_space(groups[gi])
-		if colon := strings.index_byte(g, ':'); colon >= 0 {
+		if colon := _index_byte_top_level(g, ':'); colon >= 0 {
 			tp := strings.trim_space(g[colon + 1:])
-			if eq := strings.index_byte(tp, '='); eq >= 0 {
+			if eq := _index_byte_top_level(tp, '='); eq >= 0 {
 				tp = strings.trim_space(tp[:eq])
 			}
 			cur_t = tp
@@ -379,7 +751,12 @@ extract_param_types_from_sig :: proc(sig: string, allocator := context.temp_allo
 	}
 	out := make([]string, len(groups), allocator)
 	for rt, i in raw_types {
-		out[i] = strings.clone(_clean_type_name(rt), allocator)
+		// Preserve full `proc(...)` delegate signatures instead of stripping them down!
+		if strings.has_prefix(rt, "proc(") || strings.has_prefix(rt, "proc ") {
+			out[i] = strings.clone(rt, allocator)
+		} else {
+			out[i] = strings.clone(_clean_type_name(rt), allocator)
+		}
 	}
 	return out
 }
@@ -429,22 +806,43 @@ infer_implicit_enum_context :: proc(
 	}
 
 	// Check struct literal field assignment `MyStruct{ field = .|`
+	_ = pkg_syms
 	if is_imp && lhs_ident != "" {
 		for s in buf_syms do if s.kind == .Field && s.name == lhs_ident && s.detail != "" do return true, _clean_type_name(s.detail)
-		for s in pkg_syms do if s.kind == .Field && s.name == lhs_ident && s.detail != "" do return true, _clean_type_name(s.detail)
 	}
 	return is_imp, ""
 }
 
 // Collects all matching overload signatures for signature help cycling.
-collect_call_overloads :: proc(callee, receiver: string, buf_syms, pkg_syms: []Indexed_Symbol, allocator := context.temp_allocator) -> []string {
-	out := make([dynamic]string, 0, 4, allocator)
-	seen := make(map[string]bool, 8, context.temp_allocator)
+collect_call_overloads :: proc(
+	callee, receiver: string,
+	buf_syms, pkg_syms: []Indexed_Symbol,
+	allocator := context.temp_allocator,
+	src: string = "",
+) -> []string {
+	out := make([dynamic]string, 0, 8, allocator)
+	seen := make(map[string]bool, 16, context.temp_allocator)
 	_push_sig :: proc(out: ^[dynamic]string, seen: ^map[string]bool, sig: string, alloc: mem.Allocator) {
 		if sig == "" || !strings.contains(sig, "(") || (sig in seen^) do return
 		seen^[sig] = true
 		append(out, strings.clone(sig, alloc))
 	}
+	_push_entry_sigs :: proc(out: ^[dynamic]string, seen: ^map[string]bool, ce: engine.Proc_Catalog_Entry, alloc: mem.Allocator) {
+		if len(ce.overload_sigs) > 0 {
+			for osig in ce.overload_sigs do _push_sig(out, seen, osig, alloc)
+		}
+		_push_sig(out, seen, ce.sig, alloc)
+	}
+
+	// Resolve custom import aliases (`import h "haati:engine/hot_api"` -> `h.print(`)
+	resolved_pkg := ""
+	if receiver != "" && src != "" {
+		imp_map := _extract_buffer_import_alias_map(src, context.temp_allocator)
+		if spec, ok_imp := imp_map[receiver]; ok_imp {
+			resolved_pkg = spec
+		}
+	}
+
 	for b in _BUILTIN_ENTRIES {
 		if b.name == callee && (b.receiver == receiver || (receiver == "" && (b.receiver == "math" || b.receiver == "linalg" || b.receiver == ""))) {
 			_push_sig(&out, &seen, b.detail, allocator)
@@ -460,23 +858,88 @@ collect_call_overloads :: proc(callee, receiver: string, buf_syms, pkg_syms: []I
 			_push_sig(&out, &seen, s.detail, allocator)
 		}
 	}
+	if resolved_pkg != "" {
+		for ce in engine.proc_catalog_entries_for_package(resolved_pkg, context.temp_allocator) {
+			if ce.name == callee {
+				_push_entry_sigs(&out, &seen, ce, allocator)
+			}
+		}
+		if cat_e, found := engine.proc_catalog_find_entry(resolved_pkg, callee, context.temp_allocator); found {
+			_push_entry_sigs(&out, &seen, cat_e, allocator)
+		}
+	}
 	if receiver != "" {
 		for ce in engine.proc_catalog_entries_for_package(receiver, context.temp_allocator) {
 			if ce.name == callee {
-				_push_sig(&out, &seen, ce.sig, allocator)
+				_push_entry_sigs(&out, &seen, ce, allocator)
 			}
 		}
 	}
 	if cat_e, found := engine.proc_catalog_find_entry(receiver, callee, context.temp_allocator); found {
-		_push_sig(&out, &seen, cat_e.sig, allocator)
+		_push_entry_sigs(&out, &seen, cat_e, allocator)
+	}
+	// Resolve bare or legacy `hot_*` / Blueprint names against `haati:engine/hot_api` (NEVER remap `bind_input` -> `bind_action`!)
+	if len(out) == 0 && (receiver == "" || receiver == "hot" || resolved_pkg == "haati:engine/hot_api") {
+		norm := strings.to_lower(callee, context.temp_allocator)
+		if strings.has_prefix(norm, "custom_hot_") {
+			norm = norm[len("custom_hot_"):]
+		} else if strings.has_prefix(norm, "hot_") {
+			norm = norm[len("hot_"):]
+		}
+		switch norm {
+		case "print_string":         norm = "print"
+		case "print_string_3d":      norm = "print_3d"
+		case "bind_input_action":    norm = "bind_input"
+		case "bind_input_vector":    norm = "bind_move"
+		case "bind_custom_delegate": norm = "bind_delegate"
+		}
+		for ce in engine.proc_catalog_entries_for_package("haati:engine/hot_api", context.temp_allocator) {
+			if strings.equal_fold(ce.name, callee) || strings.equal_fold(ce.name, norm) {
+				_push_entry_sigs(&out, &seen, ce, allocator)
+			}
+		}
 	}
 	return out[:]
 }
 
-// Computes subtle end-of-line inferred `: Type` inlay hints for `name := expr` lines without explicit type annotations.
-compute_eol_inlay_hints :: proc(src: string, local_types: map[string]string, allocator := context.temp_allocator) -> map[int]string {
+// Computes subtle end-of-line inferred `: Type` inlay hints backed by `odin_intel`'s AST +
+// package index + CBOR semantics engine (single source of truth; tiny fallback for scoped snippets).
+// Thread-safe: parses into a stack-local `intel.Document` (never touches UI `_studio.tabs` or shared `Document_Store`!).
+compute_eol_inlay_hints :: proc(
+	src:         string,
+	local_types: map[string]string,
+	allocator   := context.temp_allocator,
+	file_path:   string = "",
+	doc_ver:     u64 = 0,
+) -> map[int]string {
 	hints := make(map[int]string, 16, allocator)
 	if len(src) == 0 do return hints
+
+	// Primary AST + semantic path (`odin_intel`) for complete Odin files
+	if odin_source_has_package_decl(src) {
+		doc_path := file_path != "" ? file_path : "<memory>/inlay.odin"
+		local_doc: intel.Document
+		if intel.document_init(&local_doc, doc_path, context.temp_allocator) {
+			defer intel.document_destroy(&local_doc, context.temp_allocator)
+			_ = intel.document_update(&local_doc, src, doc_ver)
+			cfg := intel.Inlay_Hint_Config{
+				show_param_names    = false,
+				show_inferred_types = true,
+				show_default_params = false,
+			}
+			ast_hints := intel.compute_inlay_hints(&local_doc, get_studio_intel_index(), get_compiler_semantics_store(), 1, 0, cfg, context.temp_allocator)
+			for h in ast_hints {
+				if h.kind != .Inferred_Type || h.line <= 0 || h.label == "" || len(h.label) > 36 do continue
+				if h.line not_in hints {
+					hints[h.line] = strings.clone(h.label, allocator)
+				}
+			}
+			if len(hints) > 0 do return hints
+		}
+	}
+
+	// Lightweight fallback for scoped Blueprint node snippets without `package` decl
+	if local_types == nil do return hints
 	lines := strings.split_lines(src, context.temp_allocator)
 	for raw_ln, li in lines {
 		ln := strings.trim_space(strings.trim_suffix(raw_ln, "\r"))
@@ -487,20 +950,7 @@ compute_eol_inlay_hints :: proc(src: string, local_types: map[string]string, all
 		if strings.contains_any(lhs, " ,()[]{}.") do continue
 		rhs := strings.trim_space(ln[col + 2:])
 		if strings.has_prefix(rhs, "proc") || strings.has_prefix(rhs, "struct") || strings.has_prefix(rhs, "enum") do continue
-		t := ""
-		if local_types != nil {
-			t = local_types[lhs]
-		}
-		if t == "" {
-			if strings.has_prefix(rhs, "hot.get_pos(") || strings.has_prefix(rhs, "hot.damp_vec3(") {
-				t = "[3]f32"
-			} else if strings.has_prefix(rhs, "hot.pos_ref(") {
-				t = "^[3]f32"
-			} else if strings.has_prefix(rhs, "hot.get_rot(") {
-				t = "quaternion128"
-			}
-		}
-		if t != "" && len(t) <= 32 {
+		if t := local_types[lhs]; t != "" && len(t) <= 32 {
 			hints[li + 1] = fmt.aprintf(": %s", t, allocator = allocator)
 		}
 	}

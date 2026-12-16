@@ -37,7 +37,7 @@ generate :: proc(w: ^db.World) -> bool {
 	strings.write_string(&b, "// or not, by guid (plugin_type_of_guid).\n\n")
 	strings.write_string(&b, "plugin_types := []Plugin_Type{\n")
 	for d in decls {
-		fmt.sbprintf(&b, "\t{{\"%s\", \"%s\", \"%s\"}},\n", d.guid, d.name, d.pkg)
+		fmt.sbprintf(&b, "\t{{%q, %q, %q}},\n", d.guid, d.name, d.pkg)
 	}
 	strings.write_string(&b, "}\n")
 
@@ -52,7 +52,7 @@ generate :: proc(w: ^db.World) -> bool {
 	strings.write_string(&b, "// with none is hand-written.\n\n")
 	strings.write_string(&b, "plugin_deps := []Plugin_Dep{\n")
 	for r in gen_facts.plugin_deps_on_disk() {
-		fmt.sbprintf(&b, "\t{{\"%s\", \"%s\", %v, %v, %v}},\n", r.plugin, r.needs, r.compile, r.tests, r.content)
+		fmt.sbprintf(&b, "\t{{%q, %q, %v, %v, %v}},\n", r.plugin, r.needs, r.compile, r.tests, r.content)
 	}
 	strings.write_string(&b, "}\n")
 	db.emit(w, "haati/editor/inspector/plugin_deps_generated.odin", strings.to_string(b))

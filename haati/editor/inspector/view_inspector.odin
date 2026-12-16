@@ -7,6 +7,7 @@ import "core:mem"
 import "core:reflect"
 import "core:path/filepath"
 import "core:encoding/uuid"
+import "core:strconv"
 import strings "core:strings"
 import im "haati:external/odin-imgui"
 import thm "haati:editor/theme"
@@ -164,6 +165,9 @@ shutdown_registries :: proc() {
     // The load procs pin the default allocator: the shown file outlives frames.
     delete(inspectorData.filePath, runtime.default_allocator())
     delete(inspectorData.packageName, runtime.default_allocator())
+    delete(inspectorData.statusMessage, runtime.default_allocator())
+    plugin_manifest_free(&inspectorData.packageManifest)
+    inspectorData = {}
     asset_docs_shutdown()
 }
 
@@ -391,11 +395,11 @@ _draw_package_inspector :: proc() {
 _draw_package_manifest :: proc(m: ^Plugin_Manifest_View) {
     p := thm.palette()
     if !m.found {
-        widgets.text_disabledf("No mh_plugin.json (mh deps %s makes it)", inspectorData.packageName)
+        widgets.text_disabledf("No haati.plugin (haati deps %s makes it)", inspectorData.packageName)
         return
     }
     if !m.ok {
-        im.TextColoredUnformatted(p.status_error, "mh_plugin.json does not parse")
+        im.TextColoredUnformatted(p.status_error, "haati.plugin does not parse")
         return
     }
     if m.description != "" do widgets.text_wrapped(m.description)
@@ -458,7 +462,7 @@ _draw_dependency_table :: proc(id: cstring, rows: []Plugin_Dependency) {
             }
         } else {
             widgets.text_coloredf(thm.palette().status_warning, "%s %s", icons.ICON_MD_WARNING, d.name)
-            widgets.tooltip("Not installed: what this plugin uses from it will not load. mh setup relinks every committed plugin.")
+            widgets.tooltip("Not installed: what this plugin uses from it will not load. Run `haati setup` to relink committed plugins.")
         }
         if !d.compile && !d.tests && !d.content do widgets.tooltip("Written by hand: nothing on disk needs it.")
         im.TableNextColumn()
@@ -526,6 +530,11 @@ _draw_asset_inspector :: proc() {
 // both edit the same document and an unsaved change shows in both.
 draw_asset_doc :: proc(doc: ^Asset_Doc) {
     if doc == nil || doc.data.data == nil do return
+    is_ro := engine.has_active_project() && engine.path_is_readonly_engine_asset(doc.path)
+    if is_ro {
+        im.TextColoredUnformatted(thm.palette().status_warning, "Read-only engine asset (duplicate into project assets/ to edit)")
+        im.BeginDisabled(true)
+    }
     if doc.data.id == typeid_of(engine.Material) {
         current_material = cast(^engine.Material)doc.data.data
     }
@@ -534,11 +543,19 @@ draw_asset_doc :: proc(doc: ^Asset_Doc) {
     undo.push_asset_owner(doc.guid, doc.data.data, doc.data.id)
     prev_changed := inspector_changed
     inspector_changed = false
-    draw_inspector(doc.data)
-    if inspector_changed do doc.dirty = true
+    if doc.data.id == typeid_of(engine.Material) {
+        draw_material_inspector_grouped(doc)
+    } else {
+        draw_inspector(doc.data)
+    }
+    if inspector_changed && !is_ro do doc.dirty = true
     inspector_changed |= prev_changed
     undo.pop_owner()
-    _material_live_preview(doc)
+    if is_ro {
+        im.EndDisabled()
+    } else {
+        _material_live_preview(doc)
+    }
     current_material = nil
 }
 
@@ -638,7 +655,8 @@ _is_picker_type :: proc(tid: typeid) -> bool {
     return tid == typeid_of(engine.Asset_GUID) ||
            tid == typeid_of(engine.Ref) ||
            tid == typeid_of(engine.Ref_Local) ||
-           is_enum_type(tid)
+           is_enum_type(tid) ||
+           is_bit_set_type(tid)
 }
 
 // Text color of a field that a prefab instance overrides. One value for the
@@ -817,7 +835,7 @@ _field_menu_undo_begin :: proc(field_ptr: rawptr, field_tid: typeid, label: stri
             append(&targets, undo.edit_target_pooled(o.handle, field_ptr, field_tid))
         case .Asset:
             append(&targets, undo.Edit_Target{
-                kind = .Asset, asset_guid = o.asset_guid, asset_tid = o.asset_tid,
+                kind = .Asset, asset_guid = o.asset_guid, asset_tid = o.asset_tid, asset_doc = o.asset_doc,
                 field_ptr = field_ptr, field_tid = field_tid,
             })
         case .Raw:
@@ -825,6 +843,10 @@ _field_menu_undo_begin :: proc(field_ptr: rawptr, field_tid: typeid, label: stri
                 kind = .Raw, raw_ptr = o.base_ptr, raw_tid = o.raw_tid,
                 field_ptr = field_ptr, field_tid = field_tid,
             })
+        case .Scene:
+            if sc := undo.resolve_scene(o.scene); sc != nil {
+                append(&targets, undo.edit_target_scene(sc, field_ptr, field_tid))
+            }
         }
     }
     if len(targets) == 0 do return {}
@@ -843,7 +865,7 @@ _draw_field_context_menu_reset :: proc(field_ptr: rawptr, field_tid: typeid, rea
     full_ti := type_info_of(field_tid)
     check_ti := runtime.type_info_base(full_ti)
     check_tid := field_tid
-    if ptr_info, ok := check_ti.variant.(runtime.Type_Info_Pointer); ok {
+    if ptr_info, ok := check_ti.variant.(^runtime.Type_Info_Pointer); ok {
         check_tid = ptr_info.elem.id
         full_ti = type_info_of(check_tid)
         check_ti = runtime.type_info_base(full_ti)
@@ -852,13 +874,13 @@ _draw_field_context_menu_reset :: proc(field_ptr: rawptr, field_tid: typeid, rea
     elem_size := 0
     is_fixed_array := false
     is_dyn_array := false
-    if info, ok := check_ti.variant.(runtime.Type_Info_Array); ok {
+    if info, ok := check_ti.variant.(^runtime.Type_Info_Array); ok {
         check_ti = runtime.type_info_base(info.elem)
         check_tid = info.elem.id
         fixed_count = info.count
         elem_size = int(info.elem.size)
         is_fixed_array = true
-    } else if info, ok := check_ti.variant.(runtime.Type_Info_Dynamic_Array); ok {
+    } else if info, ok := check_ti.variant.(^runtime.Type_Info_Dynamic_Array); ok {
         check_ti = runtime.type_info_base(info.elem)
         check_tid = info.elem.id
         elem_size = int(info.elem.size)
@@ -867,18 +889,28 @@ _draw_field_context_menu_reset :: proc(field_ptr: rawptr, field_tid: typeid, rea
     if key, ok := engine.get_type_key_by_typeid(check_tid); ok && engine.type_has_reset(key) {
         if im.MenuItem("Reset", nil, false, !readonly) {
             u := _field_menu_undo_begin(field_ptr, field_tid, "Reset")
+            _cleanup_before_reset :: proc(k: engine.TypeKey, tid: typeid, p: rawptr) {
+                if engine.type_has_cleanup(k) {
+                    engine.type_cleanup(k, p)
+                } else {
+                    engine.binary_snapshot_cleanup_value(p, tid, false, context.allocator)
+                }
+            }
             if is_fixed_array {
                 for i in 0 ..< fixed_count {
                     p := rawptr(uintptr(field_ptr) + uintptr(i * elem_size))
+                    _cleanup_before_reset(key, check_tid, p)
                     engine.type_reset(key, p)
                 }
             } else if is_dyn_array {
                 da := (^runtime.Raw_Dynamic_Array)(field_ptr)
                 for i in 0 ..< da.len {
                     p := rawptr(uintptr(da.data) + uintptr(i * elem_size))
+                    _cleanup_before_reset(key, check_tid, p)
                     engine.type_reset(key, p)
                 }
             } else {
+                _cleanup_before_reset(key, check_tid, field_ptr)
                 engine.type_reset(key, field_ptr)
             }
             _field_menu_undo_end(u)
@@ -890,7 +922,7 @@ _draw_field_context_menu_reset :: proc(field_ptr: rawptr, field_tid: typeid, rea
         return true
     }
     if reflect.is_integer(check_ti) || reflect.is_float(check_ti) || reflect.is_boolean(check_ti) ||
-       reflect.is_enum(check_ti) {
+       reflect.is_enum(check_ti) || is_bit_set_type(check_tid) {
         if im.MenuItem("Reset", nil, false, !readonly) {
             u := _field_menu_undo_begin(field_ptr, field_tid, "Reset")
             if is_fixed_array {
@@ -963,16 +995,20 @@ draw_field_context_menu :: proc(field_ptr: rawptr, field_tid: typeid, property_p
 	                // Scene X"); every other target records an override in that
 	                // prefab ("Apply as Override in X"), variants included.
 	                targets := engine.nested_scene_apply_targets(ht.scene, root_ns, root_target)
+	                playing_now := engine.application_is_playing()
 	                for tgt in targets {
 	                    name := "scene"
+	                    tgt_readonly := false
 	                    if p, pok := engine.asset_db_get_path(uuid.Identifier(tgt.guid)); pok {
 	                        name = filepath.stem(p)
+	                        tgt_readonly = engine.has_active_project() && engine.path_is_readonly_engine_asset(p)
 	                    }
 	                    text := tgt.is_owner \
 	                        ? fmt.tprintf("Apply to Scene '%s'", name) \
 	                        : fmt.tprintf("Apply as Override in '%s'", name)
 	                    label := strings.clone_to_cstring(text, context.temp_allocator)
-	                    if im.MenuItem(label, nil, false, true) {
+	                    can_apply := !playing_now && !tgt_readonly
+	                    if im.MenuItem(label, nil, false, can_apply) {
 	                        entry := engine.Override_Entry{
 	                            kind          = .Modified_Property,
 	                            target        = root_target,
@@ -994,19 +1030,60 @@ draw_field_context_menu :: proc(field_ptr: rawptr, field_tid: typeid, property_p
         }
         can := clip.can_paste(field_tid) && !readonly
         if im.MenuItem("Paste", nil, false, can) {
-            clip.paste(any{field_ptr, field_tid})
+            u := _field_menu_undo_begin(field_ptr, field_tid, "Paste Value")
+            paste_scene := engine.sm_scene_get_active()
+            pasted := clip.paste(any{field_ptr, field_tid}, paste_scene)
+            _field_menu_undo_end(u)
+            if pasted {
+                record_nested_override(record.ptr, record.tid, record.path, true)
+                mark_inspector_changed()
+            }
         }
         im.EndPopup()
     }
 }
 
+@(private = "file")
+_INSPECTOR_MAX_PTR_DEPTH :: 16
+@(private = "file")
+_inspector_ptr_stack: [_INSPECTOR_MAX_PTR_DEPTH]rawptr
+@(private = "file")
+_inspector_ptr_depth: int
+
 draw_inspector :: proc(a: any, label: cstring = "", path_prefix: string = "") {
     xAny := a
     ptr, tid := reflect.any_data(xAny)
+    if ptr == nil || tid == nil {
+        im.TextDisabled("(nil)")
+        return
+    }
     tInfo := type_info_of(tid)
+    if tInfo == nil {
+        im.TextDisabled("(unknown)")
+        return
+    }
 
     isPointer := reflect.is_pointer(tInfo)
     if isPointer {
+        target := (cast(^rawptr)ptr)^
+        if target == nil {
+            im.TextDisabled("(nil)")
+            return
+        }
+        for i in 0 ..< _inspector_ptr_depth {
+            if _inspector_ptr_stack[i] == target {
+                im.TextDisabled("(cycle)")
+                return
+            }
+        }
+        if _inspector_ptr_depth >= _INSPECTOR_MAX_PTR_DEPTH {
+            im.TextDisabled("(max depth)")
+            return
+        }
+        _inspector_ptr_stack[_inspector_ptr_depth] = target
+        _inspector_ptr_depth += 1
+        defer _inspector_ptr_depth -= 1
+
         im.Indent(20)
         draw_inspector(reflect.deref(xAny), "", path_prefix)
         im.Unindent(20)
@@ -1140,6 +1217,7 @@ _draw_field_trailing_actions :: proc(
     field_ptr:     rawptr,
     field_tid:     typeid,
     field_offset:  uintptr,
+    peer_offset:   uintptr,
     full_path:     string,
     field_name:    string,
     display_name:  string,
@@ -1169,7 +1247,7 @@ _draw_field_trailing_actions :: proc(
             im.PushStyleColorImVec4(.Button, im.Vec4{0, 0, 0, 0})
             im.PushStyleColorImVec4(.Text, pal.text_muted)
         }
-        if im.Button(fmt.ctprintf("%s##ColTog_%s", icons.ICON_MD_PALETTE, field_name), sz) {
+        if widgets.icon_button_centered(icons.ICON_MD_PALETTE, fmt.ctprintf("##ColTog_%s", field_name), sz) {
             field_toggle_color_mode(field_ptr, is_col_mode, is_vec4)
         }
         im.PopStyleColor(2)
@@ -1197,7 +1275,7 @@ _draw_field_trailing_actions :: proc(
             im.PushStyleColorImVec4(.Text, pal.text_muted)
         }
         btn_icon := vec3_gizmo_icon_for_semantic(sem)
-        if im.Button(fmt.ctprintf("%s##VecPin_%s", btn_icon, field_name), sz) {
+        if widgets.icon_button_centered(widgets.temp_cstr(btn_icon), fmt.ctprintf("##VecPin_%s", field_name), sz) {
             giz_sem := widgets.field_semantic_is_gizmoable(sem) ? sem : widgets.Field_Semantic.Position
             if !widgets.field_semantic_is_gizmoable(sem) {
                 field_set_semantic_override_id(override_id, .Position)
@@ -1225,11 +1303,13 @@ _draw_field_trailing_actions :: proc(
     }
 
     _, _, norm_clicked := draw_vec_semantic_popup(sem_popup, override_id, is_vec4, sem, auto_sem, pin_id)
-    if norm_clicked && field_tid == typeid_of([3]f32) && field_ptr != nil {
+    if norm_clicked && !engine.inspector_is_readonly() && field_tid == typeid_of([3]f32) && field_ptr != nil {
         vp := cast(^[3]f32)field_ptr
         l := math.sqrt(vp.x * vp.x + vp.y * vp.y + vp.z * vp.z)
         if l > 1e-6 {
+            u := _field_menu_undo_begin(field_ptr, field_tid, "Normalize Vector")
             vp^ = {vp.x / l, vp.y / l, vp.z / l}
+            _field_menu_undo_end(u)
             record_nested_override(field_ptr, field_tid, full_path, true)
             mark_inspector_changed()
         }
@@ -1240,11 +1320,72 @@ _draw_field_trailing_actions :: proc(
         im.PushStyleColorImVec4(.Button, im.Vec4{0, 0, 0, 0})
         im.PushStyleColorImVec4(.ButtonHovered, pal.accent_soft)
         im.PushStyleColorImVec4(.Text, pal.accent)
-        if im.Button(fmt.ctprintf("%s##RowRes_%s", icons.ICON_MD_REFRESH, field_name), sz) {
-            field_reset_to_default(owner_tid, field_ptr, field_tid, field_offset, {field_ptr, field_tid, full_path})
+        if widgets.icon_button_centered(icons.ICON_MD_REFRESH, fmt.ctprintf("##RowRes_%s", field_name), sz) {
+            field_reset_to_default(owner_tid, field_ptr, field_tid, field_offset, {field_ptr, field_tid, full_path}, peer_offset)
         }
         im.PopStyleColor(3)
         widgets.tooltip("Reset to default value")
+    }
+}
+
+// Runtime RTTI short struct-tag decorators — work immediately on any hot-reloaded or user script
+// without needing prebuild `decor:*` codegen (`header:"..."`, `separator`, `readonly`, `range:"0,10"`, `min:"0"`, `tooltip:"..."`).
+// When the same decorator also exists as prebuild `decor:*`, prebuild owns it so it never double-runs.
+@(private = "file")
+_run_runtime_short_tag_decorators :: proc(tag: reflect.Struct_Tag, ctx: ^DrawContext) {
+    if ctx == nil || len(tag) == 0 do return
+    raw := string(tag)
+    if ctx.is_pre {
+        if !strings.contains(raw, "decor:header") {
+            if hdr, ok := reflect.struct_tag_lookup(tag, "header"); ok && hdr != "" {
+                decorator_header(ctx, widgets.temp_cstr(hdr))
+            }
+        }
+        if !strings.contains(raw, "decor:separator") {
+            if _tag_has_flag(tag, "separator") {
+                decorator_separator(ctx)
+            }
+        }
+        if !strings.contains(raw, "decor:readonly") {
+            if _tag_has_flag(tag, "readonly") {
+                decorator_readonly(ctx)
+            }
+        }
+        if !ctx.handled_draw && !strings.contains(raw, "decor:range") {
+            if rng, ok := reflect.struct_tag_lookup(tag, "range"); ok && rng != "" {
+                sep_i := strings.index_byte(rng, ',')
+                sep_len := 1
+                if sep_i < 0 {
+                    sep_i = strings.index(rng, "..")
+                    sep_len = 2
+                }
+                if sep_i > 0 && sep_i + sep_len < len(rng) {
+                    lo, ok_lo := strconv.parse_f64(strings.trim_space(rng[:sep_i]))
+                    hi, ok_hi := strconv.parse_f64(strings.trim_space(rng[sep_i + sep_len:]))
+                    if ok_lo && ok_hi && hi > lo {
+                        decorator_range(ctx, lo, hi)
+                    }
+                }
+            }
+        }
+    } else {
+        if !strings.contains(raw, "decor:min") {
+            if mv, ok := reflect.struct_tag_lookup(tag, "min"); ok && mv != "" {
+                if v, ok_v := strconv.parse_f64(strings.trim_space(mv)); ok_v {
+                    decorator_min(ctx, v)
+                }
+            }
+        }
+        if !strings.contains(raw, "decor:tooltip") {
+            if tip, ok := reflect.struct_tag_lookup(tag, "tooltip"); ok && tip != "" {
+                decorator_tooltip(ctx, widgets.temp_cstr(tip))
+            }
+        }
+        if !strings.contains(raw, "decor:readonly") {
+            if _tag_has_flag(tag, "readonly") {
+                decorator_readonly(ctx)
+            }
+        }
     }
 }
 
@@ -1259,11 +1400,10 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     xAny := any{ptr, tid}
     field_info := reflect.struct_field_at(tid, i)
     inspect_val, has_inspect := reflect.struct_tag_lookup(field_info.tag, "inspect")
-    if (has_inspect && inspect_val == "-") || _tag_has_flag(field_info.tag, "hide") {
+    if (has_inspect && inspect_val == "-") || _tag_has_flag(field_info.tag, "hide") || _tag_has_flag(field_info.tag, "transient") {
         return
     }
-    json_val, has_json := reflect.struct_tag_lookup(field_info.tag, "json")
-    if !has_inspect && has_json && json_val == "-" {
+    if !has_inspect && engine.struct_tag_is_transient(string(field_info.tag)) {
         return
     }
 
@@ -1298,7 +1438,7 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     // Apply shared Inspector V2 filter (`filter_matches` / recursive struct check).
     if filter_is_active() {
         is_nested_struct := false
-        if _, has_drawer := mapPropertyDrawer[field_type.id]; !has_drawer && !is_array_type(field_type.id) && !is_enum_type(field_type.id) {
+        if _, has_drawer := mapPropertyDrawer[field_type.id]; !has_drawer && !is_array_type(field_type.id) && !is_enum_type(field_type.id) && !is_bit_set_type(field_type.id) {
             if reflect.is_struct(field_type) && !reflect.is_pointer(type_info_of(field_type.id)) {
                 is_nested_struct = true
             }
@@ -1328,6 +1468,11 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
         im.PushStyleColorImVec4(im.Col.Text, override_text_color())
     }
 
+    // Apply field tags BEFORE reading `current_field_expand` so direct struct fields
+    // decorated with `expand` expand reliably.
+    prev_tags := field_tags_set(field_info.tag)
+    defer field_tags_restore(prev_tags)
+
     // Reserve horizontal trailing space BEFORE decorator/drawer runs so controls shrink cleanly.
     fh := im.GetFrameHeight()
     btn_step := fh + 2.0
@@ -1350,11 +1495,19 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     if show_reset    do trailing_actions_w += btn_step
 
     // A decorator that draws the row itself writes the value before the
-    // row's transaction can look at it, so the "before" is taken here.
-    // Only rows with a decorator pay for the snapshot.
+    // row's transaction can look at it, so the "before" is taken here —
+    // only on frames that may actually mutate a widget (zero idle-frame churn).
     pre_before: []byte
-    if decorators, has := decorator_registry[tid]; has && i < len(decorators) && decorators[i] != nil {
-        pre_before = undo.capture_json(field_ptr, field_type.id, context.temp_allocator)
+    if field_edit_frame_may_mutate() {
+        has_pre_decor := false
+        if decorators, has := decorator_registry[tid]; has && i < len(decorators) && decorators[i] != nil {
+            has_pre_decor = true
+        } else if _, has_rng := reflect.struct_tag_lookup(field_info.tag, "range"); has_rng {
+            has_pre_decor = true
+        }
+        if has_pre_decor {
+            pre_before = undo.capture_json(field_ptr, field_type.id, context.temp_allocator)
+        }
     }
 
     // Grouped for the same reason field_edit_row groups its drawer: a
@@ -1364,18 +1517,13 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
     current_field_trailing_w = trailing_actions_w
     im.BeginGroup()
     run_field_decorators(tid, i, &ctx)
+    _run_runtime_short_tag_decorators(field_info.tag, &ctx)
     im.EndGroup()
     current_field_trailing_w = prev_trailing
 
     row_popup_done := false
 
     if ctx.is_visible {
-        // Field-level picker tags apply through EVERY drawer path — a
-        // [dynamic]Asset_GUID `ext:"mat"` field reaches the guid drawer
-        // via draw_inspector_array, and the elements must still filter.
-        prev_tags := field_tags_set(field_info.tag)
-        defer field_tags_restore(prev_tags)
-
         if drawer, ok := mapPropertyDrawer[field_type.id]; ok {
             // The drawer owns this row, so its @(property_drawer) is what
             // debug tooltips name for anything the row hovers.
@@ -1388,12 +1536,20 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
 
             // Group the drawer's widgets so the field context menu below
             // binds to the WHOLE row.
-            total_trailing := trailing_actions_w + (expands ? EXPAND_BTN_W : 0)
+            is_mat_card := expands && _ext_is_material_filter()
+            total_trailing := trailing_actions_w + ((expands && !is_mat_card) ? EXPAND_BTN_W : 0)
             current_field_trailing_w = total_trailing
             im.BeginGroup()
             prev_path := field_edit_set_path(full_path)
+            active_drawer := drawer
+            if is_mat_card {
+                _mat_card_allow_remove = false
+                _mat_card_last_expanded = false
+                _mat_card_last_remove = false
+                active_drawer = _draw_material_card_property
+            }
             finished := field_edit_row(field_ptr, field_type.id, multi_offset,
-                                       field_name, drawer, c_display_name)
+                                       field_name, active_drawer, c_display_name)
             field_edit_set_path(prev_path)
             im.EndGroup()
             current_field_trailing_w = 0
@@ -1403,14 +1559,16 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             row_popup_done = true
 
             open_exp := false
-            if expands {
+            if is_mat_card {
+                open_exp = _mat_card_last_expanded
+            } else if expands {
                 guid := (^engine.Asset_GUID)(field_ptr)^
                 im.SameLine(0, 0)
                 open_exp = expand_arrow(guid)
             }
             if show_col_btn || show_vec3_pin || show_reset {
                 _draw_field_trailing_actions(
-                    tid, field_ptr, field_type.id, field_info.offset, full_path,
+                    tid, field_ptr, field_type.id, field_info.offset, multi_offset, full_path,
                     field_name, display_name, is_mod,
                     sem, auto_sem, show_col_btn, show_vec3_pin, owner_info.handle, show_reset,
                 )
@@ -1432,14 +1590,15 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             draw_inspector_union(field_ptr, field_type.id, c_display_name)
             multi_resume(mprev)
             row_popup_done = true
-        } else if is_enum_type(field_type.id) {
+        } else if is_enum_type(field_type.id) || is_bit_set_type(field_type.id) {
             multi_offset := multi_offset_of(field_ptr, ptr)
             multi_probe_field(field_ptr, field_type.id, multi_offset)
             current_field_trailing_w = trailing_actions_w
             im.BeginGroup()
             prev_path := field_edit_set_path(full_path)
+            drawer_fn := draw_inspector_bit_set if is_bit_set_type(field_type.id) else draw_inspector_enum
             finished := field_edit_row(field_ptr, field_type.id, multi_offset,
-                                       field_name, draw_inspector_enum, c_display_name)
+                                       field_name, drawer_fn, c_display_name)
             field_edit_set_path(prev_path)
             im.EndGroup()
             current_field_trailing_w = 0
@@ -1447,7 +1606,7 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
             draw_field_context_menu(field_ptr, field_type.id, full_path)
             if show_reset {
                 _draw_field_trailing_actions(
-                    tid, field_ptr, field_type.id, field_info.offset, full_path,
+                    tid, field_ptr, field_type.id, field_info.offset, multi_offset, full_path,
                     field_name, display_name, is_mod,
                     widgets.Field_Semantic.Generic, widgets.Field_Semantic.Generic,
                     false, false, owner_info.handle, true,
@@ -1477,7 +1636,12 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
                 }
             }
         } else if reflect.is_pointer(type_info_of(field_type.id)) {
-            draw_inspector(field_val, "", full_path)
+            target := (cast(^rawptr)field_ptr)^
+            if target == nil {
+                widgets.text_disabledf("%s: (nil)", display_name)
+            } else {
+                draw_inspector(field_val, "", full_path)
+            }
             row_popup_done = true
         } else {
             widgets.textf("%s: %v", display_name, field_val)
@@ -1498,7 +1662,7 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
         draw_field_context_menu(field_ptr, field_type.id, full_path)
         if show_reset {
             _draw_field_trailing_actions(
-                tid, field_ptr, field_type.id, field_info.offset, full_path,
+                tid, field_ptr, field_type.id, field_info.offset, multi_offset, full_path,
                 field_name, display_name, is_mod,
                 widgets.Field_Semantic.Generic, widgets.Field_Semantic.Generic,
                 false, false, owner_info.handle, true,
@@ -1515,4 +1679,5 @@ draw_struct_field_at :: proc(ptr: rawptr, tid: typeid, i: int, path_prefix: stri
 
     ctx.is_pre = false
     run_field_decorators(tid, i, &ctx)
+    _run_runtime_short_tag_decorators(field_info.tag, &ctx)
 }

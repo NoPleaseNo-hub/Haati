@@ -14,22 +14,30 @@ import clip "clipboard"
 import "undo"
 import cs "haati:editor/code_studio"
 import vs "haati:editor/visual_script"
-import cad_csg_editor "haati:packages/cad_csg/editor"
-import file_explorer_editor "haati:editor/file_explorer/editor"
+import hooks "haati:editor/plugin_hooks"
+import file_exp "haati:editor/file_explorer"
+import hierarchy "haati:editor/hierarchy"
 import mat_studio "haati:editor/material_studio"
 
 @(private)
-_studio_or_graph_owns_shortcuts :: proc() -> bool {
-	return file_explorer_editor.owns_keyboard_shortcuts() ||
-		vs.owns_keyboard_shortcuts() ||
-		cs.owns_keyboard_shortcuts()
+_motion_studio_focused :: #force_inline proc() -> bool {
+	return hooks.motion.is_focused != nil && hooks.motion.is_focused()
 }
 
-// While the CAD Mesh Editor owns Scene3D (and the pointer is over it), Edit -> Undo / Redo / Delete
-// act on the edited mesh's vertices / edges / faces instead of the scene objects.
+@(private)
+_studio_or_graph_owns_shortcuts :: proc() -> bool {
+	return file_exp.owns_keyboard_shortcuts() ||
+		vs.owns_keyboard_shortcuts() ||
+		cs.owns_keyboard_shortcuts() ||
+		_motion_studio_focused()
+}
+
+// While the CAD Mesh Editor owns Scene3D (and the user has not explicitly focused/hovered Hierarchy),
+// Edit -> Delete acts on the edited mesh's vertices / edges / faces instead of deleting the whole object.
 @(private)
 _mesh_edit_routes_here :: proc() -> bool {
-	return scene_view_hovered && cad_csg_editor.mesh_editor_owns_viewport()
+	if hierarchy.hierarchy_is_focused_now() || hierarchy.hierarchy_is_hovered_now() do return false
+	return hooks.cad_mesh_editor_owns_viewport()
 }
 
 @(private)
@@ -97,10 +105,11 @@ _edit_can_undo :: proc() -> bool {
 	if cs.code_studio_has_focus() do return cs.code_studio_can_undo()
 	if vs.visual_script_has_focus() do return vs.vs_can_undo()
 	if mat_studio.mat_editor_has_focus() do return mat_studio.mat_editor_can_undo()
-	if cad_csg_editor.is_in_cad_mode() {
-		if cad_csg_editor.cad_sketch_can_undo() do return true
-		if cad_csg_editor.mesh_editor_can_undo() do return true
+	if _motion_studio_focused() do return hooks.motion.can_undo != nil && hooks.motion.can_undo()
+	if hooks.cad_is_in_mode() {
+		if hooks.cad.cad_sketch_can_undo != nil && hooks.cad.cad_sketch_can_undo() do return true
 	}
+	if hooks.cad.mesh_editor_can_undo != nil && hooks.cad.mesh_editor_can_undo() do return true
 	s := undo.get()
 	return s != nil && undo.can_undo(s)
 }
@@ -110,10 +119,11 @@ _edit_can_redo :: proc() -> bool {
 	if cs.code_studio_has_focus() do return cs.code_studio_can_redo()
 	if vs.visual_script_has_focus() do return vs.vs_can_redo()
 	if mat_studio.mat_editor_has_focus() do return mat_studio.mat_editor_can_redo()
-	if cad_csg_editor.is_in_cad_mode() {
-		if cad_csg_editor.cad_sketch_can_redo() do return true
-		if cad_csg_editor.mesh_editor_can_redo() do return true
+	if _motion_studio_focused() do return hooks.motion.can_redo != nil && hooks.motion.can_redo()
+	if hooks.cad_is_in_mode() {
+		if hooks.cad.cad_sketch_can_redo != nil && hooks.cad.cad_sketch_can_redo() do return true
 	}
+	if hooks.cad.mesh_editor_can_redo != nil && hooks.cad.mesh_editor_can_redo() do return true
 	s := undo.get()
 	return s != nil && undo.can_redo(s)
 }
@@ -132,22 +142,23 @@ edit_undo_menu :: proc() {
 		mat_studio.mat_editor_undo()
 		return
 	}
-	if cad_csg_editor.is_in_cad_mode() {
-		if cad_csg_editor.cad_sketch_can_undo() {
-			cad_csg_editor.cad_sketch_undo()
+	if _motion_studio_focused() {
+		if hooks.motion.undo_active != nil do _ = hooks.motion.undo_active()
+		return
+	}
+	if hooks.cad_is_in_mode() {
+		if hooks.cad.cad_sketch_can_undo != nil && hooks.cad.cad_sketch_can_undo() {
+			if hooks.cad.cad_sketch_undo != nil do hooks.cad.cad_sketch_undo()
 			return
 		}
-		if cad_csg_editor.mesh_editor_owns_viewport() && cad_csg_editor.mesh_editor_can_undo() {
-			cad_csg_editor.mesh_editor_undo()
-			return
-		}
+	}
+	if hooks.cad.mesh_editor_can_undo != nil && hooks.cad.mesh_editor_can_undo() {
+		if hooks.cad.mesh_editor_undo != nil do hooks.cad.mesh_editor_undo()
+		return
 	}
 	if s := undo.get(); s != nil && undo.can_undo(s) {
 		undo.apply_undo(s)
 		return
-	}
-	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_undo() {
-		cad_csg_editor.mesh_editor_undo()
 	}
 }
 
@@ -165,22 +176,23 @@ edit_redo_menu :: proc() {
 		mat_studio.mat_editor_redo()
 		return
 	}
-	if cad_csg_editor.is_in_cad_mode() {
-		if cad_csg_editor.cad_sketch_can_redo() {
-			cad_csg_editor.cad_sketch_redo()
+	if _motion_studio_focused() {
+		if hooks.motion.redo_active != nil do _ = hooks.motion.redo_active()
+		return
+	}
+	if hooks.cad_is_in_mode() {
+		if hooks.cad.cad_sketch_can_redo != nil && hooks.cad.cad_sketch_can_redo() {
+			if hooks.cad.cad_sketch_redo != nil do hooks.cad.cad_sketch_redo()
 			return
 		}
-		if cad_csg_editor.mesh_editor_owns_viewport() && cad_csg_editor.mesh_editor_can_redo() {
-			cad_csg_editor.mesh_editor_redo()
-			return
-		}
+	}
+	if hooks.cad.mesh_editor_can_redo != nil && hooks.cad.mesh_editor_can_redo() {
+		if hooks.cad.mesh_editor_redo != nil do hooks.cad.mesh_editor_redo()
+		return
 	}
 	if s := undo.get(); s != nil && undo.can_redo(s) {
 		undo.apply_redo(s)
 		return
-	}
-	if cad_csg_editor.is_in_cad_mode() && cad_csg_editor.mesh_editor_can_redo() {
-		cad_csg_editor.mesh_editor_redo()
 	}
 }
 
@@ -240,6 +252,7 @@ _resolve_duplicate_target :: proc() -> _Duplicate_Target {
 		if im.GetTopMostPopupModal() != nil do return .None
 	}
 	if cs.owns_keyboard_shortcuts() do return .None
+	if hooks.motion.is_focused != nil && hooks.motion.is_focused() do return .None
 
 	// Pass 1: Hovered panel takes precedence so Ctrl+D acts on what the cursor points at.
 	if mat_studio.mat_editor_is_hovered_now() {
@@ -248,10 +261,10 @@ _resolve_duplicate_target :: proc() -> _Duplicate_Target {
 	if vs.visual_script_is_hovered_now() {
 		return vs.vs_can_duplicate_selected() ? .Visual_Script : .None
 	}
-	if file_explorer_editor.explorer_is_hovered_now() {
-		return file_explorer_editor.explorer_can_duplicate() ? .File_Explorer : .None
+	if file_exp.explorer_is_hovered_now() {
+		return file_exp.explorer_can_duplicate() ? .File_Explorer : .None
 	}
-	if _scene_view_is_hovered_now() || _scene_2d_is_hovered_now() || file_explorer_editor.hierarchy_is_hovered_now() {
+	if _scene_view_is_hovered_now() || _scene_2d_is_hovered_now() || hierarchy.hierarchy_is_hovered_now() {
 		return _hierarchy_selection_mutable() ? .Scene : .None
 	}
 
@@ -262,8 +275,8 @@ _resolve_duplicate_target :: proc() -> _Duplicate_Target {
 	if vs.visual_script_has_focus() {
 		return vs.vs_can_duplicate_selected() ? .Visual_Script : .None
 	}
-	if file_explorer_editor.explorer_is_active_for_shortcuts() {
-		return file_explorer_editor.explorer_can_duplicate() ? .File_Explorer : .None
+	if file_exp.explorer_is_active_for_shortcuts() {
+		return file_exp.explorer_can_duplicate() ? .File_Explorer : .None
 	}
 	if sel_in_project() do return .Legacy_Project
 	if _hierarchy_selection_mutable() do return .Scene
@@ -282,7 +295,11 @@ _edit_can_rename :: proc() -> bool {
 @(private)
 _edit_can_delete :: proc() -> bool {
 	if _studio_or_graph_owns_shortcuts() do return false
-	return sel_in_project() || _hierarchy_selection_deletable() || (_mesh_edit_routes_here() && cad_csg_editor.mesh_editor_has_sub_selection())
+	if hooks.cad_is_tool_busy() do return false
+	if !sel_in_project() && _mesh_edit_routes_here() {
+		return hooks.cad.mesh_editor_has_sub_selection != nil && hooks.cad.mesh_editor_has_sub_selection()
+	}
+	return sel_in_project() || _hierarchy_selection_deletable()
 }
 
 @(menu_separator={path="Edit", order=-60})
@@ -336,11 +353,9 @@ hierarchy_paste_menu :: proc() {
 		sel_scene_only(_hierarchy_cut_tH)
 		_hierarchy_cut_tH = _HANDLE_NONE
 	} else {
-		result := _paste_subtree_with_undo(clip.paste_hierarchy(), target)
-		engine._transform_append_name_suffix(result, "_copy")
+		result := _paste_subtree_with_undo(clip.paste_hierarchy(), target, "_copy")
 		if result != _HANDLE_NONE do sel_scene_only(result)
 	}
-	_hierarchy_force_open = target
 }
 
 @(menu_item={path="Edit/Duplicate", order=-47, shortcut="Ctrl+D", enabled=_edit_can_duplicate})
@@ -352,7 +367,7 @@ hierarchy_duplicate_menu :: proc() {
 	case .Scene:
 		_duplicate_selected()
 	case .File_Explorer:
-		_ = file_explorer_editor.explorer_duplicate_selected()
+		_ = file_exp.explorer_duplicate_selected()
 	case .Legacy_Project:
 		project_ops_duplicate()
 	case .Material_Graph:
@@ -382,17 +397,17 @@ hierarchy_rename_menu :: proc() {
 @(menu_separator={path="Edit", order=-40})
 @(menu_item={path="Edit/Delete", order=-45, shortcut="Delete", enabled=_edit_can_delete})
 hierarchy_delete_menu :: proc() {
+	if hooks.cad_is_tool_busy() do return
 	if !sel_in_project() && _mesh_edit_routes_here() {
 		// Never delete the whole object while editing its mesh in Scene3D
-		cad_csg_editor.mesh_editor_delete_selection()
+		if hooks.cad.mesh_editor_delete_selection != nil {
+			hooks.cad.mesh_editor_delete_selection()
+		}
 		return
 	}
 	if sel_in_project() {
 		project_ops_delete()
 		return
-	}
-	if _hierarchy_rename_target != _HANDLE_NONE && sel_scene_is(_hierarchy_rename_target) {
-		_hierarchy_rename_target = _HANDLE_NONE
 	}
 	if _hierarchy_cut_tH != _HANDLE_NONE && sel_scene_is(_hierarchy_cut_tH) {
 		_hierarchy_cut_tH = _HANDLE_NONE
@@ -427,7 +442,6 @@ hierarchy_create_empty_child_menu :: proc() {
 	// A child under prefab content is an added_object on the instance
 	// (docs/PrefabsSpec.md §4.4) — the capture pass picks it up on save.
 	sel_scene_only(undo.record_create_child("Transform", parent))
-	_hierarchy_force_open = parent
 }
 
 @(private)

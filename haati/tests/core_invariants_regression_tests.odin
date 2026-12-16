@@ -16,7 +16,6 @@ package tests
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:encoding/json"
 import "core:encoding/uuid"
 import "core:fmt"
 import "core:math"
@@ -56,11 +55,9 @@ test_invariant_deep_prefab_variant_chain_overrides_and_cycle_guard :: proc(t: ^t
 		fx: Fixture_Chain
 		defer fixture_chain_destroy(&fx)
 
-		tc := new(TestCtx)
-		defer free(tc)
-		setup(tc, "")
+		tc := test_ctx_begin("")
 		context.user_ptr = &tc.uc
-		defer teardown(tc)
+		defer test_ctx_end(tc)
 
 		ok: bool
 		fx, ok = fixture_chain_author(t, tc, dir)
@@ -86,11 +83,9 @@ test_invariant_deep_prefab_variant_chain_overrides_and_cycle_guard :: proc(t: ^t
 	defer engine.asset_db_shutdown()
 	defer engine.scene_lib_shutdown()
 
-	tc_mem := new(TestCtx)
-	defer free(tc_mem)
-	setup(tc_mem, "haati/tests/fixtures/_inv_deep4.scene")
+	tc_mem := test_ctx_begin("haati/tests/fixtures/_inv_deep4.scene")
 	context.user_ptr = &tc_mem.uc
-	defer teardown(tc_mem)
+	defer test_ctx_end(tc_mem)
 
 	loaded := engine.scene_load_single_path("haati/tests/fixtures/nested_scenes/TestA.scene")
 	testing.expect(t, loaded != nil, "TestA.scene must load")
@@ -159,7 +154,7 @@ test_invariant_deep_prefab_variant_chain_overrides_and_cycle_guard :: proc(t: ^t
 test_invariant_unknown_and_unparseable_component_preservation :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
-	dir := "haati/tests/_inv_unknown_comp"
+	dir := "haati/tests/fixtures/_inv_unknown_comp"
 	os.make_directory(dir)
 	path := strings.concatenate({dir, "/s.scene"}, context.temp_allocator)
 	meta := strings.concatenate({dir, "/s.scene.meta"}, context.temp_allocator)
@@ -171,32 +166,39 @@ test_invariant_unknown_and_unparseable_component_preservation :: proc(t: ^testin
 
 	MESH_FILTER_GUID :: "32f52908-51a9-4f3b-819b-fc9d8cbc5972"
 	FAKE_GUID :: "deadbeef-0000-4000-8000-000000000042"
-	scene_json := fmt.tprintf(`{{
-  "root": 1, "next_local_id": 20,
-  "transforms": [
-    {{"local_id": 1, "name": "Root", "is_active": true,
-      "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-      "parent": {{"pptr": {{"local_id": 0, "guid": "00000000-0000-0000-0000-000000000000"}}}},
-      "children": [], "components": [{{"local_id": 10}}, {{"local_id": 11}}]}}
-  ],
-  "nested_scenes": [], "breadcrumbs": [],
-  "components": [
-    {{"__type": "%s", "base": {{"local_id": 10, "enabled": true}}, "mesh": {{"guid": "not-a-guid", "local_id": 0}}}},
-    {{"__type": "%s", "base": {{"local_id": 11, "enabled": true}}, "mystery": 7}}
-  ]
-}}`, MESH_FILTER_GUID, FAKE_GUID)
-	testing.expect(t, os.write_entire_file(path, transmute([]byte)scene_json) == nil)
-	testing.expect(t, os.write_entire_file(meta, transmute([]byte)string(`{"guid": "abcd1234-0000-4000-8000-000000000099"}`)) == nil)
+	c0_json := fmt.tprintf(`{{"__type": "%s", "base": {{"local_id": 10, "enabled": true}}, "mesh": {{"guid": "not-a-guid", "local_id": 0}}}}`, MESH_FILTER_GUID)
+	c1_json := fmt.tprintf(`{{"__type": "%s", "base": {{"local_id": 11, "enabled": true}}, "mystery": 7}}`, FAKE_GUID)
+	c0_tlv, ok_c0 := engine.tlv_from_json_bytes(transmute([]u8)c0_json, context.temp_allocator)
+	c1_tlv, ok_c1 := engine.tlv_from_json_bytes(transmute([]u8)c1_json, context.temp_allocator)
+	testing.expect(t, ok_c0 && ok_c1)
+	sf_init := engine.SceneFile{
+		root       = 1,
+		transforms = make([dynamic]engine.Transform, context.temp_allocator),
+		components = make([dynamic]engine.Scene_TLV, context.temp_allocator),
+	}
+	root_comps := make([dynamic]engine.Owned, context.temp_allocator)
+	append(&root_comps, engine.Owned{local_id = 10}, engine.Owned{local_id = 11})
+	append(&sf_init.transforms, engine.Transform{
+		local_id     = 1,
+		name         = "Root",
+		is_active    = true,
+		rotation     = {0, 0, 0, 1},
+		scale        = {1, 1, 1},
+		render_layer = 1,
+		components   = root_comps,
+	})
+	append(&sf_init.components, c0_tlv, c1_tlv)
+	scene_bin, ok_sb := engine.scene_binary_encode(&sf_init, context.temp_allocator)
+	testing.expect(t, ok_sb && os.write_entire_file(path, scene_bin) == nil)
+	testing.expect(t, os.write_entire_file(meta, transmute([]byte)string("guid = \"abcd1234-0000-4000-8000-000000000099\"\n")) == nil)
 
 	engine.asset_db_init(dir)
 	defer engine.asset_db_shutdown()
 	defer engine.scene_lib_shutdown()
 
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc)
+	tc := common.test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	// Load -> save -> reload -> save: both records must survive verbatim with NO duplicate component entries.
 	for pass in 0 ..< 2 {
@@ -241,50 +243,49 @@ test_invariant_unknown_and_unparseable_component_preservation :: proc(t: ^testin
 @(test)
 test_invariant_scene_schema_migration_and_lifecycle_slot_reuse :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	defer engine.scene_migration_shutdown()
 
-	// Part A: Schema migration v0 -> v2 and v2 zero-copy fast path
-	legacy := transmute([]u8)string(`{"root": 42, "entities": []}`)
-	migrated, from_ver, changed, ok := engine.scene_migrate_json_bytes(legacy, context.temp_allocator)
-	testing.expect(t, ok && changed && from_ver == 0, "v0->v2 migration must rewrite legacy scene")
-	testing.expect(t, strings.contains(string(migrated), `"schema_version"`))
-
-	current := transmute([]u8)string(`{"schema_version": 2, "root": 42, "entities": []}`)
-	same, cur_ver, cur_changed, cur_ok := engine.scene_migrate_json_bytes(current, context.temp_allocator)
-	testing.expect(t, cur_ok && !cur_changed && cur_ver == engine.SCENE_SCHEMA_VERSION)
-	testing.expect_value(t, len(same), len(current))
+	// Part A: Strict binary HTSCN001 schema version & legacy JSON rejection.
+	testing.expect_value(t, engine.SCENE_SCHEMA_VERSION, 2)
+	legacy := transmute([]u8)string(`{"root": 42, "transforms": []}`)
+	bad_sf: engine.SceneFile
+	testing.expect(t, engine.scene_file_unmarshal(legacy, &bad_sf) != nil,
+		"legacy JSON scene bytes must be rejected by strict HTSCN001 decoder")
 
 	// Part B: Additive unload + slot reuse + foreign world destroy + rootless sweep
-	dir := "haati/tests/_inv_slot_reuse"
+	dir := "haati/tests/fixtures/_inv_slot_reuse"
 	os.make_directory(dir)
 	x_path := strings.concatenate({dir, "/x.scene"}, context.temp_allocator)
 	x_meta := strings.concatenate({dir, "/x.scene.meta"}, context.temp_allocator)
 	defer { _ = os.remove(x_path); _ = os.remove(x_meta); _ = os.remove(dir) }
 
 	LIGHT_GUID :: "9f36ee91-34b6-4636-a360-ee872af0436b"
-	x_json := `{
-  "root": 1, "next_local_id": 20,
-  "transforms": [
-    {"local_id": 1, "name": "XRoot", "is_active": true, "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-     "parent": {"pptr": {"local_id": 0, "guid": "00000000-0000-0000-0000-000000000000"}},
-     "children": [{"pptr": {"local_id": 2, "guid": "00000000-0000-0000-0000-000000000000"}}], "components": []},
-    {"local_id": 2, "name": "XA", "is_active": true, "position": [1,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-     "parent": {"pptr": {"local_id": 1, "guid": "00000000-0000-0000-0000-000000000000"}}, "children": [], "components": [{"local_id": 12}]}
-  ],
-  "nested_scenes": [], "breadcrumbs": [],
-  "components": [{"__type": "` + LIGHT_GUID + `", "base": {"local_id": 12, "enabled": true}, "color": [1, 0, 0, 1]}]
-}`
-	testing.expect(t, os.write_entire_file(x_path, transmute([]byte)x_json) == nil)
+	xl_json := fmt.tprintf(`{{"__type": "%s", "base": {{"local_id": 12, "enabled": true}}, "color": [1, 0, 0, 1]}}`, LIGHT_GUID)
+	xl_tlv, ok_xl := engine.tlv_from_json_bytes(transmute([]u8)xl_json, context.temp_allocator)
+	testing.expect(t, ok_xl)
+	x_sf := engine.SceneFile{
+		root       = 1,
+		transforms = make([dynamic]engine.Transform, context.temp_allocator),
+		components = make([dynamic]engine.Scene_TLV, context.temp_allocator),
+	}
+	x_children := make([dynamic]engine.Ref, context.temp_allocator)
+	append(&x_children, engine.Ref{pptr = {local_id = 2}})
+	xa_comps := make([dynamic]engine.Owned, context.temp_allocator)
+	append(&xa_comps, engine.Owned{local_id = 12})
+	append(&x_sf.transforms,
+		engine.Transform{local_id = 1, name = "XRoot", is_active = true, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, render_layer = 1, children = x_children},
+		engine.Transform{local_id = 2, name = "XA", is_active = true, position = {1, 0, 0}, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, render_layer = 1, parent = {pptr = {local_id = 1}}, components = xa_comps},
+	)
+	append(&x_sf.components, xl_tlv)
+	x_bin, ok_xb := engine.scene_binary_encode(&x_sf, context.temp_allocator)
+	testing.expect(t, ok_xb && os.write_entire_file(x_path, x_bin) == nil)
 
 	engine.asset_db_init(dir)
 	defer engine.asset_db_shutdown()
 	defer engine.scene_lib_shutdown()
 
-	tc := new(TestCtx)
-	defer free(tc)
-	setup(tc, "")
+	tc := test_ctx_begin("")
 	context.user_ptr = &tc.uc
-	defer teardown(tc)
+	defer test_ctx_end(tc)
 
 	x_guid, gok := engine.asset_db_get_guid(x_path)
 	testing.expect(t, gok)
@@ -383,18 +384,18 @@ test_invariant_undo_structural_ref_restore_and_play_stop_purge :: proc(t: ^testi
 	// Part A: Ref clear -> undo restores resolved handle (not unresolved pptr only).
 	path := "haati/tests/_inv_undo_ref.scene"
 	defer _ = os.remove(path)
-	scene_json := `{
-  "root": 1,
-  "transforms": [
-    {"local_id": 1, "name": "Root", "is_active": true, "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-     "parent": {"pptr": {"local_id": 0, "guid": "00000000-0000-0000-0000-000000000000"}},
-     "children": [{"pptr": {"local_id": 2, "guid": "00000000-0000-0000-0000-000000000000"}}], "components": []},
-    {"local_id": 2, "name": "Turret", "is_active": true, "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-     "parent": {"pptr": {"local_id": 1, "guid": "00000000-0000-0000-0000-000000000000"}}, "children": [], "components": []}
-  ],
-  "nested_scenes": [], "breadcrumbs": [], "components": []
-}`
-	testing.expect(t, os.write_entire_file(path, transmute([]byte)scene_json) == nil)
+	ref_sf := engine.SceneFile{
+		root       = 1,
+		transforms = make([dynamic]engine.Transform, context.temp_allocator),
+	}
+	ref_children := make([dynamic]engine.Ref, context.temp_allocator)
+	append(&ref_children, engine.Ref{pptr = {local_id = 2}})
+	append(&ref_sf.transforms,
+		engine.Transform{local_id = 1, name = "Root", is_active = true, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, render_layer = 1, children = ref_children},
+		engine.Transform{local_id = 2, name = "Turret", is_active = true, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, render_layer = 1, parent = {pptr = {local_id = 1}}},
+	)
+	ref_bin, ok_rb := engine.scene_binary_encode(&ref_sf, context.temp_allocator)
+	testing.expect(t, ok_rb && os.write_entire_file(path, ref_bin) == nil)
 	loaded := engine.scene_load_single_path(path)
 	testing.expect(t, loaded != nil)
 	if loaded == nil do return
@@ -703,19 +704,17 @@ test_invariant_sandbox_crash_recovery_breaker_and_nan_scrub :: proc(t: ^testing.
 
 	// 3. Subsystem circuit breaker + downstream freeze + isolation
 	engine.subsystem_rearm_all()
-	engine.subsystem_run_guarded("animation", "tick", 0.016, proc(_: f32) { assert(false, "synthetic trip") })
-	testing.expect(t, engine.subsystem_is_frozen_or_tripped("animation"))
+	engine.subsystem_run_guarded("motion", "tick", 0.016, proc(_: f32) { assert(false, "synthetic trip") })
+	testing.expect(t, engine.subsystem_is_frozen_or_tripped("motion"))
 	testing.expect(t, engine.subsystem_is_frozen_or_tripped("control_rig"))
 	testing.expect(t, !engine.subsystem_is_frozen_or_tripped("audio"))
 	engine.subsystem_rearm_all()
 	testing.expect(t, !engine.subsystem_is_frozen_or_tripped("control_rig") && engine.subsystem_tripped_count() == 0)
 
 	// 4. World NaN/Inf transform scrubber + component NaN survive serialize + [0x5b, 0xf8] guard
-	tc := new(TestCtx)
-	defer free(tc)
-	setup(tc, "")
+	tc := test_ctx_begin("")
 	context.user_ptr = &tc.uc
-	defer teardown(tc)
+	defer test_ctx_end(tc)
 
 	rootH := engine.Transform_Handle(tc.scene.root.handle)
 	healthyH := engine.transform_new("HealthyNode", rootH)
@@ -792,11 +791,9 @@ bad2 :: proc() {
 
 	// 2. Infinite loop fuse + transpiler -vet-unused compile gate
 	{
-		tc := new(TestCtx)
-		defer free(tc)
-		setup(tc, "")
+		tc := test_ctx_begin("")
 		context.user_ptr = &tc.uc
-		defer teardown(tc)
+		defer test_ctx_end(tc)
 
 		g: engine.Visual_Graph
 		g.name = strings.clone("inv_fuse_vet")
@@ -842,7 +839,7 @@ bad2 :: proc() {
 
 		repo_root := engine.resolve_repo_root(context.temp_allocator)
 		odin_exe  := engine.resolve_odin_binary(context.temp_allocator)
-		args := [?]string{odin_exe, "check", tmp_dir, "-no-entry-point", "-vet-unused", "-collection:haati=haati", "-collection:moonhug=haati", "-ignore-unknown-attributes"}
+		args := [?]string{odin_exe, "check", tmp_dir, "-no-entry-point", "-vet-unused", "-collection:haati=haati", "-ignore-unknown-attributes"}
 		bg, started := engine.bg_process_start_to_file(repo_root, args[:], nil, log_file)
 		testing.expect(t, started)
 		exited, code := engine.bg_process_wait(&bg)
@@ -921,12 +918,12 @@ test_invariant_asset_catalog_closure_failed_import_and_overwatch_tids :: proc(t:
 			testing.expect(t, engine.asset_catalog_write())
 			engine.asset_db_shutdown()
 
-			testing.expect(t, !catalog.export_from("library/catalog.json", data_dir, boot_scene = "assets/missing.scene"),
+			testing.expect(t, !catalog.export_from("library/catalog.bin", data_dir, boot_scene = "assets/missing.scene"),
 				"export must reject unknown boot scene")
-			testing.expect(t, catalog.export_from("library/catalog.json", data_dir, boot_scene = scene))
+			testing.expect(t, catalog.export_from("library/catalog.bin", data_dir, boot_scene = scene))
 			_remove_tree(src_dir); _remove_tree("library")
 
-			testing.expect(t, engine.asset_db_init_from_catalog(data_dir + "/catalog.json"))
+			testing.expect(t, engine.asset_db_init_from_catalog(data_dir + "/catalog.bin"))
 			_, has_used := engine.asset_db_get_path(used_guid)
 			_, has_unused := engine.asset_db_get_path(unused_guid)
 			_, has_bp := engine.asset_db_get_path(by_path_guid)
@@ -935,11 +932,10 @@ test_invariant_asset_catalog_closure_failed_import_and_overwatch_tids :: proc(t:
 		}
 
 		// Future catalog version rejection
-		ver_cat := data_dir + "_ver.json"
+		ver_cat := data_dir + "_ver.bin"
 		defer _ = os.remove(ver_cat)
 		stale := catalog.File{version = catalog.VERSION + 1}
-		if dm, merr := json.marshal(stale, {spec = .JSON}, context.temp_allocator); merr == nil {
-			_ = os.write_entire_file(ver_cat, dm)
+		if catalog.save(&stale, ver_cat) {
 			testing.expect(t, !engine.asset_db_init_from_catalog(ver_cat), "future catalog version must be rejected")
 		}
 	}
@@ -955,10 +951,8 @@ test_invariant_asset_catalog_closure_failed_import_and_overwatch_tids :: proc(t:
 			asset_pipeline.asset_pipeline_init()
 			asset_pipeline.asset_pipeline_ensure_import_meta(glsl)
 			if md, mr := os.read_entire_file(glsl + ".meta", context.temp_allocator); mr == nil {
-				Meta :: struct { guid: string }
-				meta: Meta
-				if json.unmarshal(md, &meta, allocator = context.temp_allocator) == nil {
-					if rg, pe := uuid.read(meta.guid); pe == nil {
+				if mg, _, _, mok := catalog.kv_scan_meta_header(md); mok {
+					if rg, pe := uuid.read(mg); pe == nil {
 						guid := engine.Asset_GUID(rg)
 						if asset_pipeline.asset_pipeline_import_asset(glsl) {
 							if p1, ok1 := engine.asset_pipeline_artifact_path(guid); ok1 {
@@ -1009,11 +1003,9 @@ test_invariant_asset_catalog_closure_failed_import_and_overwatch_tids :: proc(t:
 @(test)
 test_time_scale_override_clear_and_pause_restore :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	tc := new(common.TestCtx)
-	defer free(tc)
-	common.setup(tc)
+	tc := common.test_ctx_begin()
 	context.user_ptr = &tc.uc
-	defer common.teardown(tc)
+	defer common.test_ctx_end(tc)
 
 	defer engine.reset_time_scale()
 

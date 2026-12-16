@@ -16,7 +16,7 @@ when ODIN_OS == .Darwin {
 }
 
 @(private) _DEFORM_THREADS :: 64
-DEFORM_MAX_STAMPS :: 16
+DEFORM_MAX_STAMPS :: 32
 
 Deform_Stamp_GPU :: struct #packed {
 	pos_radius:     [4]f32, // xyz = local_pos, w = radius
@@ -62,30 +62,10 @@ _deform_ensure_init :: proc() -> bool {
 
 @(private)
 _deform_init :: proc() -> bool {
-	if _gfx.device == nil do return false
-	formats := sdl.GetGPUShaderFormats(_gfx.device)
-	info := sdl.GPUComputePipelineCreateInfo{
-		num_readonly_storage_buffers  = 2,
-		num_readwrite_storage_buffers = 1,
-		num_uniform_buffers           = 1,
-		threadcount_x                 = _DEFORM_THREADS,
-		threadcount_y                 = 1,
-		threadcount_z                 = 1,
-	}
-	if .MSL in formats {
-		info.format = {.MSL}
-		info.entrypoint = "main0"
-		info.code = raw_data(_DEFORM_COMP_MSL)
-		info.code_size = len(_DEFORM_COMP_MSL)
-	} else if .SPIRV in formats {
-		info.format = {.SPIRV}
-		info.entrypoint = "main"
-		info.code = raw_data(_DEFORM_COMP_SPV)
-		info.code_size = len(_DEFORM_COMP_SPV)
-	} else {
-		return false
-	}
-	_gfx.deform_pipeline = sdl.CreateGPUComputePipeline(_gfx.device, info)
+	_gfx.deform_pipeline = _create_compute_pipeline(
+		_DEFORM_COMP_SPV, _DEFORM_COMP_MSL,
+		num_ro_buffers = 2, num_rw_buffers = 1, num_uniform_buffers = 1, threadcount_x = _DEFORM_THREADS,
+	)
 	return _gfx.deform_pipeline != nil
 }
 
@@ -120,10 +100,16 @@ deform_mesh_create :: proc(rest_vertices: []Vertex, indices: []u32) -> Deform_Me
 
 	queued := false
 	if _gfx.cmd != nil && (int(len(_gfx.upload_staging_cpu)) + int(vsize) * 2 + int(isize) + 64) <= _UPLOAD_RING_BYTES {
+		saved_cpu_len  := len(_gfx.upload_staging_cpu)
+		saved_pend_len := len(_gfx.pending_mesh_uploads)
 		if _queue_buffer_upload(rest_vbuf, raw_data(rest_vertices), vsize) &&
 		   _queue_buffer_upload(vbuf, raw_data(rest_vertices), vsize) &&
 		   _queue_buffer_upload(ibuf, raw_data(indices), isize) {
 			queued = true
+		} else {
+			// Roll back partial staging entries so fallback release never leaves dangling GPUBuffers in queue.
+			resize(&_gfx.upload_staging_cpu, saved_cpu_len)
+			resize(&_gfx.pending_mesh_uploads, saved_pend_len)
 		}
 	}
 
@@ -140,6 +126,7 @@ deform_mesh_create :: proc(rest_vertices: []Vertex, indices: []u32) -> Deform_Me
 		defer sdl.ReleaseGPUTransferBuffer(_gfx.device, init_tb)
 
 		mapped := sdl.MapGPUTransferBuffer(_gfx.device, init_tb, false)
+		upload_ok := false
 		if mapped != nil {
 			runtime.mem_copy_non_overlapping(mapped, raw_data(rest_vertices), int(vsize))
 			runtime.mem_copy_non_overlapping(rawptr(uintptr(mapped) + uintptr(vsize)), raw_data(indices), int(isize))
@@ -153,9 +140,19 @@ deform_mesh_create :: proc(rest_vertices: []Vertex, indices: []u32) -> Deform_Me
 					sdl.UploadToGPUBuffer(cp, {transfer_buffer = init_tb}, {buffer = vbuf, size = vsize}, false)
 					sdl.UploadToGPUBuffer(cp, {transfer_buffer = init_tb, offset = vsize}, {buffer = ibuf, size = isize}, false)
 					sdl.EndGPUCopyPass(cp)
+					upload_ok = sdl.SubmitGPUCommandBuffer(cmd)
+				} else {
+					_ = sdl.CancelGPUCommandBuffer(cmd)
 				}
-				_ = sdl.SubmitGPUCommandBuffer(cmd)
 			}
+		}
+		if !upload_ok {
+			sdl.ReleaseGPUBuffer(_gfx.device, rest_vbuf)
+			sdl.ReleaseGPUBuffer(_gfx.device, vbuf)
+			sdl.ReleaseGPUBuffer(_gfx.device, ibuf)
+			sdl.ReleaseGPUBuffer(_gfx.device, stamps_b)
+			sdl.ReleaseGPUTransferBuffer(_gfx.device, transfer)
+			return {}
 		}
 	}
 

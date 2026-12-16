@@ -71,10 +71,10 @@ void main() {
         return;
     }
 
-    vec2 inv_res = params.xy;
     float radius = clamp(params.z, 0.25, 4.0);
     vec3 N = reconstruct_view_normal(center_px, P);
-    vec3 V = normalize(-P);
+    float p_l2 = dot(P, P);
+    vec3 V = (p_l2 > 1e-12) ? (-P * inversesqrt(p_l2)) : vec3(0.0, 0.0, 1.0);
     float view_dist = max(-P.z, 0.15);
 
     // FOV-aware screen radius clamped to [3, 48] pixels so wide/narrow FOVs keep consistent seams.
@@ -83,19 +83,44 @@ void main() {
     float noise_a = ign(gl_FragCoord.xy) * 3.14159265;
     float jitter_s = ign(gl_FragCoord.xy + vec2(17.0, 31.0));
 
-    float occ_sum = 0.0;
-    vec3 bent_acc = vec3(0.0);
+    // True Jimenez SIGGRAPH 2016 Ground-Truth Ambient Occlusion (GTAO):
+    // projects `N` onto each slice plane `(slice_dir, V)` and evaluates the exact closed-form
+    // cosine-weighted hemisphere visibility integral + analytic bent normal.
     const float PI = 3.14159265;
+    const float HALF_PI = 1.57079633;
+    float vis_sum = 0.0;
+    float w_sum = 0.0;
+    vec3 bent_acc = vec3(0.0);
     for (int d = 0; d < 6; ++d) {
         float ang = noise_a + float(d) * (PI / 6.0);
-        vec2 dir_px = vec2(cos(ang), sin(ang)) * (full_size.zw * (px_radius * 2.0));
-        float max_sin_p = 0.0;
-        float max_sin_n = 0.0;
-        vec3 best_dir_p = vec3(0.0);
-        vec3 best_dir_n = vec3(0.0);
+        vec2 slice_2d = vec2(cos(ang), sin(ang));
+        vec2 dir_px = slice_2d * (full_size.zw * px_radius);
 
-        for (int s = 1; s <= 4; ++s) {
-            float frac = (float(s) - 0.5 + 0.5 * jitter_s) / 4.0;
+        // View-space slice direction (screen +Y goes down while view +Y goes up)
+        vec3 slice_dir_vs = vec3(slice_2d.x, -slice_2d.y, 0.0);
+        vec3 ortho_dir = slice_dir_vs - V * dot(slice_dir_vs, V);
+        float od_len = length(ortho_dir);
+        if (od_len <= 1e-5) continue;
+        vec3 slice_t = ortho_dir / od_len;
+        vec3 slice_n = cross(V, slice_t);
+
+        // Project shading normal `N` onto slice plane `(slice_t, V)`
+        vec3 N_proj = N - slice_n * dot(N, slice_n);
+        float n_proj_len = length(N_proj);
+        if (n_proj_len <= 1e-5) continue;
+        vec3 N_proj_n = N_proj / n_proj_len;
+        float cos_n = clamp(dot(N_proj_n, V), -1.0, 1.0);
+        float n_angle = sign(dot(N_proj_n, slice_t)) * acos(cos_n);
+
+        // Initialize horizon angles at the tangent plane edges `n_angle +/- PI/2`
+        float h1 = n_angle - HALF_PI;
+        float h2 = n_angle + HALF_PI;
+        // Track signed horizon cos wrt V on -slice_t (`sign_i=1`) and +slice_t (`sign_i=0`)
+        float c_neg = -1.0;
+        float c_pos = -1.0;
+
+        for (int s = 1; s <= 6; ++s) {
+            float frac = (float(s) - 0.5 + 0.5 * jitter_s) / 6.0;
             vec2 off = dir_px * (frac * frac);
 
             for (int sign_i = 0; sign_i < 2; ++sign_i) {
@@ -110,45 +135,58 @@ void main() {
                 float dist = sqrt(dist2);
                 vec3 step_dir = diff / dist;
                 float falloff = clamp(1.0 - dist / (radius * 1.5), 0.0, 1.0);
-                float sin_h = clamp((dot(step_dir, N) - 0.20) * falloff, 0.0, 1.0);
+                // Smoothly blend distant occluder cosine toward -1 (horizon unoccluded)
+                float h_cos = mix(-1.0, clamp(dot(step_dir, V), -1.0, 1.0), falloff * falloff);
                 if (sign_i == 0) {
-                    if (sin_h > max_sin_p) {
-                        max_sin_p = sin_h;
-                        best_dir_p = step_dir;
-                    }
+                    c_pos = max(c_pos, h_cos);
                 } else {
-                    if (sin_h > max_sin_n) {
-                        max_sin_n = sin_h;
-                        best_dir_n = step_dir;
-                    }
+                    c_neg = max(c_neg, h_cos);
                 }
             }
         }
-        occ_sum += 0.5 * (max_sin_p + max_sin_n);
 
-        // Jimenez SIGGRAPH 2016 horizon-bent normal tilt per slice
-        float slice_vis = clamp(1.0 - 0.5 * (max_sin_p + max_sin_n), 0.08, 1.0);
-        vec3 tp = best_dir_p - N * dot(best_dir_p, N);
-        vec3 tn = best_dir_n - N * dot(best_dir_n, N);
-        float tp2 = dot(tp, tp);
-        float tn2 = dot(tn, tn);
-        vec3 tilt = vec3(0.0);
-        if (tp2 > 1e-6) tilt -= (tp * inversesqrt(tp2)) * (max_sin_p * 0.48);
-        if (tn2 > 1e-6) tilt -= (tn * inversesqrt(tn2)) * (max_sin_n * 0.48);
-        bent_acc += N * slice_vis + tilt;
+        // Convert max cosines to horizon angles clamped strictly to visible hemisphere `[n_angle - PI/2, n_angle + PI/2]`
+        // (never clamp `h1` down to `n_angle`, which erases valid occluders when `n_angle < 0`).
+        float theta_neg = (c_neg > -0.999) ? -acos(clamp(c_neg, -1.0, 1.0)) : (n_angle - HALF_PI);
+        float theta_pos = (c_pos > -0.999) ?  acos(clamp(c_pos, -1.0, 1.0)) : (n_angle + HALF_PI);
+        h1 = clamp(theta_neg, n_angle - HALF_PI, n_angle + HALF_PI);
+        h2 = clamp(theta_pos, n_angle - HALF_PI, n_angle + HALF_PI);
+        if (h1 > h2) {
+            float mid_h = 0.5 * (h1 + h2);
+            h1 = mid_h;
+            h2 = mid_h;
+        }
+
+        float sin_n = sin(n_angle);
+        float vis1 = 0.25 * (-cos(2.0 * h1 - n_angle) + cos_n + 2.0 * h1 * sin_n);
+        float vis2 = 0.25 * (-cos(2.0 * h2 - n_angle) + cos_n + 2.0 * h2 * sin_n);
+        float slice_vis = max(vis1 + vis2, 0.0);
+        // Jimenez 2016: `n_proj_len` is the Jacobian factor inside the azimuthal integral (avg 2/PI on grazing planes),
+        // so the Monte Carlo average divides by `valid_slices`, NOT by `sum(n_proj_len)`.
+        vis_sum += n_proj_len * slice_vis;
+        w_sum += 1.0;
+
+        // Analytic bent normal bisects the unoccluded cone `[h1, h2]` inside the slice plane
+        float b_ang = 0.5 * (h1 + h2);
+        vec3 slice_bent = V * cos(b_ang) + slice_t * sin(b_ang);
+        bent_acc += slice_bent * (n_proj_len * max(min(slice_vis, 1.0), 0.08));
     }
 
-    float ao = clamp(1.0 - (occ_sum / 6.0) * 1.10, 0.12, 1.0);
+    // Store linear visibility here so `gtao_blur` filters linear AO; `ao_power` is applied once in `composite_tonemap`.
+    float ao = clamp((w_sum > 0.5) ? (vis_sum / w_sum) : 1.0, 0.08, 1.0);
     float bl2 = dot(bent_acc, bent_acc);
     vec3 bent_n = (bl2 > 1e-6) ? (bent_acc * inversesqrt(bl2)) : N;
     if (dot(bent_n, N) < 0.05) {
-        bent_n = normalize(mix(N, bent_n, 0.5));
+        vec3 m = mix(N, bent_n, 0.5);
+        float ml2 = dot(m, m);
+        bent_n = (ml2 > 1e-6) ? (m * inversesqrt(ml2)) : N;
     }
 
     // 8-Step Screen-Space Contact Shadow (SSCS) toward primary directional light for tight seams.
     float contact_shadow = 1.0;
     if (light_dir_sscs.w > 0.5) {
-        vec3 L_vs = normalize(light_dir_sscs.xyz);
+        float l_l2 = dot(light_dir_sscs.xyz, light_dir_sscs.xyz);
+        vec3 L_vs = (l_l2 > 1e-10) ? (light_dir_sscs.xyz * inversesqrt(l_l2)) : vec3(0.0, 1.0, 0.0);
         if (dot(N, L_vs) > 0.02) {
             float max_trace = clamp(0.45 + view_dist * 0.015, 0.35, 0.85);
             vec3 ray_start = P + N * 0.012;

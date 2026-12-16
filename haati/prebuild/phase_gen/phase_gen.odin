@@ -72,7 +72,8 @@ _PACKAGES_PREFIX :: "haati/packages/"
 _is_editor_side :: proc(pkg_path: string) -> bool {
 	return strings.has_prefix(pkg_path, "haati/editor") ||
 		strings.has_prefix(pkg_path, "haati/engine_editor") ||
-		strings.has_suffix(pkg_path, "/editor")
+		strings.has_suffix(pkg_path, "/editor") ||
+		strings.contains(pkg_path, "/editor/")
 }
 
 _index_of_phase :: proc(phase_names: []string, key: string) -> int {
@@ -105,11 +106,18 @@ provide :: proc(w: ^db.World) -> bool {
 	for entity in db.matched(w, &m) {
 		decl := db.get(decls, entity)
 		if decl.name == "" do continue
-		if !db.get(procs, entity).no_args do continue
 
 		attr_set := db.get(attrs, entity)
 		args, found := gen_facts.attr_find(attr_set, "phase")
 		if !found do continue
+
+		if !db.get(procs, entity).no_args {
+			fmt.eprintf(
+				"phase_gen: %s.%s (%s:%d): @(phase) proc must take zero parameters\n",
+				decl.pkg.name, decl.name, gen_facts.decl_rel_path(decl), decl.decl.pos.line,
+			)
+			return false
+		}
 
 		key_name := gen_facts.attr_keyname(args, "key")
 		if _index_of_phase(phase_names[:], key_name) < 0 {
@@ -457,7 +465,8 @@ generate_app :: proc(w: ^db.World) -> bool {
 		host_entries := make([dynamic]PhaseEntry)
 		defer delete(host_entries)
 		for e in app_entries {
-			if gen_facts.is_included_for_host(runnables[:], host.name, e.pkg_name) {
+			owner_root := gen_facts.package_root(e.pkg_path, e.pkg_name)
+			if gen_facts.is_included_for_host(runnables[:], host.name, owner_root) {
 				append(&host_entries, e)
 			}
 		}
@@ -496,7 +505,8 @@ generate_registration :: proc(w: ^db.World) -> bool {
 	shared := make([dynamic]PhaseEntry)
 	defer delete(shared)
 	for e in app_entries {
-		if !gen_facts.is_runnable(runnables[:], e.pkg_name) do append(&shared, e)
+		owner_root := gen_facts.package_root(e.pkg_path, e.pkg_name)
+		if !gen_facts.is_runnable(runnables[:], owner_root) do append(&shared, e)
 	}
 
 	b := strings.builder_make()

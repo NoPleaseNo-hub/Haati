@@ -52,15 +52,38 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LumenTemporalUBO& _4
     float3 m1 = float3(0.0);
     float3 m2 = float3(0.0);
     float w_sum = 0.0;
+    float3 _164;
     for (int y = -1; y <= 1; y++)
     {
         for (int x = -1; x <= 1; x++)
         {
             float2 suv = fast::clamp(in.frag_uv + (float2(float(x), float(y)) * px_step), float2(0.001000000047497451305389404296875), float2(0.999000012874603271484375));
             float4 s = u_curr_lumen.sample(u_curr_lumenSmplr, suv);
+            if (s.w >= 0.99500000476837158203125)
+            {
+                continue;
+            }
             float rel_dz = abs(s.w - curr_key) / fast::max(curr_key, 0.014999999664723873138427734375);
             float w = exp(((-rel_dz) * rel_dz) * 36.0);
-            float3 c = fast::max(s.xyz, float3(0.0));
+            bool _155 = any(isnan(s.xyz));
+            bool _163;
+            if (!_155)
+            {
+                _163 = any(isinf(s.xyz));
+            }
+            else
+            {
+                _163 = _155;
+            }
+            if (_163)
+            {
+                _164 = float3(0.0);
+            }
+            else
+            {
+                _164 = fast::max(s.xyz, float3(0.0));
+            }
+            float3 c = _164;
             m1 += (c * w);
             m2 += ((c * c) * w);
             w_sum += w;
@@ -71,54 +94,150 @@ fragment main0_out main0(main0_in in [[stage_in]], constant LumenTemporalUBO& _4
     float3 sigma = sqrt(var);
     float4 clip = float4((in.frag_uv.x * 2.0) - 1.0, 1.0 - (in.frag_uv.y * 2.0), raw_d, 1.0);
     float4 vpos = _48.u_inv_proj * clip;
-    float _215;
+    float _240;
     if (abs(vpos.w) > 9.9999999747524270787835121154785e-07)
     {
-        _215 = vpos.w;
+        _240 = vpos.w;
     }
     else
     {
-        _215 = 9.9999999747524270787835121154785e-07;
+        _240 = 9.9999999747524270787835121154785e-07;
     }
-    float3 P_view = vpos.xyz / float3(_215);
+    float3 P_view = vpos.xyz / float3(_240);
     float3 P_world = (_48.u_inv_view * float4(P_view, 1.0)).xyz;
     float4 prev_clip = _48.u_prev_view_proj * float4(P_world, 1.0);
-    float3 out_rgb = fast::max(curr.xyz, float3(0.0));
+    bool _273 = any(isnan(curr.xyz));
+    bool _281;
+    if (!_273)
+    {
+        _281 = any(isinf(curr.xyz));
+    }
+    else
+    {
+        _281 = _273;
+    }
+    float3 _282;
+    if (_281)
+    {
+        _282 = float3(0.0);
+    }
+    else
+    {
+        _282 = fast::max(curr.xyz, float3(0.0));
+    }
+    float3 out_rgb = _282;
     float reproj_conf = 0.0;
     if (prev_clip.w > 9.9999997473787516355514526367188e-05)
     {
         float2 prev_ndc = prev_clip.xy / float2(prev_clip.w);
         float2 prev_uv = float2((prev_ndc.x * 0.5) + 0.5, 0.5 - (prev_ndc.y * 0.5));
-        bool _276 = all(prev_uv >= float2(0.00200000009499490261077880859375));
-        bool _284;
-        if (_276)
+        bool _318 = all(prev_uv >= float2(0.00200000009499490261077880859375));
+        bool _326;
+        if (_318)
         {
-            _284 = all(prev_uv <= float2(0.99800002574920654296875));
+            _326 = all(prev_uv <= float2(0.99800002574920654296875));
         }
         else
         {
-            _284 = _276;
+            _326 = _318;
         }
-        if (_284)
+        if (_326)
         {
-            float motion_px = length((prev_uv - in.frag_uv) / fast::max(_48.params.zw, float2(9.9999997473787516355514526367188e-06)));
-            float motion_t = smoothstep(0.25, 1.7999999523162841796875, motion_px);
-            float sigma_mul = mix(2.599999904632568359375, 1.35000002384185791015625, motion_t);
-            float clamp_slack = mix(0.02500000037252902984619140625, 0.008000000379979610443115234375, motion_t);
-            float3 clamp_min = fast::max((mean - (sigma * sigma_mul)) - float3(clamp_slack), float3(0.0));
-            float3 clamp_max = (mean + (sigma * sigma_mul)) + float3(clamp_slack);
-            float4 hist = u_prev_hist.sample(u_prev_histSmplr, prev_uv);
-            float dz_hist = abs(hist.w - curr_key) / fast::max(curr_key, 0.014999999664723873138427734375);
-            float w_depth = exp(((-dz_hist) * dz_hist) * 96.0);
-            float3 hist_clamped = fast::clamp(fast::max(hist.xyz, float3(0.0)), clamp_min, clamp_max);
-            float mean_luma = dot(mean, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
-            float dark_boost = 1.0 - smoothstep(0.00200000009499490261077880859375, 0.0379999987781047821044921875, mean_luma);
-            float stationary_blend = mix(fast::clamp(_48.params.x, 0.0, 0.85000002384185791015625), fast::max(fast::clamp(_48.params.x, 0.0, 0.85000002384185791015625), 0.86000001430511474609375), dark_boost);
-            float moving_blend = mix(fast::min(_48.params.x, 0.36000001430511474609375), 0.579999983310699462890625, dark_boost);
-            float base_blend = mix(stationary_blend, moving_blend, smoothstep(0.3499999940395355224609375, 2.0, motion_px));
-            float blend = base_blend * w_depth;
-            out_rgb = mix(out_rgb, hist_clamped, float3(blend));
-            reproj_conf = w_depth;
+            bool is_persp = abs(_48.u_inv_proj[2].w) > 9.9999997473787516355514526367188e-05;
+            float _337;
+            if (is_persp)
+            {
+                _337 = fast::clamp(fast::max(prev_clip.w, 0.1500000059604644775390625) / 100.0, 0.0, 0.980000019073486328125);
+            }
+            else
+            {
+                _337 = curr_key;
+            }
+            float prev_key = _337;
+            float2 hist_dim = float2(1.0) / fast::max(_48.params.zw, float2(9.9999997473787516355514526367188e-06));
+            float2 hist_coord = (prev_uv * hist_dim) - float2(0.5);
+            int2 h0 = int2(floor(hist_coord));
+            float2 hf = fast::clamp(hist_coord - float2(h0), float2(0.0), float2(1.0));
+            int2 hmax = max((int2(hist_dim + float2(0.5)) - int2(1)), int2(0));
+            float3 hist_acc = float3(0.0);
+            float hist_w = 0.0;
+            float _400;
+            float _421;
+            float3 _487;
+            for (int by = 0; by <= 1; by++)
+            {
+                if (by == 0)
+                {
+                    _400 = 1.0 - hf.y;
+                }
+                else
+                {
+                    _400 = hf.y;
+                }
+                float wy = _400;
+                for (int bx = 0; bx <= 1; bx++)
+                {
+                    if (bx == 0)
+                    {
+                        _421 = 1.0 - hf.x;
+                    }
+                    else
+                    {
+                        _421 = hf.x;
+                    }
+                    float wx = _421;
+                    int2 tc = clamp(h0 + int2(bx, by), int2(0), hmax);
+                    float4 hs = u_prev_hist.read(uint2(tc), 0);
+                    if (hs.w >= 0.99500000476837158203125)
+                    {
+                        continue;
+                    }
+                    float dz_h = abs(hs.w - prev_key) / fast::max(prev_key, 0.014999999664723873138427734375);
+                    float wd = exp(((-dz_h) * dz_h) * 120.0);
+                    float w_1 = (wx * wy) * wd;
+                    bool _478 = any(isnan(hs.xyz));
+                    bool _486;
+                    if (!_478)
+                    {
+                        _486 = any(isinf(hs.xyz));
+                    }
+                    else
+                    {
+                        _486 = _478;
+                    }
+                    if (_486)
+                    {
+                        _487 = float3(0.0);
+                    }
+                    else
+                    {
+                        _487 = fast::max(hs.xyz, float3(0.0));
+                    }
+                    float3 hc = _487;
+                    hist_acc += (hc * w_1);
+                    hist_w += w_1;
+                }
+            }
+            if (hist_w > 0.039999999105930328369140625)
+            {
+                float3 hist_rgb = hist_acc / float3(hist_w);
+                float motion_px = length((prev_uv - in.frag_uv) / fast::max(_48.params.zw, float2(9.9999997473787516355514526367188e-06)));
+                float fast_t = smoothstep(2.5, 10.0, motion_px);
+                float sigma_mul = mix(2.75, 1.85000002384185791015625, fast_t);
+                float mean_luma = dot(mean, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+                float clamp_slack = mix(0.0240000002086162567138671875, 0.01400000043213367462158203125, fast_t) * smoothstep(0.001000000047497451305389404296875, 0.0199999995529651641845703125, mean_luma);
+                float3 clamp_min = fast::max((mean - (sigma * sigma_mul)) - float3(clamp_slack), float3(0.0));
+                float3 clamp_max = (mean + (sigma * sigma_mul)) + float3(clamp_slack);
+                float3 hist_clamped = fast::clamp(hist_rgb, clamp_min, clamp_max);
+                float dark_boost = 1.0 - smoothstep(0.00200000009499490261077880859375, 0.04500000178813934326171875, mean_luma);
+                float target_blend = mix(fast::clamp(_48.params.x, 0.0, 0.89999997615814208984375), fast::max(fast::clamp(_48.params.x, 0.0, 0.89999997615814208984375), 0.910000026226043701171875), dark_boost);
+                float fast_blend = mix(fast::min(target_blend, 0.7599999904632568359375), 0.839999973773956298828125, dark_boost);
+                float base_blend = mix(target_blend, fast_blend, fast_t);
+                float conf = fast::clamp(hist_w / 0.64999997615814208984375, 0.0, 1.0);
+                float blend = base_blend * conf;
+                out_rgb = mix(out_rgb, hist_clamped, float3(blend));
+                reproj_conf = conf;
+            }
         }
     }
     if (reproj_conf < 0.5)

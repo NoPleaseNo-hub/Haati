@@ -11,18 +11,24 @@ package adversarial_tests
 //   4. 250K full-pool bottleneck torture (SDF + Spatial Hash P2P + HDR Render)
 
 import "core:fmt"
+import "core:math"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import "core:testing"
+import "core:time"
+import cs "haati:editor/code_studio"
 import engine "haati:engine"
 import gfx "haati:engine/gfx"
+import vfx_bench "haati:engine_editor/vfx_bench"
 import hot "haati:engine/hot_api"
 import cad_csg "haati:packages/cad_csg"
-import pg "haati:packages/proving_ground"
+import physics3d "haati:packages/physics3d"
+import pg "haati:packages/haati_demos"
 import common "haati:tests/common"
 
 @(private = "file")
-_print_benchmark_report :: proc(r: gfx.Gpu_Vfx_Benchmark_Result) {
+_print_benchmark_report :: proc(r: vfx_bench.Benchmark_Result) {
 	fmt.printf(
 		"\n[GPU_VFX BENCH] %s | steps=%d avg=%.3f ms p95=%.3f ms max=%.3f ms | %.2fM p/s | alive=%d coll=%d sub=%d p2p=%d contacts=%d ribbons=%d hash=%d(ovfl=%d)\n",
 		r.name,
@@ -56,11 +62,11 @@ test_gpu_vfx_aaa_stress_suite :: proc(t: ^testing.T) {
 	if !ok_init do return
 	defer gfx.shutdown()
 
-	ok_sdf := gfx.gpu_particles_bake_benchmark_sdf_room()
-	testing.expect(t, ok_sdf, "gpu_particles_bake_benchmark_sdf_room must succeed")
+	ok_sdf := vfx_bench.bake_benchmark_sdf_room()
+	testing.expect(t, ok_sdf, "bake_benchmark_sdf_room must succeed")
 
 	// 1. 64K SDF Bouncing Sparks + 0-Latency GPU Sub-Emitters + Async Contact Ring
-	r_sparks := gfx.gpu_particles_run_headless_benchmark(gfx.Gpu_Vfx_Benchmark_Config{
+	r_sparks := vfx_bench.run_headless_benchmark(vfx_bench.Benchmark_Config{
 		name            = "64K SDF Sparks + Sub-Emitters + Contacts",
 		particle_count  = 65536,
 		steps           = 28,
@@ -83,7 +89,7 @@ test_gpu_vfx_aaa_stress_suite :: proc(t: ^testing.T) {
 	testing.expect(t, r_sparks.contacts_received > 0, "async contact ring must receive real SDF impact events")
 
 	// 2. 64K Spatial-Hash Boids P2P + Stage Profile
-	r_boids := gfx.gpu_particles_run_headless_benchmark(gfx.Gpu_Vfx_Benchmark_Config{
+	r_boids := vfx_bench.run_headless_benchmark(vfx_bench.Benchmark_Config{
 		name            = "64K Spatial-Hash Boids P2P",
 		particle_count  = 65536,
 		steps           = 16,
@@ -106,7 +112,7 @@ test_gpu_vfx_aaa_stress_suite :: proc(t: ^testing.T) {
 	testing.expect(t, r_boids.telemetry.p2p_pairs > 0, "2x2x2 spatial hash lookup must find real P2P neighbor pairs")
 
 	// 3. 1,024 Independent 64-Node Glowing Ribbons + HDR Indirect Render
-	r_ribbons := gfx.gpu_particles_run_headless_benchmark(gfx.Gpu_Vfx_Benchmark_Config{
+	r_ribbons := vfx_bench.run_headless_benchmark(vfx_bench.Benchmark_Config{
 		name           = "1,024 Ribbons + HDR Indirect Render",
 		particle_count = 1024,
 		ribbon_count   = 1024,
@@ -127,7 +133,7 @@ test_gpu_vfx_aaa_stress_suite :: proc(t: ^testing.T) {
 	testing.expect(t, r_ribbons.telemetry.active_ribbons == 1024, "all 1,024 ribbons must remain active and scheduled for indirect draw")
 
 	// 4. 250K Full-Pool Bottleneck Torture (SDF + Spatial Hash Fluid P2P + HDR Render)
-	r_torture := gfx.gpu_particles_run_headless_benchmark(gfx.Gpu_Vfx_Benchmark_Config{
+	r_torture := vfx_bench.run_headless_benchmark(vfx_bench.Benchmark_Config{
 		name            = "250K Full-Pool SDF + Fluid P2P + HDR Render",
 		particle_count  = 250000,
 		steps           = 16,
@@ -252,19 +258,76 @@ test_proving_ground_sdf_vfx_sanctuary_and_odin_examples :: proc(t: ^testing.T) {
 	written := pg.proving_ground_export_vfx_odin_examples(tmp_dir)
 	testing.expectf(t, written == 5, "proving_ground_export_vfx_odin_examples must write all 5 files (wrote %d)", written)
 
-	odin_bin, _ := filepath.join({eng_r, "tools", "odin", "odin.exe"}, context.temp_allocator)
-	haati_dir, _ := filepath.join({eng_r, "haati"}, context.temp_allocator)
-	chk_log, _ := filepath.join({tmp_dir, "chk.log"}, context.temp_allocator)
-	haati_flag := fmt.tprintf("-collection:haati=%s", haati_dir)
+	ok_chk, code, log_txt := common.run_odin_check_pkg_dir(tmp_dir)
+	testing.expectf(t, ok_chk, "exported VFX .odin examples failed `odin check -vet-unused` (exit=%d):\n%s", code, log_txt)
+}
 
-	bp, started := engine.bg_process_start_to_file(
-		eng_r,
-		{odin_bin, "check", tmp_dir, haati_flag, "-no-entry-point", "-ignore-unknown-attributes", "-vet-unused"},
-		nil,
-		chk_log,
-	)
-	testing.expect(t, started, "bundled odin.exe check for exported VFX .odin examples must launch")
-	exited, code := engine.bg_process_wait(&bp, 60000)
-	log_raw, _ := os.read_entire_file(chk_log, context.temp_allocator)
-	testing.expectf(t, exited && code == 0, "exported VFX .odin examples failed `odin check -vet-unused` (exit=%d):\n%s", code, string(log_raw))
+@(test)
+test_gpu_vfx_astronomical_spawn_rate_safety_clamp :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := common.test_ctx_begin()
+	context.user_ptr = &tc.uc
+	defer common.test_ctx_end(tc)
+
+	ent := engine.transform_new("Hostile_Spark_Emitter", {})
+	_, comp_ptr := engine.transform_add_comp(ent, .GPU_VFX_Emitter)
+	comp := cast(^engine.GPU_VFX_Emitter)comp_ptr
+	testing.expect(t, comp != nil, "GPU_VFX_Emitter must attach")
+	if comp == nil do return
+	comp.playing = true
+	comp.burst_on_start = 1_000_000_000
+
+	hostile_rates := [4]f32{1e12, 1e20, math.inf_f32(1), math.nan_f32()}
+	for r in hostile_rates {
+		comp.spawn_rate = r
+		comp._burst_fired = false
+		t0 := time.tick_now()
+		engine.gpu_vfx_tick(1.0 / 60.0)
+		ms := time.duration_milliseconds(time.tick_since(t0))
+		testing.expectf(t, ms < 5.0, "hostile spawn_rate=%v + 1e9 burst MUST stay clamped (< 5 ms), took %.2f ms", r, ms)
+		testing.expectf(t, !math.is_nan(comp._spawn_accum) && !math.is_inf(comp._spawn_accum, 0),
+			"_spawn_accum must never become NaN/Inf (got %v)", comp._spawn_accum)
+	}
+}
+
+@(test)
+test_playtest_f9_flight_recorder_dump_and_ring_buffer :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	tc := common.test_ctx_begin()
+	context.user_ptr = &tc.uc
+	defer common.test_ctx_end(tc)
+	defer physics3d.physics_shutdown()
+
+	cad_csg.csg_render_collector_init()
+	_ = physics3d.physics_world_sdf()
+
+	for i in 0 ..< 130 {
+		engine.playtest_capture_record_frame(16.6 + f32(i % 5) * 0.1)
+	}
+
+	eng_r := engine.engine_root(context.temp_allocator)
+	tmp_root, _ := filepath.join({eng_r, "builds", fmt.tprintf("_f9_cap_test_%d", os.get_pid())}, context.temp_allocator)
+	_ = os.remove_all(tmp_root)
+	defer _ = os.remove_all(tmp_root)
+
+	ide_txt := cs.capture_active_ide_snapshot(context.temp_allocator)
+	out_dir, ok := engine.playtest_capture_dump_now(ide_txt, "assets/scripts/test.bodin", tmp_root, context.temp_allocator)
+	testing.expect(t, ok && out_dir != "", "playtest_capture_dump_now must succeed")
+	if !ok do return
+
+	for fname in ([3]string{"frame_ring.txt", "physics_csg_capture.txt", "ide_capture.txt"}) {
+		fp, _ := filepath.join({out_dir, fname}, context.temp_allocator)
+		raw, err := os.read_entire_file(fp, context.temp_allocator)
+		testing.expectf(t, err == nil && len(raw) > 20, "F9 capture file %s must exist and be non-empty", fname)
+		if fname == "frame_ring.txt" {
+			testing.expect(t, strings.contains(string(raw), "120 samples"), "frame_ring.txt must cap rolling ring at 120 samples")
+		}
+		if fname == "physics_csg_capture.txt" {
+			testing.expect(t, strings.contains(string(raw), "[Physics]") && strings.contains(string(raw), "[CSG]"),
+				"physics_csg_capture.txt must contain both Physics and CSG provider sections")
+		}
+		if fname == "ide_capture.txt" {
+			testing.expect(t, strings.contains(string(raw), "[CodeStudio]"), "ide_capture.txt must contain CodeStudio snapshot")
+		}
+	}
 }

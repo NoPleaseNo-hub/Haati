@@ -43,6 +43,11 @@ _texture_sprites_free :: proc(tex: ^Texture2D) {
 
 texture_cache: map[Asset_GUID]Texture2D
 
+// Negative cache for textures that failed to resolve/decode, mirroring `_mesh_failed`
+// so a missing or corrupt texture does not stall every draw frame retrying disk I/O + stbi.
+@(private = "file")
+_texture_failed: map[Asset_GUID]bool
+
 @(private = "file")
 _Pending_Proc_Tex :: struct {
     guid:   Asset_GUID,
@@ -56,7 +61,8 @@ _Pending_Proc_Tex :: struct {
 _pending_proc_upserts: [dynamic]_Pending_Proc_Tex
 
 texture_cache_init :: proc() {
-    texture_cache = make(map[Asset_GUID]Texture2D, runtime.default_allocator())
+    texture_cache   = make(map[Asset_GUID]Texture2D, runtime.default_allocator())
+    _texture_failed = make(map[Asset_GUID]bool, runtime.default_allocator())
     // Cached textures bake pixels_per_unit at load — evict on reimport so
     // new settings apply without a restart.
     @(static) hooked := false
@@ -78,14 +84,42 @@ texture_cache_shutdown :: proc() {
         gfx.texture_destroy(tex.gfx)
     }
     delete(texture_cache)
+    texture_cache = {}
+    delete(_texture_failed)
+    _texture_failed = {}
+}
+
+texture_is_failed :: proc(guid: Asset_GUID) -> bool {
+    return _texture_failed[guid]
+}
+
+_texture_mark_failed :: proc(guid: Asset_GUID) {
+    if guid == {} do return
+    prev_alloc := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
+    if _texture_failed == nil {
+        _texture_failed = make(map[Asset_GUID]bool, 8, runtime.default_allocator())
+    }
+    _texture_failed[guid] = true
+}
+
+MAX_TEXTURE_DIM :: i32(16384)
+
+@(private = "file")
+_rgba_byte_count :: proc(width, height: i32) -> (needed: int, ok: bool) {
+    if width <= 0 || height <= 0 || width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM do return 0, false
+    n64 := i64(width) * i64(height) * 4
+    if n64 <= 0 || n64 > i64(max(i32)) do return 0, false
+    return int(n64), true
 }
 
 // Queues a procedural RGBA8 texture upload to commit safely at the next frame boundary
 // before any scene/probe render pass begins, coalescing rapid slider edits per GUID.
 texture_queue_procedural_upsert :: proc(guid: Asset_GUID, rgba_pixels: []u8, width, height: i32, ppu: f32 = PIXELS_PER_UNIT) {
-    if guid == {} || width <= 0 || height <= 0 do return
-    needed := int(width * height * 4)
-    if len(rgba_pixels) < needed do return
+    if guid == {} do return
+    needed, dim_ok := _rgba_byte_count(width, height)
+    if !dim_ok || len(rgba_pixels) < needed do return
     alloc := runtime.default_allocator()
     if _pending_proc_upserts == nil {
         _pending_proc_upserts = make([dynamic]_Pending_Proc_Tex, 0, 4, alloc)
@@ -133,6 +167,9 @@ texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
     if tex, ok := &texture_cache[guid]; ok {
         return tex, true
     }
+    if _texture_failed[guid] {
+        return nil, false
+    }
     // Headless contexts (tests, scene tooling) have no GPU device.
     if gfx.device() == nil do return nil, false
 
@@ -142,7 +179,10 @@ texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
     // The source is the fallback for a dev run whose import has not happened.
     // The path stays the key for settings even when the file is not there.
     path, path_ok := asset_db_get_path(uuid.Identifier(guid))
-    if !path_ok do return nil, false
+    if !path_ok {
+        _texture_mark_failed(guid)
+        return nil, false
+    }
     artifact := _artifact_path(uuid.Identifier(guid))
     defer delete(artifact)
     g := artifact != "" ? _texture_decode_file(artifact) : nil
@@ -152,7 +192,10 @@ texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
         if artifact != "" do g = _texture_decode_file(artifact)
     }
     if g == nil do g = _texture_decode_file(path)
-    if g == nil do return nil, false
+    if g == nil {
+        _texture_mark_failed(guid)
+        return nil, false
+    }
 
     ppu := f32(PIXELS_PER_UNIT)
     sprites: []Sprite_Rect
@@ -180,6 +223,9 @@ texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
         }
     }
 
+    prev_alloc := context.allocator
+    context.allocator = runtime.default_allocator()
+    defer context.allocator = prev_alloc
     texture_cache[guid] = Texture2D{
         guid   = guid,
         width  = g.width,
@@ -193,11 +239,29 @@ texture_load :: proc(guid: Asset_GUID) -> (^Texture2D, bool) {
 }
 
 texture_unload :: proc(guid: Asset_GUID) {
+    delete_key(&_texture_failed, guid)
     if tex, ok := &texture_cache[guid]; ok {
         _texture_sprites_free(tex)
         gfx.texture_destroy(tex.gfx)
         delete_key(&texture_cache, guid)
+        material_resolve_cache_invalidate()
     }
+}
+
+// Evicts every cached texture whose GUID is not present in `keep`, reclaiming
+// GPU VRAM cleanly via gfx's 3-frame deferred release queue. Returns eviction count.
+texture_cache_evict_unused :: proc(keep: map[Asset_GUID]bool) -> int {
+    if len(texture_cache) == 0 do return 0
+    to_evict := make([dynamic]Asset_GUID, 0, 16, context.temp_allocator)
+    for guid in texture_cache {
+        if !(guid in keep) {
+            append(&to_evict, guid)
+        }
+    }
+    for guid in to_evict {
+        texture_unload(guid)
+    }
+    return len(to_evict)
 }
 
 // Cacheless load for editor UI images (About logo). Caller owns the texture
@@ -211,16 +275,18 @@ texture_load_file :: proc(path: string) -> (^gfx.Texture, bool) {
 // Upserts a procedural RGBA8 texture into `texture_cache` by `guid`.
 // Safe in headless tests (returns `nil, false` when `gfx.device() == nil`).
 texture_upsert_procedural :: proc(guid: Asset_GUID, rgba_pixels: []u8, width, height: i32, ppu: f32 = PIXELS_PER_UNIT) -> (^Texture2D, bool) {
-    if guid == {} || width <= 0 || height <= 0 || len(rgba_pixels) < int(width * height * 4) {
+    needed, dim_ok := _rgba_byte_count(width, height)
+    if guid == {} || !dim_ok || len(rgba_pixels) < needed {
         return nil, false
     }
     if gfx.device() == nil do return nil, false
+    delete_key(&_texture_failed, guid)
     if existing, ok := &texture_cache[guid]; ok {
         _texture_sprites_free(existing)
         gfx.texture_destroy(existing.gfx)
         delete_key(&texture_cache, guid)
     }
-    g := gfx.texture_create(rgba_pixels[:width * height * 4], width, height)
+    g := gfx.texture_create(rgba_pixels[:needed], width, height)
     if g == nil do return nil, false
     prev_alloc := context.allocator
     context.allocator = runtime.default_allocator()
@@ -249,5 +315,7 @@ _texture_decode_file :: proc(path: string) -> ^gfx.Texture {
     if pixels == nil do return nil
     defer stbi.image_free(pixels)
 
-    return gfx.texture_create(pixels[:w * h * 4], w, h)
+    needed, dim_ok := _rgba_byte_count(w, h)
+    if !dim_ok do return nil
+    return gfx.texture_create(pixels[:needed], w, h)
 }

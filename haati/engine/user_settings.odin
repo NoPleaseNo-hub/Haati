@@ -43,5 +43,6 @@ user_settings_load :: proc(name: string, v: ^$T) -> bool {
 }
 
 user_settings_save :: proc(name: string, ptr: rawptr, tid: typeid) -> bool {
+    if is_project_hub_startup() do return false
     return _settings_save_in(USER_SETTINGS_DIR, name, ptr, tid)
 }

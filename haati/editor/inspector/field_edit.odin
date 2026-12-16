@@ -108,12 +108,16 @@ field_edit_begin :: proc(
 		case .Pooled:
 			append(&targets, undo.edit_target_pooled(o.handle, field_ptr, field_tid))
 		case .Asset:
-			append(&targets, undo.edit_target_asset(o.asset_guid, o.asset_tid))
+			append(&targets, undo.edit_target_asset(o.asset_guid, o.asset_tid, o.asset_doc))
 		case .Raw:
 			append(&targets, undo.Edit_Target{
 				kind = .Raw, raw_ptr = o.base_ptr, raw_tid = o.raw_tid,
 				field_ptr = field_ptr, field_tid = field_tid,
 			})
+		case .Scene:
+			if sc := undo.resolve_scene(o.scene); sc != nil {
+				append(&targets, undo.edit_target_scene(sc, field_ptr, field_tid))
+			}
 		}
 	}
 	for peer in _multi_peers {
@@ -126,9 +130,20 @@ field_edit_begin :: proc(
 	restore: proc(user: rawptr)
 	restore_after: proc(user: rawptr)
 	if before_json != nil {
+		rb_scene: ^engine.Scene
+		if o, ok := undo.current_owner(); ok && o.kind == .Pooled {
+			if w := engine.ctx_world(); w != nil {
+				if o.handle.type_key == .Transform {
+					if tr := engine.pool_get(&w.transforms, o.handle); tr != nil do rb_scene = tr.scene
+				} else if cb := engine.world_pool_get(w, o.handle); cb != nil {
+					if tr := engine.pool_get(&w.transforms, engine.Handle((cast(^engine.CompData)cb).owner)); tr != nil do rb_scene = tr.scene
+				}
+			}
+		}
 		_rollback = _Rollback{
 			field_ptr = field_ptr,
 			field_tid = field_tid,
+			scene     = rb_scene,
 			before    = before_json,
 			after     = undo.capture_json(field_ptr, field_tid, context.temp_allocator),
 		}
@@ -159,6 +174,10 @@ field_edit_begin :: proc(
 // would compare equal — propagating nothing to the peers.
 @(private = "file")
 _field_edit_capture_start :: proc(field_ptr: rawptr, field_tid: typeid, before_json: []byte) {
+	// `start` is ONLY used for per-component diffing of float vector rows (`[2..4]f32`).
+	// Skipping non-vector types prevents decoding heap containers (strings/slices/maps) into stack scratch and leaking them.
+	_, elem_count := _scalar_array_shape(field_tid)
+	if elem_count == 0 do return
 	fti := type_info_of(field_tid)
 	if fti == nil || int(fti.size) > FIELD_EDIT_START_MAX do return
 	n := int(fti.size)
@@ -184,6 +203,7 @@ _field_edit_capture_start :: proc(field_ptr: rawptr, field_tid: typeid, before_j
 _Rollback :: struct {
 	field_ptr: rawptr,
 	field_tid: typeid,
+	scene:     ^engine.Scene,
 	before:    []byte, // caller-owned
 	after:     []byte, // owned here
 }
@@ -194,13 +214,13 @@ _rollback: _Rollback
 @(private = "file")
 _rollback_to_before :: proc(user: rawptr) {
 	if _rollback.field_ptr == nil || _rollback.before == nil do return
-	undo.write_json_value(_rollback.field_ptr, _rollback.field_tid, _rollback.before, nil)
+	undo.write_json_value(_rollback.field_ptr, _rollback.field_tid, _rollback.before, _rollback.scene)
 }
 
 @(private = "file")
 _rollback_to_after :: proc(user: rawptr) {
 	if _rollback.field_ptr == nil || _rollback.after == nil do return
-	undo.write_json_value(_rollback.field_ptr, _rollback.field_tid, _rollback.after, nil)
+	undo.write_json_value(_rollback.field_ptr, _rollback.field_tid, _rollback.after, _rollback.scene)
 }
 
 // Closes the transaction, recording one grouped action for every object whose
@@ -209,6 +229,10 @@ field_edit_end :: proc() {
 	if !_field_edit.active do return
 	undo.edit_session_end(&_field_edit.session)
 	_field_edit = {}
+}
+
+field_edit_frame_may_mutate :: proc() -> bool {
+	return _widget_state_override != nil || _field_edit_frame_may_mutate
 }
 
 field_edit_in_flight :: proc(field_ptr: rawptr) -> bool {
@@ -222,10 +246,31 @@ field_edit_in_flight :: proc(field_ptr: rawptr) -> bool {
 //
 // Recording rather than aborting, because the values the user produced are
 // already written and should stay undoable.
+@(private = "file")
+_field_edit_frame_may_mutate: bool = true
+
 field_edit_frame_begin :: proc(any_item_active: bool) {
 	if _field_edit.active && !any_item_active {
 		field_edit_end()
 	}
+	if im.GetCurrentContext() == nil {
+		_field_edit_frame_may_mutate = true
+		return
+	}
+	io := im.GetIO()
+	may_mut := any_item_active ||
+	           _field_edit.active ||
+	           im.IsPopupOpen("", im.PopupFlags_AnyPopup) ||
+	           im.GetDragDropPayload() != nil ||
+	           io.MouseDown[0] || io.MouseDown[1] || io.MouseDown[2] ||
+	           io.MouseClicked[0] || io.MouseClicked[1] || io.MouseClicked[2] ||
+	           io.MouseReleased[0] || io.MouseReleased[1] || io.MouseReleased[2] ||
+	           io.MouseWheel != 0 || io.MouseWheelH != 0 ||
+	           io.WantTextInput || io.InputQueueCharacters.Size > 0 ||
+	           im.IsKeyPressed(.Enter) || im.IsKeyPressed(.KeypadEnter) ||
+	           im.IsKeyPressed(.Space) || im.IsKeyPressed(.Delete) ||
+	           im.IsKeyPressed(.Backspace) || im.IsKeyPressed(.Tab)
+	_field_edit_frame_may_mutate = may_mut
 }
 
 // Whether the row's widget is mid-gesture. The drawer ran inside a group, so
@@ -345,7 +390,12 @@ field_edit_row :: proc(
 	// Pickers need it for a related reason: their value lands from a popup with
 	// no gesture at all, so this is the only "before" that exists.
 	picker := _is_picker_type(field_tid)
-	before := pre_before != nil ? pre_before : undo.capture_json(field_ptr, field_tid, context.temp_allocator)
+	before: []byte
+	if pre_before != nil {
+		before = pre_before
+	} else if _widget_state_override != nil || _field_edit_frame_may_mutate {
+		before = undo.capture_json(field_ptr, field_tid, context.temp_allocator)
+	}
 
 	// The drawer runs inside a group. imgui's EndGroup forwards the active
 	// item, its deactivation and its edited flag to the group, so the item
@@ -384,7 +434,7 @@ field_edit_row :: proc(
 	}
 	editing := field_edit_in_flight(field_ptr)
 	if editing {
-		field_edit_apply_to_peers(field_ptr, field_tid, offset)
+		field_edit_apply_to_peers(field_ptr, field_tid, offset, record_overrides = false)
 	}
 
 	// A popup owned by the row is open (the color picker). Its writes come
@@ -400,7 +450,7 @@ field_edit_row :: proc(
 			field_edit_begin(field_ptr, field_tid, offset, label, before)
 			editing = true
 		}
-		if editing do field_edit_apply_to_peers(field_ptr, field_tid, offset)
+		if editing do field_edit_apply_to_peers(field_ptr, field_tid, offset, record_overrides = false)
 		return false
 	}
 
@@ -408,8 +458,9 @@ field_edit_row :: proc(
 	// handing the session the value from before it.
 	if picker && !editing && _changed_since(field_ptr, field_tid, before) {
 		field_edit_begin(field_ptr, field_tid, offset, label, before)
-		field_edit_apply_to_peers(field_ptr, field_tid, offset)
+		field_edit_apply_to_peers(field_ptr, field_tid, offset, record_overrides = false)
 		field_edit_end()
+		_field_edit_record_peer_overrides(field_tid, offset)
 		return true
 	}
 
@@ -418,8 +469,9 @@ field_edit_row :: proc(
 		finished = true
 	}
 	if finished && editing {
-		field_edit_apply_to_peers(field_ptr, field_tid, offset)
+		field_edit_apply_to_peers(field_ptr, field_tid, offset, record_overrides = false)
 		field_edit_end()
+		_field_edit_record_peer_overrides(field_tid, offset)
 	}
 	return finished
 }
@@ -478,7 +530,17 @@ field_edit_set_path :: proc(path: string) -> string {
 	return prev
 }
 
-field_edit_apply_to_peers :: proc(field_ptr: rawptr, field_tid: typeid, offset: uintptr) {
+@(private = "file")
+_field_edit_record_peer_overrides :: proc(field_tid: typeid, offset: uintptr) {
+	if len(_multi_peers) == 0 || _field_edit_path == "" do return
+	for peer in _multi_peers {
+		p := _multi_peer_ptr(peer, offset)
+		if p == nil do continue
+		_peer_record_override(peer, p, field_tid, _field_edit_path)
+	}
+}
+
+field_edit_apply_to_peers :: proc(field_ptr: rawptr, field_tid: typeid, offset: uintptr, record_overrides := true) {
 	if field_ptr == nil || len(_multi_peers) == 0 do return
 	start := _field_edit.start[:_field_edit.start_len] if _field_edit.field_ptr == field_ptr else nil
 
@@ -495,7 +557,7 @@ field_edit_apply_to_peers :: proc(field_ptr: rawptr, field_tid: typeid, offset: 
 			p := _multi_peer_ptr(peer, offset)
 			if p == nil do continue
 			_write_value(p, field_ptr, field_tid, peer.scene)
-			_peer_record_override(peer, p, field_tid, _field_edit_path)
+			if record_overrides do _peer_record_override(peer, p, field_tid, _field_edit_path)
 		}
 		mark_inspector_changed()
 		return
@@ -514,23 +576,24 @@ field_edit_apply_to_peers :: proc(field_ptr: rawptr, field_tid: typeid, offset: 
 		}
 	}
 	// Once for the whole field, not per component: an override names the field.
-	for peer in _multi_peers {
-		p := _multi_peer_ptr(peer, offset)
-		if p == nil do continue
-		_peer_record_override(peer, p, field_tid, _field_edit_path)
+	if record_overrides {
+		for peer in _multi_peers {
+			p := _multi_peer_ptr(peer, offset)
+			if p == nil do continue
+			_peer_record_override(peer, p, field_tid, _field_edit_path)
+		}
 	}
 	mark_inspector_changed()
 }
 
-// Whole-value write through the serialization path, so a field owning heap
-// memory (string, dynamic array, a Ref with a resolved handle) gives each peer
+// Whole-value write through the binary snapshot path, so a field owning heap
+// memory (string, dynamic array, map, or Ref with a resolved handle) gives each peer
 // its OWN copy rather than a shared backing pointer.
 @(private = "file")
 _write_value :: proc(dst, src: rawptr, tid: typeid, scene: ^engine.Scene) {
-	json_bytes := undo.capture_json(src, tid)
-	if json_bytes == nil do return
-	defer delete(json_bytes)
-	undo.write_json_value(dst, tid, json_bytes, scene)
+	snap := undo.capture_json(src, tid, context.temp_allocator)
+	if snap == nil do return
+	undo.write_json_value(dst, tid, snap, scene)
 }
 
 // A STRUCTURAL edit: one that changes an object's shape rather than a field's
@@ -560,9 +623,10 @@ structural_edit_begin :: proc(label := "Edit") -> undo.Edit_Session {
 		case .Pooled:
 			append(&targets, undo.edit_target_whole(o.handle))
 		case .Asset:
-			append(&targets, undo.edit_target_asset(o.asset_guid, o.asset_tid))
+			append(&targets, undo.edit_target_asset(o.asset_guid, o.asset_tid, o.asset_doc))
 		case .Raw:
 			append(&targets, undo.Edit_Target{kind = .Raw, raw_ptr = o.base_ptr, raw_tid = o.raw_tid})
+		case .Scene:
 		}
 	}
 	for peer in _multi_peers {

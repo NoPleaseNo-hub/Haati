@@ -96,7 +96,7 @@ void main() {
             float phi = float(i) * GOLDEN_ANGLE;
             vec3 L = normalize(T * (cos(phi) * sin_t) + B * (sin(phi) * sin_t) + N * cos_t);
             vec2 uv = probe_atlas_uv_for_dir(slot, 0, L);
-            vec3 c = texture(u_probe_atlas, uv).rgb;
+            vec3 c = textureLod(u_probe_atlas, uv, 0.0).rgb;
             acc += c * cos_t;
             w_sum += cos_t;
         }
@@ -109,7 +109,7 @@ void main() {
             float phi = float(i) * GOLDEN_ANGLE;
             vec3 L = normalize(T * (cos(phi) * sin_t) + B * (sin(phi) * sin_t) + N * cos_t);
             vec2 uv = probe_atlas_uv_for_dir(slot, 1, L);
-            vec3 c = texture(u_probe_atlas, uv).rgb;
+            vec3 c = textureLod(u_probe_atlas, uv, 0.0).rgb;
             acc += c;
             w_sum += 1.0;
         }

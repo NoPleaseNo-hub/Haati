@@ -15,6 +15,7 @@ package control_rig
 import "core:math"
 import "core:math/linalg"
 import engine "haati:engine"
+import motion "haati:packages/motion"
 
 @(component={menu="Animation/HumanoidIkSolver"})
 @(typ_guid={guid = "9b4c7d2e-5a6b-4e1a-8c3d-7f1e0a2b3c4d"})
@@ -63,15 +64,27 @@ humanoid_ik_solver_tick :: proc(dt: f32) {
 
 	it := engine.pool_iterator(humanoid_ik_solvers(w))
 	for solver, _ in engine.pool_next(&it) {
-		if !solver.active do continue
+		if !solver.enabled || !solver.active || !engine.transform_active_in_hierarchy(solver.owner) do continue
 
 		// Retrieve ControlRig container on the same entity (single source of truth for controls + bones)
 		_, rig := engine.transform_get_comp(solver.owner, ControlRig)
-		if rig == nil || !rig.active do continue
+		if rig == nil || !rig.enabled || !rig.active do continue
 
 		control_rig_sanitize(rig)
 		bones := control_rig_ensure_bones(rig)
 		if bones == nil || !bones.bound do continue
+
+		// Yield to an actively driving MotionPlayer on this character so clip/harmonics playback
+		// is not overwritten back to static default IK controls every frame.
+		rig_root := _find_character_rig_root(w, solver.owner)
+		if motion.motion_player_is_actively_driving(solver.owner) ||
+		   (rig_root != solver.owner && motion.motion_player_is_actively_driving(rig_root)) {
+			continue
+		}
+
+		// Sync MotionPlayer bone transforms before IK writes, then invalidate SMR palettes so
+		// `SkinnedMeshRenderer` re-skins from the IK-solved bone Transforms this frame.
+		_ensure_character_motion_bone_sync(w, solver.owner)
 
 		// Execute full humanoid solve directly via pointer to rig.bones
 		humanoid_ik_solve(
@@ -81,6 +94,7 @@ humanoid_ik_solver_tick :: proc(dt: f32) {
 			solver.look_at_max_angle,
 			solver.wrist_twist_ratio,
 		)
+		invalidate_character_smr_palettes(w, solver.owner)
 	}
 }
 
@@ -90,7 +104,7 @@ humanoid_ik_solver_tick :: proc(dt: f32) {
 
 safe_quat :: proc(q: [4]f32) -> [4]f32 {
 	len2 := q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-	if len2 < 0.0001 || math.is_nan(q.x) || math.is_nan(q.y) || math.is_nan(q.z) || math.is_nan(q.w) {
+	if len2 < 0.0001 || math.is_nan(len2) || math.is_inf(len2, 0) {
 		return engine.QUAT_IDENTITY
 	}
 	inv_len := 1.0 / math.sqrt(len2)
@@ -99,7 +113,7 @@ safe_quat :: proc(q: [4]f32) -> [4]f32 {
 
 safe_quat_native :: proc(q: quaternion128) -> quaternion128 {
 	len2 := q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-	if len2 < 0.0001 || math.is_nan(q.x) || math.is_nan(q.y) || math.is_nan(q.z) || math.is_nan(q.w) {
+	if len2 < 0.0001 || math.is_nan(len2) || math.is_inf(len2, 0) {
 		return quaternion128(1)
 	}
 	return linalg.quaternion_normalize(q)
@@ -107,7 +121,7 @@ safe_quat_native :: proc(q: quaternion128) -> quaternion128 {
 
 safe_quat_delta :: proc(q: [4]f32, char_rot: quaternion128) -> (world_delta: quaternion128, has_delta: bool) {
 	len2 := q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
-	if len2 < 0.0001 || math.is_nan(q.x) || math.is_nan(q.y) || math.is_nan(q.z) || math.is_nan(q.w) {
+	if len2 < 0.0001 || math.is_nan(len2) || math.is_inf(len2, 0) {
 		return quaternion128(1), false
 	}
 	if abs(abs(q.w) - 1.0) < 0.0001 && abs(q.x) < 0.0001 && abs(q.y) < 0.0001 && abs(q.z) < 0.0001 {
@@ -222,9 +236,10 @@ solve_two_bone_limb :: proc(
 	// 5. Solved Mid Position via geometric projection directly toward pole_dir
 	proj_pos := root_pos + target_dir * (upper_len * cos_alpha)
 	solved_mid_pos := proj_pos + pole_dir * (upper_len * sin_alpha)
+	clamped_target := root_pos + target_dir * clamped_dist
 
 	solved_upper_dir := linalg.normalize0(solved_mid_pos - root_pos)
-	solved_lower_dir := linalg.normalize0(target_pos - solved_mid_pos)
+	solved_lower_dir := linalg.normalize0(clamped_target - solved_mid_pos)
 
 	// 6. Delta Rotation for Upper Bone
 	delta_upper_dir := engine.quat_to_native(from_to_rotation(orig_upper_dir, solved_upper_dir))
@@ -235,7 +250,12 @@ solve_two_bone_limb :: proc(
 	solved_upper_rot: quaternion128
 	if linalg.length2(orig_bend_plane_normal) > 0.0001 && linalg.length2(solved_bend_normal) > 0.0001 {
 		interim_normal := linalg.quaternion128_mul_vector3(delta_upper_dir, orig_bend_plane_normal)
-		delta_twist := engine.quat_to_native(from_to_rotation(interim_normal, solved_bend_normal))
+		delta_twist: quaternion128
+		if linalg.dot(interim_normal, solved_bend_normal) < -0.9999 && linalg.length2(solved_upper_dir) > 0.0001 {
+			delta_twist = safe_quat_native(linalg.quaternion_angle_axis_f32(math.PI, solved_upper_dir))
+		} else {
+			delta_twist = engine.quat_to_native(from_to_rotation(interim_normal, solved_bend_normal))
+		}
 		solved_upper_rot = linalg.quaternion_normalize(delta_twist * delta_upper_dir * rest_root_rot)
 	} else {
 		solved_upper_rot = linalg.quaternion_normalize(delta_upper_dir * rest_root_rot)
@@ -248,10 +268,15 @@ solve_two_bone_limb :: proc(
 		engine.transform_set_world_rotation(root_bone, engine.quat_from_native(blended))
 	}
 
-	// 7. Delta Rotation for Lower Bone
+	// 7. Delta Rotation for Lower Bone (with 180-deg hinge-flip guard along solved_bend_normal)
 	upper_rot_change := solved_upper_rot * linalg.quaternion_inverse(rest_root_rot)
 	current_lower_dir := linalg.normalize0(linalg.quaternion128_mul_vector3(upper_rot_change, orig_lower_dir))
-	delta_lower_dir := engine.quat_to_native(from_to_rotation(current_lower_dir, solved_lower_dir))
+	delta_lower_dir: quaternion128
+	if linalg.dot(current_lower_dir, solved_lower_dir) < -0.999 && linalg.length2(solved_bend_normal) > 0.0001 {
+		delta_lower_dir = safe_quat_native(linalg.quaternion_angle_axis_f32(math.PI, solved_bend_normal))
+	} else {
+		delta_lower_dir = engine.quat_to_native(from_to_rotation(current_lower_dir, solved_lower_dir))
+	}
 	solved_lower_rot := linalg.quaternion_normalize(delta_lower_dir * upper_rot_change * rest_mid_rot)
 
 	if weight >= 0.999 {
@@ -309,6 +334,9 @@ swing_twist_decompose :: proc(q: quaternion128, axis: [3]f32) -> (q_swing: quate
 		return q, identity_q
 	}
 	twist := linalg.quaternion_normalize(raw_twist)
+	if twist.w < 0 {
+		twist = -twist
+	}
 	swing := q * linalg.quaternion_inverse(twist)
 	return swing, twist
 }
@@ -381,7 +409,7 @@ humanoid_ik_solve :: proc(
 	w := engine.ctx_world()
 	if w == nil || !bones.bound do return
 
-	if !bones.left_leg_rest.valid {
+	if !bones.rest_captured {
 		skeleton_capture_rest_pose(bones, char_h)
 	}
 
@@ -411,7 +439,8 @@ humanoid_ik_solve :: proc(
 		engine.transform_set_world_position(bones.pelvis, pelvis_world_pos)
 		if bones.pelvis_rest.valid {
 			rest_p_rot := local_to_world_rot(bones.pelvis_rest.rot, char_rot)
-			if world_delta, has_delta := safe_quat_delta(rig.pelvis.rotation, char_rot); has_delta {
+			p_q := motion.quat_nlerp(engine.QUAT_IDENTITY, safe_quat(rig.pelvis.rotation), clamp(rig.pelvis.rotation_weight, f32(0.0), f32(1.0)))
+			if world_delta, has_delta := safe_quat_delta(p_q, char_rot); has_delta {
 				engine.transform_set_world_rotation(bones.pelvis, engine.quat_from_native(safe_quat_native(world_delta * rest_p_rot)))
 			} else {
 				engine.transform_set_world_rotation(bones.pelvis, engine.quat_from_native(rest_p_rot))
@@ -446,9 +475,10 @@ humanoid_ik_solve :: proc(
 		if linalg.length2(to_spine_target) < 0.001 do target_lower_dir = natural_lower_dir
 
 		lean_spine_delta := safe_quat_native(engine.quat_to_native(from_to_rotation(natural_lower_dir, target_lower_dir)))
-		user_spine_delta, _ := safe_quat_delta(rig.spine.rotation, char_rot)
-		total_spine_delta := safe_quat_native(lean_spine_delta * user_spine_delta)
-		engine.transform_set_world_rotation(bones.spine, engine.quat_from_native(safe_quat_native(total_spine_delta * rest_s_rot)))
+		s_q := motion.quat_nlerp(engine.QUAT_IDENTITY, safe_quat(rig.spine.rotation), clamp(rig.spine.rotation_weight, f32(0.0), f32(1.0)))
+		user_spine_delta, _ := safe_quat_delta(s_q, char_rot)
+		total_spine_rot := safe_quat_native(lean_spine_delta * user_spine_delta * pelvis_delta * rest_s_rot)
+		engine.transform_set_world_rotation(bones.spine, engine.quat_from_native(total_spine_rot))
 	}
 
 	if bones.chest != {} && engine.pool_valid(&w.transforms, engine.Handle(bones.chest)) && bones.chest_rest.valid {
@@ -474,9 +504,10 @@ humanoid_ik_solve :: proc(
 		if linalg.length2(to_chest_target) < 0.001 do target_upper_dir = natural_upper_dir
 
 		lean_chest_delta := safe_quat_native(engine.quat_to_native(from_to_rotation(natural_upper_dir, target_upper_dir)))
-		user_chest_delta, _ := safe_quat_delta(rig.chest.rotation, char_rot)
-		total_chest_delta := safe_quat_native(lean_chest_delta * user_chest_delta)
-		engine.transform_set_world_rotation(bones.chest, engine.quat_from_native(safe_quat_native(total_chest_delta * rest_c_rot)))
+		c_q := motion.quat_nlerp(engine.QUAT_IDENTITY, safe_quat(rig.chest.rotation), clamp(rig.chest.rotation_weight, f32(0.0), f32(1.0)))
+		user_chest_delta, _ := safe_quat_delta(c_q, char_rot)
+		total_chest_rot := safe_quat_native(lean_chest_delta * user_chest_delta * spine_delta * rest_c_rot)
+		engine.transform_set_world_rotation(bones.chest, engine.quat_from_native(total_chest_rot))
 	}
 
 	// 3. Head (Translation/Neck Tilt + Manual Rotation relative to rest + Vision Aiming)
@@ -503,8 +534,9 @@ humanoid_ik_solve :: proc(
 		if linalg.length2(to_head_target) < 0.001 do target_neck_dir = natural_neck_dir
 
 		lean_neck_delta := safe_quat_native(engine.quat_to_native(from_to_rotation(natural_neck_dir, target_neck_dir)))
-		user_head_delta, _ := safe_quat_delta(rig.head.rotation, char_rot)
-		cur_head_rot := safe_quat_native(lean_neck_delta * user_head_delta * rest_h_rot)
+		h_q := motion.quat_nlerp(engine.QUAT_IDENTITY, safe_quat(rig.head.rotation), clamp(rig.head.rotation_weight, f32(0.0), f32(1.0)))
+		user_head_delta, _ := safe_quat_delta(h_q, char_rot)
+		cur_head_rot := safe_quat_native(lean_neck_delta * user_head_delta * chest_delta * rest_h_rot)
 
 		if linalg.length2(rig.look_at_target) > 0.001 {
 			char_fwd := linalg.normalize0(linalg.quaternion128_mul_vector3(char_rot, [3]f32{0, 0, 1}))
@@ -581,8 +613,11 @@ humanoid_ik_solve :: proc(
 			natural_toe_rot := safe_quat_native(cur_foot_rot * rest_toe_rel)
 
 			if abs(rig.left_toe_pitch) > 0.001 {
-				char_right := linalg.quaternion128_mul_vector3(cur_foot_rot, [3]f32{1, 0, 0})
-				toe_rot := linalg.quaternion_angle_axis_f32(rig.left_toe_pitch, char_right)
+				foot_delta := cur_foot_rot * linalg.quaternion_inverse(rest_foot_rot)
+				base_right := linalg.quaternion128_mul_vector3(char_rot, [3]f32{1, 0, 0})
+				toe_axis := linalg.normalize0(linalg.quaternion128_mul_vector3(foot_delta, base_right))
+				if linalg.length2(toe_axis) < 0.0001 do toe_axis = base_right
+				toe_rot := linalg.quaternion_angle_axis_f32(rig.left_toe_pitch, toe_axis)
 				new_toe := safe_quat_native(toe_rot * natural_toe_rot)
 				engine.transform_set_world_rotation(bones.left_toe, engine.quat_from_native(new_toe))
 			} else {
@@ -625,8 +660,11 @@ humanoid_ik_solve :: proc(
 			natural_toe_rot := safe_quat_native(cur_foot_rot * rest_toe_rel)
 
 			if abs(rig.right_toe_pitch) > 0.001 {
-				char_right := linalg.quaternion128_mul_vector3(cur_foot_rot, [3]f32{1, 0, 0})
-				toe_rot := linalg.quaternion_angle_axis_f32(rig.right_toe_pitch, char_right)
+				foot_delta := cur_foot_rot * linalg.quaternion_inverse(rest_foot_rot)
+				base_right := linalg.quaternion128_mul_vector3(char_rot, [3]f32{1, 0, 0})
+				toe_axis := linalg.normalize0(linalg.quaternion128_mul_vector3(foot_delta, base_right))
+				if linalg.length2(toe_axis) < 0.0001 do toe_axis = base_right
+				toe_rot := linalg.quaternion_angle_axis_f32(rig.right_toe_pitch, toe_axis)
 				new_toe := safe_quat_native(toe_rot * natural_toe_rot)
 				engine.transform_set_world_rotation(bones.right_toe, engine.quat_from_native(new_toe))
 			} else {

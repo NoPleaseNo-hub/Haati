@@ -50,7 +50,7 @@ draw_string_property :: proc(ptr: rawptr, tid: typeid, label: cstring) {
         // (_ext_value_into), the union unmarshaler and undo's apply all
         // allocate with it, so the replacement does too. The old value is
         // freed, or every keystroke leaks its predecessor.
-        if !current_field_mixed {
+        if len(str_ptr^) > 0 {
             delete(str_ptr^)
         }
         str_ptr^ = strings.clone(engine.buf_str(buf[:]))

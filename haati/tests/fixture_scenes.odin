@@ -37,22 +37,22 @@ Fixture_Chain :: struct {
 	db_ready:                                         bool,
 }
 
-// A loadable one-transform scene, for tests that need a fresh empty host.
+// A loadable one-transform binary scene, for tests that need a fresh empty host.
 fixture_write_empty_scene :: proc(path: string, root_name: string) -> bool {
-	j := fmt.tprintf(`{{
-  "root": 1,
-  "next_local_id": 5,
-  "transforms": [
-    {{
-      "local_id": 1, "name": "%s", "is_active": true,
-      "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-      "parent": {{"pptr": {{"local_id": 0, "guid": "00000000-0000-0000-0000-000000000000"}}}},
-      "children": [], "components": []
-    }}
-  ],
-  "nested_scenes": [], "breadcrumbs": [], "components": []
-}}`, root_name)
-	return os.write_entire_file(path, transmute([]byte)j) == nil
+	sf := engine.SceneFile{
+		root       = 1,
+		transforms = make([dynamic]engine.Transform, context.temp_allocator),
+	}
+	append(&sf.transforms, engine.Transform{
+		local_id     = 1,
+		name         = root_name,
+		is_active    = true,
+		rotation     = {0, 0, 0, 1},
+		scale        = {1, 1, 1},
+		render_layer = 1,
+	})
+	bin, ok := engine.scene_binary_encode(&sf, context.temp_allocator)
+	return ok && os.write_entire_file(path, bin) == nil
 }
 
 // First Light in `s` (optionally only on nested-owned/inherited
@@ -88,32 +88,28 @@ fixture_chain_author :: proc(t: ^testing.T, tc: ^TestCtx, dir: string) -> (fx: F
 	fx.bv_path = strings.concatenate({dir, "/bullet_Variant.scene"}, context.temp_allocator)
 	fx.host_path = strings.concatenate({dir, "/host.scene"}, context.temp_allocator)
 
-	c_json := `{
-  "root": 1,
-  "next_local_id": 10,
-  "transforms": [
-    {
-      "local_id": 1, "name": "CRoot", "is_active": true,
-      "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-      "parent": {"pptr": {"local_id": 0, "guid": "00000000-0000-0000-0000-000000000000"}},
-      "children": [{"pptr": {"local_id": 2, "guid": "00000000-0000-0000-0000-000000000000"}}],
-      "components": []
-    },
-    {
-      "local_id": 2, "name": "C", "is_active": true,
-      "position": [0,0,0], "rotation": [0,0,0,1], "scale": [1,1,1], "render_layer": 1,
-      "parent": {"pptr": {"local_id": 1, "guid": "00000000-0000-0000-0000-000000000000"}},
-      "children": [], "components": [{"local_id": 3}]
-    }
-  ],
-  "nested_scenes": [], "breadcrumbs": [],
-  "components": [
-    {"__type": "` + FIXTURE_LIGHT_GUID + `",
-     "base": {"local_id": 3, "enabled": true},
-     "color": [0.5, 0, 0, 1]}
-  ]
-}`
-	if os.write_entire_file(fx.c_path, transmute([]byte)c_json) != nil {
+	c_light_json := fmt.tprintf(`{{"__type": "%s", "base": {{"local_id": 3, "enabled": true}}, "color": [0.5, 0, 0, 1]}}`, FIXTURE_LIGHT_GUID)
+	c_light_tlv, ok_cl := engine.tlv_from_json_bytes(transmute([]u8)c_light_json, context.temp_allocator)
+	if !ok_cl {
+		testing.expect(t, false, "fixture: encode minimal light TLV")
+		return fx, false
+	}
+	c_sf := engine.SceneFile{
+		root       = 1,
+		transforms = make([dynamic]engine.Transform, context.temp_allocator),
+		components = make([dynamic]engine.Scene_TLV, context.temp_allocator),
+	}
+	c_children := make([dynamic]engine.Ref, context.temp_allocator)
+	append(&c_children, engine.Ref{pptr = {local_id = 2}})
+	c_comps := make([dynamic]engine.Owned, context.temp_allocator)
+	append(&c_comps, engine.Owned{local_id = 3})
+	append(&c_sf.transforms,
+		engine.Transform{local_id = 1, name = "CRoot", is_active = true, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, render_layer = 1, children = c_children},
+		engine.Transform{local_id = 2, name = "C", is_active = true, rotation = {0, 0, 0, 1}, scale = {1, 1, 1}, render_layer = 1, parent = {pptr = {local_id = 1}}, components = c_comps},
+	)
+	append(&c_sf.components, c_light_tlv)
+	c_bin, ok_cb := engine.scene_binary_encode(&c_sf, context.temp_allocator)
+	if !ok_cb || os.write_entire_file(fx.c_path, c_bin) != nil {
 		testing.expect(t, false, "fixture: write c.scene")
 		return fx, false
 	}

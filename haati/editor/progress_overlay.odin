@@ -57,7 +57,7 @@ _progress_pump :: proc(title, info: string, fraction: f32) {
 	im_sdlgpu.NewFrame()
 	im_sdl.NewFrame()
 	im.NewFrame()
-	im.GetStyle().FontScaleMain = wnd.get_main_scale()
+	wnd.sync_main_scale()
 
 	scale := wnd.get_main_scale()
 	vp := im.GetMainViewport()

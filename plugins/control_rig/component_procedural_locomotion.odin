@@ -8,6 +8,8 @@ package control_rig
 // 2. Euphoria-style physical dynamics, impulses, fatigue, and recoil.
 // 3. Head look-at tracking.
 
+import "base:runtime"
+import "core:math"
 import "core:math/linalg"
 import engine "haati:engine"
 
@@ -31,11 +33,11 @@ ProceduralLocomotion :: struct {
 	damping:            f32, // Damping ratio d (default 22.0)
 	body_lean_strength: f32, // Dynamic turning lean multiplier
 
-	gait_state:         Gait_State `inspect:"-"`,
-	rest_pose:          Procedural_Pose `inspect:"-"`,
-	target_pose:        Procedural_Pose `inspect:"-"`,
-	dynamic_pose:       Procedural_Pose `inspect:"-"`,
-	dynamics:           ControlRig_Dynamics `inspect:"-"`,
+	gait_state:         Gait_State `json:"-" inspect:"-"`,
+	rest_pose:          Procedural_Pose `json:"-" inspect:"-"`,
+	target_pose:        Procedural_Pose `json:"-" inspect:"-"`,
+	dynamic_pose:       Procedural_Pose `json:"-" inspect:"-"`,
+	dynamics:           ControlRig_Dynamics `json:"-" inspect:"-"`,
 }
 
 reset_ProceduralLocomotion :: proc(loco: ^ProceduralLocomotion) {
@@ -60,6 +62,30 @@ reset_ProceduralLocomotion :: proc(loco: ^ProceduralLocomotion) {
 	dynamics_init(&loco.dynamics, loco.rest_pose)
 }
 
+@(private = "file")
+_loco_ensure_runtime_poses :: proc(loco: ^ProceduralLocomotion) {
+	if loco == nil do return
+	if linalg.length2(loco.rest_pose.pelvis_rot) < 0.25 {
+		gait_init(&loco.gait_state)
+		loco.rest_pose = default_rest_pose()
+		loco.target_pose = loco.rest_pose
+		loco.dynamic_pose = loco.rest_pose
+		dynamics_init(&loco.dynamics, loco.rest_pose)
+	}
+}
+
+on_validate_ProceduralLocomotion :: proc(loco: ^ProceduralLocomotion) {
+	_loco_ensure_runtime_poses(loco)
+}
+
+@(init)
+_register_procedural_locomotion_validate :: proc "contextless" () {
+	context = runtime.default_context()
+	engine.type_register_on_validate(.ProceduralLocomotion, proc(ptr: rawptr) {
+		on_validate_ProceduralLocomotion(cast(^ProceduralLocomotion)ptr)
+	})
+}
+
 cleanup_ProceduralLocomotion :: proc(loco: ^ProceduralLocomotion) {
 	engine.comp_zero(loco)
 }
@@ -70,27 +96,32 @@ on_destroy_ProceduralLocomotion :: proc(loco: ^ProceduralLocomotion) {
 
 @(inspector_button={label="Test Recoil Impulse", row=-1})
 procedural_locomotion_test_recoil :: proc(loco: ^ProceduralLocomotion) {
+	_loco_ensure_runtime_poses(loco)
 	dynamics_add_body_impulse(&loco.dynamics, [3]f32{0, 2.0, -18.0})
 }
 
 procedural_locomotion_add_impulse :: proc(loco: ^ProceduralLocomotion, effector: Effector_Id, impulse: [3]f32) {
+	_loco_ensure_runtime_poses(loco)
 	dynamics_add_impulse(&loco.dynamics, effector, impulse)
 }
 
 procedural_locomotion_add_body_impulse :: proc(loco: ^ProceduralLocomotion, impulse: [3]f32) {
+	_loco_ensure_runtime_poses(loco)
 	dynamics_add_body_impulse(&loco.dynamics, impulse)
 }
 
 @(update={order=1})
 procedural_locomotion_tick :: proc(dt: f32) {
+	if math.is_nan(dt) || math.is_inf(dt, 0) do return
 	w := engine.ctx_world()
 	if w == nil do return
 
 	it := engine.pool_iterator(procedural_locomotions(w))
 	for loco, _ in engine.pool_next(&it) {
-		if !loco.active do continue
+		if !loco.enabled || !loco.active || !engine.transform_active_in_hierarchy(loco.owner) do continue
+		_loco_ensure_runtime_poses(loco)
 		loco_dt := engine.transform_dt(loco.owner, dt)
-		if loco_dt <= 1e-6 do continue
+		if math.is_nan(loco_dt) || math.is_inf(loco_dt, 0) || loco_dt <= 1e-6 do continue
 
 		// 1. Evaluate Intended Kinematic Target Pose
 		switch loco.mode {
@@ -102,9 +133,7 @@ procedural_locomotion_tick :: proc(dt: f32) {
 			loco.target_pose = loco.gait_state.current_pose
 
 		case .Custom:
-			if loco.preset != .Rest_Idle {
-				loco.target_pose = pose_preset_get(loco.preset)
-			}
+			loco.target_pose = pose_preset_get(loco.preset)
 		}
 
 		// 2. Head LookAt tracking
@@ -125,7 +154,7 @@ procedural_locomotion_tick :: proc(dt: f32) {
 			char_tw := engine.transform_world(loco.owner)
 			char_pos := char_tw.position
 			char_q := engine.quat_to_native(char_tw.rotation)
-			_, ry, _ := linalg.euler_angles_from_quaternion(char_q, .YXZ)
+			ry, _, _ := linalg.euler_angles_from_quaternion(char_q, .YXZ)
 			char_yaw := ry
 
 			stiff := loco.stiffness > 0 ? loco.stiffness : 180.0

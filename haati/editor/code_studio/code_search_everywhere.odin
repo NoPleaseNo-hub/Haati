@@ -74,6 +74,7 @@ _Search_Everywhere_State :: struct {
 	active_tab:      Search_Everywhere_Tab,
 	query_buf:       [128]byte,
 	selected_idx:    int,
+	hovered_idx:     int,
 	last_shift_sec:  f64,
 	prev_shift_down: bool,
 	pending_command: string,
@@ -87,6 +88,7 @@ open_search_everywhere :: proc(initial_tab: Search_Everywhere_Tab = .All) {
 	_se_st.just_opened  = true
 	_se_st.active_tab   = initial_tab
 	_se_st.selected_idx = 0
+	_se_st.hovered_idx  = -1
 }
 
 // Detects Double-Shift (`<= 320 ms`) or `Ctrl+T` inside Code Studio.
@@ -115,6 +117,7 @@ poll_search_everywhere_shortcut :: proc(has_focus: bool) {
 }
 
 _SE_COMMAND_SPECS := [?][3]string{
+	{"Go to Definition",             "Ctrl+B",          "cmd:goto_def"},
 	{"Format Document",              "Shift+Alt+F",     "cmd:format"},
 	{"Semantic Rename Symbol",       "Shift+F6",        "cmd:rename"},
 	{"Find All References",          "Shift+F12",       "cmd:find_refs"},
@@ -190,7 +193,7 @@ query_search_everywhere_hits :: proc(
 	if tab == .All || tab == .Symbols {
 		if _studio.active_tab >= 0 && _studio.active_tab < len(_studio.tabs) {
 			act := &_studio.tabs[_studio.active_tab]
-			for sym in _get_cached_outline_symbols(_c_buf_string(act.buf)) {
+			for sym in _get_cached_outline_symbols_for_buf(act.buf, &_studio.ide) {
 				kind_str := fmt.tprintf("%v", sym.kind)
 				if ok_m, sc := rank(&pq, sym.name, kind_str); ok_m {
 					append(&out, Search_Everywhere_Hit{
@@ -240,6 +243,36 @@ consume_search_everywhere_command :: proc(allocator := context.temp_allocator) -
 	return out
 }
 
+@(private = "file")
+_se_hit_tooltip_doc :: proc(h: Search_Everywhere_Hit) -> string {
+	switch h.kind {
+	case .Symbols:
+		pkg_a := ""
+		sym_n := strings.trim_space(h.title)
+		if dot := strings.last_index_byte(sym_n, '.'); dot > 0 && dot + 1 < len(sym_n) {
+			pkg_a = sym_n[:dot]
+			sym_n = sym_n[dot + 1:]
+		}
+		sym_n = strings.trim_suffix(sym_n, "()")
+		sym_n = strings.trim_suffix(sym_n, "(")
+		if ent, ok := engine.proc_catalog_find_entry(pkg_a, sym_n, context.temp_allocator); ok {
+			if ent.doc != "" {
+				return fmt.tprintf("%s\n[%s:%d]\n\n%s", ent.sig, ent.rel_file, ent.line, ent.doc)
+			}
+			return fmt.tprintf("%s\n[%s:%d]", ent.sig, ent.rel_file, ent.line)
+		}
+		if tdoc := engine.proc_catalog_format_type_doc(h.title, context.temp_allocator); tdoc != "" {
+			return tdoc
+		}
+		return fmt.tprintf("%s — %s", h.title, h.subtitle)
+	case .Files, .Blueprints:
+		return h.line > 0 ? fmt.tprintf("%s:%d", h.action, h.line) : h.action
+	case .Commands, .All:
+		return fmt.tprintf("%s — %s", h.title, h.subtitle)
+	}
+	return ""
+}
+
 draw_search_everywhere_modal :: proc() {
 	if !_se_st.open do return
 	p := thm.palette()
@@ -274,9 +307,10 @@ draw_search_everywhere_modal :: proc() {
 		enter_hit := im.InputTextWithHint("##se_q", "Search files, procs, blueprints, commands...", cstring(raw_data(_se_st.query_buf[:])), len(_se_st.query_buf), {.EnterReturnsTrue})
 		q := _c_buf_string(_se_st.query_buf[:])
 		hits := query_search_everywhere_hits(q, _se_st.active_tab, context.temp_allocator)
+		nav_moved := false
 		if len(hits) > 0 {
-			if im.IsKeyPressed(.DownArrow, true) do _se_st.selected_idx = (_se_st.selected_idx + 1) % len(hits)
-			if im.IsKeyPressed(.UpArrow, true)   do _se_st.selected_idx = (_se_st.selected_idx + len(hits) - 1) % len(hits)
+			if im.IsKeyPressed(.DownArrow, true) { _se_st.selected_idx = (_se_st.selected_idx + 1) % len(hits); nav_moved = true }
+			if im.IsKeyPressed(.UpArrow, true)   { _se_st.selected_idx = (_se_st.selected_idx + len(hits) - 1) % len(hits); nav_moved = true }
 			_se_st.selected_idx = clamp(_se_st.selected_idx, 0, len(hits) - 1)
 		}
 
@@ -288,22 +322,44 @@ draw_search_everywhere_modal :: proc() {
 			if len(hits) == 0 {
 				im.TextDisabledUnformatted("No matching items.")
 			}
+			widgets.focus_list_begin()
+			next_se_hov := -1
 			for h, hi in hits {
 				tag := "SYM"
 				col := p.accent
+				ic: cstring = icons.ICON_MD_FUNCTIONS
 				switch h.kind {
-				case .Files:      tag = "FILE"; col = p.status_info
-				case .Symbols:    tag = "SYM";  col = p.accent
-				case .Blueprints: tag = "BP";   col = thm.studio_pin_color(.Delegate)
-				case .Commands:   tag = "CMD";  col = p.status_warning
+				case .Files:      tag = "FILE"; col = p.status_info;               ic = icons.ICON_MD_DESCRIPTION
+				case .Symbols:    tag = "SYM";  col = p.accent;                    ic = icons.ICON_MD_FUNCTIONS
+				case .Blueprints: tag = "BP";   col = thm.studio_pin_color(.Delegate); ic = icons.ICON_MD_ACCOUNT_TREE
+				case .Commands:   tag = "CMD";  col = p.status_warning;            ic = icons.ICON_MD_BOLT
 				case .All:
 				}
-				widgets.text_coloredf(col, "[%s]", tag)
-				im.SameLine(0, 6)
-				if im.Selectable(fmt.ctprintf("%s   — %s##se_hit_%d", h.title, h.subtitle, hi), hi == _se_st.selected_idx) {
+				row_res := widgets.focus_list_row(widgets.Focus_List_Row_Opts{
+					id           = fmt.ctprintf("##se_hit_%d", hi),
+					label        = h.title,
+					icon         = ic,
+					badge_text   = tag,
+					badge_color  = col,
+					subtitle     = h.subtitle,
+					accent_color = col,
+					selected     = hi == _se_st.selected_idx,
+					row_height   = 26.0,
+					scroll_into  = nav_moved,
+					tooltip_doc  = (hi == _se_st.hovered_idx) ? _se_hit_tooltip_doc(h) : "",
+				})
+				if row_res.hovered {
+					next_se_hov = hi
+					if !nav_moved {
+						_se_st.selected_idx = hi
+					}
+				}
+				if row_res.clicked {
 					chosen = hi
 				}
 			}
+			_se_st.hovered_idx = next_se_hov
+			widgets.focus_list_end()
 		}
 		im.EndChild()
 
@@ -346,15 +402,85 @@ CodeLens_Badge :: struct {
 	is_bp:     bool,
 }
 
-compute_eol_codelens_badges :: proc(src: string, allocator := context.temp_allocator) -> map[int]CodeLens_Badge {
+compute_eol_codelens_badges :: proc(src: string, allocator := context.temp_allocator, active_file: string = "") -> map[int]CodeLens_Badge {
 	out := make(map[int]CodeLens_Badge, 8, allocator)
 	syms := extract_odin_outline_symbols(src, context.temp_allocator)
+	if len(syms) == 0 do return out
+
+	// Single O(N) tokenization pass for all bare identifier occurrences + Blueprint/delegate callback strings
+	// (replaces O(P * N) per-proc re-tokenization!)
+	tokens := _tokenize_code_tokens(src, "codelens.odin", context.temp_allocator)
+	ident_counts := make(map[string]int, len(syms) * 2 + 16, context.temp_allocator)
+	for tok, ti in tokens {
+		if tok.kind != .Ident do continue
+		if ti > 0 && tokens[ti - 1].kind == .Period do continue
+		ident_counts[tok.text] = ident_counts[tok.text] + 1
+	}
+
+	// Count package-sibling call sites in the same directory (runs on IronLane background thread, 0 ms UI cost!)
+	if active_file != "" {
+		pkg_dir := filepath.dir(active_file)
+		if pkg_dir != "" && os.is_dir(pkg_dir) {
+			proc_names := make(map[string]bool, len(syms) + 4, context.temp_allocator)
+			for sy in syms {
+				if sy.kind == .Proc || sy.kind == .Hot_Proc {
+					proc_names[sy.name] = true
+				}
+			}
+			if len(proc_names) > 0 {
+				if dh, derr := os.open(pkg_dir); derr == nil {
+					defer os.close(dh)
+					if entries, rerr := os.read_dir(dh, -1, context.temp_allocator); rerr == nil {
+						for fi in entries {
+							if fi.type != .Regular || !strings.has_suffix(fi.name, ".odin") do continue
+							if strings.has_suffix(fi.name, "_mhgraph_generated.odin") do continue
+							full, _ := filepath.join({pkg_dir, fi.name}, context.temp_allocator)
+							if engine.paths_equal(full, active_file) do continue
+							if raw_sib, ferr := os.read_entire_file(full, context.temp_allocator); ferr == nil {
+								sib_toks := _tokenize_code_tokens(string(raw_sib), fi.name, context.temp_allocator)
+								for st, si in sib_toks {
+									if st.kind != .Ident do continue
+									if !(st.text in proc_names) do continue
+									if si > 0 && sib_toks[si - 1].kind == .Period do continue
+									ident_counts[st.text] = ident_counts[st.text] + 1
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	cbs := _collect_callback_string_tokens(tokens, context.temp_allocator)
+	cb_counts := make(map[string]int, len(cbs) + 4, context.temp_allocator)
+	for cb in cbs {
+		cb_counts[cb.proc_sym] = cb_counts[cb.proc_sym] + 1
+		if sep := strings.index(cb.proc_sym, "__proc_"); sep >= 0 {
+			short_nm := cb.proc_sym[sep + len("__proc_"):]
+			if short_nm != "" && short_nm != cb.proc_sym {
+				cb_counts[short_nm] = cb_counts[short_nm] + 1
+			}
+		}
+	}
+
+	src_lines := strings.split_lines(src, context.temp_allocator)
 	for sy in syms {
 		if sy.kind != .Proc && sy.kind != .Hot_Proc do continue
-		// Fast reference count across current buffer
-		_, cnt := replace_ident_tokens_in_range(src, sy.name, "__X__", 0, len(src), false, context.temp_allocator)
-		refs := max(cnt - 1, 0)
-		is_bp := strings.contains(src, "@(event") || strings.contains(src, "@(bp_node")
+		cnt     := ident_counts[sy.name]
+		cb_refs := cb_counts[sy.name]
+		refs    := max(cnt - 1, 0) + cb_refs
+		// Only inspect the proc's own leading attribute lines (up to 3 lines above `sy.line`), never whole `src`!
+		is_bp := false
+		start_l := max(sy.line - 4, 0)
+		end_l   := min(sy.line, len(src_lines))
+		for li := end_l - 1; li >= start_l; li -= 1 {
+			tln := strings.trim_space(src_lines[li])
+			if li < sy.line - 1 && tln != "" && !strings.has_prefix(tln, "@") && !strings.has_prefix(tln, "//") do break
+			if strings.contains(tln, "@(event") || strings.contains(tln, "@(bp_node") || strings.contains(tln, "@(hot_proc") || strings.contains(tln, "@(hot_event") {
+				is_bp = true
+				break
+			}
+		}
 		txt := is_bp \
 			? fmt.aprintf("%d ref(s)  [Blueprint]", refs, allocator = allocator) \
 			: fmt.aprintf("%d ref(s)", refs, allocator = allocator)

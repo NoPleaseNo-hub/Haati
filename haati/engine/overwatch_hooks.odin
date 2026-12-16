@@ -18,6 +18,7 @@ package engine
 import "base:intrinsics"
 import "core:fmt"
 import "core:os"
+import "core:sync"
 import "core:time"
 import "crash_journal"
 import ow "overwatch_ipc"
@@ -37,6 +38,10 @@ g_overwatch_state_sync_hook:    proc(active: bool, out_dir: ^string, thresh_ms: 
 
 @(private = "file")
 _ow_hooks: Overwatch_Hook_VTable
+@(private = "file")
+_ow_mu: sync.RW_Mutex
+@(private = "file")
+_ow_event_mu: sync.Mutex
 
 @(private = "file")
 _ow_state: struct {
@@ -79,7 +84,7 @@ _bb_state: struct {
 
 @(optimization_mode = "favor_size")
 overwatch_hooks_extended :: #force_inline proc "contextless" () -> bool {
-	return intrinsics.atomic_load_explicit(&g_overwatch_hooks_extended, .Relaxed)
+	return intrinsics.atomic_load_explicit(&g_overwatch_hooks_extended, .Acquire)
 }
 
 @(optimization_mode = "favor_size")
@@ -139,7 +144,7 @@ overwatch_extend_hooks :: proc(shm_name := "", output_dir := "logs/overwatch", a
 	blk.header.inflight_phase        = u32(ow.Overwatch_Phase.Idle)
 	ow.write_fixed_str(blk.header.output_dir[:], output_dir != "" ? output_dir : "logs/overwatch")
 	ow.write_fixed_str(blk.header.inflight_context[:], "Hooks Extended")
-	intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, now_ns, .Release)
+	intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.tick_now()._nsec, .Release)
 	intrinsics.atomic_store_explicit(&blk.header.hooks_extended, true, .Release)
 
 	_ow_state.mapping            = mapping
@@ -172,15 +177,20 @@ overwatch_extend_hooks :: proc(shm_name := "", output_dir := "logs/overwatch", a
 overwatch_retract_hooks :: proc(reason := "User stopped recording") {
 	if !overwatch_hooks_extended() do return
 
-	// 1. Disarm fast-path guard FIRST so all hook sites immediately become no-ops
+	// 1. Disarm fast-path guard FIRST, then acquire exclusive `_ow_mu` so in-flight
+	//    writers finish before unmapping SHM.
 	intrinsics.atomic_store_explicit(&g_overwatch_hooks_extended, false, .Release)
+	sync.rw_mutex_lock(&_ow_mu)
+	defer sync.rw_mutex_unlock(&_ow_mu)
 	_ow_hooks = {}
 
 	// 2. Push final lifecycle event and mark `hooks_extended = false` + `stop_requested = true`
 	//    so `MoonHug_Overwatch.exe` drains any remaining buffered samples and finalizes cleanly!
 	if blk := _ow_state.mapping.block; blk != nil {
 		elapsed_ms := time.duration_milliseconds(time.tick_since(_ow_state.session_start_tick))
+		sync.mutex_lock(&_ow_event_mu)
 		ow.push_event(blk, _ow_state.frame_number, elapsed_ms, .Session_Lifecycle, .Idle, 0, "Overwatch", reason)
+		sync.mutex_unlock(&_ow_event_mu)
 		intrinsics.atomic_store_explicit(&blk.header.hooks_extended, false, .Release)
 		intrinsics.atomic_store_explicit(&blk.header.stop_requested, true, .Release)
 	}
@@ -208,7 +218,7 @@ overwatch_frame_begin :: #force_inline proc() {
 		_bb_state.accum_present_ms = 0
 		_bb_state.max_render_ms    = 0
 		_bb_state.max_render_phase = .Scene_3D_View
-		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.now()._nsec, .Release)
+		intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.tick_now()._nsec, .Release)
 	}
 
 	if !ext do return
@@ -222,7 +232,7 @@ overwatch_frame_begin :: #force_inline proc() {
 	_ow_state.max_render_phase = .Scene_3D_View
 	_ow_state.frame_raycasts   = 0
 	if blk := _ow_state.mapping.block; blk != nil {
-		intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.now()._nsec, .Release)
+		intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.tick_now()._nsec, .Release)
 		if bool(intrinsics.atomic_load_explicit(&blk.header.marker_requested, .Acquire)) {
 			intrinsics.atomic_store_explicit(&blk.header.marker_requested, false, .Release)
 			overwatch_record_event(.Bookmark, "Bookmark", "Manual marker dropped from Overwatch Recorder UI")
@@ -346,9 +356,14 @@ _impl_phase_end :: proc(phase: ow.Overwatch_Phase) {
 
 @(private = "file")
 _impl_event :: proc(kind: ow.Overwatch_Event_Kind, category: string, detail: string, duration_ms: f32) {
+	sync.rw_mutex_shared_lock(&_ow_mu)
+	defer sync.rw_mutex_shared_unlock(&_ow_mu)
+	if !overwatch_hooks_extended() do return
 	blk := _ow_state.mapping.block
 	if blk == nil do return
 
+	sync.mutex_lock(&_ow_event_mu)
+	defer sync.mutex_unlock(&_ow_event_mu)
 	if kind != .Frame_Spike && kind != .Session_Lifecycle {
 		n := min(len(detail), len(_ow_state.last_action_buf))
 		copy(_ow_state.last_action_buf[:n], transmute([]u8)detail[:n])
@@ -460,7 +475,7 @@ _impl_frame_end :: proc(dt_sec: f32, sim_active: bool) {
 		ow.push_event(blk, _ow_state.frame_number, elapsed_ms, .Frame_Spike, culprit, dt_ms, "Frame Spike", spike_msg)
 	}
 
-	intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.now()._nsec, .Release)
+	intrinsics.atomic_store_explicit(&blk.header.engine_heartbeat_ns, time.tick_now()._nsec, .Release)
 }
 
 // =============================================================================
@@ -541,5 +556,5 @@ _wd_bb_frame_end :: proc(vh: ^ow.Wolf_Guard_Vault_Header, dt_sec: f32, sim_activ
 	if dt_ms >= 16.6667 do flags |= ow.OW_FLAG_SPIKE_WARN
 	if dt_ms >= 33.3333 do flags |= ow.OW_FLAG_SPIKE_SEVERE
 	ow.wd_push_blackbox_frame(vh, fnum, dt_ms, culprit, flags)
-	intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.now()._nsec, .Release)
+	intrinsics.atomic_store_explicit(&vh.heartbeat_ns, time.tick_now()._nsec, .Release)
 }

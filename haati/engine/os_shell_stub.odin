@@ -21,3 +21,5 @@ os_reveal_in_os :: proc(path: string) -> bool {
 	fmt.printf("[Engine] Show in file manager: not implemented on this OS (%s)\n", path)
 	return false
 }
+
+os_shift_key_held :: proc() -> bool { return false }

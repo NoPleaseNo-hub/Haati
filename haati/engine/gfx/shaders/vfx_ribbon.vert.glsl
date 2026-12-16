@@ -66,7 +66,9 @@ void main() {
     vec3 tan_dir = n_b.pos_width.xyz - n_a.pos_width.xyz;
     float tan_len = length(tan_dir);
     vec3 T = tan_len > 1e-4 ? (tan_dir / tan_len) : vec3(0.0, 1.0, 0.0);
-    vec3 V = normalize(cam_pos_blend.xyz - p0);
+    vec3 to_cam_v = cam_pos_blend.xyz - p0;
+    float tc2 = dot(to_cam_v, to_cam_v);
+    vec3 V = tc2 > 1e-8 ? (to_cam_v * inversesqrt(tc2)) : vec3(0.0, 0.0, 1.0);
     vec3 right = cross(V, T);
     float rlen = length(right);
     right = rlen > 1e-4 ? (right / rlen) : vec3(1.0, 0.0, 0.0);
@@ -80,6 +82,7 @@ void main() {
     gl_Position = view_proj * vec4(world_pos, 1.0);
     frag_uv = vec2(u_global, side * 0.5 + 0.5);
     vec3 rgb = mix(n_a.col_age.rgb, n_b.col_age.rgb, along);
-    frag_color = vec4(rgb, taper);
+    float col_a = clamp(mix(n_a.col_age.a, n_b.col_age.a, along), 0.0, 1.0);
+    frag_color = vec4(rgb, taper * col_a);
     frag_world_pos = world_pos;
 }

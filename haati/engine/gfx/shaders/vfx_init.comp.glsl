@@ -22,7 +22,10 @@ void main() {
         particles[idx].pos_age  = vec4(0.0, -1000.0, 0.0, -1.0);
         particles[idx].vel_life = vec4(0.0);
         particles[idx].col      = vec4(0.0);
-        particles[idx].aux      = vec4(0.0);
+        particles[idx].size     = 0.0;
+        particles[idx].rot_slot = 0u;
+        particles[idx].heat     = 0.0;
+        particles[idx].meta     = 0u;
         dead_stack[idx] = (params.x - 1u) - idx;
     }
     if (idx < params.y) {
@@ -48,12 +51,13 @@ void main() {
         ctr.telemetry_p2p_pairs      = 0u;
         ctr.telemetry_hash_overflows = 0u;
         ctr.telemetry_hash_inserts   = 0u;
-        ctr.pad0                     = 0u;
+        ctr.draw_liquid              = 0u;
         for (uint r = 0u; r < VFX_MAX_RIBBONS; ++r) {
             ctr.ribbon_add_list[r]   = 0u;
             ctr.ribbon_alpha_list[r] = 0u;
             ctr.ribbon_head[r]       = 0u;
             ctr.ribbon_len[r]        = 0u;
+            ctr.ribbon_owner[r]      = 0xFFFFFFFFu;
         }
         for (uint k = 0u; k < 4u; ++k) {
             indirect.disp_sim[k]          = 0u;
@@ -63,6 +67,7 @@ void main() {
             indirect.draw_smoke_alpha[k]  = 0u;
             indirect.draw_ribbon_add[k]   = 0u;
             indirect.draw_ribbon_alpha[k] = 0u;
+            indirect.draw_liquid[k]       = 0u;
         }
         indirect.disp_sim[1] = 1u;
         indirect.disp_sim[2] = 1u;

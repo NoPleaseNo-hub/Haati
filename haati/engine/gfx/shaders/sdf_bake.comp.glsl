@@ -9,7 +9,7 @@
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 struct SDF_OBB {
-    vec4 center_pad;   // xyz = world center
+    vec4 center_pad;   // xyz = world center, w = shape_kind (0 = OBB box, 1 = ellipsoid/sphere)
     vec4 axis_x_hx;    // xyz = unit local X axis, w = half-extent X
     vec4 axis_y_hy;    // xyz = unit local Y axis, w = half-extent Y
     vec4 axis_z_hz;    // xyz = unit local Z axis, w = half-extent Z
@@ -49,6 +49,29 @@ float sd_obb_n(vec3 p, SDF_OBB b, out vec3 out_n) {
         dot(rel, b.axis_z_hz.xyz)
     );
     vec3 half_ext = max(vec3(b.axis_x_hx.w, b.axis_y_hy.w, b.axis_z_hz.w), vec3(0.02));
+    if (b.center_pad.w > 0.5) {
+        if (abs(half_ext.x - half_ext.y) < 1e-3 && abs(half_ext.x - half_ext.z) < 1e-3) {
+            float ql = length(q);
+            vec3 ln = ql > 1e-6 ? (q / ql) : vec3(0.0, 1.0, 0.0);
+            vec3 wn = b.axis_x_hx.xyz * ln.x + b.axis_y_hy.xyz * ln.y + b.axis_z_hz.xyz * ln.z;
+            float l2 = dot(wn, wn);
+            out_n = l2 > 1e-8 ? wn * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+            return ql - half_ext.x;
+        }
+        vec3 qn = q / half_ext;
+        vec3 qg = qn / half_ext;
+        float k0 = length(qn);
+        float k1 = length(qg);
+        if (k0 <= 1e-6 || k1 <= 1e-6) {
+            out_n = vec3(0.0, 1.0, 0.0);
+            return -min(half_ext.x, min(half_ext.y, half_ext.z));
+        }
+        vec3 ln = qg / k1;
+        vec3 wn = b.axis_x_hx.xyz * ln.x + b.axis_y_hy.xyz * ln.y + b.axis_z_hz.xyz * ln.z;
+        float l2 = dot(wn, wn);
+        out_n = l2 > 1e-8 ? wn * inversesqrt(l2) : vec3(0.0, 1.0, 0.0);
+        return k0 * (k0 - 1.0) / k1;
+    }
     vec3 d = abs(q) - half_ext;
     vec3 ln;
     float max_d = max(d.x, max(d.y, d.z));
@@ -89,7 +112,7 @@ float eval_point_sdf_shadow(vec3 p, uint n_obb, uint n_hull, uint max_planes, ui
         if (aabb_d >= best) continue;
         uint first_p = uint(max(h.aabb_min_first.w + 0.5, 0.0));
         uint cnt_p   = uint(max(h.aabb_max_count.w + 0.5, 0.0));
-        if (cnt_p == 0u || first_p + cnt_p > max_planes) {
+        if (cnt_p == 0u || first_p > max_planes || cnt_p > max_planes - first_p) {
             best = min(best, aabb_d);
             continue;
         }
@@ -142,7 +165,7 @@ void main() {
 
         uint first_p = uint(max(h.aabb_min_first.w + 0.5, 0.0));
         uint cnt_p   = uint(max(h.aabb_max_count.w + 0.5, 0.0));
-        if (cnt_p == 0u || first_p + cnt_p > max_planes) {
+        if (cnt_p == 0u || first_p > max_planes || cnt_p > max_planes - first_p) {
             if (aabb_d < best_d) {
                 best_d = aabb_d;
                 best_albedo = h.albedo_rough.rgb;
@@ -160,8 +183,11 @@ void main() {
                 hull_n = pl.xyz;
             }
         }
-        if (hull_d < best_d) {
-            best_d = hull_d;
+        // Outside the convex hull (`hull_d > 0`), combine with the exact Euclidean AABB distance
+        // so axis-aligned CSG box corners use true Euclidean distance instead of L-infinity squares!
+        float eff_hull_d = (hull_d > 0.0) ? max(hull_d, aabb_d) : hull_d;
+        if (eff_hull_d < best_d) {
+            best_d = eff_hull_d;
             best_n = hull_n;
             best_albedo = h.albedo_rough.rgb;
             best_emissive = h.emissive_pow.rgb;
@@ -185,7 +211,7 @@ void main() {
     // Directional Air-Side Surface Radiance + World Normal Volume:
     // Strictly fills only exterior air-side voxels near real surfaces; 14-step adaptive sphere-trace
     // sun shadow guarantees 0.25m-0.40m walls/roofs never get skipped by shadow step gaps.
-    vec4 rad_out  = vec4(max(best_emissive, vec3(0.0)), 0.0);
+    vec4 rad_out  = vec4(min(max(best_emissive, vec3(0.0)), vec3(65000.0)), 0.0);
     vec4 norm_out = vec4(0.5, 1.0, 0.5, 0.0);
     if (best_d > 0.002 && best_d < origin_step.w * 1.25) {
         float sh_bias = min(origin_step.w * 0.45, 0.15);
@@ -211,9 +237,10 @@ void main() {
                 }
             }
         }
-        vec3 direct_lit = best_albedo * (sun_col_amb.rgb * ndotl * sun_vis + sky_col_pad.rgb * sun_col_amb.w);
+        const float INV_PI = 0.318309886;
+        vec3 direct_lit = (best_albedo * INV_PI) * (sun_col_amb.rgb * (ndotl * sun_vis)) + best_albedo * (sky_col_pad.rgb * sun_col_amb.w);
         vec3 rad = direct_lit + best_emissive * 0.30;
-        rad_out  = vec4(max(rad, vec3(0.0)), 1.0);
+        rad_out  = vec4(min(max(rad, vec3(0.0)), vec3(65000.0)), 1.0);
         norm_out = vec4(best_n * 0.5 + 0.5, 1.0);
     }
     imageStore(u_rad_out, ivec3(gid), rad_out);

@@ -11,10 +11,12 @@ package editor
 //    crash (`EXCEPTION_ACCESS_VIOLATION`) or infinite-loop freeze is captured
 //    alongside "What You Did" and per-phase frame spikes!
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:os"
 import "core:path/filepath"
+import "core:strings"
 import im "haati:external/odin-imgui"
 import "../engine"
 import "../engine/log"
@@ -29,7 +31,7 @@ import "widgets"
 @(private = "file")
 _ow_ctrl: struct {
 	hooks_installed:    bool,
-	proc_handle:        os.Process,
+	proc_handle:        engine.BG_Process,
 	has_proc_handle:    bool,
 	attached_guardian:  bool,
 	last_sel_handle:    engine.Transform_Handle,
@@ -38,6 +40,61 @@ _ow_ctrl: struct {
 	last_moving_window: bool,
 	last_drag_drop:     bool,
 	started_grace_sec:  f32,
+	// Non-blocking fallback build state for Haati_Overwatch.exe
+	building_ow:        bool,
+	build_bp:           engine.BG_Process,
+	pending_bin_abs:    string,
+	pending_shm_name:   string,
+	pending_repo_root:  string,
+	pending_headless:   bool,
+}
+
+@(private = "file")
+_ow_clear_pending_build :: proc() {
+	alloc := runtime.default_allocator()
+	if _ow_ctrl.building_ow {
+		engine.bg_process_kill(&_ow_ctrl.build_bp)
+		_ow_ctrl.building_ow = false
+	}
+	if _ow_ctrl.pending_bin_abs != "" {
+		delete(_ow_ctrl.pending_bin_abs, alloc)
+		_ow_ctrl.pending_bin_abs = ""
+	}
+	if _ow_ctrl.pending_shm_name != "" {
+		delete(_ow_ctrl.pending_shm_name, alloc)
+		_ow_ctrl.pending_shm_name = ""
+	}
+	if _ow_ctrl.pending_repo_root != "" {
+		delete(_ow_ctrl.pending_repo_root, alloc)
+		_ow_ctrl.pending_repo_root = ""
+	}
+	_ow_ctrl.pending_headless = false
+}
+
+@(private = "file")
+_ow_spawn_external_recorder :: proc(bin_abs, shm_name, repo_root: string, headless: bool) -> bool {
+	cmd := make([dynamic]string, 0, 5, context.temp_allocator)
+	append(&cmd, bin_abs)
+	append(&cmd, fmt.tprintf("--shm=%s", shm_name))
+	append(&cmd, fmt.tprintf("--pid=%d", os.get_pid()))
+	append(&cmd, fmt.tprintf("--repo=%s", repo_root))
+	if headless do append(&cmd, "--headless")
+
+	p, started := engine.bg_process_start_to_file(repo_root, cmd[:])
+	if !started {
+		log.errorf("[Overwatch] Failed to launch external recorder %s — retracting hooks", bin_abs)
+		overwatch_recorder_stop("Failed to spawn external recorder")
+		return false
+	}
+
+	if _ow_ctrl.has_proc_handle {
+		engine.bg_process_detach(&_ow_ctrl.proc_handle)
+		_ow_ctrl.has_proc_handle = false
+	}
+	_ow_ctrl.proc_handle     = p
+	_ow_ctrl.has_proc_handle = true
+	log.infof("[Overwatch] Out-of-process Flight Recorder started (SHM: %s) — Engine hooks EXTENDED", shm_name)
+	return true
 }
 
 @(private = "file")
@@ -116,39 +173,30 @@ overwatch_recorder_start :: proc(headless := false) -> bool {
 
 	if !os.exists(bin_abs) {
 		odin_exe := engine.resolve_odin_binary(context.temp_allocator)
-		if bp, started := engine.bg_process_start_to_file(repo_root, {odin_exe, "run", "tools/haati", "--", "overwatch"}); started {
-			_, _ = engine.bg_process_wait(&bp, 30000)
+		odin_env := engine.env_with_bundled_odin_root(nil, context.temp_allocator)
+		bp, started := engine.bg_process_start_to_file(repo_root, {odin_exe, "run", "tools/haati", "--", "overwatch"}, odin_env)
+		if !started {
+			log.error("[Overwatch] Failed to start background build for Haati_Overwatch — retracting hooks")
+			overwatch_recorder_stop("Failed to build external recorder")
+			return false
 		}
+		alloc := runtime.default_allocator()
+		_ow_clear_pending_build()
+		_ow_ctrl.building_ow       = true
+		_ow_ctrl.build_bp          = bp
+		_ow_ctrl.pending_bin_abs   = strings.clone(bin_abs, alloc)
+		_ow_ctrl.pending_shm_name  = strings.clone(shm_name, alloc)
+		_ow_ctrl.pending_repo_root = strings.clone(repo_root, alloc)
+		_ow_ctrl.pending_headless  = headless
+		log.info("[Overwatch] Building Haati_Overwatch asynchronously in background — hooks EXTENDED")
+		return true
 	}
 
-	cmd := make([dynamic]string, 0, 5, context.temp_allocator)
-	append(&cmd, bin_abs)
-	append(&cmd, fmt.tprintf("--shm=%s", shm_name))
-	append(&cmd, fmt.tprintf("--pid=%d", os.get_pid()))
-	append(&cmd, fmt.tprintf("--repo=%s", repo_root))
-	if headless do append(&cmd, "--headless")
-
-	p, perr := os.process_start(os.Process_Desc{
-		working_dir = repo_root,
-		command     = cmd[:],
-	})
-	if perr != nil {
-		log.errorf("[Overwatch] Failed to launch external recorder %s: %v — retracting hooks", bin_abs, perr)
-		overwatch_recorder_stop("Failed to spawn external recorder")
-		return false
-	}
-
-	if _ow_ctrl.has_proc_handle {
-		_, _ = os.process_wait(_ow_ctrl.proc_handle, 0)
-	}
-	_ow_ctrl.proc_handle     = p
-	_ow_ctrl.has_proc_handle = true
-
-	log.infof("[Overwatch] Out-of-process Flight Recorder started (SHM: %s) — Engine hooks EXTENDED", shm_name)
-	return true
+	return _ow_spawn_external_recorder(bin_abs, shm_name, repo_root, headless)
 }
 
 overwatch_recorder_stop :: proc(reason := "Stopped from Corner Island Button") {
+	_ow_clear_pending_build()
 	if engine.g_overwatch_state_sync_hook != nil {
 		engine.g_overwatch_state_sync_hook(false, &engine.g_overwatch_output_dir, &engine.g_overwatch_alert_threshold_ms)
 	}
@@ -164,17 +212,19 @@ overwatch_recorder_stop :: proc(reason := "Stopped from Corner Island Button") {
 	}
 
 	if _ow_ctrl.has_proc_handle {
-		if st, werr := os.process_wait(_ow_ctrl.proc_handle, 0); werr == nil && st.exited {
+		if exited, _ := engine.bg_process_poll(&_ow_ctrl.proc_handle); exited {
 			_ow_ctrl.has_proc_handle = false
 		}
 	}
 }
 
 overwatch_recorder_shutdown :: proc() {
+	_ow_clear_pending_build()
 	if engine.overwatch_hooks_extended() {
 		overwatch_recorder_stop("Editor clean shutdown")
-	} else if _ow_ctrl.has_proc_handle {
-		_, _ = os.process_wait(_ow_ctrl.proc_handle, 0)
+	}
+	if _ow_ctrl.has_proc_handle {
+		engine.bg_process_detach(&_ow_ctrl.proc_handle)
 		_ow_ctrl.has_proc_handle = false
 	}
 	if _ow_ctrl.hooks_installed {
@@ -187,6 +237,22 @@ overwatch_recorder_shutdown :: proc() {
 
 // Polled once per frame in `main.odin`: 1 predicted branch when stopped & disarmed!
 overwatch_recorder_tick :: proc(dt_sec: f32) {
+	if _ow_ctrl.building_ow {
+		if exited, exit_code := engine.bg_process_poll(&_ow_ctrl.build_bp); exited {
+			_ow_ctrl.building_ow = false
+			bin_abs   := strings.clone(_ow_ctrl.pending_bin_abs, context.temp_allocator)
+			shm_name  := strings.clone(_ow_ctrl.pending_shm_name, context.temp_allocator)
+			repo_root := strings.clone(_ow_ctrl.pending_repo_root, context.temp_allocator)
+			headless  := _ow_ctrl.pending_headless
+			_ow_clear_pending_build()
+			if exit_code == 0 && os.exists(bin_abs) && engine.overwatch_hooks_extended() {
+				_ = _ow_spawn_external_recorder(bin_abs, shm_name, repo_root, headless)
+			} else if engine.overwatch_hooks_extended() {
+				log.errorf("[Overwatch] Background build failed (exit=%d) — retracting hooks", exit_code)
+				overwatch_recorder_stop("Background build of Haati_Overwatch failed")
+			}
+		}
+	}
 	if !engine.overwatch_any_sink_active() do return
 
 	if engine.overwatch_hooks_extended() {

@@ -39,6 +39,7 @@ preview_world_begin :: proc() -> ^engine.World {
 		_pvw_world = new(engine.World)
 		engine.w_init(_pvw_world)
 	}
+	engine.ctx_set_preview_world(_pvw_world)
 	uc.world = _pvw_world
 	_pvw_prev_active = engine.sm_scene_get_active()
 	engine.sm_scene_set_active(nil)

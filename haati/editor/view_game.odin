@@ -198,13 +198,21 @@ game_view_should_render_rt :: proc(w, h: i32) -> bool {
 		return _game_vis_cache.frame_will_render
 	}
 
+	rt_w := w
+	rt_h := h
+	if rt_w > MAX_GAME_RT_DIM || rt_h > MAX_GAME_RT_DIM {
+		s := min(f32(MAX_GAME_RT_DIM) / f32(rt_w), f32(MAX_GAME_RT_DIM) / f32(rt_h))
+		rt_w = max(i32(f32(rt_w) * s), 1)
+		rt_h = max(i32(f32(rt_h) * s), 1)
+	}
+
 	must_flush := mcp_bridge_has_pending_work() ||
 	              (sim_is_active() && game_view_focused) ||
 	              ((game_view_focused || game_window_focused || _game_view_hovered) && im.IsAnyItemActive()) ||
 	              !_game_vis_cache.valid ||
 	              game_rt == nil ||
-	              game_rt.width != w ||
-	              game_rt.height != h
+	              game_rt.width != rt_w ||
+	              game_rt.height != rt_h
 
 	continuous_live := sim_is_active() ||
 	                   engine.gpu_vfx_has_active_work() ||
@@ -246,8 +254,17 @@ game_view_should_render_rt :: proc(w, h: i32) -> bool {
 	kh = mix(kh, u64(engine.debug_print_hud_total_count()))
 
 	now_ns := sdl.GetTicksNS()
+	is_unfocused := !game_view_focused && !game_window_focused && !_game_view_hovered
+	mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
+	size_or_flush := must_flush || w != _game_vis_cache.last_w || h != _game_vis_cache.last_h || !_game_vis_cache.valid
+	// During Play Mode (`sim_is_active()`), transforms mutate every tick (`kh != last_key`).
+	// Respect BOTH `Strict_Idle` (stay frozen when unfocused unless resized/flushed) and `Smart_30Hz`
+	// BEFORE letting routine key changes bypass throttling!
+	throttled_unfocused := sim_is_active() && is_unfocused && (
+		mode == .Strict_Idle ||
+		(mode == .Smart_30Hz && _game_vis_cache.last_render_ns != 0 && (now_ns - _game_vis_cache.last_render_ns) < 33_333_333))
 	should := false
-	if must_flush || kh != _game_vis_cache.last_key || w != _game_vis_cache.last_w || h != _game_vis_cache.last_h {
+	if size_or_flush || (kh != _game_vis_cache.last_key && !throttled_unfocused) {
 		_game_vis_cache.last_key       = kh
 		_game_vis_cache.last_w         = w
 		_game_vis_cache.last_h         = h
@@ -256,13 +273,12 @@ game_view_should_render_rt :: proc(w, h: i32) -> bool {
 		_game_vis_cache.settle_frames  = 2
 		should = true
 	} else if continuous_live {
-		is_unfocused := !game_view_focused && !game_window_focused && !_game_view_hovered
-		mode := editor_visuals.Viewport_Unfocused_Mode(editor_defaults.viewport_unfocused_mode)
 		if !is_unfocused || mode == .Always_Live {
 			_game_vis_cache.last_render_ns = now_ns
 			should = true
 		} else if mode == .Smart_30Hz {
 			if _game_vis_cache.last_render_ns == 0 || now_ns - _game_vis_cache.last_render_ns >= 33_333_333 {
+				_game_vis_cache.last_key       = kh
 				_game_vis_cache.last_render_ns = now_ns
 				should = true
 			}
@@ -469,7 +485,7 @@ draw_game_view :: proc() {
 
 			img_hovered := im.IsItemHovered()
 
-			// Draw registered in-game overlays (e.g. Void QuickMenu & Developer Console)
+			// Draw registered in-game overlays (e.g. QuickMenu & Developer Console)
 			engine.game_view_overlay_draw(
 				{img_min.x, img_min.y},
 				{img_max.x, img_max.y},
@@ -504,6 +520,13 @@ draw_game_view :: proc() {
 		_game_view_hovered = false
 	}
 	im.End()
+}
+
+// Packs pure `[3]u8` RGB + time-fade alpha directly into Dear ImGui's native little-endian ABGR `u32` (zero float round-trip!).
+@(private = "file")
+_pack_rgb_u8_alpha :: #force_inline proc(rgb: [3]u8, alpha_norm: f32) -> u32 {
+	a := u32(clamp(alpha_norm, f32(0.0), f32(1.0)) * 255.0 + 0.5)
+	return u32(rgb[0]) | (u32(rgb[1]) << 8) | (u32(rgb[2]) << 16) | (a << 24)
 }
 
 // Draws queued `engine.print_screen` / Blueprint `Print String` lines in a non-overlapping,
@@ -559,12 +582,11 @@ draw_debug_print_hud_overlay :: proc(dl: ^im.DrawList, img_min, img_max: im.Vec2
 			break
 		}
 
-		fade := clamp(e.remaining / 0.35, f32(0.0), f32(1.0))
-		alpha := fade * clamp(e.color[3] > 0 ? e.color[3] : f32(1.0), f32(0.0), f32(1.0))
-		bg_col     := im.GetColorU32ImVec4(im.Vec4{0.05, 0.07, 0.11, 0.78 * fade})
-		border_col := im.GetColorU32ImVec4(im.Vec4{e.color[0], e.color[1], e.color[2], 0.35 * fade})
-		stripe_col := im.GetColorU32ImVec4(im.Vec4{e.color[0], e.color[1], e.color[2], 0.92 * fade})
-		fg_col     := im.GetColorU32ImVec4(im.Vec4{e.color[0], e.color[1], e.color[2], alpha})
+		fade       := clamp(e.remaining / 0.35, f32(0.0), f32(1.0))
+		bg_col     := _pack_rgb_u8_alpha({13, 18, 28}, 0.78 * fade)
+		border_col := _pack_rgb_u8_alpha(e.color, 0.35 * fade)
+		stripe_col := _pack_rgb_u8_alpha(e.color, 0.92 * fade)
+		fg_col     := _pack_rgb_u8_alpha(e.color, fade)
 
 		r_min := im.Vec2{x, y}
 		r_max := im.Vec2{x + card_w, y + card_h}
@@ -640,10 +662,9 @@ draw_debug_print_3d_overlay :: proc(dl: ^im.DrawList, v: engine.Render_View, img
 		}
 
 		fade       := clamp(e.remaining / 0.35, f32(0.0), f32(1.0))
-		alpha      := fade * clamp(e.color[3] > 0 ? e.color[3] : f32(1.0), f32(0.0), f32(1.0))
-		bg_col     := im.GetColorU32ImVec4(im.Vec4{0.05, 0.07, 0.11, 0.84 * fade})
-		border_col := im.GetColorU32ImVec4(im.Vec4{e.color[0], e.color[1], e.color[2], 0.82 * fade})
-		fg_col     := im.GetColorU32ImVec4(im.Vec4{e.color[0], e.color[1], e.color[2], alpha})
+		bg_col     := _pack_rgb_u8_alpha({13, 18, 28}, 0.84 * fade)
+		border_col := _pack_rgb_u8_alpha(e.color, 0.82 * fade)
+		fg_col     := _pack_rgb_u8_alpha(e.color, fade)
 
 		box_min := im.Vec2{bx, by}
 		box_max := im.Vec2{bx + box_w, by + box_h}

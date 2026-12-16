@@ -24,11 +24,12 @@ struct GpuVfxCounters
     uint telemetry_p2p_pairs;
     uint telemetry_hash_overflows;
     uint telemetry_hash_inserts;
-    uint pad0;
+    uint draw_liquid;
     uint ribbon_add_list[1024];
     uint ribbon_alpha_list[1024];
     uint ribbon_head[1024];
     uint ribbon_len[1024];
+    uint ribbon_owner[1024];
 };
 
 struct CountersBuf
@@ -46,7 +47,10 @@ struct GpuParticle
     float4 pos_age;
     float4 vel_life;
     float4 col;
-    float4 aux;
+    float size;
+    uint rot_slot;
+    float heat;
+    uint meta;
 };
 
 struct GpuParticle_1
@@ -54,7 +58,10 @@ struct GpuParticle_1
     float4 pos_age;
     float4 vel_life;
     float4 col;
-    float4 aux;
+    float size;
+    uint rot_slot;
+    float heat;
+    uint meta;
 };
 
 struct ParticlesBuf
@@ -133,7 +140,7 @@ uint vfx_spatial_cell_hash(thread const int3& c)
     return h & 65535u;
 }
 
-kernel void main0(device CountersBuf& _77 [[buffer(0)]], const device ParticlesBuf& _109 [[buffer(0)]], constant HashBuildUBO& _235 [[buffer(0)]], const device AliveInBuf& _91 [[buffer(1)]], device HashCntBuf& _249 [[buffer(1)]], const device EmittersBuf& _160 [[buffer(2)]], device HashSlotsBuf& _270 [[buffer(2)]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void main0(device CountersBuf& _78 [[buffer(4)]], const device ParticlesBuf& _110 [[buffer(1)]], constant HashBuildUBO& _241 [[buffer(0)]], const device AliveInBuf& _92 [[buffer(2)]], device HashCntBuf& _255 [[buffer(5)]], const device EmittersBuf& _169 [[buffer(3)]], device HashSlotsBuf& _276 [[buffer(6)]], uint gl_LocalInvocationIndex [[thread_index_in_threadgroup]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     threadgroup uint wg_inserts;
     threadgroup uint wg_overflows;
@@ -144,88 +151,91 @@ kernel void main0(device CountersBuf& _77 [[buffer(0)]], const device ParticlesB
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint thread_i = gl_GlobalInvocationID.x;
-    uint alive_n = _77.ctr.alive_count;
+    uint alive_n = _78.ctr.alive_count;
     if (thread_i < alive_n)
     {
-        uint p_idx = _91.alive_in[thread_i];
+        uint p_idx = _92.alive_in[thread_i];
         if (p_idx < 262144u)
         {
             GpuParticle p;
-            p.pos_age = _109.particles[p_idx].pos_age;
-            p.vel_life = _109.particles[p_idx].vel_life;
-            p.col = _109.particles[p_idx].col;
-            p.aux = _109.particles[p_idx].aux;
-            bool _131 = p.pos_age.w >= 0.0;
-            bool _139;
-            if (_131)
+            p.pos_age = _110.particles[p_idx].pos_age;
+            p.vel_life = _110.particles[p_idx].vel_life;
+            p.col = _110.particles[p_idx].col;
+            p.size = _110.particles[p_idx].size;
+            p.rot_slot = _110.particles[p_idx].rot_slot;
+            p.heat = _110.particles[p_idx].heat;
+            p.meta = _110.particles[p_idx].meta;
+            bool _141 = p.pos_age.w >= 0.0;
+            bool _149;
+            if (_141)
             {
-                _139 = p.pos_age.w < p.vel_life.w;
+                _149 = p.pos_age.w < p.vel_life.w;
             }
             else
             {
-                _139 = _131;
+                _149 = _141;
             }
-            if (_139)
+            if (_149)
             {
-                uint meta = as_type<uint>(p.aux.w);
+                uint meta = p.meta;
                 uint param = meta;
                 uint e_idx = min(vfx_meta_emitter(param), 255u);
                 GpuVfxEmitter em;
-                em.pos_radius = _160.emitters[e_idx].pos_radius;
-                em.dir_spread = _160.emitters[e_idx].dir_spread;
-                em.vel_life = _160.emitters[e_idx].vel_life;
-                em.size_rot = _160.emitters[e_idx].size_rot;
-                em.color_start = _160.emitters[e_idx].color_start;
-                em.color_end = _160.emitters[e_idx].color_end;
-                em.physics = _160.emitters[e_idx].physics;
-                em.turbulence = _160.emitters[e_idx].turbulence;
-                em.sdf_params = _160.emitters[e_idx].sdf_params;
-                em.p2p_params = _160.emitters[e_idx].p2p_params;
-                em.p2p_extra = _160.emitters[e_idx].p2p_extra;
-                em.render_params = _160.emitters[e_idx].render_params;
-                em.attractor_pos = _160.emitters[e_idx].attractor_pos;
-                em.flags = _160.emitters[e_idx].flags;
-                bool _209 = em.p2p_params.x > 0.5;
-                bool _217;
-                if (!_209)
+                em.pos_radius = _169.emitters[e_idx].pos_radius;
+                em.dir_spread = _169.emitters[e_idx].dir_spread;
+                em.vel_life = _169.emitters[e_idx].vel_life;
+                em.size_rot = _169.emitters[e_idx].size_rot;
+                em.color_start = _169.emitters[e_idx].color_start;
+                em.color_end = _169.emitters[e_idx].color_end;
+                em.physics = _169.emitters[e_idx].physics;
+                em.turbulence = _169.emitters[e_idx].turbulence;
+                em.sdf_params = _169.emitters[e_idx].sdf_params;
+                em.p2p_params = _169.emitters[e_idx].p2p_params;
+                em.p2p_extra = _169.emitters[e_idx].p2p_extra;
+                em.render_params = _169.emitters[e_idx].render_params;
+                em.attractor_pos = _169.emitters[e_idx].attractor_pos;
+                em.flags = _169.emitters[e_idx].flags;
+                bool _215 = em.p2p_params.x > 0.5;
+                bool _223;
+                if (!_215)
                 {
-                    _217 = p.aux.z > 0.0500000007450580596923828125;
+                    _223 = p.heat > 0.0500000007450580596923828125;
                 }
                 else
                 {
-                    _217 = _209;
+                    _223 = _215;
                 }
-                bool _224;
-                if (!_217)
+                bool _230;
+                if (!_223)
                 {
-                    _224 = em.turbulence.w > 0.0500000007450580596923828125;
+                    _230 = em.turbulence.w > 0.0500000007450580596923828125;
                 }
                 else
                 {
-                    _224 = _217;
+                    _230 = _223;
                 }
-                bool needs_hash = _224;
+                bool needs_hash = _230;
                 if (needs_hash)
                 {
-                    int3 cell = int3(floor(p.pos_age.xyz * _235.params.x));
+                    int3 cell = int3(floor(p.pos_age.xyz * _241.params.x));
                     int3 param_1 = cell;
                     uint bucket = vfx_spatial_cell_hash(param_1);
-                    if (_249.hash_counts[bucket] >= 16u)
+                    if (_255.hash_counts[bucket] >= 16u)
                     {
-                        uint _257 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_overflows, 1u, memory_order_relaxed);
+                        uint _263 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_overflows, 1u, memory_order_relaxed);
                     }
                     else
                     {
-                        uint _262 = atomic_fetch_add_explicit((device atomic_uint*)&_249.hash_counts[bucket], 1u, memory_order_relaxed);
-                        uint slot = _262;
+                        uint _268 = atomic_fetch_add_explicit((device atomic_uint*)&_255.hash_counts[bucket], 1u, memory_order_relaxed);
+                        uint slot = _268;
                         if (slot < 16u)
                         {
-                            _270.hash_slots[(bucket * 16u) + slot] = p_idx;
-                            uint _277 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_inserts, 1u, memory_order_relaxed);
+                            _276.hash_slots[(bucket * 16u) + slot] = p_idx;
+                            uint _283 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_inserts, 1u, memory_order_relaxed);
                         }
                         else
                         {
-                            uint _279 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_overflows, 1u, memory_order_relaxed);
+                            uint _285 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&wg_overflows, 1u, memory_order_relaxed);
                         }
                     }
                 }
@@ -237,11 +247,11 @@ kernel void main0(device CountersBuf& _77 [[buffer(0)]], const device ParticlesB
     {
         if (wg_inserts > 0u)
         {
-            uint _291 = atomic_fetch_add_explicit((device atomic_uint*)&_77.ctr.telemetry_hash_inserts, wg_inserts, memory_order_relaxed);
+            uint _297 = atomic_fetch_add_explicit((device atomic_uint*)&_78.ctr.telemetry_hash_inserts, wg_inserts, memory_order_relaxed);
         }
         if (wg_overflows > 0u)
         {
-            uint _298 = atomic_fetch_add_explicit((device atomic_uint*)&_77.ctr.telemetry_hash_overflows, wg_overflows, memory_order_relaxed);
+            uint _304 = atomic_fetch_add_explicit((device atomic_uint*)&_78.ctr.telemetry_hash_overflows, wg_overflows, memory_order_relaxed);
         }
     }
 }

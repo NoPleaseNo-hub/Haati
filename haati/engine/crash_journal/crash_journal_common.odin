@@ -7,6 +7,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:c/libc"
 import "core:os"
+import "core:strings"
 
 CRASH_MAX_FRAMES     :: 64
 CRASH_BREADCRUMB_MAX :: 256
@@ -14,21 +15,46 @@ CRASH_DIR            :: "logs"
 
 @(private = "package")
 _crash: struct {
-	installed:      bool,
-	in_handler:     bool,
-	frames:         [CRASH_MAX_FRAMES]rawptr,
+	installed:       bool,
+	in_handler:      i32,
+	frames:          [CRASH_MAX_FRAMES]rawptr,
 	breadcrumb:     [CRASH_BREADCRUMB_MAX]byte,
 	breadcrumb_len: int,
-	path:           [256]byte, // logs/crash_<pid>.log, built once at init
+	path:           [512]byte, // logs/crash_<pid>.log, built once at init
 	path_len:       int,
-	last_path:      [256]byte, // logs/crash_last.log, built once at init
+	last_path:      [512]byte, // logs/crash_last.log, built once at init
 	last_path_len:  int,
 	version:        [64]byte, // handed to init, written in the header
 	version_len:    int,
-	out_buf:        [16384]byte,
-	out_len:        int,
-	fatal_hook:     proc "contextless" (),
-	fatal_hook_busy: bool,
+	out_buf:          [16384]byte,
+	out_len:          int,
+	engine_root:      [512]byte,
+	engine_root_len:  int,
+	project_root:     [512]byte,
+	project_root_len: int,
+	fatal_hook:       proc "contextless" (),
+	fatal_hook_busy:  bool,
+}
+
+// Registers the Engine and active Project root paths for zero-heap privacy redaction
+// in fatal crash logs (`logs/crash_<pid>.log`) so user home paths / PC names never leak.
+set_privacy_roots :: proc(engine_root, project_root: string) {
+	_copy_norm_root :: proc(dst: []byte, src: string) -> int {
+		s := strings.trim_space(src)
+		n := 0
+		for i := 0; i < len(s) && n < len(dst); i += 1 {
+			c := s[i]
+			if c == '\\' do c = '/'
+			dst[n] = c
+			n += 1
+		}
+		for n > 1 && dst[n - 1] == '/' {
+			n -= 1
+		}
+		return n
+	}
+	_crash.engine_root_len  = _copy_norm_root(_crash.engine_root[:], engine_root)
+	_crash.project_root_len = _copy_norm_root(_crash.project_root[:], project_root)
 }
 
 // Registers a contextless last-chance hook invoked right before native fatal crash termination.
@@ -36,8 +62,44 @@ set_fatal_flush_hook :: proc "contextless" (fn: proc "contextless" ()) {
 	_crash.fatal_hook = fn
 }
 
+@(private = "file")
+_crash_apply_log_dir :: proc(log_dir: string) {
+	crash_dir := ""
+	if log_dir != "" {
+		clean_dir := strings.trim_right(log_dir, "/\\")
+		if clean_dir != "" {
+			_ = os.make_directory_all(clean_dir)
+			if os.is_dir(clean_dir) {
+				crash_dir = clean_dir
+			}
+		}
+	} else {
+		crash_dir = CRASH_DIR
+		if err := os.make_directory(crash_dir); err != nil && !os.is_dir(crash_dir) {
+			crash_dir = ""
+		}
+	}
+	if crash_dir == "" {
+		// Fallback for read-only install dirs (Program Files / macOS .app bundles) or explicit Hub logs -> writable OS temp dir.
+		if tmp, terr := os.temp_dir(context.temp_allocator); terr == nil && tmp != "" {
+			alt := strings.concatenate({strings.trim_right(tmp, "/\\"), "/haati_logs"}, context.temp_allocator)
+			_ = os.make_directory_all(alt)
+			if os.is_dir(alt) do crash_dir = alt
+		}
+		if crash_dir == "" do crash_dir = CRASH_DIR
+	}
+	_crash_build_path(crash_dir)
+}
+
+// Retargets crash journal log output after `init` (e.g. when entering Project Hub
+// startup mode late via Shift-hold so logs never land inside the engine directory).
+set_log_dir :: proc(log_dir: string) {
+	_crash_apply_log_dir(log_dir)
+	_os_sync_crash_paths()
+}
+
 @(private = "package")
-_crash_common_init :: proc(version: string) -> (already_installed: bool) {
+_crash_common_init :: proc(version: string, log_dir: string = "") -> (already_installed: bool) {
 	// The version updates even on a repeat call — only handler install is once-only.
 	v := version
 	for len(v) > 0 && (v[len(v) - 1] == '\n' || v[len(v) - 1] == '\r' || v[len(v) - 1] == ' ') {
@@ -50,8 +112,7 @@ _crash_common_init :: proc(version: string) -> (already_installed: bool) {
 	if _crash.installed do return true
 	_crash.installed = true
 
-	_ = os.make_directory(CRASH_DIR)
-	_crash_build_path()
+	_crash_apply_log_dir(log_dir)
 	return false
 }
 
@@ -71,8 +132,7 @@ breadcrumb_clear :: proc() {
 
 // Install as context.assertion_failure_proc to journal panics and asserts.
 assertion_failure :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
-	if !_crash.in_handler {
-		_crash.in_handler = true
+	if _, entered := intrinsics.atomic_compare_exchange_strong_explicit(&_crash.in_handler, 0, 1, .Acq_Rel, .Acquire); entered {
 		_crash_write_assert(prefix, message, loc)
 	}
 	runtime.default_assertion_failure_proc(prefix, message, loc)
@@ -255,6 +315,113 @@ _crash_write :: proc "contextless" (reason: string, addr: rawptr, fault_pc: rawp
 	_os_flush_and_stack(fault_pc, fault_lr)
 }
 
+@(private = "file")
+_ascii_lo :: #force_inline proc "contextless" (c: byte) -> byte {
+	return (c >= 'A' && c <= 'Z') ? (c + 32) : c
+}
+
+@(private = "file")
+_path_prefix_eq_ci :: proc "contextless" (path: []byte, plen: int, root: []byte, rlen: int) -> bool {
+	if rlen <= 0 || plen < rlen do return false
+	for i in 0 ..< rlen {
+		a := path[i]
+		if a == '\\' do a = '/'
+		b := root[i]
+		if b == '\\' do b = '/'
+		if _ascii_lo(a) != _ascii_lo(b) do return false
+	}
+	if plen == rlen do return true
+	sep := path[rlen]
+	return sep == '/' || sep == '\\'
+}
+
+@(private = "file")
+_find_anchor_ci :: proc "contextless" (buf: []byte, n: int, anchor: string) -> int {
+	al := len(anchor)
+	if al == 0 || n < al do return -1
+	for i := 0; i <= n - al; i += 1 {
+		ok := true
+		for j in 0 ..< al {
+			if _ascii_lo(buf[i + j]) != _ascii_lo(anchor[j]) {
+				ok = false
+				break
+			}
+		}
+		if ok do return i
+	}
+	return -1
+}
+
+// Zero-heap, signal-safe privacy path redactor: strips host user/PC prefixes outside
+// `<engine>` / `<project>` so crash journals never expose `C:\Users\<name>\...`.
+redact_path_contextless :: proc "contextless" (raw_path: string, dst: []byte) -> string {
+	if len(raw_path) == 0 || len(dst) == 0 do return ""
+	norm: [512]byte
+	n := min(len(raw_path), len(norm))
+	for i in 0 ..< n {
+		c := raw_path[i]
+		norm[i] = (c == '\\') ? '/' : c
+	}
+
+	write_pref_and_tail :: proc "contextless" (dst: []byte, pref: string, tail: []byte) -> string {
+		out_n := 0
+		for i := 0; i < len(pref) && out_n < len(dst); i += 1 {
+			dst[out_n] = pref[i]
+			out_n += 1
+		}
+		start := 0
+		for start < len(tail) && tail[start] == '/' do start += 1
+		for i := start; i < len(tail) && out_n < len(dst); i += 1 {
+			dst[out_n] = tail[i]
+			out_n += 1
+		}
+		return string(dst[:out_n])
+	}
+
+	if _crash.engine_root_len > 0 && _path_prefix_eq_ci(norm[:], n, _crash.engine_root[:], _crash.engine_root_len) {
+		return write_pref_and_tail(dst, "<engine>/", norm[_crash.engine_root_len:n])
+	}
+	if _crash.project_root_len > 0 && _path_prefix_eq_ci(norm[:], n, _crash.project_root[:], _crash.project_root_len) {
+		return write_pref_and_tail(dst, "<project>/", norm[_crash.project_root_len:n])
+	}
+
+	if idx := _find_anchor_ci(norm[:], n, "/haati_engine/"); idx >= 0 {
+		return write_pref_and_tail(dst, "<engine>/", norm[idx + len("/haati_engine/"):n])
+	}
+	anchors := [?]string{"/core_components/", "/haati/", "/plugins/", "/tools/"}
+	for anc in anchors {
+		if idx := _find_anchor_ci(norm[:], n, anc); idx >= 0 {
+			return write_pref_and_tail(dst, "<engine>/", norm[idx + 1:n])
+		}
+	}
+
+	// Any other absolute path (drive letter `C:/`, UNC `//`, or POSIX `/Users/...`, `/home/...`)
+	// is redacted to `<external>/<basename>` so no username or PC path leaks!
+	is_abs := (n >= 2 && norm[1] == ':') || (n >= 1 && norm[0] == '/')
+	if is_abs {
+		last_sl := -1
+		for i := n - 1; i >= 0; i -= 1 {
+			if norm[i] == '/' {
+				last_sl = i
+				break
+			}
+		}
+		base := last_sl >= 0 ? norm[last_sl + 1:n] : norm[:n]
+		return write_pref_and_tail(dst, "<external>/", base)
+	}
+
+	out_n := min(n, len(dst))
+	for i in 0 ..< out_n do dst[i] = norm[i]
+	return string(dst[:out_n])
+}
+
+@(private = "package")
+_w_redacted_path :: proc "contextless" (raw_path: string) {
+	buf: [512]byte
+	red := redact_path_contextless(raw_path, buf[:])
+	_w(red)
+}
+
 @(private = "package")
 _crash_write_assert :: proc "contextless" (prefix, message: string, loc: runtime.Source_Code_Location) {
 	if _crash.fatal_hook != nil && !_crash.fatal_hook_busy {
@@ -272,7 +439,7 @@ _crash_write_assert :: proc "contextless" (prefix, message: string, loc: runtime
 	}
 	_w("\n")
 	_w("at: ")
-	_w(loc.file_path)
+	_w_redacted_path(loc.file_path)
 	_w(":")
 	_w_int(int(loc.line))
 	if loc.procedure != "" {
@@ -286,9 +453,12 @@ _crash_write_assert :: proc "contextless" (prefix, message: string, loc: runtime
 
 // logs/crash_<pid>.log and logs/crash_last.log, built at init so the handler never formats a path.
 @(private = "package")
-_crash_build_path :: proc() {
-	prefix := CRASH_DIR + "/crash_"
-	n := copy(_crash.path[:], prefix)
+_crash_build_path :: proc(dir: string = CRASH_DIR) {
+	clean_dir := strings.trim_right(dir, "/\\")
+	if clean_dir == "" do clean_dir = CRASH_DIR
+	max_p := len(_crash.path) - 1
+	prefix := strings.concatenate({clean_dir, "/crash_"}, context.temp_allocator)
+	n := copy(_crash.path[:max_p], prefix)
 	pid := os.get_pid()
 	digits: [20]byte
 	d := len(digits)
@@ -302,13 +472,14 @@ _crash_build_path :: proc() {
 		digits[d] = byte('0' + v % 10)
 		v /= 10
 	}
-	n += copy(_crash.path[n:], digits[d:])
-	n += copy(_crash.path[n:], ".log")
+	n += copy(_crash.path[n:max_p], digits[d:])
+	n += copy(_crash.path[n:max_p], ".log")
 	_crash.path[n] = 0
 	_crash.path_len = n
 
-	last_str := CRASH_DIR + "/crash_last.log"
-	ln := copy(_crash.last_path[:], last_str)
+	max_l := len(_crash.last_path) - 1
+	last_str := strings.concatenate({clean_dir, "/crash_last.log"}, context.temp_allocator)
+	ln := copy(_crash.last_path[:max_l], last_str)
 	_crash.last_path[ln] = 0
 	_crash.last_path_len = ln
 }
@@ -319,9 +490,8 @@ write_test_entry :: proc(reason: string) {
 	if !_crash.installed {
 		init()
 	}
-	was := _crash.in_handler
-	_crash.in_handler = true
-	defer _crash.in_handler = was
+	was := intrinsics.atomic_exchange_explicit(&_crash.in_handler, 1, .Acq_Rel)
+	defer intrinsics.atomic_store_explicit(&_crash.in_handler, was, .Release)
 	_crash_write(reason, nil, nil, nil)
 }
 
@@ -404,7 +574,7 @@ sandbox_fault_headline :: proc(f: ^Sandbox_Fault_Info) -> string {
 
 // Unwinds immediately out of an active `sandbox_exec` block with a custom synthetic fault.
 sandbox_trigger_custom_fault :: proc(code: u32, reason, file, proc_name: string, line: i32 = 0) -> bool {
-	if _sandbox_depth <= 0 do return false
+	if _sandbox_depth <= 0 || in_unrecoverable_zone() do return false
 	_sandbox_fault = {
 		occurred = true,
 		code     = code,
@@ -413,6 +583,7 @@ sandbox_trigger_custom_fault :: proc(code: u32, reason, file, proc_name: string,
 	_sandbox_fault.reason_len = _sandbox_copy_str(_sandbox_fault.reason[:], reason)
 	_sandbox_fault.file_len   = _sandbox_copy_str(_sandbox_fault.file[:], file)
 	_sandbox_fault.proc_len   = _sandbox_copy_str(_sandbox_fault.proc_name[:], proc_name)
+	_os_wolf_guard_hang_abort_current()
 	slot := _sandbox_depth - 1
 	_sandbox_depth = slot
 	libc.longjmp(&_sandbox_jmp_stack[slot], 1)
@@ -425,11 +596,12 @@ SANDBOX_CODE_INFINITE_LOOP :: u32(0xE000_100F)
 @(private = "package")
 _OS_Wolf_Guard_Hang_Token :: struct {
 	active:        bool,
+	slot_idx:      i32,
 	gen:           u64,
 	prev_gen:      u64,
 	prev_deadline: i64,
 	prev_fault:    ^Sandbox_Fault_Info,
-	prev_thread:   rawptr,
+	prev_depth:    int,
 }
 
 @(thread_local)
@@ -441,19 +613,20 @@ _sandbox_fault: Sandbox_Fault_Info
 @(thread_local)
 _sandbox_jmp_stack: [SANDBOX_MAX_DEPTH]libc.jmp_buf
 
-@(private = "file")
+@(thread_local, private = "package")
 _unrecoverable_zone_depth: i32
 
 // Marks regions (e.g. active SDL_GPU command/render pass or SDF physics step)
 // where a VEH longjmp would wedge driver/allocator/worker locks and poison state.
+// Thread-local so one thread's GPU/physics zone never disables sandboxing on another thread.
 enter_unrecoverable_zone :: proc "contextless" () {
 	intrinsics.atomic_add_explicit(&_unrecoverable_zone_depth, 1, .Acq_Rel)
 }
 
 leave_unrecoverable_zone :: proc "contextless" () {
-	prev := intrinsics.atomic_sub_explicit(&_unrecoverable_zone_depth, 1, .Acq_Rel)
-	if prev <= 1 {
-		intrinsics.atomic_store_explicit(&_unrecoverable_zone_depth, 0, .Release)
+	cur := intrinsics.atomic_load_explicit(&_unrecoverable_zone_depth, .Relaxed)
+	if cur > 0 {
+		intrinsics.atomic_store_explicit(&_unrecoverable_zone_depth, cur - 1, .Release)
 	}
 }
 
@@ -484,7 +657,7 @@ _sandbox_copy_str :: proc "contextless" (dst: []byte, s: string) -> int {
 }
 
 sandbox_record_assertion_fault :: proc "c" (msg, file, proc_name: cstring, line: i32) {
-	if _sandbox_depth <= 0 do return
+	if _sandbox_depth <= 0 || in_unrecoverable_zone() do return
 	_sandbox_fault = {
 		occurred = true,
 		code     = 1,
@@ -493,6 +666,7 @@ sandbox_record_assertion_fault :: proc "c" (msg, file, proc_name: cstring, line:
 	_sandbox_fault.reason_len = _sandbox_copy_cstr(_sandbox_fault.reason[:], msg)
 	_sandbox_fault.file_len   = _sandbox_copy_cstr(_sandbox_fault.file[:], file)
 	_sandbox_fault.proc_len   = _sandbox_copy_cstr(_sandbox_fault.proc_name[:], proc_name)
+	_os_wolf_guard_hang_abort_current()
 	slot := _sandbox_depth - 1
 	_sandbox_depth = slot
 	libc.longjmp(&_sandbox_jmp_stack[slot], 1)
@@ -505,7 +679,7 @@ sandbox_is_active :: proc "contextless" () -> bool {
 // Assertion failure handler usable inside `sandbox_exec` blocks: records fault location into fixed
 // static storage with zero heap allocations and unwinds cleanly back to `sandbox_exec`.
 sandbox_assertion_failure_proc :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
-	if _sandbox_depth > 0 {
+	if _sandbox_depth > 0 && !in_unrecoverable_zone() {
 		_sandbox_fault = {
 			occurred = true,
 			code     = 1,
@@ -523,12 +697,16 @@ sandbox_assertion_failure_proc :: proc(prefix, message: string, loc: runtime.Sou
 		_sandbox_fault.reason_len = n
 		_sandbox_fault.file_len   = _sandbox_copy_str(_sandbox_fault.file[:], loc.file_path)
 		_sandbox_fault.proc_len   = _sandbox_copy_str(_sandbox_fault.proc_name[:], loc.procedure)
+		_os_wolf_guard_hang_abort_current()
 		slot := _sandbox_depth - 1
 		_sandbox_depth = slot
 		libc.longjmp(&_sandbox_jmp_stack[slot], 1)
 	}
-	runtime.default_assertion_failure_proc(prefix, message, loc)
+	assertion_failure(prefix, message, loc)
 }
+
+@(private = "file", thread_local)
+_sandbox_wg_tokens: [SANDBOX_MAX_DEPTH]_OS_Wolf_Guard_Hang_Token
 
 @(optimization_mode = "none")
 sandbox_exec_with_timeout :: proc(fn: proc "c" (rawptr), arg: rawptr, timeout_ms: i32) -> (fault: Sandbox_Fault_Info, ok: bool) {
@@ -541,16 +719,21 @@ sandbox_exec_with_timeout :: proc(fn: proc "c" (rawptr), arg: rawptr, timeout_ms
 	slot := _sandbox_depth
 	prev_fault := _sandbox_fault
 	_sandbox_fault = {}
-	_sandbox_depth = slot + 1
-	wg_tok := _os_wolf_guard_hang_arm(timeout_ms, &_sandbox_fault)
+	_sandbox_wg_tokens[slot] = {}
+	// Populate `jmp_buf` via `setjmp` FIRST before incrementing `_sandbox_depth` or arming
+	// the hang watchdog so neither VEH nor the watchdog can ever `longjmp` through an uninitialized slot.
 	if libc.setjmp(&_sandbox_jmp_stack[slot]) == 0 {
+		_sandbox_depth = slot + 1
+		_sandbox_wg_tokens[slot] = _os_wolf_guard_hang_arm(timeout_ms, &_sandbox_fault)
 		fn(arg)
-		_os_wolf_guard_hang_disarm(wg_tok)
+		_os_wolf_guard_hang_disarm(_sandbox_wg_tokens[slot])
+		_sandbox_wg_tokens[slot] = {}
 		_sandbox_depth = slot
 		_sandbox_fault = prev_fault
 		return {}, true
 	}
-	_os_wolf_guard_hang_disarm(wg_tok)
+	_os_wolf_guard_hang_disarm(_sandbox_wg_tokens[slot])
+	_sandbox_wg_tokens[slot] = {}
 	caught := _sandbox_fault
 	_sandbox_depth = slot
 	_sandbox_fault = prev_fault

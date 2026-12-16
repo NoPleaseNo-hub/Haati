@@ -18,7 +18,7 @@ import "haati:editor/icons"
 import thm "haati:editor/theme"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
-import cad_csg_editor "haati:packages/cad_csg/editor"
+import hooks "haati:editor/plugin_hooks"
 
 
 // ---------------------------------------------------------------------------
@@ -120,8 +120,6 @@ _dock_build_default_layout :: proc(dockspace_id: im.ID, size: im.Vec2) {
 	im.DockBuilderDockWindow(icons.TITLE_CONSOLE, bottom)
 	im.DockBuilderDockWindow(icons.TITLE_OUTPUT, bottom)
 	im.DockBuilderDockWindow(icons.TITLE_HISTORY, bottom)
-	im.DockBuilderDockWindow(icons.TITLE_ANIMATION, bottom)
-	im.DockBuilderDockWindow(icons.TITLE_PLAYABLE_GRAPH, bottom)
 	im.DockBuilderFinish(dockspace_id)
 }
 
@@ -137,8 +135,6 @@ view_reset_layout_menu :: proc() {
 	menu.show_console = true
 	menu.show_output = true
 	menu.show_history = false
-	menu.show_animation = false
-	menu.show_playable_graph = false
 	wnd.open("hierarchy")
 	wnd.open("inspector")
 	wnd.open("file_explorer")
@@ -284,7 +280,7 @@ overlays_shutdown :: proc() {
 // True while an overlay owns the mouse — the scene view's click-to-pick must
 // not select through overlay buttons.
 overlay_wants_mouse :: proc() -> bool {
-	return _overlay_mouse_over || cad_csg_editor.left_drawer_wants_mouse()
+	return _overlay_mouse_over || hooks.cad_left_drawer_wants_mouse()
 }
 
 
@@ -447,7 +443,7 @@ overlays_measure_bars :: proc(avail_w: f32 = 0) {
 		if _bar_is_vertical(ov.anchor) {
 			_bar_thickness[ov.anchor] = max(_bar_thickness[ov.anchor], ov.items_size.x + BAR_PAD * 2)
 		} else if max_row_w > 0 {
-			bar_run := ov.items_size.x + OVERLAY_GRIP_THICK + 3
+			bar_run := ov.items_size.x + overlay_grip_thick() + 3
 			flow := &top_flow if ov.anchor == .Bar_Top else &bot_flow
 			_, _ = overlay_flow_next(flow, bar_run, ov.items_size.y, max_row_w, OVERLAY_SPACING)
 		} else {
@@ -499,7 +495,7 @@ overlays_draw :: proc(view_min, view_max: im.Vec2, bar_min := im.Vec2{}, bar_max
 
 	// Side zones start BELOW all wrapped top-corner rows (last-frame sizes)
 	// so a Left/Right overlay never overlaps a multi-row Top_Left/Top_Right bar.
-	cad_obs_min, cad_obs_max, cad_obs_on := cad_csg_editor.get_cad_floating_obstruction_rect()
+	cad_obs_min, cad_obs_max, cad_obs_on := hooks.cad_floating_obstruction_rect()
 	tl_pre_flow: Overlay_Flow_Cursor
 	for &ov in _overlays {
 		if ov.dragging || ov.items_size.x < 0.5 || ov.size.y <= 0 do continue
@@ -533,7 +529,7 @@ overlays_draw :: proc(view_min, view_max: im.Vec2, bar_min := im.Vec2{}, bar_max
 		bar_run: f32
 		if overlay_anchor_is_bar(ov.anchor) {
 			items_run := _bar_is_vertical(ov.anchor) ? ov.items_size.y : ov.items_size.x
-			bar_run = items_run + OVERLAY_GRIP_THICK + 3
+			bar_run = items_run + overlay_grip_thick() + 3
 		}
 
 		// Content top-left for this frame.
@@ -723,9 +719,15 @@ _overlay_draw_one :: proc(ov: ^Overlay, pos: im.Vec2, vertical: bool) {
 	ov.bg_max = empty ? ov.bg_min : pos + ov.size + {OVERLAY_PAD, OVERLAY_PAD}
 	if ov.size.x > 0 && !empty && !ov.transparent && !in_bar { // size is unknown on the very first frame
 		p := thm.palette()
-		bg := thm.with_alpha(p.bg_popup, 0.92)
+		bg := thm.with_alpha(p.bg_popup, 0.94)
+		// Soft 2-layer elevation shadow so floating viewport overlays separate cleanly from 3D scenes
+		im.DrawList_AddRectFilled(dl, ov.bg_min + {-2, 6}, ov.bg_max + {2, 10}, im.GetColorU32ImVec4({0, 0, 0, p.is_light ? 0.08 : 0.14}), 9)
+		im.DrawList_AddRectFilled(dl, ov.bg_min + {0, 2}, ov.bg_max + {0, 4}, im.GetColorU32ImVec4({0, 0, 0, p.is_light ? 0.12 : 0.24}), 7)
 		im.DrawList_AddRectFilled(dl, ov.bg_min, ov.bg_max, im.GetColorU32ImVec4(bg), 6)
-		im.DrawList_AddRect(dl, ov.bg_min, ov.bg_max, im.GetColorU32ImVec4(p.border_subtle), 6)
+		if !p.is_light {
+			im.DrawList_AddLine(dl, {ov.bg_min.x + 6, ov.bg_min.y + 1}, {ov.bg_max.x - 6, ov.bg_min.y + 1}, im.GetColorU32ImVec4({1, 1, 1, 0.05}), 1.0)
+		}
+		im.DrawList_AddRect(dl, ov.bg_min, ov.bg_max, im.GetColorU32ImVec4(p.border_strong), 6)
 	}
 
 	im.PushID(ov.id)
@@ -741,7 +743,8 @@ _overlay_draw_one :: proc(ov: ^Overlay, pos: im.Vec2, vertical: bool) {
 		// overlay (drop handling in overlays_draw). A grip laid out ACROSS the
 		// overlay (items stacked below it) uses the horizontal bars glyph, one
 		// beside the items uses the vertical dots.
-		grip_size := vertical ? im.Vec2{ov.grip_across, OVERLAY_GRIP_THICK} : im.Vec2{OVERLAY_GRIP_THICK, ov.grip_across}
+		gt := overlay_grip_thick()
+		grip_size := vertical ? im.Vec2{ov.grip_across, gt} : im.Vec2{gt, ov.grip_across}
 		grip_min := im.GetCursorScreenPos()
 		im.InvisibleButton("##grip", grip_size)
 		if im.IsItemActive() && im.IsMouseDragging(.Left, 2) && !ov.dragging {
@@ -790,7 +793,7 @@ _overlay_draw_one :: proc(ov: ^Overlay, pos: im.Vec2, vertical: bool) {
 	// glyph centers on them: as wide as the items when they stack below it,
 	// as tall as them when they sit beside it.
 	across := vertical ? ov.items_size.x : ov.items_size.y
-	ov.grip_across = across > 0 ? across : OVERLAY_BUTTON_SIZE
+	ov.grip_across = across > 0 ? across : overlay_button_size()
 
 	if drew {
 		im.SameLine(0, 0)
@@ -880,13 +883,37 @@ OVERLAY_SPLIT_GAP :: f32(1)     // 1px seam between the two halves
 // overlay of plain buttons and split buttons reads as one consistent row.
 OVERLAY_SPLIT_WIDTH :: OVERLAY_BUTTON_SIZE + OVERLAY_SPLIT_GAP + OVERLAY_ARROW_WIDTH
 
+// Scale-aware live overlay dimensions (automatically follow main_scale / FontSize).
+overlay_button_size :: #force_inline proc() -> f32 {
+	return max(thm.px(OVERLAY_BUTTON_SIZE), im.GetFrameHeight())
+}
+
+overlay_arrow_width :: #force_inline proc() -> f32 {
+	return thm.px(OVERLAY_ARROW_WIDTH)
+}
+
+overlay_grip_thick :: #force_inline proc() -> f32 {
+	return thm.px(OVERLAY_GRIP_THICK)
+}
+
+overlay_split_width :: #force_inline proc() -> f32 {
+	return overlay_button_size() + OVERLAY_SPLIT_GAP + overlay_arrow_width()
+}
+
 // Icon toggle button for overlays; SameLine handled by the caller's
-// vertical flag via overlay body procs. width = 0 auto-sizes to the label
-// (icon + word buttons); the default matches a split button's full width so
-// single-icon buttons line up with them.
-overlay_tool_button :: proc(icon: cstring, tooltip: cstring, active: bool, width: f32 = OVERLAY_SPLIT_WIDTH, loc := #caller_location) -> bool {
+// vertical flag via overlay body procs. width < 0 defaults to overlay_split_width();
+// width == 0 auto-sizes cleanly to the label; width > 0 sets an explicit scaled minimum.
+overlay_tool_button :: proc(icon: cstring, tooltip: cstring, active: bool, width: f32 = -1, loc := #caller_location) -> bool {
+	btn_h := overlay_button_size()
+	eff_w := width
+	if eff_w < 0 {
+		eff_w = overlay_split_width()
+	} else if eff_w == 0 {
+		tsz := im.CalcTextSize(icon, nil, true)
+		eff_w = max(btn_h, math.ceil(tsz.x + im.GetStyle().FramePadding.x * 2.0))
+	}
 	nc, nv := widgets.push_toggle_button_style(active)
-	clicked := im.Button(icon, im.Vec2{width, OVERLAY_BUTTON_SIZE})
+	clicked := im.Button(icon, im.Vec2{eff_w, btn_h})
 	widgets.pop_toggle_button_style(nc, nv)
 	// widgets.tooltip hit-tests the button it follows and, with debug tooltips on, adds
 	// the attribute that registered this overlay item (and supports Right-Click -> Jump to Code).
@@ -904,6 +931,9 @@ overlay_split_button :: proc(id, icon, tooltip: cstring, active: bool, loc := #c
 	im.PushID(id)
 	defer im.PopID()
 
+	btn_sz := overlay_button_size()
+	arr_w  := overlay_arrow_width()
+
 	// 1px seam between the halves. Trim frame padding so the fixed-size buttons
 	// center their glyphs cleanly instead of reserving room for default padding
 	// and drifting the icon.
@@ -912,13 +942,13 @@ overlay_split_button :: proc(id, icon, tooltip: cstring, active: bool, loc := #c
 	defer im.PopStyleVar(2)
 
 	nc, nv := widgets.push_toggle_button_style(active)
-	toggled = im.Button(icon, im.Vec2{OVERLAY_BUTTON_SIZE, OVERLAY_BUTTON_SIZE})
+	toggled = im.Button(icon, im.Vec2{btn_sz, btn_sz})
 	widgets.tooltip(_overlay_item_tooltip(tooltip), loc = loc)
 	im.SameLine()
 	// Arrow half: empty-label button so imgui's text centering can't drift the
 	// glyph (the EXPAND_MORE glyph has left bearing that offsets it in a narrow
 	// box). Draw the glyph ourselves, centered on the button rect.
-	arrow = im.Button("##arrow", im.Vec2{OVERLAY_ARROW_WIDTH, OVERLAY_BUTTON_SIZE})
+	arrow = im.Button("##arrow", im.Vec2{arr_w, btn_sz})
 	widgets.icon_draw_centered(icons.ICON_MD_EXPAND_MORE, im.GetItemRectMin(), im.GetItemRectMax())
 	widgets.pop_toggle_button_style(nc, nv)
 	widgets.tooltip(_overlay_item_tooltip("Settings"), loc = loc)

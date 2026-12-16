@@ -1,10 +1,9 @@
 package engine
 
-import "core:encoding/json"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "base:runtime"
-import "core:reflect"
 import "core:os"
 import "core:fmt"
 import "core:encoding/uuid"
@@ -24,7 +23,7 @@ import "core:encoding/uuid"
 Override :: struct {
     target:        PPtr,
     property_path: string,
-    value:         json.Value,
+    value:         Scene_TLV,
 }
 
 // Breadcrumb is a stripped placeholder modeled after Unity's stripped objects.
@@ -51,25 +50,6 @@ Breadcrumb :: struct {
 
 pptr_equals :: proc(a, b: PPtr) -> bool {
 	return a.local_id == b.local_id && a.guid == b.guid
-}
-
-// Reads `local_id` directly off `obj`, falling back to `obj.base.local_id` when
-// the row stores its identity under a wrapper. Used by overrides apply/diff,
-// unknown-component preservation, and any other code walking serialized
-// scene-section arrays.
-_json_local_id_of :: proc(obj: json.Object) -> (Local_ID, bool) {
-	from_value :: proc(v: json.Value) -> (Local_ID, bool) {
-		if f, ok := v.(json.Float);   ok do return Local_ID(f), true
-		if i, ok := v.(json.Integer); ok do return Local_ID(i), true
-		return 0, false
-	}
-	if v, ok := obj["local_id"]; ok do return from_value(v)
-	if bv, ok := obj["base"]; ok {
-		if bo, ok2 := bv.(json.Object); ok2 {
-			if v, ok3 := bo["local_id"]; ok3 do return from_value(v)
-		}
-	}
-	return 0, false
 }
 
 scene_file_remap_merge_metadata :: proc(sf: ^SceneFile, s: ^Scene) {
@@ -132,691 +112,387 @@ scene_file_remap_merge_metadata :: proc(sf: ^SceneFile, s: ^Scene) {
 	}
 }
 
-_json_get_path :: proc(obj: json.Object, path: string) -> (json.Value, bool) {
-    dot := strings.index_byte(path, '.')
-    key := path if dot < 0 else path[:dot]
-    val, ok := obj[key]
-    if !ok do return nil, false
-    if dot < 0 do return val, true
-    sub, is_obj := val.(json.Object)
-    if !is_obj do return nil, false
-    return _json_get_path(sub, path[dot+1:])
-}
-
-_json_set_path :: proc(obj: ^json.Object, path: string, value: json.Value, allocator := context.allocator) {
-    dot := strings.index_byte(path, '.')
-    if dot < 0 {
-        if existing, ok := obj[path]; ok {
-            json.destroy_value(existing)
-            obj[path] = json.clone_value(value, allocator)
-        } else {
-            obj[strings.clone(path, allocator)] = json.clone_value(value, allocator)
-        }
-        return
-    }
-    key := path[:dot]
-    sub_val, has_sub := obj[key]
-    sub_obj: json.Object
-    if has_sub {
-        if so, is_obj := sub_val.(json.Object); is_obj {
-            sub_obj = so
-        } else {
-            json.destroy_value(sub_val)
-            sub_obj = make(json.Object, 4, allocator)
-        }
-    } else {
-        sub_obj = make(json.Object, 4, allocator)
-    }
-    _json_set_path(&sub_obj, path[dot+1:], value, allocator)
-    if has_sub {
-        obj[key] = sub_obj
-    } else {
-        obj[strings.clone(key, allocator)] = sub_obj
-    }
-}
-
-// Bakes shallow overrides into `raw` (the JSON bytes for the prefab whose GUID
-// is `prefab_guid`). Deep overrides (those whose `target.guid` names some
-// deeper prefab) are skipped — they get applied at the bake of their own
-// level. If `prefab_guid` is the empty GUID, every override is treated as
-// matching (used by tests that bake without an asset context).
+// Zero-JSON binary TLV baking of shallow overrides into `raw` (the scene bytes
+// for the prefab whose GUID is `prefab_guid`). Deep overrides (target.guid !=
+// prefab_guid) are skipped — they apply at their own level.
 nested_scene_apply_overrides :: proc(raw: []byte, overrides: []Override, prefab_guid: Asset_GUID = {}) -> []byte {
 	if len(overrides) == 0 do return raw
 
-	raw_copy, cok := scene_bytes_to_json_if_binary(raw, context.temp_allocator)
-	if !cok do return raw
+	prev_alloc := context.allocator
+	context.allocator = context.temp_allocator
+	defer context.allocator = prev_alloc
 
-	root_val: json.Value
-	err := json.unmarshal_string(string(raw_copy), &root_val)
-    if err != nil do return raw
-    defer json.destroy_value(root_val)
+	sf: SceneFile
+	if scene_file_unmarshal(raw, &sf) != nil do return raw
 
-    root_obj, is_obj := root_val.(json.Object)
-    if !is_obj do return raw
+	skip_filter := asset_guid_is_empty(prefab_guid)
+	modified := false
+	for ov in overrides {
+		if !skip_filter && ov.target.guid != prefab_guid do continue
+		if len(ov.value) == 0 do continue
 
-    skip_filter := asset_guid_is_empty(prefab_guid)
-    for ov in overrides {
-        if !skip_filter && ov.target.guid != prefab_guid do continue
-        for key, section_val in root_obj {
-            arr, is_arr := section_val.(json.Array)
-            if !is_arr do continue
-            for item, idx in arr {
-                obj, ok := item.(json.Object)
-                if !ok do continue
-                lid, lid_ok := _json_local_id_of(obj)
-                if !lid_ok || lid != ov.target.local_id do continue
-                _json_set_path(&obj, ov.property_path, ov.value)
-                arr[idx] = obj
-                root_obj[key] = arr
-                break
-            }
-        }
-    }
+		patched := false
+		for &tr in sf.transforms {
+			if tr.local_id != ov.target.local_id do continue
+			if fp, ftid, ok := _nested_revert_field_ptr(&tr, Transform, ov.property_path); ok && fp != nil {
+				if fti := type_info_of(ftid); fti != nil && fti.size > 0 {
+					tmp_buf := make([]u8, fti.size, context.temp_allocator)
+					if tlv_decode_into(ov.value, raw_data(tmp_buf), ftid, context.temp_allocator) {
+						mem.copy(fp, raw_data(tmp_buf), fti.size)
+						modified = true
+					}
+				}
+			}
+			patched = true
+			break
+		}
+		if patched do continue
 
-    opts := json.Marshal_Options{spec = .JSON, pretty = false}
-    data, merr := json.marshal(root_obj, opts)
-    if merr != nil do return raw
-    return data
+		for &comp in sf.components {
+			lid, lid_ok := tlv_obj_get_lid(comp)
+			if !lid_ok || lid != ov.target.local_id do continue
+			if updated, uok := tlv_obj_set_path(comp, ov.property_path, ov.value, context.temp_allocator); uok {
+				comp = updated
+				modified = true
+			}
+			break
+		}
+	}
+
+	if !modified do return raw
+	data, bok := scene_binary_encode(&sf, prev_alloc)
+	if !bok do return raw
+	return data
 }
 
-// Structural edits on an instance's components, baked into the prefab bytes
-// before deserialization so the materialized instance simply doesn't have the
-// removed components and does have the added ones. Both lists are filtered to
-// `prefab_guid` the way overrides are — deeper targets belong to inner levels.
-//
-// Runs after nested_scene_apply_overrides (field patches address prefab rows;
-// removing a row first would drop patches that still name it).
+// Structural edits on an instance's components/objects, baked directly into the
+// binary SceneFile without any JSON DOM round-trip.
 nested_scene_apply_component_edits :: proc(
-    raw: []byte,
-    removed: []Removed_Component,
-    added: []Added_Component,
-    prefab_guid: Asset_GUID = {},
-    removed_objs: []Removed_Object = nil,
-    added_objs: []Added_Object = nil,
+	raw: []byte,
+	removed: []Removed_Component,
+	added: []Added_Component,
+	prefab_guid: Asset_GUID = {},
+	removed_objs: []Removed_Object = nil,
+	added_objs: []Added_Object = nil,
+	out_added_lids: ^map[Local_ID]bool = nil,
 ) -> []byte {
-    if len(removed) == 0 && len(added) == 0 && len(removed_objs) == 0 && len(added_objs) == 0 do return raw
+	if len(removed) == 0 && len(added) == 0 && len(removed_objs) == 0 && len(added_objs) == 0 do return raw
 
-    // Everything below allocates on TEMP: the parsed tree plus the values the
-    // edit passes insert into it (cloned strings, new json.Objects). Mixing
-    // allocators inside one tree and then destroy_value-ing it is a bad free —
-    // same rule as _normalize_component_records. The frame's free_all releases
-    // it; the returned bytes are the only default-allocated result.
-    prev_alloc := context.allocator
-    context.allocator = context.temp_allocator
-    defer context.allocator = prev_alloc
+	prev_alloc := context.allocator
+	context.allocator = context.temp_allocator
+	defer context.allocator = prev_alloc
 
-    raw_copy, cok := scene_bytes_to_json_if_binary(raw, context.temp_allocator)
-    if !cok do return raw
+	sf: SceneFile
+	if scene_file_unmarshal(raw, &sf) != nil do return raw
 
-    root_val: json.Value
-    if json.unmarshal_string(string(raw_copy), &root_val) != nil do return raw
-    root_obj, is_obj := root_val.(json.Object)
-    if !is_obj do return raw
+	skip_filter := asset_guid_is_empty(prefab_guid)
 
-    skip_filter := asset_guid_is_empty(prefab_guid)
+	// --- Removals: drop the component TLV record AND the owner's components entry.
+	for rc in removed {
+		if !skip_filter && rc.target.guid != prefab_guid do continue
+		_sf_remove_component_row(&sf, rc.target.local_id)
+	}
 
-    // --- Removals: drop the component record AND the owner's components entry.
-    for rc in removed {
-        if !skip_filter && rc.target.guid != prefab_guid do continue
-        _json_remove_component_row(root_obj, rc.target.local_id)
-    }
+	// --- Additions: stamp __type + base.local_id on the binary TLV and link under owner transform.
+	for ac in added {
+		if !skip_filter && ac.owner.guid != prefab_guid do continue
+		_sf_add_component_row(&sf, ac, out_added_lids)
+	}
 
-    // --- Additions: append the record and link it under its owner transform.
-    for ac in added {
-        if !skip_filter && ac.owner.guid != prefab_guid do continue
-        _json_add_component_row(root_obj, ac)
-    }
+	// --- Removed objects: drop the subtree and unlink it from its parent.
+	for ro in removed_objs {
+		if !skip_filter && ro.target.guid != prefab_guid do continue
+		_sf_remove_object_subtree(&sf, ro.target.local_id)
+	}
 
-    // --- Removed objects: drop the subtree and unlink it from its parent.
-    for ro in removed_objs {
-        if !skip_filter && ro.target.guid != prefab_guid do continue
-        _json_remove_object_subtree(root_obj, ro.target.local_id)
-    }
+	// --- Added objects: graft the stored SceneFile fragment under its prefab parent.
+	for ao in added_objs {
+		if !skip_filter && ao.parent.guid != prefab_guid do continue
+		_sf_add_object_subtree(&sf, ao, out_added_lids)
+	}
 
-    // --- Added objects: graft the stored subtree under its prefab parent.
-    for ao in added_objs {
-        if !skip_filter && ao.parent.guid != prefab_guid do continue
-        _json_add_object_subtree(root_obj, ao)
-    }
-
-    // Result on the CALLER's allocator (it owns/frees the bytes), not temp.
-    opts := json.Marshal_Options{spec = .JSON, pretty = false}
-    data, merr := json.marshal(root_obj, opts, prev_alloc)
-    if merr != nil do return raw
-    return data
+	data, bok := scene_binary_encode(&sf, prev_alloc)
+	if !bok do return raw
+	return data
 }
 
-// Removes transform `lid` and its whole descendant subtree: their rows, their
-// component records, and the surviving parent's child link. A removed object
-// takes its children with it — the prefab's structure decides what is below it.
 @(private)
-_json_remove_object_subtree :: proc(root_obj: json.Object, lid: Local_ID) {
-    root_obj := root_obj
-    trs, has_trs := root_obj["transforms"].(json.Array)
-    if !has_trs do return
+_sf_remove_object_subtree :: proc(sf: ^SceneFile, lid: Local_ID) {
+	doomed := make(map[Local_ID]bool, 0, context.temp_allocator)
+	doomed[lid] = true
+	for {
+		grew := false
+		for &tr in sf.transforms {
+			if tr.local_id in doomed do continue
+			if p := tr.parent.pptr.local_id; p != 0 && p in doomed {
+				doomed[tr.local_id] = true
+				grew = true
+			}
+		}
+		if !grew do break
+	}
 
-    // The subtree, by transitive closure over the file's parent links.
-    doomed := make(map[Local_ID]bool, 0, context.temp_allocator)
-    doomed[lid] = true
-    for {
-        grew := false
-        for item in trs {
-            t_obj, ok := item.(json.Object)
-            if !ok do continue
-            tlid, lok := _json_local_id_of(t_obj)
-            if !lok || tlid in doomed do continue
-            if p := _json_parent_lid_of(t_obj); p != 0 && p in doomed {
-                doomed[tlid] = true
-                grew = true
-            }
-        }
-        if !grew do break
-    }
+	doomed_comps := make(map[Local_ID]bool, 0, context.temp_allocator)
+	for &tr in sf.transforms {
+		if !(tr.local_id in doomed) do continue
+		for c in tr.components {
+			if c.local_id != 0 do doomed_comps[c.local_id] = true
+		}
+	}
 
-    // Their components go with them.
-    doomed_comps := make(map[Local_ID]bool, 0, context.temp_allocator)
-    for item in trs {
-        t_obj, ok := item.(json.Object)
-        if !ok do continue
-        tlid, lok := _json_local_id_of(t_obj)
-        if !lok || !(tlid in doomed) do continue
-        if list, has := t_obj["components"].(json.Array); has {
-            for entry in list {
-                if e_obj, e_ok := entry.(json.Object); e_ok {
-                    if clid, cok := _json_local_id_of(e_obj); cok do doomed_comps[clid] = true
-                }
-            }
-        }
-    }
-    if comps, has := root_obj["components"].(json.Array); has {
-        w := 0
-        for item in comps {
-            keep := true
-            if rec, ok := item.(json.Object); ok {
-                if l := _json_component_lid_of(rec); l != 0 && l in doomed_comps do keep = false
-            }
-            if keep {
-                comps[w] = item
-                w += 1
-            }
-        }
-        resize(&comps, w)
-        root_obj["components"] = comps
-    }
+	cw := 0
+	for c in sf.components {
+		if clid, cok := tlv_obj_get_lid(c); cok && clid in doomed_comps do continue
+		sf.components[cw] = c
+		cw += 1
+	}
+	resize(&sf.components, cw)
 
-    // Unlink from the surviving parent, then drop the rows themselves.
-    for item in trs {
-        t_obj, ok := item.(json.Object)
-        if !ok do continue
-        tlid, lok := _json_local_id_of(t_obj)
-        if !lok || tlid in doomed do continue
-        list, has := t_obj["children"].(json.Array)
-        if !has do continue
-        cw := 0
-        for entry in list {
-            drop := false
-            if e_obj, e_ok := entry.(json.Object); e_ok {
-                if clid := _json_ref_lid_of(e_obj); clid != 0 && clid in doomed do drop = true
-            }
-            if !drop {
-                list[cw] = entry
-                cw += 1
-            }
-        }
-        resize(&list, cw)
-        t_obj["children"] = list
-    }
-    tw := 0
-    for item in trs {
-        keep := true
-        if t_obj, ok := item.(json.Object); ok {
-            if tlid, lok := _json_local_id_of(t_obj); lok && tlid in doomed do keep = false
-        }
-        if keep {
-            trs[tw] = item
-            tw += 1
-        }
-    }
-    resize(&trs, tw)
-    root_obj["transforms"] = trs
+	for &tr in sf.transforms {
+		if tr.local_id in doomed do continue
+		w := 0
+		for ch in tr.children {
+			if ch.pptr.local_id != 0 && ch.pptr.local_id in doomed do continue
+			tr.children[w] = ch
+			w += 1
+		}
+		resize(&tr.children, w)
+	}
+
+	tw := 0
+	for tr in sf.transforms {
+		if tr.local_id in doomed do continue
+		sf.transforms[tw] = tr
+		tw += 1
+	}
+	resize(&sf.transforms, tw)
 }
 
-// Grafts `ao`'s stored subtree into the doc and links its root under the
-// prefab transform named by `ao.parent`.
 @(private)
-_json_add_object_subtree :: proc(root_obj: json.Object, ao: Added_Object) {
-    root_obj := root_obj
-    frag_val: json.Value
-    if json.unmarshal_string(ao.json, &frag_val) != nil do return
-    frag, is_obj := frag_val.(json.Object)
-    if !is_obj do return
+_sf_add_object_subtree :: proc(sf: ^SceneFile, ao: Added_Object, out_added_lids: ^map[Local_ID]bool = nil) {
+	if len(ao.data) == 0 do return
+	parent_idx := -1
+	for &tr, idx in sf.transforms {
+		if tr.local_id == ao.parent.local_id {
+			parent_idx = idx
+			break
+		}
+	}
+	if parent_idx < 0 do return
 
-    trs, _ := root_obj["transforms"].(json.Array)
-    if frag_trs, has := frag["transforms"].(json.Array); has {
-        for item in frag_trs {
-            // The fragment was collected from the LIVE world, so its root row's
-            // `parent` holds the instance's composed lid — meaningless in the
-            // prefab's own namespace we are grafting into. `ao.parent` carries
-            // the un-projected source lid, so restate it here. Inner rows point
-            // at their siblings inside the fragment and stay as authored.
-            if t_obj, ok := item.(json.Object); ok {
-                if tlid, lok := _json_local_id_of(t_obj); lok && tlid == ao.local_id {
-                    pptr := make(json.Object)
-                    pptr["local_id"] = json.Value(json.Integer(ao.parent.local_id))
-                    parent := make(json.Object)
-                    parent["pptr"] = json.Value(pptr)
-                    t_obj["parent"] = json.Value(parent)
-                }
-            }
-            append(&trs, item)
-        }
-    }
-    root_obj["transforms"] = trs
+	frag: SceneFile
+	if scene_file_unmarshal(ao.data, &frag) != nil do return
+	defer scene_file_destroy(&frag)
 
-    comps, _ := root_obj["components"].(json.Array)
-    if frag_comps, has := frag["components"].(json.Array); has {
-        for item in frag_comps do append(&comps, item)
-    }
-    root_obj["components"] = comps
+	// Deduplicate by Local_ID so applying an Added_Object into a Base prefab can never
+	// append colliding duplicate transforms, components, or child references.
+	existing_t := make(map[Local_ID]bool, len(sf.transforms), context.temp_allocator)
+	for &tr in sf.transforms do existing_t[tr.local_id] = true
+	existing_c := make(map[Local_ID]bool, len(sf.components), context.temp_allocator)
+	for c in sf.components {
+		if clid, cok := tlv_obj_get_lid(c); cok do existing_c[clid] = true
+	}
 
-    // Add the reciprocal child entry the loader walks.
-    for item in trs {
-        t_obj, ok := item.(json.Object)
-        if !ok do continue
-        tlid, lok := _json_local_id_of(t_obj)
-        if !lok || tlid != ao.parent.local_id do continue
-        list, _ := t_obj["children"].(json.Array)
-        entry := make(json.Object)
-        pptr := make(json.Object)
-        pptr["local_id"] = json.Value(json.Integer(ao.local_id))
-        entry["pptr"] = json.Value(pptr)
-        append(&list, json.Value(entry))
-        t_obj["children"] = list
-        return
-    }
+	for &tr in frag.transforms {
+		if tr.local_id in existing_t do continue
+		if tr.local_id == ao.local_id {
+			tr.parent = Ref{pptr = PPtr{local_id = ao.parent.local_id}}
+		}
+		tr_copy := tr
+		tr_copy.name = strings.clone(tr.name)
+		tr_copy.children = make([dynamic]Ref, len(tr.children))
+		copy(tr_copy.children[:], tr.children[:])
+		tr_copy.components = make([dynamic]Owned, len(tr.components))
+		copy(tr_copy.components[:], tr.components[:])
+		append(&sf.transforms, tr_copy)
+		existing_t[tr.local_id] = true
+		if out_added_lids != nil && tr.local_id != 0 do out_added_lids[tr.local_id] = true
+	}
+	for c in frag.components {
+		if clid, cok := tlv_obj_get_lid(c); cok {
+			if clid in existing_c do continue
+			if out_added_lids != nil && clid != 0 do out_added_lids[clid] = true
+		}
+		c_copy := make([]byte, len(c))
+		copy(c_copy, c)
+		append(&sf.components, c_copy)
+	}
+	has_child := false
+	for ch in sf.transforms[parent_idx].children {
+		if ch.pptr.local_id == ao.local_id { has_child = true; break }
+	}
+	if !has_child {
+		append(&sf.transforms[parent_idx].children, Ref{pptr = PPtr{local_id = ao.local_id}})
+	}
 }
 
-// A transform row's parent lid (`parent: {pptr: {local_id}}`).
 @(private)
-_json_parent_lid_of :: proc(t_obj: json.Object) -> Local_ID {
-    p, has := t_obj["parent"].(json.Object)
-    if !has do return 0
-    return _json_ref_lid_of(p)
+_sf_remove_component_row :: proc(sf: ^SceneFile, lid: Local_ID) {
+	for c, idx in sf.components {
+		if clid, cok := tlv_obj_get_lid(c); cok && clid == lid {
+			ordered_remove(&sf.components, idx)
+			break
+		}
+	}
+	for &tr in sf.transforms {
+		for entry, ei in tr.components {
+			if entry.local_id == lid {
+				ordered_remove(&tr.components, ei)
+				return
+			}
+		}
+	}
 }
 
-// The lid inside a `{pptr: {local_id}}` or bare `{local_id}` reference.
 @(private)
-_json_ref_lid_of :: proc(obj: json.Object) -> Local_ID {
-    if pptr, has := obj["pptr"].(json.Object); has {
-        if lid, ok := _json_local_id_of(pptr); ok do return lid
-    }
-    if lid, ok := _json_local_id_of(obj); ok do return lid
-    return 0
-}
+_sf_add_component_row :: proc(sf: ^SceneFile, ac: Added_Component, out_added_lids: ^map[Local_ID]bool = nil) {
+	if !tlv_validate_full(ac.data) do return
+	owner_idx := -1
+	for &tr, idx in sf.transforms {
+		if tr.local_id == ac.owner.local_id {
+			owner_idx = idx
+			break
+		}
+	}
+	if owner_idx < 0 do return
 
-// Removes the component record with `lid` from "components" and the matching
-// {local_id} entry from whichever transform lists it.
-@(private)
-_json_remove_component_row :: proc(root_obj: json.Object, lid: Local_ID) {
-    root_obj := root_obj
-    comps, has_comps := root_obj["components"].(json.Array)
-    if has_comps {
-        for item, idx in comps {
-            obj, is_o := item.(json.Object)
-            if !is_o do continue
-            if _json_component_lid_of(obj) != lid do continue
-            ordered_remove(&comps, idx) // temp-allocated; freed with the tree
-            root_obj["components"] = comps
-            break
-        }
-    }
-    if trs, ok := root_obj["transforms"].(json.Array); ok {
-        for t_item in trs {
-            t_obj, is_o := t_item.(json.Object)
-            if !is_o do continue
-            list, has := t_obj["components"].(json.Array)
-            if !has do continue
-            for entry, ei in list {
-                e_obj, e_ok := entry.(json.Object)
-                if !e_ok do continue
-                if elid, lok := _json_local_id_of(e_obj); !lok || elid != lid do continue
-                ordered_remove(&list, ei) // temp-allocated; freed with the tree
-                t_obj["components"] = list
-                return
-            }
-        }
-    }
-}
+	for c in sf.components {
+		if clid, cok := tlv_obj_get_lid(c); cok && clid == ac.local_id do return
+	}
 
-// Appends `ac`'s record to "components" and links it under the owner transform.
-@(private)
-_json_add_component_row :: proc(root_obj: json.Object, ac: Added_Component) {
-    rec_val: json.Value
-    if json.unmarshal_string(ac.json, &rec_val) != nil do return
-    rec, is_obj := rec_val.(json.Object)
-    if !is_obj do return // temp-allocated; freed with the tree
-    // The record must carry its type tag and lid — the loader keys on both.
-    rec["__type"] = json.Value(strings.clone(ac.type_guid))
-    base, has_base := rec["base"].(json.Object)
-    if !has_base {
-        base = make(json.Object)
-    }
-    base["local_id"] = json.Value(json.Integer(ac.local_id))
-    rec["base"] = base
-
-    root_obj := root_obj
-    comps, _ := root_obj["components"].(json.Array)
-    append(&comps, json.Value(rec))
-    root_obj["components"] = comps
-
-    if trs, ok := root_obj["transforms"].(json.Array); ok {
-        for t_item in trs {
-            t_obj, is_o := t_item.(json.Object)
-            if !is_o do continue
-            tlid, lok := _json_local_id_of(t_obj)
-            if !lok || tlid != ac.owner.local_id do continue
-            list, _ := t_obj["components"].(json.Array)
-            entry := make(json.Object)
-            entry["local_id"] = json.Value(json.Integer(ac.local_id))
-            append(&list, json.Value(entry))
-            t_obj["components"] = list
-            return
-        }
-    }
+	stamped, sok := tlv_obj_stamp_component(ac.data, ac.type_guid, ac.local_id, context.temp_allocator)
+	if !sok do return
+	append(&sf.components, stamped)
+	has_owned := false
+	for o in sf.transforms[owner_idx].components {
+		if o.local_id == ac.local_id { has_owned = true; break }
+	}
+	if !has_owned {
+		append(&sf.transforms[owner_idx].components, Owned{local_id = ac.local_id})
+	}
+	if out_added_lids != nil && ac.local_id != 0 do out_added_lids[ac.local_id] = true
 }
 
 // Component-set difference between a prefab baseline and an instance's live
-// content, both as scene-file JSON in the SAME namespace (the caller
-// un-projects the working copy first, as override capture does).
-//
-// A component in `base` but not in `work` was REMOVED from the instance; one in
-// `work` but not in `base` was ADDED. Identity is the component's own lid,
-// which survives materialization — nested content keeps its prefab lid.
-// `prefab_guid` tags the produced targets, matching Override.target encoding.
-//
-// Results are temp-allocated; the caller clones what it stores.
-// `live_added` is the set of host-ADDED component lids, classified from the
-// LIVE world (_live_component_sets) rather than from the docs: whether a
-// component is prefab content is a live fact, and JSON lid matching cannot
-// substitute — one owned by a DEEPER nesting level un-projects with that
-// level's table, not this one's, so it stays composed and would read as an
-// unmatched, i.e. added, row.
+// content directly over binary SceneFiles (zero JSON).
 nested_scene_diff_component_sets :: proc(
-    base_raw, work_raw: []byte,
-    prefab_guid: Asset_GUID,
-    live_added: ^map[Local_ID]bool,
+	base_raw, work_raw: []byte,
+	prefab_guid: Asset_GUID,
+	live_added: ^map[Local_ID]bool,
 ) -> (removed: []Removed_Component, added: []Added_Component, ok: bool) {
-    base_json, bok := scene_bytes_to_json_if_binary(base_raw, context.temp_allocator)
-    work_json, wok := scene_bytes_to_json_if_binary(work_raw, context.temp_allocator)
-    if !bok || !wok do return nil, nil, false
+	prev_alloc := context.allocator
+	context.allocator = context.temp_allocator
+	defer context.allocator = prev_alloc
 
-    base_val, work_val: json.Value
-    if json.unmarshal(base_json, &base_val, .JSON, context.temp_allocator) != nil do return nil, nil, false
-    if json.unmarshal(work_json, &work_val, .JSON, context.temp_allocator) != nil do return nil, nil, false
-    base_obj, b_ok := base_val.(json.Object)
-    work_obj, w_ok := work_val.(json.Object)
-    if !b_ok || !w_ok do return nil, nil, false
+	base_sf, work_sf: SceneFile
+	if scene_file_unmarshal(base_raw, &base_sf) != nil do return nil, nil, false
+	if scene_file_unmarshal(work_raw, &work_sf) != nil do return nil, nil, false
 
-    base_lids := make(map[Local_ID]bool, 0, context.temp_allocator)
-    work_lids := make(map[Local_ID]bool, 0, context.temp_allocator)
-    _json_collect_component_lids(base_obj, &base_lids)
-    _json_collect_component_lids(work_obj, &work_lids)
+	base_lids := make(map[Local_ID]bool, len(base_sf.components), context.temp_allocator)
+	work_lids := make(map[Local_ID]bool, len(work_sf.components), context.temp_allocator)
+	base_comp_owner := make(map[Local_ID]Local_ID, len(base_sf.components), context.temp_allocator)
+	work_tr_lids := make(map[Local_ID]bool, len(work_sf.transforms), context.temp_allocator)
+	for &tr in base_sf.transforms {
+		for entry in tr.components {
+			if entry.local_id != 0 do base_comp_owner[entry.local_id] = tr.local_id
+		}
+	}
+	for &tr in work_sf.transforms {
+		if tr.local_id != 0 do work_tr_lids[tr.local_id] = true
+	}
+	for c in base_sf.components {
+		if lid, lok := tlv_obj_get_lid(c); lok && lid != 0 do base_lids[lid] = true
+	}
+	for c in work_sf.components {
+		if lid, lok := tlv_obj_get_lid(c); lok && lid != 0 do work_lids[lid] = true
+	}
 
-    rem := make([dynamic]Removed_Component, context.temp_allocator)
-    for lid in base_lids {
-        if lid in work_lids do continue
-        append(&rem, Removed_Component{target = PPtr{guid = prefab_guid, local_id = lid}})
-    }
+	rem := make([dynamic]Removed_Component, context.temp_allocator)
+	for lid in base_lids {
+		if lid in work_lids do continue
+		// Skip components whose owning transform was itself removed (already covered by removed_objects).
+		if own, has_own := base_comp_owner[lid]; has_own && !(own in work_tr_lids) do continue
+		append(&rem, Removed_Component{target = PPtr{guid = prefab_guid, local_id = lid}})
+	}
 
-    add := make([dynamic]Added_Component, context.temp_allocator)
-    if comps, has := work_obj["components"].(json.Array); has {
-        for item in comps {
-            rec, is_o := item.(json.Object)
-            if !is_o do continue
-            lid := _json_component_lid_of(rec)
-            if lid == 0 || lid in base_lids do continue
-            // Only genuine host additions (live-classified).
-            if live_added != nil && !(lid in live_added^) do continue
-            type_guid := ""
-            if tg, tok := rec["__type"].(json.String); tok do type_guid = string(tg)
-            if type_guid == "" do continue
-            owner_lid := _json_owner_of_component(work_obj, lid)
-            if owner_lid == 0 do continue
-            bytes, merr := json.marshal(rec, {spec = .JSON}, context.temp_allocator)
-            if merr != nil do continue
-            append(&add, Added_Component{
-                owner     = PPtr{guid = prefab_guid, local_id = owner_lid},
-                local_id  = lid,
-                type_guid = type_guid,
-                json      = string(bytes),
-            })
-        }
-    }
-    return rem[:], add[:], true
-}
-
-@(private)
-_json_collect_component_lids :: proc(root_obj: json.Object, out: ^map[Local_ID]bool) {
-    comps, has := root_obj["components"].(json.Array)
-    if !has do return
-    for item in comps {
-        rec, is_o := item.(json.Object)
-        if !is_o do continue
-        if lid := _json_component_lid_of(rec); lid != 0 do out^[lid] = true
-    }
-}
-
-// The transform whose `components` list names `comp_lid`.
-@(private)
-_json_owner_of_component :: proc(root_obj: json.Object, comp_lid: Local_ID) -> Local_ID {
-    trs, has := root_obj["transforms"].(json.Array)
-    if !has do return 0
-    for t_item in trs {
-        t_obj, is_o := t_item.(json.Object)
-        if !is_o do continue
-        list, l_ok := t_obj["components"].(json.Array)
-        if !l_ok do continue
-        for entry in list {
-            e_obj, e_ok := entry.(json.Object)
-            if !e_ok do continue
-            if elid, lok := _json_local_id_of(e_obj); lok && elid == comp_lid {
-                if tlid, tok := _json_local_id_of(t_obj); tok do return tlid
-                return 0
-            }
-        }
-    }
-    return 0
-}
-
-// A component record's own lid, from `base.local_id` (records nest their
-// CompData under "base"; a bare "local_id" is the transform-entry form).
-@(private)
-_json_component_lid_of :: proc(obj: json.Object) -> Local_ID {
-    if base, ok := obj["base"].(json.Object); ok {
-        if lid, lok := _json_local_id_of(base); lok do return lid
-    }
-    if lid, lok := _json_local_id_of(obj); lok do return lid
-    return 0
-}
-
-_json_values_equal :: proc(a, b: json.Value) -> bool {
-    switch av in a {
-    case json.Null:
-        _, ok := b.(json.Null)
-        return ok
-    case json.Boolean:
-        bv, ok := b.(json.Boolean)
-        return ok && av == bv
-    case json.Integer:
-        #partial switch bv in b {
-        case json.Integer: return av == bv
-        case json.Float:   return abs(f64(av) - bv) <= 1e-6
-        }
-        return false
-    case json.Float:
-        #partial switch bv in b {
-        case json.Float:   return abs(av - bv) <= 1e-6
-        case json.Integer: return abs(av - f64(bv)) <= 1e-6
-        }
-        return false
-    case json.String:
-        bv, ok := b.(json.String)
-        return ok && av == bv
-    case json.Array:
-        bv, ok := b.(json.Array)
-        if !ok || len(av) != len(bv) do return false
-        for i in 0..<len(av) {
-            if !_json_values_equal(av[i], bv[i]) do return false
-        }
-        return true
-    case json.Object:
-        bv, ok := b.(json.Object)
-        if !ok || len(av) != len(bv) do return false
-        for k, v in av {
-            bval, has := bv[k]
-            if !has || !_json_values_equal(v, bval) do return false
-        }
-        return true
-    }
-    return false
-}
-
-_DIFF_TOP_EXCLUDED :: []string{"parent", "children", "components"}
-// A record's IDENTITY lives at exactly these paths ("local_id" on transforms,
-// "base.local_id" on components) — never diff those. Matching by key name at
-// any depth would also swallow Ref_Local VALUES ({"local_id": N}), making every
-// reference field invisible to override capture.
-_DIFF_EXCLUDED_PATHS :: []string{"local_id", "base.local_id"}
-
-_json_diff_objects :: proc(base_obj, work_obj: json.Object, prefix: string, target: PPtr, out: ^[dynamic]Override) {
-    for key, work_val in work_obj {
-        if prefix == "" {
-            excluded := false
-            for ek in _DIFF_TOP_EXCLUDED {
-                if key == ek { excluded = true; break }
-            }
-            if excluded do continue
-        }
-
-        base_val, has_base := base_obj[key]
-        full_path := prefix == "" ? key : strings.concatenate({prefix, ".", key}, context.temp_allocator)
-        {
-            excluded := false
-            for ep in _DIFF_EXCLUDED_PATHS {
-                if full_path == ep { excluded = true; break }
-            }
-            if excluded do continue
-        }
-
-        if !has_base {
-            append(out, Override{
-                target        = target,
-                property_path = strings.clone(full_path),
-                value         = json.clone_value(work_val),
-            })
-            continue
-        }
-
-        _, work_is_arr := work_val.(json.Array)
-        _, base_is_arr := base_val.(json.Array)
-        if work_is_arr || base_is_arr {
-            if !_json_values_equal(base_val, work_val) {
-                append(out, Override{
-                    target        = target,
-                    property_path = strings.clone(full_path),
-                    value         = json.clone_value(work_val),
-                })
-            }
-            continue
-        }
-
-        work_sub, work_is_obj := work_val.(json.Object)
-        base_sub, base_is_obj := base_val.(json.Object)
-        if work_is_obj && base_is_obj {
-            _json_diff_objects(base_sub, work_sub, full_path, target, out)
-            continue
-        }
-
-        if !_json_values_equal(base_val, work_val) {
-            append(out, Override{
-                target        = target,
-                property_path = strings.clone(full_path),
-                value         = json.clone_value(work_val),
-            })
-        }
-    }
+	add := make([dynamic]Added_Component, context.temp_allocator)
+	for c in work_sf.components {
+		lid, lok := tlv_obj_get_lid(c)
+		if !lok || lid == 0 || lid in base_lids do continue
+		if live_added != nil && !(lid in live_added^) do continue
+		_, type_guid, tg_ok := tlv_obj_get_type_guid(c)
+		if !tg_ok || type_guid == "" do continue
+		owner_lid := Local_ID(0)
+		find_owner: for &tr in work_sf.transforms {
+			for entry in tr.components {
+				if entry.local_id == lid {
+					owner_lid = tr.local_id
+					break find_owner
+				}
+			}
+		}
+		if owner_lid == 0 do continue
+		append(&add, Added_Component{
+			owner     = PPtr{guid = prefab_guid, local_id = owner_lid},
+			local_id  = lid,
+			type_guid = type_guid,
+			data      = c,
+		})
+	}
+	return rem[:], add[:], true
 }
 
 nested_scene_diff_overrides :: proc(base_raw: []byte, work_raw: []byte, prefab_guid: Asset_GUID = {}) -> [dynamic]Override {
 	out := make([dynamic]Override)
+	if !scene_bytes_is_binary(base_raw) || !scene_bytes_is_binary(work_raw) do return out
 
-	base_copy, bok := scene_bytes_to_json_if_binary(base_raw, context.temp_allocator)
-	work_copy, wok := scene_bytes_to_json_if_binary(work_raw, context.temp_allocator)
+	prev := context.allocator
+	context.allocator = context.temp_allocator
+	base_sf, work_sf: SceneFile
+	bok := scene_binary_decode(base_raw, &base_sf, context.temp_allocator)
+	wok := scene_binary_decode(work_raw, &work_sf, context.temp_allocator)
+	context.allocator = prev
 	if !bok || !wok do return out
 
-	base_val: json.Value
-	work_val: json.Value
-	if json.unmarshal_string(string(base_copy), &base_val) != nil do return out
-	if json.unmarshal_string(string(work_copy), &work_val) != nil {
-		json.destroy_value(base_val)
-		return out
+	// Diff Transforms by local_id directly through temp binary TLV (zero JSON).
+	base_tr_by_id := make(map[Local_ID]^Transform, len(base_sf.transforms), context.temp_allocator)
+	for &bt in base_sf.transforms {
+		if !(bt.local_id in base_tr_by_id) do base_tr_by_id[bt.local_id] = &bt
 	}
-    defer json.destroy_value(base_val)
-    defer json.destroy_value(work_val)
+	for &wt in work_sf.transforms {
+		if bt, has := base_tr_by_id[wt.local_id]; has {
+			btlv, ok1 := tlv_encode_any(bt, typeid_of(Transform), context.temp_allocator)
+			wtlv, ok2 := tlv_encode_any(&wt, typeid_of(Transform), context.temp_allocator)
+			if ok1 && ok2 {
+				tlv_diff_objects_typed(btlv, wtlv, "", PPtr{guid = prefab_guid, local_id = wt.local_id}, &out, typeid_of(Transform))
+			}
+		}
+	}
 
-    base_root, base_ok := base_val.(json.Object)
-    work_root, work_ok := work_val.(json.Object)
-    if !base_ok || !work_ok do return out
+	// Diff Components directly over their pre-encoded binary TLV slices (zero encode/decode!).
+	base_comp_by_id := make(map[Local_ID]Scene_TLV, len(base_sf.components), context.temp_allocator)
+	for bc in base_sf.components {
+		if bid, bid_ok := tlv_obj_get_lid(bc); bid_ok && !(bid in base_comp_by_id) {
+			base_comp_by_id[bid] = bc
+		}
+	}
+	for wc in work_sf.components {
+		tid, tid_ok := tlv_obj_get_lid(wc)
+		if !tid_ok do continue
+		if bc, has := base_comp_by_id[tid]; has {
+			tlv_diff_objects(bc, wc, "", PPtr{guid = prefab_guid, local_id = tid}, &out)
+		}
+	}
 
-    get_array :: proc(obj: json.Object, key: string) -> json.Array {
-        v, ok := obj[key]
-        if !ok do return nil
-        arr, _ := v.(json.Array)
-        return arr
-    }
+	slice.sort_by(out[:], proc(a, b: Override) -> bool {
+		if a.target.local_id != b.target.local_id do return a.target.local_id < b.target.local_id
+		ga := transmute(u128be)a.target.guid
+		gb := transmute(u128be)b.target.guid
+		if ga != gb do return ga < gb
+		return a.property_path < b.property_path
+	})
 
-    // Diff every array section (components incl. ext_components + transforms).
-    // NS records and breadcrumbs have their own machinery — never diffed here.
-    for section_key, section_val in work_root {
-        if section_key == "nested_scenes" || section_key == "breadcrumbs" do continue
-        if _, is_arr := section_val.(json.Array); !is_arr do continue
-        base_arr := get_array(base_root, section_key)
-        work_arr := get_array(work_root, section_key)
-        if len(work_arr) == 0 do continue
-        base_by_id := make(map[Local_ID]json.Object, len(base_arr), context.temp_allocator)
-        for base_item in base_arr {
-            bo, bok := base_item.(json.Object)
-            if !bok do continue
-            bid, bid_ok := _json_local_id_of(bo)
-            if bid_ok && !(bid in base_by_id) {
-                base_by_id[bid] = bo
-            }
-        }
-        for work_item in work_arr {
-            wo, ok := work_item.(json.Object)
-            if !ok do continue
-            tid, tid_ok := _json_local_id_of(wo)
-            if !tid_ok do continue
-            if bo, has := base_by_id[tid]; has {
-                _json_diff_objects(bo, wo, "", PPtr{guid = prefab_guid, local_id = tid}, &out)
-            }
-        }
-    }
-
-    // The walk above iterates json.Object MAPS (root sections, record fields),
-    // so append order varies with map layout history — an unchanged scene
-    // would capture the same overrides in a different order from one session
-    // to the next. At most one override exists per (target, property_path),
-    // so sorting is purely cosmetic and makes serialization byte-stable.
-    slice.sort_by(out[:], proc(a, b: Override) -> bool {
-        if a.target.local_id != b.target.local_id do return a.target.local_id < b.target.local_id
-        ga := transmute(u128be)a.target.guid
-        gb := transmute(u128be)b.target.guid
-        if ga != gb do return ga < gb
-        return a.property_path < b.property_path
-    })
-
-    return out
+	return out
 }
 
 NestedScene :: struct {
@@ -858,7 +534,7 @@ nested_scene_free_owned :: proc(ns: ^NestedScene) {
     if ns == nil do return
     for &ov in ns.overrides {
         delete(ov.property_path)
-        json.destroy_value(ov.value)
+        delete(ov.value)
     }
     delete(ns.overrides)
     ns.overrides = nil
@@ -866,14 +542,14 @@ nested_scene_free_owned :: proc(ns: ^NestedScene) {
     ns.removed_components = nil
     for &ac in ns.added_components {
         delete(ac.type_guid)
-        delete(ac.json)
+        delete(ac.data)
     }
     delete(ns.added_components)
     ns.added_components = nil
     delete(ns.removed_objects)
     ns.removed_objects = nil
     for &ao in ns.added_objects {
-        delete(ao.json)
+        delete(ao.data)
     }
     delete(ns.added_objects)
     ns.added_objects = nil
@@ -926,37 +602,22 @@ nested_records_destroy :: proc(r: ^Nested_Records) {
 }
 
 @(private = "file")
-_nested_records_clone :: proc(r: Nested_Records) -> (c: Nested_Records) {
-    c.overrides = make([dynamic]Override, len(r.overrides))
-    for ov, i in r.overrides {
-        c.overrides[i] = Override{
-            target        = ov.target,
-            property_path = strings.clone(ov.property_path),
-            value         = json.clone_value(ov.value),
-        }
+_nested_records_clone :: proc(r: Nested_Records) -> Nested_Records {
+    tmp := NestedScene{
+        overrides          = r.overrides,
+        removed_components = r.removed_components,
+        added_components   = r.added_components,
+        removed_objects    = r.removed_objects,
+        added_objects      = r.added_objects,
     }
-    c.removed_components = make([dynamic]Removed_Component, len(r.removed_components))
-    copy(c.removed_components[:], r.removed_components[:])
-    c.added_components = make([dynamic]Added_Component, len(r.added_components))
-    for ac, i in r.added_components {
-        c.added_components[i] = Added_Component{
-            owner     = ac.owner,
-            local_id  = ac.local_id,
-            type_guid = strings.clone(ac.type_guid),
-            json      = strings.clone(ac.json),
-        }
+    cloned := _clone_nested_scene_owned(&tmp)
+    return {
+        overrides          = cloned.overrides,
+        removed_components = cloned.removed_components,
+        added_components   = cloned.added_components,
+        removed_objects    = cloned.removed_objects,
+        added_objects      = cloned.added_objects,
     }
-    c.removed_objects = make([dynamic]Removed_Object, len(r.removed_objects))
-    copy(c.removed_objects[:], r.removed_objects[:])
-    c.added_objects = make([dynamic]Added_Object, len(r.added_objects))
-    for ao, i in r.added_objects {
-        c.added_objects[i] = Added_Object{
-            parent   = ao.parent,
-            local_id = ao.local_id,
-            json     = strings.clone(ao.json),
-        }
-    }
-    return
 }
 
 // A component the prefab declares that this instance does NOT have. `target`
@@ -968,14 +629,14 @@ Removed_Component :: struct {
 }
 
 // A component this instance has that its prefab does not. The component data
-// is carried as a serialized record so it survives without a row in any prefab
-// file; `owner` names the prefab transform it hangs off (Override.target
+// is carried as a binary Scene_TLV record so it survives without a row in any
+// prefab file; `owner` names the prefab transform it hangs off (Override.target
 // encoding), and `local_id` is the lid its record uses within this scene file.
 Added_Component :: struct {
-    owner:    PPtr,
-    local_id: Local_ID,
+    owner:     PPtr,
+    local_id:  Local_ID,
     type_guid: string,
-    json:      string, // the component's serialized fields
+    data:      Scene_TLV, // the component's serialized binary TLV fields
 }
 
 // An OBJECT the prefab declares that this instance does NOT have. Removing an
@@ -987,15 +648,11 @@ Removed_Object :: struct {
 
 // A transform subtree the host added under this instance's prefab content
 // (Unity: m_AddedGameObjects). It has no row in any prefab file, so it carries
-// its own content as a serialized SceneFile fragment.
-//
-// Lids inside the fragment are host-authored (scene_new_lid: random in
-// [1, 2^52)) — random identity is collision-free by construction, which is why
-// added content needs no lid band of its own alongside authored and composed.
+// its own content as a binary HTSCN001 SceneFile fragment.
 Added_Object :: struct {
-    parent:   PPtr,      // the prefab transform the subtree hangs off
-    local_id: Local_ID,  // the subtree root's lid
-    json:     string,    // SceneFile fragment: transforms + their components
+    parent:   PPtr,     // the prefab transform the subtree hangs off
+    local_id: Local_ID, // the subtree root's lid
+    data:     []u8,     // binary HTSCN001 SceneFile fragment: transforms + their components
 }
 
 // Deterministic instance lid for one object of a materialized prefab instance —
@@ -1051,65 +708,33 @@ transform_is_nested_owned :: proc(tH: Transform_Handle) -> bool {
     return t.nested_owned
 }
 
-transform_find_nested_host :: proc(tH: Transform_Handle) -> Transform_Handle {
+@(private = "file")
+_walk_ancestor_nested_host :: proc(tH: Transform_Handle, allow_nested_owned: bool, stop_at_first_non_owned: bool) -> Transform_Handle {
     w := ctx_world()
     current := tH
-    for pool_valid(&w.transforms, Handle(current)) {
+    for _ in 0 ..< 4096 {
+        if !pool_valid(&w.transforms, Handle(current)) do return {}
         t := pool_get(&w.transforms, Handle(current))
         if t == nil do return {}
-        if !t.nested_owned {
-            if scene_find_nested_scene_for_host(t.scene, current) != nil {
-                return current
-            }
+        if allow_nested_owned || !t.nested_owned {
+            if scene_find_nested_scene_for_host(t.scene, current) != nil do return current
+            if stop_at_first_non_owned && !t.nested_owned do return {}
         }
         current = Transform_Handle(t.parent.handle)
     }
     return {}
 }
 
-// Walks `tH` and its ancestors and returns the nearest one that is the host of
-// some NestedScene record, regardless of `nested_owned`. Differs from
-// `transform_find_nested_host` (which only stops at NON-nested-owned hosts and
-// thus returns the outermost native host) — for a transform 2+ prefab levels
-// deep in a nested chain, this returns its *own* enclosing inner-NS host, which
-// is the record that owns overrides for that transform's content.
+transform_find_nested_host :: proc(tH: Transform_Handle) -> Transform_Handle {
+    return _walk_ancestor_nested_host(tH, false, false)
+}
+
 transform_immediate_nested_host :: proc(tH: Transform_Handle) -> Transform_Handle {
-    w := ctx_world()
-    current := tH
-    for pool_valid(&w.transforms, Handle(current)) {
-        t := pool_get(&w.transforms, Handle(current))
-        if t == nil do return {}
-        if scene_find_nested_scene_for_host(t.scene, current) != nil {
-            return current
-        }
-        current = Transform_Handle(t.parent.handle)
-    }
-    return {}
+    return _walk_ancestor_nested_host(tH, true, false)
 }
 
 transform_nested_enclosing_host :: proc(tH: Transform_Handle) -> Transform_Handle {
-    w := ctx_world()
-    t := pool_get(&w.transforms, Handle(tH))
-    if t == nil do return {}
-    if !t.nested_owned {
-        if scene_find_nested_scene_for_host(t.scene, tH) != nil {
-            return tH
-        }
-        return {}
-    }
-    current := Transform_Handle(t.parent.handle)
-    for pool_valid(&w.transforms, Handle(current)) {
-        ct := pool_get(&w.transforms, Handle(current))
-        if ct == nil do return {}
-        if !ct.nested_owned {
-            if scene_find_nested_scene_for_host(ct.scene, current) != nil {
-                return current
-            }
-            return {}
-        }
-        current = Transform_Handle(ct.parent.handle)
-    }
-    return {}
+    return _walk_ancestor_nested_host(tH, false, true)
 }
 
 @(private = "file")
@@ -1416,43 +1041,106 @@ _prefab_resolved_bytes :: proc(guid: Asset_GUID, depth := 0) -> (out: []byte, ow
         append(&base_sf.transforms, t)
         for &bt in base_sf.transforms {
             if bt.local_id == t.parent.pptr.local_id {
-                append(&bt.children, Ref{ pptr = PPtr{local_id = t.local_id} })
+                already_child := false
+                for ch in bt.children {
+                    if ch.pptr.local_id == t.local_id {
+                        already_child = true
+                        break
+                    }
+                }
+                if !already_child {
+                    append(&bt.children, Ref{ pptr = PPtr{local_id = t.local_id} })
+                }
                 break
             }
         }
     }
     for v in vf.components   do append(&base_sf.components, v)
+    base_ns_count := len(base_sf.nested_scenes)
     for ns, i in vf.nested_scenes {
         if i == root_ns_idx do continue
         append(&base_sf.nested_scenes, ns)
     }
 
-    // DEEP overrides on the variant's root NS target content INSIDE the base's
-    // own nested prefabs (target.guid != root_ns.source_prefab), so they weren't
-    // baked by nested_scene_apply_overrides above (which only matches shallow
-    // targets in the base's namespace). Carry each forward onto the matching
-    // inner NS record, un-projecting the lid by that NS's local_id_in_parent, so
-    // it applies when this flattened prefab is loaded and its inner NSs resolve.
-    // (Matches the live-patch DFS, but persisted into the flattened bytes — this
-    // is what makes a variant's deep override render when it is NESTED, not just
-    // when opened top-level.)
-    for ov in root_ns.overrides {
-        if ov.target.guid == root_ns.source_prefab do continue   // shallow, already baked
-        if asset_guid_is_empty(ov.target.guid) do continue
-        // Push onto EVERY inner NS that could host the target (same guid),
-        // un-projecting by each one's own projection key. Only the NS whose
-        // subtree actually contains the un-projected lid applies it at resolve
-        // time; the rest are harmless no-ops (no matching lid). Picking a single
-        // candidate is unsafe — same-prefab-instantiated-twice means the first
-        // guid match may be the wrong instance.
-        for &inner in base_sf.nested_scenes {
-            if inner.source_prefab != ov.target.guid do continue
-            unprojected := local_id_unproject(_ns_projection_key(&inner), ov.target.local_id)
-            append(&inner.overrides, Override{
-                target        = PPtr{guid = ov.target.guid, local_id = unprojected},
-                property_path = strings.clone(ov.property_path),
-                value         = json.clone_value(ov.value),
-            })
+    // DEEP edits on the variant's root NS target content INSIDE the base's own
+    // nested prefabs (guid != root_ns.source_prefab), so they weren't baked
+    // above (which only matches shallow targets in the base's namespace). Carry
+    // every deep field override AND structural edit forward onto each inner NS
+    // inherited from base (un-projecting by its projection key), covering both
+    // depth-1 inner prefabs and depth-2+ transitive descendants (V -> A -> B -> C).
+    // Only the inner NS records that actually contain the target apply them; the
+    // rest are harmless no-ops.
+    for i in 0 ..< base_ns_count {
+        inner := &base_sf.nested_scenes[i]
+        proj_key := _ns_projection_key(inner)
+        for ov in root_ns.overrides {
+            if ov.target.guid == root_ns.source_prefab || asset_guid_is_empty(ov.target.guid) do continue
+            tgt := PPtr{guid = ov.target.guid, local_id = local_id_unproject(proj_key, ov.target.local_id)}
+            replaced := false
+            for &existing in inner.overrides {
+                if pptr_equals(existing.target, tgt) && existing.property_path == ov.property_path {
+                    delete(existing.value)
+                    existing.value = tlv_clone(ov.value)
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                append(&inner.overrides, Override{
+                    target        = tgt,
+                    property_path = strings.clone(ov.property_path),
+                    value         = tlv_clone(ov.value),
+                })
+            }
+        }
+        for rc in root_ns.removed_components {
+            if rc.target.guid == root_ns.source_prefab || asset_guid_is_empty(rc.target.guid) do continue
+            tgt := PPtr{guid = rc.target.guid, local_id = local_id_unproject(proj_key, rc.target.local_id)}
+            dup := false
+            for existing in inner.removed_components {
+                if pptr_equals(existing.target, tgt) { dup = true; break }
+            }
+            if !dup do append(&inner.removed_components, Removed_Component{target = tgt})
+        }
+        for ac in root_ns.added_components {
+            if ac.owner.guid == root_ns.source_prefab || asset_guid_is_empty(ac.owner.guid) do continue
+            own := PPtr{guid = ac.owner.guid, local_id = local_id_unproject(proj_key, ac.owner.local_id)}
+            dup := false
+            for existing in inner.added_components {
+                if existing.local_id == ac.local_id { dup = true; break }
+            }
+            if !dup {
+                append(&inner.added_components, Added_Component{
+                    owner     = own,
+                    local_id  = ac.local_id,
+                    type_guid = strings.clone(ac.type_guid),
+                    data      = slice.clone(ac.data),
+                })
+            }
+        }
+        for ro in root_ns.removed_objects {
+            if ro.target.guid == root_ns.source_prefab || asset_guid_is_empty(ro.target.guid) do continue
+            tgt := PPtr{guid = ro.target.guid, local_id = local_id_unproject(proj_key, ro.target.local_id)}
+            dup := false
+            for existing in inner.removed_objects {
+                if pptr_equals(existing.target, tgt) { dup = true; break }
+            }
+            if !dup do append(&inner.removed_objects, Removed_Object{target = tgt})
+        }
+        for ao in root_ns.added_objects {
+            if ao.parent.guid == root_ns.source_prefab || asset_guid_is_empty(ao.parent.guid) do continue
+            par := PPtr{guid = ao.parent.guid, local_id = local_id_unproject(proj_key, ao.parent.local_id)}
+            dup := false
+            for existing in inner.added_objects {
+                if existing.local_id == ao.local_id { dup = true; break }
+            }
+            if !dup {
+                append(&inner.added_objects, Added_Object{
+                    parent   = par,
+                    local_id = ao.local_id,
+                    data     = slice.clone(ao.data),
+                })
+            }
         }
     }
 
@@ -1470,10 +1158,9 @@ _prefab_resolved_bytes :: proc(guid: Asset_GUID, depth := 0) -> (out: []byte, ow
     delete(vf.breadcrumbs); vf.breadcrumbs = nil
     delete(vf.components); vf.components = nil
 
-    opts := json.Marshal_Options{spec = .JSON, pretty = false}
-    data, merr := json.marshal(base_sf, opts)
+    data, bok := scene_binary_encode(&base_sf)
     scene_file_destroy(&base_sf)
-    if merr != nil do return nil, false
+    if !bok do return nil, false
     return data, true
 }
 
@@ -1525,6 +1212,9 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
             return
         }
     }
+    if _resolve_guid_stack == nil {
+        _resolve_guid_stack = make([dynamic]Asset_GUID, 0, 8, runtime.default_allocator())
+    }
     append(&_resolve_guid_stack, guid)
     defer {
         pop(&_resolve_guid_stack)
@@ -1553,9 +1243,16 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
 	// Structural component edits ride on top of the field patches, so the
 	// materialized instance is missing removed components and carries added
 	// ones (docs/NestedPrefabs.md).
+	// For NATIVE instances (`expand_parent == {}`), collect the exact host-authored
+	// `Local_ID`s inserted by `added_objects` / `added_components` so `_project_mapper`
+	// preserves their original host-scene lids uncomposed — keeping sibling nested prefabs
+	// hosted on Added_Objects (`transform_parent` / breadcrumbs) and external `Ref`s valid!
+	is_native_ns := ns.expand_parent == {}
+	native_added_lids := make(map[Local_ID]bool, 0, context.temp_allocator)
 	baked := nested_scene_apply_component_edits(
 		field_baked, ns.removed_components[:], ns.added_components[:], ns.source_prefab,
 		ns.removed_objects[:], ns.added_objects[:],
+		&native_added_lids if is_native_ns else nil,
 	)
 	structural_owned := raw_data(baked) != raw_data(field_baked)
 	defer if structural_owned do delete(baked)
@@ -1573,17 +1270,20 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
     // absorbed into the host, so refs to it resolve to the host naturally.
     // Everything else composes via nested_lid_compose; the generated remap
     // rewrites all records, refs, and NS/breadcrumb metadata in one walk.
-    // After this, the instance's lids are unique scene-wide and register in
-    // the host bimap like any authored content.
+    // Native host-authored additions keep their uncomposed host-scene lids.
     _Project_Ctx :: struct {
-        key:      Local_ID,
-        root:     Local_ID,
-        host_lid: Local_ID,
-        ns:       ^NestedScene,
-        scene:    ^Scene,
+        key:               Local_ID,
+        root:              Local_ID,
+        host_lid:          Local_ID,
+        ns:                ^NestedScene,
+        scene:             ^Scene,
+        native_added_lids: ^map[Local_ID]bool,
     }
     _project_mapper :: proc(user: rawptr, old: Local_ID) -> Local_ID {
         c := cast(^_Project_Ctx)user
+        if c.native_added_lids != nil && (old in c.native_added_lids^) {
+            return old
+        }
         new_id := old == c.root ? c.host_lid : nested_lid_compose(c.key, old)
         // The 52-bit hash makes collisions astronomically unlikely, but a silent
         // one would corrupt the bimap and be near-impossible to trace — so check
@@ -1602,7 +1302,14 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
     _ns_purge_instance_lids(host_scene, ns)
     delete(ns.source_of_inst)
     ns.source_of_inst = make(map[Local_ID]Local_ID)
-    pctx := _Project_Ctx{key = ns.local_id, root = sf.root, host_lid = host_t.local_id, ns = ns, scene = host_scene}
+    pctx := _Project_Ctx{
+        key               = ns.local_id,
+        root              = sf.root,
+        host_lid          = host_t.local_id,
+        ns                = ns,
+        scene             = host_scene,
+        native_added_lids = &native_added_lids if is_native_ns else nil,
+    }
     _scene_file_remap_local_ids(&sf, host_scene, _project_mapper, &pctx)
     // Inner NS records: local_id_in_parent is the XOR projection key for deep
     // override targets and must stay the FILE-stable lid. Older files carry 0
@@ -1630,6 +1337,12 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
         }
     }
 
+    // Re-fetch `ns` immediately after `_scene_load_as_child`: appending inner
+    // NestedScene records into `host_scene.nested_scenes` can reallocate the
+    // slice and dangle the earlier `ns` pointer!
+    ns = scene_find_nested_scene_for_host(host_scene, host_tH)
+    if ns == nil do return
+
     if nested_root_tH == {} do return
 
     nested_root := pool_get(&w.transforms, Handle(nested_root_tH))
@@ -1644,33 +1357,106 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
         }
     }
 
+    // Host additions grafted into a NATIVE instance's bake are instance content
+    // but not PREFAB content — leave them `nested_owned = false` so Save #2+
+    // re-captures them. Native additions retain their uncomposed host lids.
+    is_native_ns = ns.expand_parent == {}
+    added_live := make(map[Local_ID]bool, 0, context.temp_allocator)
+    added_comps_live := make(map[Local_ID]bool, 0, context.temp_allocator)
+    if is_native_ns {
+        for ao in ns.added_objects {
+            if ao.parent.guid == ns.source_prefab {
+                added_live[ao.local_id] = true
+            }
+        }
+        for ac in ns.added_components {
+            if ac.owner.guid == ns.source_prefab {
+                added_comps_live[ac.local_id] = true
+            }
+        }
+    }
+
     for &c in nested_root.components {
         if world_pool_valid(w, c.handle) {
             raw_c := world_pool_get(w, c.handle)
             if raw_c != nil {
                 base := cast(^CompData)raw_c
+                is_added := base.local_id in added_comps_live
+                src_lid := ns.source_of_inst[base.local_id]
+                // Check whether a non-owned component with matching lid already sits on `host_t`:
+                // - If `is_added`: preserve the live non-owned component and drop the duplicate incoming one.
+                // - If `!is_added`: the component was just Applied into the prefab/Base; destroy the stale
+                //   live non-owned copy and attach this freshly resolved `nested_owned = true` component!
+                dup_idx := -1
+                for hc, hci in host_t.components {
+                    if !world_pool_valid(w, hc.handle) do continue
+                    if hraw := world_pool_get(w, hc.handle); hraw != nil {
+                        hb := cast(^CompData)hraw
+                        if !hb.nested_owned && (hb.local_id == base.local_id || (src_lid != 0 && hb.local_id == src_lid)) {
+                            dup_idx = hci
+                            break
+                        }
+                    }
+                }
+                if dup_idx >= 0 {
+                    if is_added {
+                        if cur_h, ok := bimap_get(&host_scene.local_ids, base.local_id); ok && cur_h == c.handle {
+                            bimap_remove_by_key(&host_scene.local_ids, base.local_id)
+                        }
+                        world_pool_destroy(w, c.handle)
+                        continue
+                    } else {
+                        stale_hc := host_t.components[dup_idx]
+                        ordered_remove(&host_t.components, dup_idx)
+                        if sraw := world_pool_get(w, stale_hc.handle); sraw != nil {
+                            sb := cast(^CompData)sraw
+                            if cur_h, ok := bimap_get(&host_scene.local_ids, sb.local_id); ok && cur_h == stale_hc.handle {
+                                bimap_remove_by_key(&host_scene.local_ids, sb.local_id)
+                            }
+                        }
+                        world_pool_destroy(w, stale_hc.handle)
+                    }
+                }
                 base.owner = host_tH
-                base.nested_owned = true
+                base.nested_owned = !is_added
             }
         }
         append(&host_t.components, c)
     }
     clear(&nested_root.components)
 
-    // Host additions grafted into the bake are instance content but not PREFAB
-    // content — they must stay host-authored so the next save re-captures them.
-    // Their file lids went through the same projection as everything else.
-    added_live := make(map[Local_ID]bool, 0, context.temp_allocator)
-    for ao in ns.added_objects {
-        added_live[nested_lid_compose(ns.local_id, ao.local_id)] = true
-    }
-
+    grafted_added := make(map[Transform_Handle]bool, 0, context.temp_allocator)
     for child in nested_root.children {
         ct := pool_get(&w.transforms, child.handle)
         if ct == nil do continue
+        is_added_child := ct.local_id in added_live
+        src_lid := ns.source_of_inst[ct.local_id]
+        dup_child_h := Transform_Handle{}
+        for hch in host_t.children {
+            if hct := pool_get(&w.transforms, hch.handle); hct != nil && !hct.nested_owned {
+                if hct.local_id == ct.local_id || (src_lid != 0 && hct.local_id == src_lid) {
+                    dup_child_h = Transform_Handle(hch.handle)
+                    break
+                }
+            }
+        }
+        if dup_child_h != {} {
+            if is_added_child {
+                ct.parent = {}
+                transform_destroy(Transform_Handle(child.handle))
+                continue
+            } else {
+                // Child was just Applied into the prefab/Base: replace stale live non-owned copy
+                // with the freshly resolved `nested_owned = true` subtree.
+                transform_destroy(dup_child_h)
+            }
+        }
         ct.parent = make_transform_ref(host_tH)
         append(&host_t.children, child)
-        _mark_subtree_nested_owned(Transform_Handle(child.handle), &added_live)
+        if is_added_child {
+            grafted_added[Transform_Handle(child.handle)] = true
+        }
+        _mark_subtree_nested_owned(Transform_Handle(child.handle), &added_live, &added_comps_live)
     }
     clear(&nested_root.children)
 
@@ -1682,7 +1468,9 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
     // redirected to the host, or it dangles on a destroyed handle.
     _nested_rewrite_root_handle(host_tH, Handle(nested_root_tH), Handle(host_tH))
 
-    // Resolve nested scenes within the absorbed (now nested-owned) base content.
+    // Resolve nested scenes within the absorbed (now nested-owned) base content
+    // AND within any newly grafted host-added subtrees (e.g. a Weapon prefab nested
+    // under this Character prefab instance!).
     host_t = pool_get(&w.transforms, Handle(host_tH))
     if host_t != nil {
         children_copy := make([]Ref, len(host_t.children), context.temp_allocator)
@@ -1690,8 +1478,9 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
         for child in children_copy {
             ct := pool_get(&w.transforms, child.handle)
             if ct == nil do continue
-            if ct.nested_owned {
-                _scene_resolve_nested_in_subtree(Transform_Handle(child.handle))
+            ch_tH := Transform_Handle(child.handle)
+            if ct.nested_owned || (ch_tH in grafted_added) {
+                _scene_resolve_nested_in_subtree(ch_tH)
             }
         }
     }
@@ -1702,7 +1491,7 @@ nested_scene_resolve :: proc(host_tH: Transform_Handle) {
     // own prefab-baked overrides but never copies of root's. We locate each
     // deep target via reflection over the materialized subtree, then run
     // type_cleanup_by_typeid on the live field to free what's there before
-    // unmarshaling the new JSON value into the same slot.
+    // decoding the new binary Scene_TLV value into the same slot.
     //
     // Re-fetch `ns`: the recursive resolve above appends to s.nested_scenes,
     // which can reallocate the dynamic array and dangle the `ns` captured at the
@@ -1725,20 +1514,40 @@ transform_mark_subtree_nested_owned :: proc(root_tH: Transform_Handle) {
 // marking them owned would hide them from the next save's capture walk, so the
 // addition would vanish from the file on the following write. Their whole
 // subtree is skipped — everything under a host addition is host-authored too.
-_mark_subtree_nested_owned :: proc(root_tH: Transform_Handle, skip: ^map[Local_ID]bool = nil) {
+@(private = "file")
+_retag_subtree_scene_guid :: proc(root_tH: Transform_Handle, scene_guid: Asset_GUID) {
     w := ctx_world()
     t := pool_get(&w.transforms, Handle(root_tH))
     if t == nil do return
-    if skip != nil && t.local_id in skip^ do return
+    t.scene_asset_guid = scene_guid
+    for child in t.children {
+        _retag_subtree_scene_guid(Transform_Handle(child.handle), scene_guid)
+    }
+}
+
+_mark_subtree_nested_owned :: proc(root_tH: Transform_Handle, skip: ^map[Local_ID]bool = nil, skip_comps: ^map[Local_ID]bool = nil) {
+    w := ctx_world()
+    t := pool_get(&w.transforms, Handle(root_tH))
+    if t == nil do return
+    if skip != nil && t.local_id in skip^ {
+        if t.scene != nil {
+            _retag_subtree_scene_guid(root_tH, t.scene.asset_guid)
+        }
+        return
+    }
     t.nested_owned = true
     for &c in t.components {
         raw := world_pool_get(w, c.handle)
         if raw == nil do continue
         base := cast(^CompData)raw
+        if skip_comps != nil && base.local_id in skip_comps^ {
+            base.nested_owned = false
+            continue
+        }
         base.nested_owned = true
     }
     for child in t.children {
-        _mark_subtree_nested_owned(Transform_Handle(child.handle), skip)
+        _mark_subtree_nested_owned(Transform_Handle(child.handle), skip, skip_comps)
     }
 }
 
@@ -1884,29 +1693,38 @@ nested_scene_record_override :: proc(
 ) -> (created: bool, ok: bool) {
     if s == nil || ns == nil || field_ptr == nil || property_path == "" do return false, false
 
-    bytes, merr := json.marshal(any{field_ptr, field_tid}, {spec = .JSON}, context.temp_allocator)
-    if merr != nil do return false, false
-    val: json.Value
-    if json.unmarshal(bytes, &val) != nil do return false, false
+    val, eok := tlv_encode_any(field_ptr, field_tid)
+    if !eok do return false, false
 
     // Replace an existing exact entry rather than appending a second one.
     for &ov in ns.overrides {
         if !pptr_equals(ov.target, target) || ov.property_path != property_path do continue
-        json.destroy_value(ov.value)
+        delete(ov.value)
         ov.value = val
         return false, true
     }
 
-    // A coarser entry already covering this path (e.g. "turret" vs
-    // "turret.local_id") keeps ownership — the capture pass records whichever
-    // granularity the diff produces, and two overlapping entries would apply
-    // twice with an undefined winner.
+    // A coarser entry already covering this path (e.g. "turret" covering
+    // "turret.local_id") keeps ownership; conversely if the new path is coarser
+    // than existing finer entries, collapse those finer entries to avoid duplicates.
     for &ov in ns.overrides {
-        if pptr_equals(ov.target, target) && override_path_covers(property_path, ov.property_path) {
-            json.destroy_value(val)
+        if pptr_equals(ov.target, target) && override_path_covers(ov.property_path, property_path) {
+            delete(val)
             return false, false
         }
     }
+    write := 0
+    for i in 0 ..< len(ns.overrides) {
+        ov := ns.overrides[i]
+        if pptr_equals(ov.target, target) && override_path_covers(property_path, ov.property_path) {
+            delete(ov.property_path)
+            delete(ov.value)
+            continue
+        }
+        ns.overrides[write] = ov
+        write += 1
+    }
+    resize(&ns.overrides, write)
 
     append(&ns.overrides, Override{
         target        = target,
@@ -1987,7 +1805,7 @@ nested_scene_unrecord_override :: proc(ns: ^NestedScene, target: PPtr, property_
         ov := ns.overrides[i]
         if !pptr_equals(ov.target, target) || ov.property_path != property_path do continue
         delete(ov.property_path)
-        json.destroy_value(ov.value)
+        delete(ov.value)
         ordered_remove(&ns.overrides, i)
         return true
     }
@@ -2024,10 +1842,11 @@ nested_scene_record_component_removed :: proc(
 
     // An added component is not prefab content: retract the addition instead.
     for i in 0 ..< len(root_ns.added_components) {
-        if root_ns.added_components[i].local_id != target.local_id do continue
+        ac_lid := root_ns.added_components[i].local_id
+        if ac_lid != target.local_id && ac_lid != comp_lid do continue
         ac := root_ns.added_components[i]
         delete(ac.type_guid)
-        delete(ac.json)
+        delete(ac.data)
         ordered_remove(&root_ns.added_components, i)
         return false, true
     }
@@ -2054,8 +1873,9 @@ nested_scene_record_object_removed :: proc(
     if !loc_ok || root_ns == nil do return false, false
 
     for i in 0 ..< len(root_ns.added_objects) {
-        if root_ns.added_objects[i].local_id != obj_lid do continue
-        delete(root_ns.added_objects[i].json)
+        ao_lid := root_ns.added_objects[i].local_id
+        if ao_lid != target.local_id && ao_lid != obj_lid do continue
+        delete(root_ns.added_objects[i].data)
         ordered_remove(&root_ns.added_objects, i)
         return false, true
     }
@@ -2117,45 +1937,45 @@ nested_scene_record_component_added :: proc(
     root_ns, owner_target, loc_ok := nested_scene_locate_root_override(s, inner_host_tH, owner_lid)
     if !loc_ok || root_ns == nil do return false, false
 
-    bytes, merr := json.marshal(any{comp_ptr, comp_tid}, {spec = .JSON}, context.temp_allocator)
-    if merr != nil do return false, false
+    tlv, eok := tlv_encode_any(comp_ptr, comp_tid, context.allocator, EXT_TYPE_KEY, type_guid)
+    if !eok do return false, false
 
     for &ac in root_ns.added_components {
         if ac.local_id != comp_lid do continue
-        delete(ac.json)
-        ac.json = strings.clone(string(bytes))
+        delete(ac.data)
+        ac.data = tlv
         return false, true
     }
     append(&root_ns.added_components, Added_Component{
         owner     = owner_target,
         local_id  = comp_lid,
         type_guid = strings.clone(type_guid),
-        json      = strings.clone(string(bytes)),
+        data      = tlv,
     })
     return true, true
 }
 
-// Re-adds an addition record from saved data, for redo of an add (the live
-// component is re-created by the caller, which mints a fresh lid — pass it).
+// Re-adds an addition record from saved binary Scene_TLV data, for redo of an add.
 nested_scene_restore_component_added :: proc(
     ns: ^NestedScene,
     owner: PPtr,
     comp_lid: Local_ID,
     type_guid: string,
-    comp_json: string,
+    comp_data: []u8,
 ) -> bool {
-    if ns == nil || type_guid == "" do return false
+    if ns == nil || type_guid == "" || !tlv_validate_full(comp_data) do return false
+    cloned := tlv_clone(comp_data)
     for &ac in ns.added_components {
         if ac.local_id != comp_lid do continue
-        delete(ac.json)
-        ac.json = strings.clone(comp_json)
+        delete(ac.data)
+        ac.data = cloned
         return true
     }
     append(&ns.added_components, Added_Component{
         owner     = owner,
         local_id  = comp_lid,
         type_guid = strings.clone(type_guid),
-        json      = strings.clone(comp_json),
+        data      = cloned,
     })
     return true
 }
@@ -2167,35 +1987,34 @@ nested_scene_unrecord_component_added :: proc(
     inner_host_tH: Transform_Handle,
     comp_lid: Local_ID,
 ) -> bool {
-    root_ns, _, loc_ok := nested_scene_locate_root_override(s, inner_host_tH, comp_lid)
+    root_ns, target, loc_ok := nested_scene_locate_root_override(s, inner_host_tH, comp_lid)
     if !loc_ok || root_ns == nil do return false
     for i in 0 ..< len(root_ns.added_components) {
-        if root_ns.added_components[i].local_id != comp_lid do continue
+        ac_lid := root_ns.added_components[i].local_id
+        if ac_lid != target.local_id && ac_lid != comp_lid do continue
         ac := root_ns.added_components[i]
         delete(ac.type_guid)
-        delete(ac.json)
+        delete(ac.data)
         ordered_remove(&root_ns.added_components, i)
         return true
     }
     return false
 }
 
-// Puts an override entry back verbatim, for undo of a Revert. `value_json` is
-// the entry's value as JSON (undo captured it before the revert deleted it).
-// Replaces a same-(target, path) entry rather than duplicating it.
+// Puts an override entry back verbatim, for undo of a Revert. `value_bytes` is
+// binary `Scene_TLV`. Replaces a same-(target, path) entry.
 nested_scene_restore_override :: proc(
     ns: ^NestedScene,
     target: PPtr,
     property_path: string,
-    value_json: []byte,
+    value_bytes: []byte,
 ) -> bool {
-    if ns == nil || property_path == "" do return false
-    val: json.Value
-    if json.unmarshal(value_json, &val) != nil do return false
+    if ns == nil || property_path == "" || !tlv_validate_full(value_bytes) do return false
+    val := tlv_clone(value_bytes)
 
     for &ov in ns.overrides {
         if !pptr_equals(ov.target, target) || ov.property_path != property_path do continue
-        json.destroy_value(ov.value)
+        delete(ov.value)
         ov.value = val
         return true
     }
@@ -2208,9 +2027,8 @@ nested_scene_restore_override :: proc(
 }
 
 // The override entries matching `(target, property_path)` under path-covering
-// rules — what a Revert at `property_path` will remove. Undo captures these
-// before reverting so it can restore them. Values are marshaled into
-// `context.temp_allocator`; the caller clones what it keeps.
+// rules — what a Revert at `property_path` will remove. Values are binary TLV
+// slices cloned into `context.temp_allocator`; caller clones what it keeps.
 nested_scene_overrides_covered_by :: proc(
     ns: ^NestedScene,
     target: PPtr,
@@ -2223,11 +2041,9 @@ nested_scene_overrides_covered_by :: proc(
     for &ov in ns.overrides {
         if !pptr_equals(ov.target, target) do continue
         if !override_path_covers(property_path, ov.property_path) do continue
-        bytes, merr := json.marshal(ov.value, {spec = .JSON}, context.temp_allocator)
-        if merr != nil do continue
         append(&t_out, ov.target)
         append(&p_out, ov.property_path)
-        append(&v_out, bytes)
+        append(&v_out, tlv_clone(ov.value, context.temp_allocator))
     }
     return t_out[:], p_out[:], v_out[:]
 }
@@ -2263,30 +2079,25 @@ nested_scene_record_override_for_host :: proc(
 // the encoding stored in breadcrumbs (locate path) and to un-project it
 // during resolution. Empty chain means inner_host_tH is native.
 @(private = "file")
-_nested_chain_to_root_lids :: proc(
+_nested_walk_chain_to_root :: proc(
     s: ^Scene,
     inner_host_tH: Transform_Handle,
     allocator := context.temp_allocator,
-) -> (^NestedScene, [dynamic]Local_ID, bool) {
+) -> (^NestedScene, [dynamic]^NestedScene, bool) {
     if s == nil do return nil, nil, false
     inner_ns := scene_find_nested_scene_for_host(s, inner_host_tH)
     if inner_ns == nil do return nil, nil, false
-    if inner_ns.expand_parent == {} {
-        return inner_ns, nil, true
-    }
-    chain := make([dynamic]Local_ID, 0, 4, allocator)
+    if inner_ns.expand_parent == {} do return inner_ns, nil, true
+    chain := make([dynamic]^NestedScene, 0, 4, allocator)
     cur := inner_ns
     for _ in 0 ..< 64 {
-        append(&chain, cur.local_id_in_parent)
+        append(&chain, cur)
         ep := cur.expand_parent
         if ep == {} do break
         outer := scene_find_nested_scene_for_host(s, ep)
         if outer == nil do return nil, chain, false
         if outer.expand_parent == {} {
-            n := len(chain)
-            for i in 0 ..< n / 2 {
-                chain[i], chain[n - 1 - i] = chain[n - 1 - i], chain[i]
-            }
+            slice.reverse(chain[:])
             return outer, chain, true
         }
         cur = outer
@@ -2294,38 +2105,30 @@ _nested_chain_to_root_lids :: proc(
     return nil, chain, false
 }
 
-// Caller owns the returned dynamic array (allocated in `allocator`).
+@(private = "file")
+_nested_chain_to_root_lids :: proc(
+    s: ^Scene,
+    inner_host_tH: Transform_Handle,
+    allocator := context.temp_allocator,
+) -> (^NestedScene, [dynamic]Local_ID, bool) {
+    root_ns, nodes, ok := _nested_walk_chain_to_root(s, inner_host_tH, context.temp_allocator)
+    if !ok || nodes == nil do return root_ns, nil, ok
+    out := make([dynamic]Local_ID, 0, len(nodes), allocator)
+    for n in nodes do append(&out, _ns_projection_key(n))
+    return root_ns, out, true
+}
+
 @(private = "file")
 _nested_chain_to_root :: proc(
     s: ^Scene,
     inner_host_tH: Transform_Handle,
     allocator := context.temp_allocator,
 ) -> (^NestedScene, [dynamic]PPtr, bool) {
-    if s == nil do return nil, nil, false
-    inner_ns := scene_find_nested_scene_for_host(s, inner_host_tH)
-    if inner_ns == nil do return nil, nil, false
-    if inner_ns.expand_parent == {} {
-        return inner_ns, nil, true
-    }
-    chain := make([dynamic]PPtr, 0, 4, allocator)
-    cur := inner_ns
-    for _ in 0 ..< 64 {
-        append(&chain, PPtr{guid = cur.source_prefab, local_id = cur.transform_parent})
-        ep := cur.expand_parent
-        if ep == {} do break
-        outer := scene_find_nested_scene_for_host(s, ep)
-        if outer == nil do return nil, chain, false
-        if outer.expand_parent == {} {
-            // outer is native — reverse chain to top-down and return.
-            n := len(chain)
-            for i in 0 ..< n / 2 {
-                chain[i], chain[n - 1 - i] = chain[n - 1 - i], chain[i]
-            }
-            return outer, chain, true
-        }
-        cur = outer
-    }
-    return nil, chain, false
+    root_ns, nodes, ok := _nested_walk_chain_to_root(s, inner_host_tH, context.temp_allocator)
+    if !ok || nodes == nil do return root_ns, nil, ok
+    out := make([dynamic]PPtr, 0, len(nodes), allocator)
+    for n in nodes do append(&out, PPtr{guid = n.source_prefab, local_id = n.transform_parent})
+    return root_ns, out, true
 }
 
 // For a UI context where the user is inspecting a transform/component inside a
@@ -2404,18 +2207,17 @@ nested_scene_has_any_root_override_for_target :: proc(
 }
 
 _nested_revert_field_ptr :: proc(ptr: rawptr, tid: typeid, path: string) -> (rawptr, typeid, bool) {
+    if ptr == nil || tid == nil || path == "" do return nil, nil, false
+    ti := type_info_of(tid)
+    if ti == nil do return nil, nil, false
+    sinfo, is_struct := runtime.type_info_base(ti).variant.(^runtime.Type_Info_Struct)
+    if !is_struct do return nil, nil, false
     dot := strings.index_byte(path, '.')
     key := path if dot < 0 else path[:dot]
-    names := reflect.struct_field_names(tid)
-    types := reflect.struct_field_types(tid)
-    offsets := reflect.struct_field_offsets(tid)
-    for i in 0..<len(names) {
-        if names[i] != key do continue
-        field_ptr := rawptr(uintptr(ptr) + offsets[i])
-        if dot < 0 do return field_ptr, types[i].id, true
-        return _nested_revert_field_ptr(field_ptr, types[i].id, path[dot+1:])
-    }
-    return nil, nil, false
+    fp, ftid, ok := _tlv_lookup_struct_field(ptr, sinfo, key)
+    if !ok do return nil, nil, false
+    if dot < 0 do return fp, ftid, true
+    return _nested_revert_field_ptr(fp, ftid, path[dot + 1:])
 }
 
 // Locates the live field pointer for `(target_id, property_path)` inside
@@ -2591,21 +2393,34 @@ _find_descendant_ns_by_projection :: proc(
 @(private = "file")
 ChainHop :: struct { guid: Asset_GUID, lid_in_parent: Local_ID }
 
-// Builds the hop chain from `start_host_tH` down to (and including) the first
-// inner NS whose source_prefab == target_guid. Each hop entry carries:
-// (next_prefab_guid, host_transform_lid_in_outer_prefab_namespace,
-//  next_NS's local_id_in_parent). Top-down. The lid_in_parent values are the
-// XOR projection keys used to un-project deep target lids.
-// Returns false if not found.
+// Builds the hop chain from `start_host_tH` down to (and including) the inner
+// NS whose source_prefab == target_guid AND that actually owns the un-projected
+// `projected` lid (live instance OR source/base prefab file, so removed rows on
+// repeated nested prefab instances disambiguate cleanly too). Returns false if
+// not found.
 @(private = "file")
-_collect_chain_to_prefab :: proc(s: ^Scene, start_host_tH: Transform_Handle, target_guid: Asset_GUID, out: ^[dynamic]ChainHop) -> bool {
+_collect_chain_to_prefab :: proc(
+    s: ^Scene,
+    start_host_tH: Transform_Handle,
+    target_guid: Asset_GUID,
+    projected: Local_ID,
+    out: ^[dynamic]ChainHop,
+) -> bool {
     for &cand in s.nested_scenes {
         if cand.expand_parent != start_host_tH do continue
         cand_host := nested_scene_resolve_host_handle(s, &cand)
         if cand_host == {} do continue
-        append(out, ChainHop{guid = cand.source_prefab, lid_in_parent = _ns_projection_key(&cand)})
-        if cand.source_prefab == target_guid do return true
-        if _collect_chain_to_prefab(s, cand_host, target_guid, out) do return true
+        key := _ns_projection_key(&cand)
+        next_proj := projected != 0 ? local_id_unproject(key, projected) : 0
+        append(out, ChainHop{guid = cand.source_prefab, lid_in_parent = key})
+        if cand.source_prefab == target_guid {
+            if projected == 0 ||
+               _find_source_handle_in_instance(s, &cand, next_proj) != {} ||
+               _prefab_or_base_contains_lid(cand.source_prefab, next_proj) {
+                return true
+            }
+        }
+        if _collect_chain_to_prefab(s, cand_host, target_guid, next_proj, out) do return true
         // Backtrack — wrong branch.
         if len(out^) > 0 do pop(out)
     }
@@ -2679,8 +2494,8 @@ _find_source_handle_in_instance :: proc(s: ^Scene, ns: ^NestedScene, source_lid:
 }
 
 // Depth-first search for the transform or component carrying `lid`. Used where
-// the scene bimap has no entry — see _find_source_handle_in_instance.
-@(private = "file")
+// the scene bimap has no entry — see _find_source_handle_in_instance and _variant_materialize_root.
+@(private = "package")
 _find_lid_in_subtree :: proc(root_tH: Transform_Handle, lid: Local_ID) -> Handle {
     w := ctx_world()
     t := pool_get(&w.transforms, Handle(root_tH))
@@ -2699,8 +2514,8 @@ _find_lid_in_subtree :: proc(root_tH: Transform_Handle, lid: Local_ID) -> Handle
 }
 
 // Patches the live field at `(target_id, property_path)` inside `ns`'s
-// instance using `value` JSON. `cleanup_T` (registered as `type_cleanup_by_typeid`)
-// is contracted to free + zero the field, so unmarshal_any sees a valid empty
+// instance using binary `Scene_TLV` `value`. `cleanup_T` (registered as `type_cleanup_by_typeid`)
+// is contracted to free + zero the field, so decoding sees a valid empty
 // slot. Returns true on success. Logs and returns false when the locate fails
 // or the field type has no registered pointer typeid.
 // Public wrapper: undo of a dropdown revert has to restore the live value as
@@ -2710,7 +2525,7 @@ nested_scene_patch_live_field :: proc(
     ns: ^NestedScene,
     target_id: Local_ID,
     property_path: string,
-    value: json.Value,
+    value: Scene_TLV,
 ) -> bool {
     return _nested_patch_live_field(s, ns, target_id, property_path, value)
 }
@@ -2721,18 +2536,12 @@ _nested_patch_live_field :: proc(
     ns: ^NestedScene,
     target_id: Local_ID,
     property_path: string,
-    value: json.Value,
+    value: Scene_TLV,
 ) -> bool {
     live_ptr, live_tid, found := _nested_find_revert_target(s, ns, target_id, property_path, nil)
     if !found || live_ptr == nil do return false
 
-    field_bytes, merr := json.marshal(value, {spec = .JSON}, context.temp_allocator)
-    if merr != nil do return false
-
-    type_cleanup_by_typeid(live_tid, live_ptr)
-    ptr_tid, ptr_ok := get_pointer_typeid_by_typeid(live_tid)
-    if !ptr_ok do return false
-    if uerr := json.unmarshal_any(field_bytes, any{&live_ptr, ptr_tid}); uerr != nil do return false
+    if !tlv_decode_into_live_field(value, live_ptr, live_tid) do return false
     // Override values may hold Ref_Local source lids — bind them into the
     // instance namespace (composed lid + live handle).
     _nested_bind_source_refs_in_value(live_ptr, type_info_of(live_tid), s, ns)
@@ -2759,9 +2568,22 @@ _nested_scene_apply_deep_overrides_live :: proc(host_tH: Transform_Handle, ns: ^
     s := host_t.scene
     if s == nil do return
 
-    for &ov in ns.overrides {
+    // Track by local_id so any mutation to `s.nested_scenes` (removing/adding
+    // deep objects that host nested prefabs) can never dangle `ns`.
+    ns_lid := ns.local_id
+    is_native := ns.expand_parent == {}
+
+    _nested_apply_deep_removed_objects_live(s, host_tH, ns_lid)
+    _nested_apply_deep_removed_components_live(s, host_tH, ns_lid)
+    _nested_apply_deep_added_objects_live(s, host_tH, ns_lid, is_native)
+    _nested_apply_deep_added_components_live(s, host_tH, ns_lid, is_native)
+
+    cur_ns, ok := scene_nested_scene_by_local_id(s, ns_lid)
+    if !ok || cur_ns == nil do return
+
+    for &ov in cur_ns.overrides {
         if asset_guid_is_empty(ov.target.guid) do continue
-        if ov.target.guid == ns.source_prefab do continue
+        if ov.target.guid == cur_ns.source_prefab do continue
 
         // Deep: descend from native_host, un-projecting through each inner NS
         // by its local_id_in_parent.
@@ -2769,8 +2591,94 @@ _nested_scene_apply_deep_overrides_live :: proc(host_tH: Transform_Handle, ns: ^
         if leaf_host == {} || leaf_ns == nil do continue
         _nested_patch_live_field(s, leaf_ns, leaf_lid, ov.property_path, ov.value)
     }
+}
 
-    _nested_apply_deep_added_objects_live(s, host_tH, ns)
+@(private = "file")
+_nested_unregister_subtree_lids :: proc(s: ^Scene, w: ^World, tH: Transform_Handle, inside: ^map[Handle]bool) {
+    t := pool_get(&w.transforms, Handle(tH))
+    if t == nil do return
+    k := Handle(tH)
+    k.type_key = .Transform
+    inside^[k] = true
+    bimap_remove_by_val(&s.local_ids, k)
+    for c in t.components {
+        if c.handle.type_key == INVALID_TYPE_KEY do continue
+        bimap_remove_by_val(&s.local_ids, c.handle)
+    }
+    for child in t.children {
+        _nested_unregister_subtree_lids(s, w, Transform_Handle(child.handle), inside)
+    }
+}
+
+// Removes inner-prefab objects suppressed by a deep Removed_Object record.
+@(private = "file")
+_nested_apply_deep_removed_objects_live :: proc(s: ^Scene, host_tH: Transform_Handle, ns_lid: Local_ID) {
+    cur_ns, ok := scene_nested_scene_by_local_id(s, ns_lid)
+    if !ok || cur_ns == nil || len(cur_ns.removed_objects) == 0 do return
+    w := ctx_world()
+    src_prefab := cur_ns.source_prefab
+    targets := make([dynamic]PPtr, 0, len(cur_ns.removed_objects), context.temp_allocator)
+    for ro in cur_ns.removed_objects {
+        if ro.target.guid == src_prefab || asset_guid_is_empty(ro.target.guid) do continue
+        append(&targets, ro.target)
+    }
+    for tgt in targets {
+        _, leaf_ns, leaf_lid := _nested_walk_override_target(s, host_tH, tgt)
+        if leaf_ns == nil do continue
+        h := _find_source_handle_in_instance(s, leaf_ns, leaf_lid)
+        if h == {} || h.type_key != .Transform do continue
+        doomed_tH := Transform_Handle(h)
+        if doomed_tH == host_tH do continue
+
+        inside := make(map[Handle]bool, 0, context.temp_allocator)
+        _nested_unregister_subtree_lids(s, w, doomed_tH, &inside)
+
+        doomed_ns := make([dynamic]Local_ID, 0, 4, context.temp_allocator)
+        for &cand in s.nested_scenes {
+            if cand.expand_parent == {} do continue
+            ep_k := Handle(cand.expand_parent); ep_k.type_key = .Transform
+            if ep_k in inside {
+                append(&doomed_ns, cand.local_id)
+                continue
+            }
+            if ch := nested_scene_resolve_host_handle(s, &cand); ch != {} {
+                ch_k := Handle(ch); ch_k.type_key = .Transform
+                if ch_k in inside do append(&doomed_ns, cand.local_id)
+            }
+        }
+        transform_destroy(doomed_tH)
+        for dlid in doomed_ns {
+            for i in 0 ..< len(s.nested_scenes) {
+                if s.nested_scenes[i].local_id != dlid do continue
+                breadcrumb_clear_for_nested_scene(s, dlid)
+                _ns_purge_instance_lids(s, &s.nested_scenes[i])
+                delete(s.nested_scenes[i].source_of_inst)
+                nested_scene_free_owned(&s.nested_scenes[i])
+                ordered_remove(&s.nested_scenes, i)
+                break
+            }
+        }
+    }
+}
+
+// Removes inner-prefab components suppressed by a deep Removed_Component record.
+@(private = "file")
+_nested_apply_deep_removed_components_live :: proc(s: ^Scene, host_tH: Transform_Handle, ns_lid: Local_ID) {
+    cur_ns, ok := scene_nested_scene_by_local_id(s, ns_lid)
+    if !ok || cur_ns == nil || len(cur_ns.removed_components) == 0 do return
+    w := ctx_world()
+    for rc in cur_ns.removed_components {
+        if rc.target.guid == cur_ns.source_prefab || asset_guid_is_empty(rc.target.guid) do continue
+        _, leaf_ns, leaf_lid := _nested_walk_override_target(s, host_tH, rc.target)
+        if leaf_ns == nil do continue
+        h := _find_source_handle_in_instance(s, leaf_ns, leaf_lid)
+        if h == {} || h.type_key == .Transform do continue
+        raw := world_pool_get(w, h)
+        if raw == nil do continue
+        owner_tH := (cast(^CompData)raw).owner
+        bimap_remove_by_val(&s.local_ids, h)
+        transform_remove_comp(owner_tH, h)
+    }
 }
 
 // Grafts additions whose parent lives inside a prefab nested WITHIN this
@@ -2780,67 +2688,145 @@ _nested_scene_apply_deep_overrides_live :: proc(host_tH: Transform_Handle, ns: ^
 // nested_PrefabInstance ^ object fileID), so they resolve only once the whole
 // chain is materialized, which is here.
 @(private = "file")
-_nested_apply_deep_added_objects_live :: proc(s: ^Scene, host_tH: Transform_Handle, ns: ^NestedScene) {
+_nested_apply_deep_added_objects_live :: proc(s: ^Scene, host_tH: Transform_Handle, ns_lid: Local_ID, is_native: bool) {
+    cur_ns, ok := scene_nested_scene_by_local_id(s, ns_lid)
+    if !ok || cur_ns == nil || len(cur_ns.added_objects) == 0 do return
     w := ctx_world()
-    for &ao in ns.added_objects {
+    src_prefab := cur_ns.source_prefab
+    aos := make([dynamic]Added_Object, 0, len(cur_ns.added_objects), context.temp_allocator)
+    for &ao in cur_ns.added_objects {
         // Shallow records (parent in this instance's own prefab) were already
         // grafted into the bytes — re-adding them here would duplicate.
-        if ao.parent.guid == ns.source_prefab do continue
-        if asset_guid_is_empty(ao.parent.guid) do continue
-
+        if ao.parent.guid == src_prefab || asset_guid_is_empty(ao.parent.guid) do continue
+        append(&aos, Added_Object{parent = ao.parent, local_id = ao.local_id, data = slice.clone(ao.data, context.temp_allocator)})
+    }
+    for &ao in aos {
         _, leaf_ns, leaf_lid := _nested_walk_override_target(s, host_tH, ao.parent)
         if leaf_ns == nil do continue
         parent_tH := _find_source_handle_in_instance(s, leaf_ns, leaf_lid)
-        if parent_tH == {} do continue
-        // Already present from an earlier resolve of this same instance.
-        if _, live := bimap_get(&s.local_ids, ao.local_id); live do continue
+        if parent_tH == {} || parent_tH.type_key != .Transform do continue
+
+        if is_native {
+            if prev, live := bimap_get(&s.local_ids, ao.local_id); live && pool_valid(&w.transforms, prev) do continue
+        }
+        if pt := pool_get(&w.transforms, parent_tH); pt != nil {
+            dup := false
+            for ch in pt.children {
+                if ct := pool_get(&w.transforms, ch.handle); ct != nil && ct.local_id == ao.local_id {
+                    dup = true
+                    break
+                }
+            }
+            if dup do continue
+        }
 
         sf: SceneFile
-        if scene_file_unmarshal(transmute([]byte)ao.json, &sf) != nil do continue
+        if scene_file_unmarshal(ao.data, &sf) != nil do continue
         defer scene_file_destroy(&sf)
-        added_tH := _scene_load_as_child(&sf, Transform_Handle(parent_tH), s)
+        scope_guid := Asset_GUID{} if is_native else leaf_ns.source_prefab
+        added_tH := _scene_load_as_child(&sf, Transform_Handle(parent_tH), s, scope_guid, !is_native)
         if added_tH == {} do continue
-        // Host-authored content inside prefab material: leave it un-owned so
-        // the next save re-captures it (see _mark_subtree_nested_owned).
-        if at := pool_get(&w.transforms, Handle(added_tH)); at != nil do at.nested_owned = false
+        if is_native {
+            // Host-authored content inside prefab material: leave un-owned so
+            // the next save re-captures it (see _mark_subtree_nested_owned).
+            if at := pool_get(&w.transforms, Handle(added_tH)); at != nil do at.nested_owned = false
+            _scene_resolve_nested_in_subtree(added_tH)
+        } else {
+            _mark_subtree_nested_owned(added_tH)
+            _scene_resolve_nested_in_subtree(added_tH)
+        }
+    }
+}
+
+// Attaches host-added components targeting transforms inside nested inner prefabs.
+@(private = "file")
+_nested_apply_deep_added_components_live :: proc(s: ^Scene, host_tH: Transform_Handle, ns_lid: Local_ID, is_native: bool) {
+    cur_ns, ok := scene_nested_scene_by_local_id(s, ns_lid)
+    if !ok || cur_ns == nil || len(cur_ns.added_components) == 0 do return
+    w := ctx_world()
+    for &ac in cur_ns.added_components {
+        if ac.owner.guid == cur_ns.source_prefab || asset_guid_is_empty(ac.owner.guid) do continue
+        _, leaf_ns, leaf_lid := _nested_walk_override_target(s, host_tH, ac.owner)
+        if leaf_ns == nil do continue
+        owner_h := _find_source_handle_in_instance(s, leaf_ns, leaf_lid)
+        if owner_h == {} || owner_h.type_key != .Transform do continue
+        owner_tH := Transform_Handle(owner_h)
+        owner_t := pool_get(&w.transforms, owner_h)
+        if owner_t == nil do continue
+
+        live_lid := ac.local_id if is_native else nested_lid_compose(leaf_ns.local_id, ac.local_id)
+        if prev, live := bimap_get(&s.local_ids, live_lid); live && world_pool_valid(w, prev) do continue
+        dup := false
+        for ec in owner_t.components {
+            if !world_pool_valid(w, ec.handle) do continue
+            if eraw := world_pool_get(w, ec.handle); eraw != nil {
+                eb := cast(^CompData)eraw
+                if eb.local_id == live_lid || eb.local_id == ac.local_id {
+                    dup = true
+                    break
+                }
+            }
+        }
+        if dup do continue
+
+        if !tlv_validate_full(ac.data) do continue
+        stamped, sok := tlv_obj_stamp_component(ac.data, ac.type_guid, live_lid, context.temp_allocator)
+        if !sok do continue
+        desc, dok := _ext_desc_for_tlv(stamped)
+        if !dok do continue
+        _world_ensure_ext_pool(w, desc)
+        comp_h, comp_ptr := world_pool_create(w, desc.type_key)
+        if comp_ptr == nil do continue
+        if !_ext_tlv_into(desc, stamped, comp_ptr) {
+            world_pool_destroy(w, comp_h)
+            continue
+        }
+        base := cast(^CompData)comp_ptr
+        base.local_id = live_lid
+        base.owner = owner_tH
+        base.nested_owned = !is_native
+        append(&owner_t.components, Owned{local_id = live_lid, handle = comp_h})
+        if !is_native {
+            leaf_ns.source_of_inst[live_lid] = ac.local_id
+        }
+        bimap_insert(&s.local_ids, live_lid, comp_h)
+        _ext_resolve_refs(w, comp_h, s, nil)
     }
 }
 
 // The revert baseline: the value of `property_path` at row `leaf_lid` in
-// `leaf_ns`'s chain-baked base — the leaf prefab with EVERY ancestor prefab's
-// NS-for-child overrides applied and all variant inheritance flattened, but
-// WITHOUT the open scene's own overrides (those live on the scene, not the
-// prefab files). This is exactly the value the field reverts to, for shallow
-// AND deep. Reuses `chain_baked_base_for_ns` (the same baseline the override
-// CAPTURE diffs against), so capture and revert agree.
+// `leaf_ns`'s chain-baked base, extracted directly as binary `Scene_TLV` (zero JSON).
 @(private = "file")
-_nested_resolved_field_json :: proc(s: ^Scene, leaf_ns: ^NestedScene, leaf_lid: Local_ID, property_path: string) -> (json.Value, bool) {
+_nested_resolved_field_tlv :: proc(s: ^Scene, leaf_ns: ^NestedScene, leaf_lid: Local_ID, property_path: string) -> (val: Scene_TLV, found_field: bool, found_row: bool) {
     raw, ok := chain_baked_base_for_ns(s, leaf_ns)
-    if !ok do return nil, false
+    if !ok do return nil, false, false
     defer delete(raw)
 
-    cpy, cok := scene_bytes_to_json_if_binary(raw, context.temp_allocator)
-    if !cok do return nil, false
-    root_val: json.Value
-    if json.unmarshal_string(string(cpy), &root_val) != nil do return nil, false
-    defer json.destroy_value(root_val)
-    root_obj, is_obj := root_val.(json.Object)
-    if !is_obj do return nil, false
+    prev := context.allocator
+    context.allocator = context.temp_allocator
+    sf: SceneFile
+    uerr := scene_file_unmarshal(raw, &sf)
+    context.allocator = prev
+    if uerr != nil do return nil, false, false
 
-    for _, section_val in root_obj {
-        arr, is_arr := section_val.(json.Array)
-        if !is_arr do continue
-        for item in arr {
-            obj, ok := item.(json.Object)
-            if !ok do continue
-            lid, lid_ok := _json_local_id_of(obj)
-            if !lid_ok || lid != leaf_lid do continue
-            field_val, fok := _json_get_path(obj, property_path)
-            if !fok do return nil, false
-            return json.clone_value(field_val), true
+    for &tr in sf.transforms {
+        if tr.local_id != leaf_lid do continue
+        if tr_tlv, tok := tlv_encode_any(&tr, typeid_of(Transform), context.temp_allocator); tok {
+            if fv, fok := tlv_obj_get_path(tr_tlv, property_path); fok {
+                return tlv_clone(fv), true, true
+            }
+        }
+        return nil, false, true
+    }
+    for c in sf.components {
+        if lid, lok := tlv_obj_get_lid(c); lok && lid == leaf_lid {
+            if fv, fok := tlv_obj_get_path(c, property_path); fok {
+                return tlv_clone(fv), true, true
+            }
+            return nil, false, true
         }
     }
-    return nil, false
+    return nil, false, false
 }
 
 nested_scene_revert_override :: proc(
@@ -2851,6 +2837,9 @@ nested_scene_revert_override :: proc(
     revert_field_ptr: rawptr = nil,
 ) {
     if s == nil || ns == nil do return
+    // Defensive copy in case caller passed a slice aliasing `ns.overrides[i].property_path`
+    // which gets freed mid-loop when multiple covered overrides are pruned.
+    property_path := strings.clone(property_path, context.temp_allocator)
 
     has_match := false
     for &ov in ns.overrides {
@@ -2880,23 +2869,18 @@ nested_scene_revert_override :: proc(
 
     live_ptr, live_tid, found := _nested_find_revert_target(s, leaf_ns, leaf_target, property_path, revert_field_ptr)
     if found && live_ptr != nil {
-        // Baseline = the field in leaf_ns's chain-baked base (every ancestor
-        // prefab's overrides applied, variants flattened, but NOT the open
-        // scene's own overrides). Same baseline the capture diffs against, for
-        // both shallow and deep.
-        baseline, ok := _nested_resolved_field_json(s, leaf_ns, leaf_target, property_path)
-        if ok {
-            defer json.destroy_value(baseline)
-            field_bytes, merr := json.marshal(baseline, {spec = .JSON}, context.temp_allocator)
-            if merr == nil {
-                type_cleanup_by_typeid(live_tid, live_ptr)
-                if ptr_tid, ptr_ok := get_pointer_typeid_by_typeid(live_tid); ptr_ok {
-                    json.unmarshal_any(field_bytes, any{&live_ptr, ptr_tid})
-                    // The baseline's Ref_Local lids are source-namespace — bind
-                    // them to instance lids + live handles.
-                    _nested_bind_source_refs_in_value(live_ptr, type_info_of(live_tid), s, leaf_ns)
-                }
+        baseline, found_field, found_row := _nested_resolved_field_tlv(s, leaf_ns, leaf_target, property_path)
+        if found_field {
+            defer delete(baseline)
+            if tlv_decode_into_live_field(baseline, live_ptr, live_tid) {
+                // The baseline's Ref_Local lids are source-namespace — bind
+                // them to instance lids + live handles.
+                _nested_bind_source_refs_in_value(live_ptr, type_info_of(live_tid), s, leaf_ns)
             }
+        } else if found_row {
+            // Base prefab row exists but omits this field (newly added struct field or
+            // default-omitted value): reset the live field to its Odin zero baseline.
+            _ = tlv_reset_live_field_to_zero(live_ptr, live_tid)
         }
     }
 
@@ -2909,7 +2893,7 @@ nested_scene_revert_override :: proc(
         ov := ns.overrides[i]
         if pptr_equals(ov.target, target) && override_path_covers(property_path, ov.property_path) {
             delete(ov.property_path)
-            json.destroy_value(ov.value)
+            delete(ov.value)
             continue
         }
         ns.overrides[write] = ov
@@ -2918,72 +2902,39 @@ nested_scene_revert_override :: proc(
     resize(&ns.overrides, write)
 }
 
-// Walks a value freshly unmarshaled from SOURCE-namespace JSON (an override
+// Walks a value freshly decoded from SOURCE-namespace binary Scene_TLV (an override
 // value or a revert baseline) and binds every Ref/Ref_Local into `ns`'s
 // instance: source lid -> composed instance lid + live handle from the bimap.
 // Lids already carrying INSTANCE_LID_BIT (or pointing outside the prefab, e.g.
 // host lids in ref-override values) resolve through the bimap as-is.
 _nested_bind_source_refs_in_value :: proc(ptr: rawptr, ti: ^runtime.Type_Info, s: ^Scene, ns: ^NestedScene) {
     if ptr == nil || ti == nil || s == nil || ns == nil do return
-    base := runtime.type_info_base(ti)
-    if base == nil do return
-
-    bind :: proc(s: ^Scene, ns: ^NestedScene, lid: ^Local_ID, handle: ^Handle) {
-        if lid^ == 0 do return
-        inst := lid^
-        if inst & INSTANCE_LID_BIT == 0 {
-            if candidate := nested_scene_instance_lid(s, ns, lid^); candidate != 0 {
-                if _, ok := bimap_get(&s.local_ids, candidate); ok {
-                    inst = candidate
+    Ctx :: struct { s: ^Scene, ns: ^NestedScene }
+    ctx := Ctx{s = s, ns = ns}
+    _walk_refs_in_value(ptr, ti, proc(kind: _Ref_Visit_Kind, p: rawptr, u: rawptr) {
+        c := cast(^Ctx)u
+        bind :: proc(s: ^Scene, ns: ^NestedScene, lid: ^Local_ID, handle: ^Handle) {
+            if lid^ == 0 do return
+            inst := lid^
+            if inst & INSTANCE_LID_BIT == 0 {
+                if candidate := nested_scene_instance_lid(s, ns, lid^); candidate != 0 {
+                    if _, ok := bimap_get(&s.local_ids, candidate); ok do inst = candidate
                 }
             }
+            if h, ok := bimap_get(&s.local_ids, inst); ok {
+                lid^ = inst
+                handle^ = h
+            }
         }
-        if h, ok := bimap_get(&s.local_ids, inst); ok {
-            lid^ = inst
-            handle^ = h
+        #partial switch kind {
+        case .Ref:
+            ref := cast(^Ref)p
+            if asset_guid_is_empty(ref.pptr.guid) do bind(c.s, c.ns, &ref.pptr.local_id, &ref.handle)
+        case .Ref_Local:
+            rl := cast(^Ref_Local)p
+            bind(c.s, c.ns, &rl.local_id, &rl.handle)
         }
-    }
-
-    #partial switch info in base.variant {
-    case runtime.Type_Info_Struct:
-        tid := ti.id
-        if tid == typeid_of(PPtr) do return
-        if tid == typeid_of(Ref) {
-            ref := cast(^Ref)ptr
-            if asset_guid_is_empty(ref.pptr.guid) do bind(s, ns, &ref.pptr.local_id, &ref.handle)
-            return
-        }
-        if tid == typeid_of(Ref_Local) || tid == typeid_of(Owned) {
-            rl := cast(^Ref_Local)ptr
-            bind(s, ns, &rl.local_id, &rl.handle)
-            return
-        }
-        for i in 0..<int(info.field_count) {
-            _nested_bind_source_refs_in_value(rawptr(uintptr(ptr) + info.offsets[i]), info.types[i], s, ns)
-        }
-    case runtime.Type_Info_Union:
-        tag_ptr := rawptr(uintptr(ptr) + info.tag_offset)
-        tag: i64
-        switch info.tag_type.size {
-        case 1: tag = i64((cast(^u8)tag_ptr)^)
-        case 2: tag = i64((cast(^u16)tag_ptr)^)
-        case 4: tag = i64((cast(^u32)tag_ptr)^)
-        case 8: tag = i64((cast(^u64)tag_ptr)^)
-        }
-        idx := tag if info.no_nil else tag - 1
-        if idx < 0 || int(idx) >= len(info.variants) do return
-        _nested_bind_source_refs_in_value(ptr, info.variants[idx], s, ns)
-    case runtime.Type_Info_Dynamic_Array:
-        dyn := cast(^runtime.Raw_Dynamic_Array)ptr
-        if dyn.data == nil || dyn.len == 0 do return
-        for i in 0..<dyn.len {
-            _nested_bind_source_refs_in_value(rawptr(uintptr(dyn.data) + uintptr(i * info.elem_size)), info.elem, s, ns)
-        }
-    case runtime.Type_Info_Array:
-        for i in 0..<info.count {
-            _nested_bind_source_refs_in_value(rawptr(uintptr(ptr) + uintptr(i * info.elem_size)), info.elem, s, ns)
-        }
-    }
+    }, &ctx)
 }
 
 // ============================== Apply ========================================
@@ -3034,7 +2985,7 @@ _apply_chain_for_subject :: proc(s: ^Scene, ns: ^NestedScene, subject: PPtr) -> 
         native_host := nested_scene_resolve_host_handle(s, ns)
         if native_host == {} do return nil, false
         hops := make([dynamic]ChainHop, 0, 4, context.temp_allocator)
-        if !_collect_chain_to_prefab(s, native_host, subject.guid, &hops) do return nil, false
+        if !_collect_chain_to_prefab(s, native_host, subject.guid, subject.local_id, &hops) do return nil, false
         n := len(hops)
         if n == 0 do return nil, false
 
@@ -3080,7 +3031,7 @@ _apply_chain_for_subject :: proc(s: ^Scene, ns: ^NestedScene, subject: PPtr) -> 
 }
 
 // A prefab's file bytes from scene_lib, registering on first touch.
-@(private = "file")
+@(private = "package")
 _prefab_raw_bytes :: proc(guid: Asset_GUID) -> ([]byte, bool) {
     raw, has := scene_lib[guid]
     if !has {
@@ -3105,6 +3056,19 @@ _prefab_file_temp :: proc(guid: Asset_GUID) -> (sf: SceneFile, ok: bool) {
     return sf, true
 }
 
+// Whether `guid`'s file or any base along its variant chain owns `lid`.
+@(private = "file")
+_prefab_or_base_contains_lid :: proc(guid: Asset_GUID, lid: Local_ID) -> bool {
+    cur := guid
+    for _ in 0 ..< 33 {
+        if _prefab_file_contains_lid(cur, lid) do return true
+        info, iok := asset_db_get_root_info(cur)
+        if !iok || !info.is_variant do return false
+        cur = info.base_prefab
+    }
+    return false
+}
+
 // Whether `guid`'s file has a row (transform or component) with `lid`.
 @(private = "file")
 _prefab_file_contains_lid :: proc(guid: Asset_GUID, lid: Local_ID) -> bool {
@@ -3114,9 +3078,7 @@ _prefab_file_contains_lid :: proc(guid: Asset_GUID, lid: Local_ID) -> bool {
         if tr.local_id == lid do return true
     }
     for rec in sf.components {
-        obj, is_o := rec.(json.Object)
-        if !is_o do continue
-        if l, lok := _json_local_id_of(obj); lok && l == lid do return true
+        if l, lok := tlv_obj_get_lid(rec); lok && l == lid do return true
     }
     return false
 }
@@ -3256,7 +3218,7 @@ _apply_resolve_parent :: proc(
     if native_host == {} do return {}, false, 0, {}, {}, 0, false
 
     hops := make([dynamic]ChainHop, 0, 4, context.temp_allocator)
-    if !_collect_chain_to_prefab(s, native_host, target.guid, &hops) do return {}, false, 0, {}, {}, 0, false
+    if !_collect_chain_to_prefab(s, native_host, target.guid, target.local_id, &hops) do return {}, false, 0, {}, {}, 0, false
     n := len(hops)
     if n == 0 do return {}, false, 0, {}, {}, 0, false
     if levels_up > n + 1 do return {}, false, 0, {}, {}, 0, false
@@ -3299,10 +3261,10 @@ _Rec_Merge :: struct {
     kind:          Override_Entry_Kind,
     subject:       PPtr,
     property_path: string,
-    value:         json.Value,
+    value:         Scene_TLV,
     payload_lid:   Local_ID,
     type_guid:     string,
-    payload_json:  string,
+    payload_data:  []u8,
 }
 
 @(private = "file")
@@ -3329,10 +3291,10 @@ _File_Edit :: struct {
 }
 
 @(private = "file")
-_root_override_value :: proc(ns: ^NestedScene, target: PPtr, property_path: string) -> (json.Value, bool) {
+_root_override_value :: proc(ns: ^NestedScene, target: PPtr, property_path: string) -> (Scene_TLV, bool) {
     for &ov in ns.overrides {
         if pptr_equals(ov.target, target) && ov.property_path == property_path {
-            return json.clone_value(ov.value, context.temp_allocator), true
+            return tlv_clone(ov.value, context.temp_allocator), true
         }
     }
     return nil, false
@@ -3387,6 +3349,123 @@ applied_files_destroy :: proc(files: []Applied_File) {
 // `written`, when given, receives every file the apply wrote with its bytes
 // before and after (context allocator, applied_files_destroy). The editor's
 // undo keeps them to write the old bytes back.
+// Synchronizes live unsaved host additions (`!nested_owned` components & objects)
+// and live unsaved edits to existing Added_Components / Added_Objects onto `native_ns`
+// BEFORE destructive teardown (prefab save propagation, variant rematerialize) or
+// baking ("Apply to Prefab"), preventing silent loss of unsaved authoring edits!
+@(private = "package")
+nested_scene_sync_live_additions :: proc(s: ^Scene, native_ns: ^NestedScene) {
+    if s == nil || native_ns == nil || native_ns.expand_parent != {} do return
+    w := ctx_world()
+    if w == nil do return
+
+    root_host := nested_scene_resolve_host_handle(s, native_ns)
+    if root_host == {} do return
+
+    // 1. Refresh / capture all live `!nested_owned` components sitting on `root_host`
+    //    or any `nested_owned` descendant (including inner nested prefabs).
+    _sync_comps_in_subtree :: proc(
+        w: ^World,
+        s: ^Scene,
+        native_ns: ^NestedScene,
+        cur_ns: ^NestedScene,
+        cur_host: Transform_Handle,
+        tH: Transform_Handle,
+    ) {
+        t := pool_get(&w.transforms, Handle(tH))
+        if t == nil do return
+
+        eff_ns   := cur_ns
+        eff_host := cur_host
+        if tH != cur_host {
+            if inner := scene_find_nested_scene_for_host(s, tH); inner != nil && inner != cur_ns {
+                eff_ns   = inner
+                eff_host = tH
+            }
+        }
+
+        for c in t.components {
+            if !world_pool_valid(w, c.handle) do continue
+            raw := world_pool_get(w, c.handle)
+            if raw == nil do continue
+            base := cast(^CompData)raw
+            if base.nested_owned do continue
+            if !_type_key_valid(c.handle.type_key) do continue
+            desc := component_registry[c.handle.type_key]
+            if desc.tid == nil do continue
+            guid_str := uuid.to_string_allocated(desc.type_guid, context.temp_allocator)
+            if guid_str == "" do continue
+            rns, owner_target, loc_ok := nested_scene_locate_root_override(s, eff_host, t.local_id)
+            if !loc_ok || rns != native_ns do continue
+            tlv, eok := _ext_tlv_from(desc, raw, context.allocator)
+            if !eok do continue
+
+            updated := false
+            for &ac in native_ns.added_components {
+                if ac.local_id == base.local_id {
+                    delete(ac.data)
+                    ac.data = tlv
+                    ac.owner = owner_target
+                    updated = true
+                    break
+                }
+            }
+            if !updated {
+                append(&native_ns.added_components, Added_Component{
+                    owner     = owner_target,
+                    local_id  = base.local_id,
+                    type_guid = strings.clone(guid_str),
+                    data      = tlv,
+                })
+            }
+        }
+
+        for child in t.children {
+            ct := pool_get(&w.transforms, child.handle)
+            if ct == nil || !ct.nested_owned do continue
+            _sync_comps_in_subtree(w, s, native_ns, eff_ns, eff_host, Transform_Handle(child.handle))
+        }
+    }
+    _sync_comps_in_subtree(w, s, native_ns, native_ns, root_host, root_host)
+
+    // 2. For regular native instances (not open root Variants, whose added objects
+    //    are collected live via `_collect_variant_added_subtree`), refresh / capture
+    //    all live `!nested_owned` added objects under `native_ns` and its inner NSs.
+    if !nested_scene_is_root_variant(s, native_ns) {
+        _capture_object_edits(s, native_ns, native_ns, nil)
+        for &sub_ns in s.nested_scenes {
+            if sub_ns.expand_parent == {} do continue
+            // Walk inner-NS chain up to its enclosing native NS.
+            chain := make([dynamic]Local_ID, 0, 4, context.temp_allocator)
+            cur := &sub_ns
+            owner_native: ^NestedScene = nil
+            for _ in 0 ..< 64 {
+                ep := cur.expand_parent
+                if ep == {} {
+                    owner_native = cur
+                    break
+                }
+                cl := cur.local_id_in_parent != 0 ? cur.local_id_in_parent : cur.local_id
+                append(&chain, cl)
+                outer := scene_find_nested_scene_for_host(s, ep)
+                if outer == nil do break
+                if outer.expand_parent == {} {
+                    owner_native = outer
+                    break
+                }
+                cur = outer
+            }
+            if owner_native != native_ns do continue
+            // `_capture_object_edits` expects outermost-first `chain_lids`.
+            for i := 0; i < len(chain) / 2; i += 1 {
+                j := len(chain) - 1 - i
+                chain[i], chain[j] = chain[j], chain[i]
+            }
+            _capture_object_edits(s, &sub_ns, native_ns, chain[:])
+        }
+    }
+}
+
 nested_scene_apply_entries :: proc(
     s: ^Scene,
     host_tH: Transform_Handle,
@@ -3398,6 +3477,10 @@ nested_scene_apply_entries :: proc(
     if s == nil do return false
     ns := scene_find_nested_scene_for_host(s, host_tH)
     if ns == nil || ns.expand_parent != {} do return false
+
+    // Refresh live Added_Component / Added_Object bytes BEFORE reading `_root_added_*`
+    // so unsaved Inspector edits to added components/objects are baked into the prefab!
+    nested_scene_sync_live_additions(s, ns)
 
     _Out :: struct {
         guid: Asset_GUID,
@@ -3465,7 +3548,7 @@ nested_scene_apply_entries :: proc(
                         owner     = PPtr{guid = lv.guid, local_id = lv.subject_lid},
                         local_id  = ac.local_id,
                         type_guid = ac.type_guid,
-                        json      = ac.json,
+                        data      = ac.data,
                     })
                 case .Removed_Object:
                     append(&edits[fi].bake_ro, Removed_Object{
@@ -3477,7 +3560,7 @@ nested_scene_apply_entries :: proc(
                     append(&edits[fi].bake_ao, Added_Object{
                         parent   = PPtr{guid = lv.guid, local_id = lv.subject_lid},
                         local_id = ao.local_id,
-                        json     = ao.json,
+                        data     = ao.data,
                     })
                 }
             } else {
@@ -3498,12 +3581,12 @@ nested_scene_apply_entries :: proc(
                     if !aok do return false
                     m.payload_lid = ac.local_id
                     m.type_guid = ac.type_guid
-                    m.payload_json = ac.json
+                    m.payload_data = ac.data
                 case .Added_Object:
                     ao, aok := _root_added_object(ns, e.local_id)
                     if !aok do return false
                     m.payload_lid = ao.local_id
-                    m.payload_json = ao.json
+                    m.payload_data = ao.data
                 }
                 append(&edits[fi].merges, m)
             }
@@ -3529,6 +3612,10 @@ nested_scene_apply_entries :: proc(
             if !dok do return false
             path, pok := asset_db_get_path(uuid.Identifier(fe.guid))
             if !pok do return false
+            if !path_is_writable_in_active_project(path) {
+                fmt.printf("[Prefab] Refusing to overwrite read-only or out-of-project prefab: %s\n", path)
+                return false
+            }
             append(&outs, _Out{guid = fe.guid, path = path, data = data})
         }
     }
@@ -3539,13 +3626,14 @@ nested_scene_apply_entries :: proc(
             if rerr != nil do return false
             append(written, Applied_File{guid = o.guid, before = before, after = slice.clone(o.data)})
         }
-        if os.write_entire_file(o.path, o.data) != nil do return false
+        if !os_write_file_atomic(o.path, o.data) do return false
         _prefab_bytes_refresh(o.guid, o.data)
     }
 
     // The files now carry the applied state — drop the live records. Field
     // records go WITHOUT touching the live value (it is the new baseline); the
     // structural drop is the same record removal revert performs.
+    w_apply := ctx_world()
     for &e in applied {
         if e.kind == .Modified_Property {
             write := 0
@@ -3553,7 +3641,7 @@ nested_scene_apply_entries :: proc(
                 ov := ns.overrides[i]
                 if pptr_equals(ov.target, e.target) && ov.property_path == e.property_path {
                     delete(ov.property_path)
-                    json.destroy_value(ov.value)
+                    delete(ov.value)
                     continue
                 }
                 ns.overrides[write] = ov
@@ -3561,6 +3649,61 @@ nested_scene_apply_entries :: proc(
             }
             resize(&ns.overrides, write)
         } else {
+            // Mark just-applied Added_Component / Added_Object as `nested_owned = true`
+            // BEFORE `prefab_propagate` runs `nested_scene_sync_live_additions`, so the
+            // applied item is NOT re-captured as a host addition and is cleanly replaced
+            // by the freshly baked prefab copy during re-resolve!
+            if e.kind == .Added_Component && e.local_id != 0 && w_apply != nil {
+                marked_c := false
+                if ch, ok_c := bimap_get(&s.local_ids, e.local_id); ok_c && world_pool_valid(w_apply, ch) {
+                    if raw := world_pool_get(w_apply, ch); raw != nil {
+                        (cast(^CompData)raw).nested_owned = true
+                        marked_c = true
+                    }
+                }
+                if !marked_c {
+                    _mark_comp_by_lid :: proc(w: ^World, tH: Transform_Handle, lid: Local_ID) -> bool {
+                        t := pool_get(&w.transforms, Handle(tH))
+                        if t == nil do return false
+                        for c in t.components {
+                            if !world_pool_valid(w, c.handle) do continue
+                            if raw := world_pool_get(w, c.handle); raw != nil {
+                                b := cast(^CompData)raw
+                                if !b.nested_owned && b.local_id == lid {
+                                    b.nested_owned = true
+                                    return true
+                                }
+                            }
+                        }
+                        for ch in t.children {
+                            if _mark_comp_by_lid(w, Transform_Handle(ch.handle), lid) do return true
+                        }
+                        return false
+                    }
+                    _mark_comp_by_lid(w_apply, host_tH, e.local_id)
+                }
+            } else if e.kind == .Added_Object && e.local_id != 0 && w_apply != nil {
+                marked_o := false
+                if oh, ok_o := bimap_get(&s.local_ids, e.local_id); ok_o && oh.type_key == .Transform && pool_valid(&w_apply.transforms, oh) {
+                    _mark_subtree_nested_owned(Transform_Handle(oh))
+                    marked_o = true
+                }
+                if !marked_o {
+                    _mark_obj_by_lid :: proc(w: ^World, tH: Transform_Handle, lid: Local_ID) -> bool {
+                        t := pool_get(&w.transforms, Handle(tH))
+                        if t == nil do return false
+                        if !t.nested_owned && t.local_id == lid {
+                            _mark_subtree_nested_owned(tH)
+                            return true
+                        }
+                        for ch in t.children {
+                            if _mark_obj_by_lid(w, Transform_Handle(ch.handle), lid) do return true
+                        }
+                        return false
+                    }
+                    _mark_obj_by_lid(w_apply, host_tH, e.local_id)
+                }
+            }
             nested_override_entry_revert(s, ns, e)
         }
     }
@@ -3634,14 +3777,14 @@ _sf_merge_record :: proc(sf: ^SceneFile, m: ^_Rec_Merge) -> bool {
     case .Modified_Property:
         for &ov in nsr.overrides {
             if pptr_equals(ov.target, m.subject) && ov.property_path == m.property_path {
-                ov.value = json.clone_value(m.value, context.temp_allocator)
+                ov.value = tlv_clone(m.value, context.temp_allocator)
                 return true
             }
         }
         append(&nsr.overrides, Override{
             target        = m.subject,
             property_path = strings.clone(m.property_path, context.temp_allocator),
-            value         = json.clone_value(m.value, context.temp_allocator),
+            value         = tlv_clone(m.value, context.temp_allocator),
         })
     case .Removed_Component:
         for &rc in nsr.removed_components {
@@ -3650,13 +3793,18 @@ _sf_merge_record :: proc(sf: ^SceneFile, m: ^_Rec_Merge) -> bool {
         append(&nsr.removed_components, Removed_Component{target = m.subject})
     case .Added_Component:
         for &ac in nsr.added_components {
-            if ac.local_id == m.payload_lid do return true
+            if ac.local_id == m.payload_lid {
+                ac.owner = m.subject
+                ac.type_guid = strings.clone(m.type_guid, context.temp_allocator)
+                ac.data = slice.clone(m.payload_data, context.temp_allocator)
+                return true
+            }
         }
         append(&nsr.added_components, Added_Component{
             owner     = m.subject,
             local_id  = m.payload_lid,
             type_guid = strings.clone(m.type_guid, context.temp_allocator),
-            json      = strings.clone(m.payload_json, context.temp_allocator),
+            data      = slice.clone(m.payload_data, context.temp_allocator),
         })
     case .Removed_Object:
         for &ro in nsr.removed_objects {
@@ -3665,12 +3813,16 @@ _sf_merge_record :: proc(sf: ^SceneFile, m: ^_Rec_Merge) -> bool {
         append(&nsr.removed_objects, Removed_Object{target = m.subject})
     case .Added_Object:
         for &ao in nsr.added_objects {
-            if ao.local_id == m.payload_lid do return true
+            if ao.local_id == m.payload_lid {
+                ao.parent = m.subject
+                ao.data = slice.clone(m.payload_data, context.temp_allocator)
+                return true
+            }
         }
         append(&nsr.added_objects, Added_Object{
             parent   = m.subject,
             local_id = m.payload_lid,
-            json     = strings.clone(m.payload_json, context.temp_allocator),
+            data     = slice.clone(m.payload_data, context.temp_allocator),
         })
     }
     return true
@@ -3728,7 +3880,7 @@ nested_scene_unpack_subtree :: proc(host_tH: Transform_Handle) {
     // prefab namespaces (e.g. bullet's "Transform" lid=2 alongside c.scene's
     // own lid=2), which is fine while they're nested-owned because they aren't
     // registered in s.local_ids — but scene_copy_subtree serializes them by
-    // their `local_id` field, producing JSON with duplicate ids that break
+    // their `local_id` field, producing binary SceneFile data with duplicate ids that break
     // _scene_file_remap_local_ids on every subsequent paste.
     remap := make(map[Local_ID]Local_ID, 0, context.temp_allocator)
 
@@ -3851,8 +4003,11 @@ nested_scene_remove :: proc(s: ^Scene, host_tH: Transform_Handle) {
     if t == nil do return
     for i in 0 ..< len(s.nested_scenes) {
         if nested_scene_hosts_transform(s, &s.nested_scenes[i], host_tH) {
-            ns_lid := s.nested_scenes[i].local_id
-            breadcrumb_clear_for_nested_scene(s, ns_lid)
+            ns := &s.nested_scenes[i]
+            breadcrumb_clear_for_nested_scene(s, ns.local_id)
+            _ns_purge_instance_lids(s, ns)
+            delete(ns.source_of_inst)
+            nested_scene_free_owned(ns)
             ordered_remove(&s.nested_scenes, i)
             return
         }

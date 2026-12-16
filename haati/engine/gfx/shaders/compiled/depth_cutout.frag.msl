@@ -1,0 +1,26 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct CutoutUBO
+{
+    float4 u_params;
+};
+
+struct main0_in
+{
+    float2 frag_uv [[user(locn0)]];
+    float4 frag_color [[user(locn1)]];
+};
+
+fragment void main0(main0_in in [[stage_in]], constant CutoutUBO& _12 [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler texSmplr [[sampler(0)]])
+{
+    float cutoff = _12.u_params.x;
+    float alpha = (tex.sample(texSmplr, in.frag_uv).w * in.frag_color.w) * _12.u_params.y;
+    if ((cutoff > 0.001000000047497451305389404296875) && (alpha < cutoff))
+    {
+        discard_fragment();
+    }
+}
+

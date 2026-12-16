@@ -21,6 +21,7 @@ package sequencer
 // wherever the object is now. The editor's preview ignores both (it always
 // shows the first pass) and preview_end clears every capture.
 
+import "base:runtime"
 import "haati:engine"
 import core "haati:packages/sequencer/core"
 
@@ -65,14 +66,14 @@ _Tween_State :: struct {
 
 @(private = "file")
 _tween_track_build :: proc(ctx: ^Track_Ctx) -> rawptr {
-	st := new(_Tween_State)
+	st := new(_Tween_State, runtime.default_allocator())
 	st.seen_play_id = ctx.play_id
 	return st
 }
 
 @(private = "file")
 _tween_track_destroy :: proc(state: rawptr) {
-	free(state)
+	if state != nil do free(state, runtime.default_allocator())
 }
 
 @(private = "file")
@@ -132,8 +133,8 @@ _tween_track_tick :: proc(ctx: ^Track_Ctx) {
 
 		if inside_now {
 			for &tw in tc.tweens do tween_evaluate(&tw, t, &tctx)
-		} else if (inside_prev && ctx.time >= end) || passed_over {
-			// Leaving forward: land exactly on the end pose once.
+		} else if (inside_prev && (ctx.time >= end || ctx.wrapped)) || passed_over {
+			// Leaving forward (including wrapping past clip end on a looping timeline): land cleanly on t = 1 once.
 			for &tw in tc.tweens do tween_evaluate(&tw, 1, &tctx)
 		}
 	}

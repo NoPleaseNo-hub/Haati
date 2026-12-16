@@ -174,12 +174,21 @@ generate :: proc(w: ^db.World) -> bool {
 		if oa != ob do return oa < ob
 		if ka != kb do return ka < kb
 		if a.path != b.path do return a.path < b.path
-		return a.name < b.name
+		if a.name != b.name do return a.name < b.name
+		if a.source_pkg != b.source_pkg do return a.source_pkg < b.source_pkg
+		return a.source_path < b.source_path
 	})
 
+	// Dedupe only identical entries from the SAME package/path so cross-package
+	// collisions at the same menu path reach the collision error check below.
 	i := 0
 	for j in 0 ..< len(entries) {
-		if j > 0 && entries[j].path == entries[j - 1].path && entries[j].name == entries[j - 1].name && entries[j].kind != .Separator {
+		if j > 0 &&
+			entries[j].path == entries[j - 1].path &&
+			entries[j].name == entries[j - 1].name &&
+			entries[j].source_pkg == entries[j - 1].source_pkg &&
+			entries[j].source_path == entries[j - 1].source_path &&
+			entries[j].kind != .Separator {
 			continue
 		}
 		entries[i] = entries[j]
@@ -220,13 +229,7 @@ generate :: proc(w: ^db.World) -> bool {
 		qname := gen_facts.qualified_ident(_PKG_NAME, e.source_pkg, e.name)
 		switch e.kind {
 		case .Item:
-			strings.write_string(&b, "\tmenu.add_menu_item(\"")
-			strings.write_string(&b, e.path)
-			strings.write_string(&b, "\", \"")
-			strings.write_string(&b, e.shortcut)
-			strings.write_string(&b, "\", ")
-			strings.write_string(&b, qname)
-			fmt.sbprintf(&b, ", %d", e.order)
+			fmt.sbprintf(&b, "\tmenu.add_menu_item(%q, %q, %s, %d", e.path, e.shortcut, qname, e.order)
 			if e.enabled != "" || e.checked != "" {
 				enabled := e.enabled != "" ? gen_facts.qualified_ident(_PKG_NAME, e.source_pkg, e.enabled) : "nil"
 				fmt.sbprintf(&b, ", %s", enabled)
@@ -237,21 +240,15 @@ generate :: proc(w: ^db.World) -> bool {
 			// Named, so the optional arguments in between need no filler.
 			fmt.sbprintf(&b, ", origin = %q)\n", e.origin)
 		case .Toggle:
-			strings.write_string(&b, "\tmenu.add_menu_toggle(\"")
-			strings.write_string(&b, e.path)
-			strings.write_string(&b, "\", &")
-			strings.write_string(&b, qname)
-			fmt.sbprintf(&b, ", %d", e.order)
+			fmt.sbprintf(&b, "\tmenu.add_menu_toggle(%q, &%s, %d", e.path, qname, e.order)
 			if e.shortcut != "" {
-				fmt.sbprintf(&b, ", \"%s\"", e.shortcut)
+				fmt.sbprintf(&b, ", %q", e.shortcut)
 			}
 			fmt.sbprintf(&b, ", origin = %q)\n", e.origin)
 		case .Dynamic:
-			fmt.sbprintf(&b, "\tmenu.add_menu_dynamic(\"%s\", %s, %d, origin = %q)\n", e.path, qname, e.order, e.origin)
+			fmt.sbprintf(&b, "\tmenu.add_menu_dynamic(%q, %s, %d, origin = %q)\n", e.path, qname, e.order, e.origin)
 		case .Separator:
-			strings.write_string(&b, "\tmenu.add_menu_separator(\"")
-			strings.write_string(&b, e.path)
-			fmt.sbprintf(&b, "\", %d)\n", e.order)
+			fmt.sbprintf(&b, "\tmenu.add_menu_separator(%q, %d)\n", e.path, e.order)
 		}
 	}
 	strings.write_string(&b, "}\n")

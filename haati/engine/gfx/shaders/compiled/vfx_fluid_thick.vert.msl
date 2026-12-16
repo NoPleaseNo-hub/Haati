@@ -1,0 +1,148 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct FluidVertUBO
+{
+    float4x4 u_view;
+    float4x4 u_proj;
+    float4 list_info;
+};
+
+struct DrawListBuf
+{
+    uint draw_lists[1];
+};
+
+struct GpuParticle
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float size;
+    uint rot_slot;
+    float heat;
+    uint meta;
+};
+
+struct GpuParticle_1
+{
+    float4 pos_age;
+    float4 vel_life;
+    float4 col;
+    float size;
+    uint rot_slot;
+    float heat;
+    uint meta;
+};
+
+struct ParticlesBuf
+{
+    GpuParticle_1 particles[1];
+};
+
+constant spvUnsafeArray<float2, 6> _155 = spvUnsafeArray<float2, 6>({ float2(-1.0), float2(1.0, -1.0), float2(1.0), float2(-1.0), float2(1.0), float2(-1.0, 1.0) });
+
+struct main0_out
+{
+    float2 v_quad_uv [[user(locn0)]];
+    float3 v_view_center [[user(locn1)]];
+    float v_radius [[user(locn2)]];
+    float4 v_col [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+vertex main0_out main0(constant FluidVertUBO& _14 [[buffer(0)]], const device ParticlesBuf& _76 [[buffer(1)]], const device DrawListBuf& _28 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    uint list_off = uint(_14.list_info.x + 0.5);
+    uint p_idx = _28.draw_lists[list_off + uint(int(gl_InstanceIndex))];
+    if (p_idx >= 262144u)
+    {
+        out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
+        out.v_quad_uv = float2(0.0);
+        out.v_view_center = float3(0.0);
+        out.v_radius = 0.0;
+        out.v_col = float4(0.0);
+        return out;
+    }
+    GpuParticle p;
+    p.pos_age = _76.particles[p_idx].pos_age;
+    p.vel_life = _76.particles[p_idx].vel_life;
+    p.col = _76.particles[p_idx].col;
+    p.size = _76.particles[p_idx].size;
+    p.rot_slot = _76.particles[p_idx].rot_slot;
+    p.heat = _76.particles[p_idx].heat;
+    p.meta = _76.particles[p_idx].meta;
+    if (p.pos_age.w < 0.0)
+    {
+        out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
+        out.v_quad_uv = float2(0.0);
+        out.v_view_center = float3(0.0);
+        out.v_radius = 0.0;
+        out.v_col = float4(0.0);
+        return out;
+    }
+    float3 view_center = (_14.u_view * float4(p.pos_age.xyz, 1.0)).xyz;
+    float radius = fast::clamp((p.size * fast::max(_14.list_info.y, 0.25)) * 1.25, 0.0500000007450580596923828125, 1.64999997615814208984375);
+    if (view_center.z > (-0.0599999986588954925537109375))
+    {
+        out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
+        out.v_quad_uv = float2(0.0);
+        out.v_view_center = float3(0.0);
+        out.v_radius = 0.0;
+        out.v_col = float4(0.0);
+        return out;
+    }
+    float2 q = _155[int(gl_VertexIndex) % 6];
+    float3 vpos = view_center + float3(q * radius, 0.0);
+    out.gl_Position = _14.u_proj * float4(vpos, 1.0);
+    out.v_quad_uv = q;
+    out.v_view_center = view_center;
+    out.v_radius = radius;
+    out.v_col = p.col;
+    return out;
+}
+

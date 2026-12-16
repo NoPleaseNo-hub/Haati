@@ -133,7 +133,7 @@ view_id_of :: proc(title: cstring) -> string {
 // for the frame: a view asks for the view_tab_bar_width and then draws, and neither should
 // cost a second hidden pass.
 view_tab_bar_width :: proc(view: string) -> f32 {
-	if _view_tab_bar_width_cache.view == view && _view_tab_bar_width_cache.frame == gfx.frame_index {
+	if _view_tab_bar_width_cache.frame == gfx.frame_index && _view_tab_bar_width_cache.view == view {
 		return _view_tab_bar_width_cache.width
 	}
 	tools := _view_tab_bar_items_for(view)

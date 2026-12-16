@@ -14,7 +14,7 @@ package engine
 
 import "core:fmt"
 import "core:mem"
-import "core:encoding/json"
+import "core:slice"
 import "core:encoding/uuid"
 import "core:strings"
 
@@ -160,7 +160,7 @@ _added_object_label :: proc(s: ^Scene, ns: ^NestedScene, ao: Added_Object) -> (s
     if h, ok := bimap_get(&s.local_ids, live); ok && h.type_key == .Transform {
         if t := pool_get(&w.transforms, h); t != nil do return t.name, Transform_Handle(h)
     }
-    if name, ok := _json_fragment_root_name(ao.json, ao.local_id); ok do return name, {}
+    if name, ok := _fragment_root_name(ao.data, ao.local_id); ok do return name, {}
     return fmt.tprintf("lid %d", ao.local_id), {}
 }
 
@@ -174,39 +174,35 @@ _component_type_label :: proc(type_guid: string) -> string {
     return "Component"
 }
 
-// The added subtree's root name, read straight from the stored fragment. Used
-// when the subtree is not live — the fragment is the only record of it.
+// The added subtree's root name, read straight from the stored SceneFile fragment.
 @(private = "file")
-_json_fragment_root_name :: proc(frag_json: string, root_lid: Local_ID) -> (string, bool) {
-    val: json.Value
-    if json.unmarshal_string(frag_json, &val, .JSON, context.temp_allocator) != nil do return "", false
-    obj, is_obj := val.(json.Object)
-    if !is_obj do return "", false
-    trs, has := obj["transforms"].(json.Array)
-    if !has do return "", false
-    for item in trs {
-        t_obj, ok := item.(json.Object)
-        if !ok do continue
-        lid, lok := _json_local_id_of(t_obj)
-        if !lok || lid != root_lid do continue
-        if name, nok := t_obj["name"].(json.String); nok {
-            return strings.clone(string(name), context.temp_allocator), true
+_fragment_root_name :: proc(frag_data: []u8, root_lid: Local_ID) -> (string, bool) {
+    if len(frag_data) == 0 do return "", false
+    prev := context.allocator
+    context.allocator = context.temp_allocator
+    sf: SceneFile
+    err := scene_file_unmarshal(frag_data, &sf)
+    context.allocator = prev
+    if err != nil do return "", false
+    for &tr in sf.transforms {
+        if tr.local_id == root_lid {
+            return strings.clone(tr.name, context.temp_allocator), true
         }
     }
     return "", false
 }
 
 // Everything needed to put a reverted record back, captured BEFORE the revert
-// drops it. The structural kinds carry heap payloads (the component's fields,
-// the added subtree's fragment), so the snapshot owns clones — free with
-// nested_override_snapshot_destroy, or hand ownership to undo.
+// drops it. The structural kinds carry heap payloads (the component's binary
+// TLV fields, the added subtree's binary SceneFile fragment), so the snapshot
+// owns clones — free with nested_override_snapshot_destroy, or hand to undo.
 Override_Snapshot :: struct {
     kind:      Override_Entry_Kind,
     target:    PPtr,
     owner:     PPtr,
     local_id:  Local_ID,
     type_guid: string, // Added_Component (owned)
-    json:      string, // Added_Component / Added_Object (owned)
+    data:      []u8,   // Added_Component / Added_Object (owned)
     valid:     bool,
 }
 
@@ -218,14 +214,14 @@ nested_override_snapshot :: proc(ns: ^NestedScene, e: Override_Entry) -> Overrid
         for &ac in ns.added_components {
             if ac.local_id != e.local_id do continue
             snap.type_guid = strings.clone(ac.type_guid)
-            snap.json = strings.clone(ac.json)
+            snap.data = slice.clone(ac.data)
             snap.valid = true
             return snap
         }
     case .Added_Object:
         for &ao in ns.added_objects {
             if ao.local_id != e.local_id do continue
-            snap.json = strings.clone(ao.json)
+            snap.data = slice.clone(ao.data)
             snap.valid = true
             return snap
         }
@@ -238,9 +234,9 @@ nested_override_snapshot :: proc(ns: ^NestedScene, e: Override_Entry) -> Overrid
 
 nested_override_snapshot_destroy :: proc(snap: ^Override_Snapshot) {
     if snap.type_guid != "" do delete(snap.type_guid)
-    if snap.json != "" do delete(snap.json)
+    if snap.data != nil do delete(snap.data)
     snap.type_guid = ""
-    snap.json = ""
+    snap.data = nil
     snap.valid = false
 }
 
@@ -299,7 +295,7 @@ nested_override_snapshot_restore :: proc(ns: ^NestedScene, snap: Override_Snapsh
         append(&ns.removed_objects, Removed_Object{target = snap.target})
         return true
     case .Added_Component:
-        return nested_scene_restore_component_added(ns, snap.owner, snap.local_id, snap.type_guid, snap.json)
+        return nested_scene_restore_component_added(ns, snap.owner, snap.local_id, snap.type_guid, snap.data)
     case .Added_Object:
         for &ao in ns.added_objects {
             if ao.local_id == snap.local_id do return false
@@ -307,7 +303,7 @@ nested_override_snapshot_restore :: proc(ns: ^NestedScene, snap: Override_Snapsh
         append(&ns.added_objects, Added_Object{
             parent   = snap.owner,
             local_id = snap.local_id,
-            json     = strings.clone(snap.json),
+            data     = slice.clone(snap.data),
         })
         return true
     }
@@ -343,7 +339,7 @@ nested_override_entry_revert :: proc(s: ^Scene, ns: ^NestedScene, e: Override_En
             if ns.added_components[i].local_id != e.local_id do continue
             ac := ns.added_components[i]
             delete(ac.type_guid)
-            delete(ac.json)
+            delete(ac.data)
             ordered_remove(&ns.added_components, i)
             return true
         }
@@ -356,7 +352,7 @@ nested_override_entry_revert :: proc(s: ^Scene, ns: ^NestedScene, e: Override_En
     case .Added_Object:
         for i in 0 ..< len(ns.added_objects) {
             if ns.added_objects[i].local_id != e.local_id do continue
-            delete(ns.added_objects[i].json)
+            delete(ns.added_objects[i].data)
             ordered_remove(&ns.added_objects, i)
             return true
         }
@@ -569,26 +565,20 @@ nested_override_baseline :: proc(
         return {}
     }
 
-    // A component baseline: find the record whose lid matches, then unmarshal
-    // it into a scratch instance of its registered type. The record carries its
-    // own guid tag, so the type comes from the registry rather than the caller.
+    // A component baseline: find the binary TLV record whose lid matches, then
+    // decode directly into a temp scratch instance of its registered type (zero JSON).
     for rec in sf.components {
-        obj, is_obj := rec.(json.Object)
-        if !is_obj do continue
-        if _json_component_lid_of(obj) != leaf_lid do continue
-        desc, dok := _ext_desc_for_value(rec)
+        if lid, lok := tlv_obj_get_lid(rec); !lok || lid != leaf_lid do continue
+        desc, dok := _ext_desc_for_tlv(rec)
         if !dok || desc.type_key != type_key do continue
 
         ti := type_info_of(desc.tid)
         if ti == nil do return {}
-        block, aerr := mem.alloc(ti.size, ti.align, context.temp_allocator)
+        block, aerr := mem.alloc(max(ti.size, 1), max(ti.align, 1), context.temp_allocator)
         if aerr != nil || block == nil do return {}
-        // The scratch is temp — unmarshal under temp too, so heap fields the
-        // decode allocates (dynamic arrays, strings) die with the frame
-        // instead of leaking (nobody runs cleanup on a baseline scratch).
         prev_alloc := context.allocator
         context.allocator = context.temp_allocator
-        into_ok := _ext_value_into(desc, rec, block)
+        into_ok := _ext_tlv_into(desc, rec, block)
         context.allocator = prev_alloc
         if !into_ok do return {}
         return {

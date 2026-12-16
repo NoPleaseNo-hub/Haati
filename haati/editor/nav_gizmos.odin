@@ -248,19 +248,18 @@ _eqs_score_color :: proc(norm_t: f32) -> [4]f32 {
 
 @(private = "file")
 _draw_2d_navmesh_overlay :: proc(view: engine.Render_View) {
-	MAX_DRAW_POLYS :: 4096
-	CULLED_RADIUS  :: f32(128.0)
+	MAX_DRAW_POLYS :: 32768
+	CULLED_RADIUS  :: f32(320.0)
 
 	nm := engine.navmesh_read_lock()
 	if nm != nil && len(nm.polys) > 0 {
 		total := len(nm.polys)
-		step := total > MAX_DRAW_POLYS ? max(total / MAX_DRAW_POLYS, 1) : 1
 		use_dist_cull := total > MAX_DRAW_POLYS
 		cull2 := CULLED_RADIUS * CULLED_RADIUS
 		drawn := 0
 		lift := [3]f32{0, 0.04, 0}
 
-		for i := 0; i < total && drawn < MAX_DRAW_POLYS; i += step {
+		for i := 0; i < total && drawn < MAX_DRAW_POLYS; i += 1 {
 			p := &nm.polys[i]
 			if use_dist_cull {
 				d := p.center - view.cam_pos
@@ -272,17 +271,16 @@ _draw_2d_navmesh_overlay :: proc(view: engine.Render_View) {
 			if p.walkable {
 				gizmos.with_color({0.10, 0.76, 0.72, 0.24})
 				gizmos.solid_triangle(a, b, c)
-				gizmos.with_color({0.18, 0.95, 0.88, 0.82})
 				for ei in 0 ..< 3 {
 					// Emphasize exterior/tile boundaries and draw internal seams slightly softer.
 					va := p.verts[ei] + lift
 					vb := p.verts[(ei + 1) % 3] + lift
 					if p.neighbors[ei] < 0 {
-						gizmos.line(va, vb)
+						gizmos.with_color({0.18, 0.95, 0.88, 0.85})
 					} else {
-						gizmos.with_color({0.16, 0.68, 0.74, 0.35})
-						gizmos.line(va, vb)
+						gizmos.with_color({0.16, 0.68, 0.74, 0.30})
 					}
+					gizmos.line(va, vb)
 				}
 			} else {
 				gizmos.with_color({0.92, 0.20, 0.18, 0.26})
@@ -457,8 +455,14 @@ nav_debug_draw_overlay :: proc(view: engine.Render_View, is_scene_view: bool) {
 	if is_scene_view {
 		engine.eqs_set_debug_capture(nav_debug.show_eqs && scene_gizmos)
 		if !sim_is_active() {
+			w_cur := engine.ctx_world()
 			if engine.nav_tiled_has_pending_work() {
-				engine.nav_tiled_poll_preview(engine.ctx_world())
+				engine.nav_tiled_poll_preview(w_cur)
+			} else if engine.nav_tiled_active_tile_count() > 0 {
+				engine.nav_tiled_sync_dynamic_obstacles(w_cur)
+				if engine.nav_tiled_has_pending_work() {
+					engine.nav_tiled_poll_preview(w_cur)
+				}
 			}
 			if engine.eqs_pending_count() > 0 {
 				engine.eqs_update(0)
@@ -601,7 +605,17 @@ _draw_nav_debug_controls :: proc() {
 	im.Checkbox("Mirror Overlays in Game View", &nav_debug.show_in_game_view)
 
 	im.Separator()
-	if im.Button("Bake Nav Preview") {
+	if im.Button("Bake Whole Scene") {
+		scene_gizmos = true
+		if !nav_debug.show_navmesh_2d {
+			nav_debug.show_navmesh_2d = true
+		}
+		_ = engine.nav_tiled_preview_bake_scene_bounds(engine.ctx_world(), scene_cam_pos)
+	}
+	widgets.tooltip("Non-blocking Edit-Mode bake across the entire level's static geometry bounds (automatically tracks moved obstacles!)")
+
+	im.SameLine()
+	if im.Button("Bake Invokers") {
 		scene_gizmos = true
 		if !nav_debug.show_navmesh_2d && !nav_debug.show_nav_volume_3d {
 			nav_debug.show_navmesh_2d = true
@@ -611,7 +625,6 @@ _draw_nav_debug_controls :: proc() {
 	}
 	widgets.tooltip("Non-blocking Edit-Mode bake around active NavInvokers (or around the Scene camera when none are present)")
 
-	im.SameLine()
 	if im.Button("Test EQS Here") {
 		_nav_debug_trigger_test_eqs()
 	}
@@ -654,7 +667,7 @@ draw_nav_debug_overlay_button :: proc(vertical: bool) {
 		engine.eqs_set_debug_capture(nav_debug.show_eqs && scene_gizmos)
 	}
 	if arrow do im.OpenPopup("##nav_debug_settings")
-	im.SetNextWindowPos({im.GetItemRectMin().x - OVERLAY_BUTTON_SIZE - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
+	im.SetNextWindowPos({im.GetItemRectMin().x - overlay_button_size() - OVERLAY_SPLIT_GAP, im.GetItemRectMax().y + 2}, .Appearing)
 	if im.BeginPopup("##nav_debug_settings") {
 		_draw_nav_debug_controls()
 		im.EndPopup()

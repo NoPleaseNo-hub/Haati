@@ -31,10 +31,10 @@ vec3 ycocg_to_rgb(vec3 ycc) {
 void main() {
     float inv_cap = 1.0 / 128.0;
     vec2 sub_off = vec2(0.5 * inv_cap);
-    vec3 c0 = max(texture(u_new_face, frag_uv + vec2(-sub_off.x, -sub_off.y)).rgb, vec3(0.0));
-    vec3 c1 = max(texture(u_new_face, frag_uv + vec2( sub_off.x, -sub_off.y)).rgb, vec3(0.0));
-    vec3 c2 = max(texture(u_new_face, frag_uv + vec2(-sub_off.x,  sub_off.y)).rgb, vec3(0.0));
-    vec3 c3 = max(texture(u_new_face, frag_uv + vec2( sub_off.x,  sub_off.y)).rgb, vec3(0.0));
+    vec3 c0 = max(textureLod(u_new_face, frag_uv + vec2(-sub_off.x, -sub_off.y), 0.0).rgb, vec3(0.0));
+    vec3 c1 = max(textureLod(u_new_face, frag_uv + vec2( sub_off.x, -sub_off.y), 0.0).rgb, vec3(0.0));
+    vec3 c2 = max(textureLod(u_new_face, frag_uv + vec2(-sub_off.x,  sub_off.y), 0.0).rgb, vec3(0.0));
+    vec3 c3 = max(textureLod(u_new_face, frag_uv + vec2( sub_off.x,  sub_off.y), 0.0).rgb, vec3(0.0));
     vec3 curr = (c0 + c1 + c2 + c3) * 0.25;
 
     float alpha = clamp(params.z, 0.05, 1.0);
@@ -49,7 +49,7 @@ void main() {
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             vec2 nuv = clamp(frag_uv + vec2(float(dx), float(dy)) * mip0_step, vec2(0.5 * inv_cap), vec2(1.0 - 0.5 * inv_cap));
-            vec3 s = max(texture(u_new_face, nuv).rgb, vec3(0.0));
+            vec3 s = max(textureLod(u_new_face, nuv, 0.0).rgb, vec3(0.0));
             vec3 ycc = rgb_to_ycocg(s);
             ycc_min = min(ycc_min, ycc);
             ycc_max = max(ycc_max, ycc);
@@ -58,7 +58,7 @@ void main() {
 
     vec2 prev_px = params.xy + frag_uv * 64.0;
     vec2 prev_uv = prev_px * params.w;
-    vec3 prev = max(texture(u_probe_atlas, prev_uv).rgb, vec3(0.0));
+    vec3 prev = max(textureLod(u_probe_atlas, prev_uv, 0.0).rgb, vec3(0.0));
     vec3 prev_ycc = clamp(rgb_to_ycocg(prev), ycc_min, ycc_max);
     vec3 prev_clamped = ycocg_to_rgb(prev_ycc);
 

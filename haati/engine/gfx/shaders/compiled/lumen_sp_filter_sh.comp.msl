@@ -37,7 +37,7 @@ float2 hemi_oct_encode(thread const float3& v)
     return float2(p.x + p.y, p.x - p.y);
 }
 
-kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float> u_sp_pos [[texture(0)]], texture2d<float, access::write> u_sp_sh_out [[texture(0)]], texture2d<float> u_sp_norm [[texture(1)]], texture2d<float> u_sp_rad [[texture(2)]], sampler u_sp_posSmplr [[sampler(0)]], sampler u_sp_normSmplr [[sampler(1)]], sampler u_sp_radSmplr [[sampler(2)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float> u_sp_pos [[texture(0)]], texture2d<float, access::write> u_sp_sh_out [[texture(3)]], texture2d<float> u_sp_norm [[texture(1)]], texture2d<float> u_sp_rad [[texture(2)]], sampler u_sp_posSmplr [[sampler(0)]], sampler u_sp_normSmplr [[sampler(1)]], sampler u_sp_radSmplr [[sampler(2)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
     threadgroup float3 s_p_self;
     threadgroup float3 s_n_self;
@@ -61,27 +61,28 @@ kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float
         float4 p4 = u_sp_pos.read(uint2(probe_xy), 0);
         float4 n4 = u_sp_norm.read(uint2(probe_xy), 0);
         s_p_self = p4.xyz;
-        float3 _245;
-        if (n4.w > 0.5)
+        float n4_l2 = dot(n4.xyz, n4.xyz);
+        float3 _255;
+        if ((n4.w > 0.5) && (n4_l2 > 9.9999999392252902907785028219223e-09))
         {
-            _245 = normalize(n4.xyz);
+            _255 = n4.xyz * rsqrt(n4_l2);
         }
         else
         {
-            _245 = float3(0.0, 1.0, 0.0);
+            _255 = float3(0.0, 1.0, 0.0);
         }
-        s_n_self = _245;
-        bool _258 = p4.w >= 0.0;
-        bool _264;
-        if (_258)
+        s_n_self = _255;
+        bool _270 = p4.w >= 0.0;
+        bool _276;
+        if (_270)
         {
-            _264 = n4.w > 0.5;
+            _276 = n4.w > 0.5;
         }
         else
         {
-            _264 = _258;
+            _276 = _270;
         }
-        s_valid_self = float(_264);
+        s_valid_self = float(_276);
         s_depth_m = fast::max(abs(p4.w) * 100.0, 0.25);
         float3 param = s_n_self;
         float3 param_1;
@@ -104,33 +105,64 @@ kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float
     float3 rd_loc = hemi_oct_decode(param_3);
     float3 rd_world = normalize(((s_T_self * rd_loc.x) + (s_B_self * rd_loc.y)) + (s_n_self * rd_loc.z));
     float4 self_r = u_sp_rad.read(uint2(((probe_xy * int2(8)) + local_xy)), 0);
-    bool self_ok = self_r.w > 0.001000000047497451305389404296875;
-    float3 _357;
-    if (self_ok)
+    bool _366 = self_r.w > 0.001000000047497451305389404296875;
+    bool _373;
+    if (_366)
     {
-        _357 = fast::max(self_r.xyz, float3(0.0));
+        _373 = !isnan(self_r.w);
     }
     else
     {
-        _357 = float3(0.0);
+        _373 = _366;
     }
-    float3 acc = _357;
+    bool _380;
+    if (_373)
+    {
+        _380 = !isinf(self_r.w);
+    }
+    else
+    {
+        _380 = _373;
+    }
+    bool self_ok = _380;
+    bool _386 = any(isnan(self_r.xyz));
+    bool _394;
+    if (!_386)
+    {
+        _394 = any(isinf(self_r.xyz));
+    }
+    else
+    {
+        _394 = _386;
+    }
+    float3 _395;
+    if (_394)
+    {
+        _395 = float3(0.0);
+    }
+    else
+    {
+        _395 = fast::max(self_r.xyz, float3(0.0));
+    }
+    float3 self_rgb = _395;
+    float3 acc = select(float3(0.0), self_rgb, bool3(self_ok));
     float w_sum = float(self_ok);
-    float _371;
+    float _414;
     if (self_ok)
     {
-        _371 = self_r.w;
+        _414 = self_r.w;
     }
     else
     {
-        _371 = 4.0;
+        _414 = 4.0;
     }
-    float self_dist = _371;
+    float self_dist = _414;
     float3 H_self = s_p_self + (rd_world * fast::max(self_dist, 0.20000000298023223876953125));
-    float max_plane_d = fast::max(s_depth_m * 0.0500000007450580596923828125, 0.20000000298023223876953125);
-    float3 _533;
+    float max_plane_d = fast::clamp(s_depth_m * 0.0500000007450580596923828125, 0.119999997317790985107421875, 0.20000000298023223876953125);
+    float3 _590;
     float3 param_5;
     float3 param_6;
+    float3 _745;
     for (int oy = -1; oy <= 1; oy++)
     {
         for (int ox = -1; ox <= 1; ox++)
@@ -154,17 +186,17 @@ kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float
                 int2 cand_rc = int2(nt.x, nt.y + (l * sp_rows));
                 float4 cp4 = u_sp_pos.read(uint2(cand_rc), 0);
                 float4 cn4 = u_sp_norm.read(uint2(cand_rc), 0);
-                bool _470 = cp4.w < 0.0;
-                bool _477;
-                if (!_470)
+                bool _514 = cp4.w < 0.0;
+                bool _521;
+                if (!_514)
                 {
-                    _477 = cn4.w < 0.5;
+                    _521 = cn4.w < 0.5;
                 }
                 else
                 {
-                    _477 = _470;
+                    _521 = _514;
                 }
-                if (_477)
+                if (_521)
                 {
                     continue;
                 }
@@ -173,7 +205,12 @@ kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float
                 {
                     continue;
                 }
-                float cnd = dot(normalize(cn4.xyz), s_n_self);
+                float cn4_l2 = dot(cn4.xyz, cn4.xyz);
+                if (cn4_l2 <= 9.9999999392252902907785028219223e-09)
+                {
+                    continue;
+                }
+                float cnd = dot(cn4.xyz * rsqrt(cn4_l2), s_n_self);
                 if (cnd < 0.7799999713897705078125)
                 {
                 }
@@ -192,20 +229,25 @@ kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float
             float d_nb = length(to_h);
             if (d_nb > 9.9999997473787516355514526367188e-05)
             {
-                _533 = to_h / float3(d_nb);
+                _590 = to_h / float3(d_nb);
             }
             else
             {
-                _533 = rd_world;
+                _590 = rd_world;
             }
-            float3 dir_nb = _533;
+            float3 dir_nb = _590;
             float cos_par = dot(dir_nb, rd_world);
-            float w_par = smoothstep(0.7599999904632568359375, 0.959999978542327880859375, cos_par);
+            float w_par = smoothstep(0.680000007152557373046875, 0.7799999713897705078125, cos_par) * mix(0.20000000298023223876953125, 1.0, smoothstep(0.7799999713897705078125, 0.959999978542327880859375, cos_par));
             if (w_par <= 0.001000000047497451305389404296875)
             {
                 continue;
             }
-            float3 nb_N = normalize(nn4.xyz);
+            float nn4_l2 = dot(nn4.xyz, nn4.xyz);
+            if (nn4_l2 <= 9.9999999392252902907785028219223e-09)
+            {
+                continue;
+            }
+            float3 nb_N = nn4.xyz * rsqrt(nn4_l2);
             float3 param_4 = nb_N;
             build_onb(param_4, param_5, param_6);
             float3 nb_T = param_5;
@@ -226,21 +268,40 @@ kernel void main0(constant LumenSPFilterUBO& _177 [[buffer(0)]], texture2d<float
             float dist_diff = abs(nr.w - d_nb) / fast::max(self_dist * 0.64999997615814208984375, 0.75);
             float w_hd = fast::max(exp((-dist_diff) * dist_diff), 0.23999999463558197021484375);
             float w_sp = ((ox != 0) && (oy != 0)) ? 0.5 : 0.7799999713897705078125;
-            float w = (((w_sp * (1.0 - (pd / max_plane_d))) * nd) * fast::max(w_par, 0.25)) * w_hd;
-            acc += (fast::max(nr.xyz, float3(0.0)) * w);
+            float w = (((w_sp * (1.0 - (pd / max_plane_d))) * nd) * w_par) * w_hd;
+            bool _736 = any(isnan(nr.xyz));
+            bool _744;
+            if (!_736)
+            {
+                _744 = any(isinf(nr.xyz));
+            }
+            else
+            {
+                _744 = _736;
+            }
+            if (_744)
+            {
+                _745 = float3(0.0);
+            }
+            else
+            {
+                _745 = fast::max(nr.xyz, float3(0.0));
+            }
+            float3 nr_rgb = _745;
+            acc += (nr_rgb * w);
             w_sum += w;
         }
     }
-    float3 _680;
+    float3 _772;
     if (w_sum > 9.9999997473787516355514526367188e-05)
     {
-        _680 = acc / float3(w_sum);
+        _772 = acc / float3(w_sum);
     }
     else
     {
-        _680 = float3(0.0);
+        _772 = float3(0.0);
     }
-    s_rad[tid] = _680;
+    s_rad[tid] = _772;
     s_dir[tid] = rd_world;
     s_cos_w[tid] = fast::clamp(rd_loc.z, 0.039999999105930328369140625, 1.0);
     threadgroup_barrier(mem_flags::mem_threadgroup);

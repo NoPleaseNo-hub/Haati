@@ -19,6 +19,7 @@ package control_rig_editor
 //    - 3 Hand-Level 3D Macro Rails (Fist, Claw, Spread) above the back of the wrist.
 //    - Relative drag from a pose snapshot: click never jumps, dragging back restores exactly.
 
+import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
@@ -28,6 +29,7 @@ import engine "haati:engine"
 import "haati:engine/gizmos"
 import "haati:editor/handles"
 import icons "haati:editor/icons"
+import hooks "haati:editor/plugin_hooks"
 import widgets "haati:editor/widgets"
 import undo "haati:editor/undo"
 import crig "haati:packages/control_rig"
@@ -62,11 +64,86 @@ _save_name_init:          bool = false
 @(private = "file")
 _folder_status_msg:       [128]u8
 
-// Undo session for 2D UI sliders
+// Cached folder scan (zero per-frame disk I/O; invalidated on path change, save, delete, restore, or Refresh).
 @(private = "file")
-_hpd_undo_sess:   undo.Edit_Session
+_pose_folder_cache:       [dynamic]crig.Hand_Pose_Folder_Entry
 @(private = "file")
-_hpd_undo_active: bool
+_pose_folder_cache_dir:   string
+@(private = "file")
+_pose_folder_cache_dirty: bool = true
+
+@(private = "file")
+_pose_folder_cache_clear :: proc() {
+	alloc := runtime.default_allocator()
+	for &e in _pose_folder_cache {
+		delete(e.display_name, alloc)
+		delete(e.filename, alloc)
+		delete(e.full_path, alloc)
+	}
+	clear(&_pose_folder_cache)
+	if len(_pose_folder_cache_dir) > 0 {
+		delete(_pose_folder_cache_dir, alloc)
+		_pose_folder_cache_dir = ""
+	}
+	_pose_folder_cache_dirty = true
+}
+
+@(private = "file")
+_pose_folder_cache_invalidate :: proc() {
+	_pose_folder_cache_dirty = true
+}
+
+@(private = "file")
+_get_cached_pose_folder_entries :: proc(dir_path: string) -> []crig.Hand_Pose_Folder_Entry {
+	if !_pose_folder_cache_dirty && _pose_folder_cache_dir == dir_path {
+		return _pose_folder_cache[:]
+	}
+	_pose_folder_cache_clear()
+	alloc := runtime.default_allocator()
+	_pose_folder_cache_dir = strings.clone(dir_path, alloc)
+	scanned := crig.hand_pose_scan_folder(dir_path, alloc)
+	for e in scanned {
+		append(&_pose_folder_cache, e)
+	}
+	delete(scanned)
+	_pose_folder_cache_dirty = false
+	return _pose_folder_cache[:]
+}
+
+hand_pose_overlay_end_drags :: proc() {
+	_h3d_drag_id = 0
+	if _hpd_undo_active {
+		undo.edit_session_end(&_hpd_undo_sess)
+		_hpd_undo_active = false
+	}
+	if _h3d_undo_active {
+		undo.edit_session_end(&_h3d_undo_sess)
+		_h3d_undo_active = false
+	}
+}
+
+@(phase={key=engine.Phase.ExitingEditMode, mode=Editor})
+_hand_pose_overlay_exiting_edit_mode :: proc() {
+	hand_pose_overlay_end_drags()
+}
+
+@(phase={key=engine.Phase.Shutdown, mode=Editor})
+_hand_pose_overlay_cache_shutdown :: proc() {
+	hand_pose_overlay_end_drags()
+	_pose_folder_cache_clear()
+	delete(_pose_folder_cache)
+	_pose_folder_cache = nil
+}
+
+// Undo session for 2D UI sliders + Undo/Redo re-evaluation tracking
+@(private = "file")
+_hpd_undo_sess:     undo.Edit_Session
+@(private = "file")
+_hpd_undo_active:   bool
+@(private = "file")
+_hpd_last_undo_seq: u64
+@(private = "file")
+_pose_folder_proj:  bool = false
 
 // 3D Viewport Slider Drag State (relative drag + pose snapshot = reversible, no jump on click)
 @(private = "file")
@@ -123,12 +200,15 @@ _set_cstr_buf :: proc(buf: []u8, str: string) {
 
 @(private = "file")
 _get_active_pose_folder :: proc() -> string {
-	if !_pose_folder_init {
-		_set_cstr_buf(_pose_folder_buf[:], crig.HAND_POSES_DIR)
+	has_proj := engine.has_active_project()
+	if !_pose_folder_init || _pose_folder_proj != has_proj {
+		_set_cstr_buf(_pose_folder_buf[:], crig.hand_poses_default_user_dir(context.temp_allocator))
 		_pose_folder_init = true
+		_pose_folder_proj = has_proj
+		_pose_folder_cache_invalidate()
 	}
 	s := strings.trim_space(string(cstring(&_pose_folder_buf[0])))
-	if len(s) == 0 do return crig.HAND_POSES_DIR
+	if len(s) == 0 do return crig.hand_poses_default_user_dir(context.temp_allocator)
 	return s
 }
 
@@ -136,6 +216,11 @@ _get_active_pose_folder :: proc() -> string {
 _begin_hpd_undo :: proc(driver: ^crig.HandPoseDriver, label: string) {
 	if driver == nil do return
 	if im.IsItemActivated() {
+		hooks.motion_notify_rig_edited()
+		if _hpd_undo_active {
+			undo.edit_session_end(&_hpd_undo_sess)
+			_hpd_undo_active = false
+		}
 		owned, _ := engine.transform_get_comp(driver.owner, crig.HandPoseDriver)
 		if owned.handle != {} {
 			_hpd_undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, label)
@@ -144,16 +229,29 @@ _begin_hpd_undo :: proc(driver: ^crig.HandPoseDriver, label: string) {
 	}
 }
 
+// Re-evaluates all world HandPoseDrivers after Scene Undo/Redo even when outside `.Hand_Poses` mode.
+@(private = "package")
+hand_pose_overlay_poll_undo :: proc(w: ^engine.World) {
+	if w == nil do return
+	seq := undo.current_scene_mutation_seq()
+	if seq == _hpd_last_undo_seq do return
+	_hpd_last_undo_seq = seq
+	it := engine.pool_iterator(crig.hand_pose_drivers(w))
+	for hpd, _ in engine.pool_next(&it) {
+		crig.hand_pose_driver_evaluate(hpd, 0.0)
+	}
+}
+
 @(private = "file")
 _end_hpd_undo :: proc() {
-	if _hpd_undo_active && im.IsItemDeactivatedAfterEdit() {
+	if _hpd_undo_active && im.IsItemDeactivated() {
 		undo.edit_session_end(&_hpd_undo_sess)
 		_hpd_undo_active = false
 	}
 }
 
-// Resolves or auto-creates HandPoseDriver on the character owner
-ensure_character_hand_pose_driver :: proc(target_owner: engine.Transform_Handle) -> ^crig.HandPoseDriver {
+// Read-only lookup for HandPoseDriver on the character owner (never mutates the scene).
+find_character_hand_pose_driver :: proc(target_owner: engine.Transform_Handle) -> ^crig.HandPoseDriver {
 	if target_owner == {} do return nil
 	w := engine.ctx_world()
 	if w == nil || !engine.pool_valid(&w.transforms, engine.Handle(target_owner)) do return nil
@@ -174,13 +272,57 @@ ensure_character_hand_pose_driver :: proc(target_owner: engine.Transform_Handle)
 			}
 		}
 	}
+	return nil
+}
 
-	// Auto-add HandPoseDriver to target_owner so Mode: Hand Poses works immediately with zero setup
-	_, raw := engine.transform_add_comp(target_owner, .HandPoseDriver)
-	hpd = cast(^crig.HandPoseDriver)raw
+// Undo-recorded structural provisioning of hand BoxColliders (replaces any legacy SphereCollider).
+// Must be invoked ONLY inside an active undo group for explicit user actions — never during passive eval/undo poll.
+@(private = "file")
+_ensure_hand_box_colliders_undoable :: proc(w: ^engine.World, hpd: ^crig.HandPoseDriver) {
+	if w == nil || hpd == nil || hpd.collider_mode == .Disabled do return
+	crig.hand_pose_driver_ensure_bound(hpd)
+	hand_bones := [2]engine.Transform_Handle{hpd.left_calib.hand_bone, hpd.right_calib.hand_bone}
+	for hb in hand_bones {
+		if hb == {} || !engine.pool_valid(&w.transforms, engine.Handle(hb)) do continue
+		if osph, sph := engine.transform_get_comp(hb, physics3d.SphereCollider); sph != nil {
+			undo.record_remove_component(hb, osph.handle)
+		}
+		if _, bc := engine.transform_get_comp(hb, physics3d.BoxCollider); bc == nil {
+			owned_b, raw_b := engine.transform_add_comp(hb, .BoxCollider)
+			if box := cast(^physics3d.BoxCollider)raw_b; box != nil {
+				box.rotation = {0, 0, 0, 1}
+				box.density  = 1.0
+				box.friction = 0.7
+			}
+			if idx := _find_comp_index(w, hb, owned_b.handle); idx >= 0 {
+				undo.record_add_component(hb, owned_b.handle, idx)
+			}
+		}
+	}
+}
+
+// Explicit user-triggered helper that adds HandPoseDriver with full Scene Undo coverage.
+ensure_character_hand_pose_driver :: proc(target_owner: engine.Transform_Handle) -> ^crig.HandPoseDriver {
+	if existing := find_character_hand_pose_driver(target_owner); existing != nil {
+		return existing
+	}
+	if target_owner == {} do return nil
+	w := engine.ctx_world()
+	if w == nil || !engine.pool_valid(&w.transforms, engine.Handle(target_owner)) do return nil
+
+	grp := undo.group_begin("Add HandPoseDriver")
+	defer undo.group_end(&grp)
+	owned, raw := engine.transform_add_comp(target_owner, .HandPoseDriver)
+	hpd := cast(^crig.HandPoseDriver)raw
 	if hpd != nil {
+		if idx := _find_comp_index(w, target_owner, owned.handle); idx >= 0 {
+			undo.record_add_component(target_owner, owned.handle, idx)
+		}
 		crig.hand_pose_driver_ensure_bound(hpd)
+		_ensure_hand_box_colliders_undoable(w, hpd)
 		crig.hand_pose_driver_evaluate(hpd, 0.0)
+		undo.group_commit(&grp)
+		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	}
 	return hpd
 }
@@ -191,8 +333,18 @@ ensure_character_hand_pose_driver :: proc(target_owner: engine.Transform_Handle)
 
 draw_hand_poses_top_bar :: proc(target_owner: engine.Transform_Handle, target_adm: ^crig.ArmatureDeformedMesh) {
 	if target_owner == {} do return
-	hpd := ensure_character_hand_pose_driver(target_owner)
-	if hpd == nil do return
+	hpd := find_character_hand_pose_driver(target_owner)
+	if hpd == nil {
+		if im.Button(fmt.ctprintf("%s Add HandPoseDriver", icons.ICON_MD_ADD)) {
+			_ = ensure_character_hand_pose_driver(target_owner)
+		}
+		widgets.tooltip("Adds a HandPoseDriver component to this character (undoable) to author calibrated hand poses.")
+		return
+	}
+	if seq := undo.current_scene_mutation_seq(); seq != _hpd_last_undo_seq {
+		_hpd_last_undo_seq = seq
+		crig.hand_pose_driver_evaluate(hpd, 0.0)
+	}
 
 	// Left / Right / Mirror Quick Toggle
 	is_left := hand_poses_active_left
@@ -216,8 +368,14 @@ draw_hand_poses_top_bar :: proc(target_owner: engine.Transform_Handle, target_ad
 	widgets.tooltip("Edit Right Hand Pose")
 
 	im.SameLine(0, 4)
-	if im.Checkbox("Mirror##TopBarMirror", &hpd.mirror_hands) {
+	mir_tb := hpd.mirror_hands
+	if im.Checkbox("Mirror##TopBarMirror", &mir_tb) {
+		hooks.motion_notify_rig_edited()
+		owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
+		sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Toggle Mirror Hands")
+		hpd.mirror_hands = mir_tb
 		crig.hand_pose_driver_evaluate(hpd, 0.0)
+		undo.edit_session_end(&sess)
 		if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 	}
 	widgets.tooltip("When enabled, Left Hand pose & dynamic BoxCollider automatically mirror to Right Hand.")
@@ -226,8 +384,8 @@ draw_hand_poses_top_bar :: proc(target_owner: engine.Transform_Handle, target_ad
 	im.TextColored({0.5, 0.6, 0.7, 0.6}, "|")
 	im.SameLine(0, 6)
 
-	// Quick Folder Poses Dropdown in Top Bar
-	folder_entries := crig.hand_pose_scan_folder(_get_active_pose_folder(), context.temp_allocator)
+	// Quick Folder Poses Dropdown in Top Bar (cached; zero per-frame disk I/O)
+	folder_entries := _get_cached_pose_folder_entries(_get_active_pose_folder())
 	side := &hpd.left if (hand_poses_active_left || hpd.mirror_hands) else &hpd.right
 
 	if len(folder_entries) > 0 {
@@ -241,6 +399,7 @@ draw_hand_poses_top_bar :: proc(target_owner: engine.Transform_Handle, target_ad
 				is_sel := idx == _selected_folder_idx
 				dname := entry.display_name != "" ? entry.display_name : "(Unnamed Pose)"
 				if im.Selectable(fmt.ctprintf("%s##PoseFolder_%d", dname, idx), is_sel) {
+					hooks.motion_notify_rig_edited()
 					_selected_folder_idx = idx
 					_set_cstr_buf(_save_pose_name_buf[:], entry.display_name)
 					owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
@@ -351,7 +510,7 @@ _draw_thumb_2d_pad :: proc(driver: ^crig.HandPoseDriver, pos_2d: ^[2]f32) -> boo
 
 draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^crig.ArmatureDeformedMesh) {
 	if target_owner == {} do return
-	hpd := ensure_character_hand_pose_driver(target_owner)
+	hpd := find_character_hand_pose_driver(target_owner)
 	if hpd == nil do return
 
 	if !_save_name_init {
@@ -398,20 +557,48 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 		// ---------------------------------------------------------------------
 		// 1. HEADER, 3D GIZMO TOGGLE & ACTIVE HAND SELECTOR
 		// ---------------------------------------------------------------------
-		im.Checkbox("Active##HPDActive", &hpd.active)
-		im.SameLine(0, 6)
-		im.SetNextItemWidth(95 * _hand_toolbar_scale)
-		if im.SliderFloat("Weight##HPDWeight", &hpd.weight, 0.0, 1.0, "%.2f") {
+		act_chk := hpd.active
+		if im.Checkbox("Active##HPDActive", &act_chk) {
+			hooks.motion_notify_rig_edited()
+			owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
+			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Toggle HandPoseDriver Active")
+			hpd.active = act_chk
 			crig.hand_pose_driver_evaluate(hpd, 0.0)
+			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 		im.SameLine(0, 6)
+		im.SetNextItemWidth(95 * _hand_toolbar_scale)
+		w_val := hpd.weight
+		w_changed := im.SliderFloat("Weight##HPDWeight", &w_val, 0.0, 1.0, "%.2f")
+		_begin_hpd_undo(hpd, "Adjust Hand Pose Weight")
+		if w_changed {
+			hpd.weight = w_val
+			crig.hand_pose_driver_evaluate(hpd, 0.0)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+		}
+		_end_hpd_undo()
+		im.SameLine(0, 6)
 		if im.Button(fmt.ctprintf("%s Recalibrate", icons.ICON_MD_REFRESH)) {
+			hooks.motion_notify_rig_edited()
+			w := engine.ctx_world()
+			targets := make([dynamic]undo.Edit_Target, 0, 64, context.temp_allocator)
+			if owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver); owned.handle != {} {
+				append(&targets, undo.edit_target_whole(owned.handle))
+			}
+			if adm != nil && w != nil {
+				for t in _collect_adm_and_bone_targets(w, adm) {
+					append(&targets, t)
+				}
+			}
+			sess := undo.edit_session_begin(targets[:], "Recalibrate Hand Pose Driver")
 			if adm != nil {
 				crig.armature_deformed_mesh_reset_bind_pose(adm)
 			}
 			crig.hand_pose_driver_rebind(hpd)
 			crig.hand_pose_driver_evaluate(hpd, 0.0)
+			undo.edit_session_end(&sess)
+			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 		widgets.tooltip("Restores bind pose and re-calibrates exact anatomical curl/splay/thumb axes from skeleton geometry.")
 
@@ -437,36 +624,46 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 		if !is_left do im.PopStyleColor()
 
 		im.SameLine(0, 8)
-		if im.Checkbox("Mirror Both", &hpd.mirror_hands) {
+		mir_both := hpd.mirror_hands
+		if im.Checkbox("Mirror Both", &mir_both) {
+			hooks.motion_notify_rig_edited()
+			owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
+			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Toggle Mirror Both Hands")
+			hpd.mirror_hands = mir_both
 			if hpd.mirror_hands && !hand_poses_active_left {
 				hpd.left = hpd.right
 			}
 			crig.hand_pose_driver_evaluate(hpd, 0.0)
+			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 
 		// Copy Left <-> Right buttons
 		if im.SmallButton("Copy L -> R") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Copy Left Hand to Right Hand")
-			hpd.right.preset        = hpd.left.preset
-			hpd.right.master_curl   = hpd.left.master_curl
-			hpd.right.master_claw   = hpd.left.master_claw
-			hpd.right.master_spread = hpd.left.master_spread
-			hpd.right.pose          = hpd.left.pose
+			hpd.right.preset           = hpd.left.preset
+			hpd.right.master_curl      = hpd.left.master_curl
+			hpd.right.master_claw      = hpd.left.master_claw
+			hpd.right.master_spread    = hpd.left.master_spread
+			hpd.right.pose             = hpd.left.pose
+			hpd.right.authored_box_sig = hpd.left.authored_box_sig
 			crig.hand_pose_driver_evaluate(hpd, 0.0)
 			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 		im.SameLine(0, 4)
 		if im.SmallButton("Copy R -> L") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Copy Right Hand to Left Hand")
-			hpd.left.preset        = hpd.right.preset
-			hpd.left.master_curl   = hpd.right.master_curl
-			hpd.left.master_claw   = hpd.right.master_claw
-			hpd.left.master_spread = hpd.right.master_spread
-			hpd.left.pose          = hpd.right.pose
+			hpd.left.preset           = hpd.right.preset
+			hpd.left.master_curl      = hpd.right.master_curl
+			hpd.left.master_claw      = hpd.right.master_claw
+			hpd.left.master_spread    = hpd.right.master_spread
+			hpd.left.pose             = hpd.right.pose
+			hpd.left.authored_box_sig = hpd.right.authored_box_sig
 			crig.hand_pose_driver_evaluate(hpd, 0.0)
 			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -483,20 +680,30 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 		// ---------------------------------------------------------------------
 		im.Separator()
 		active_dir := _get_active_pose_folder()
-		folder_entries := crig.hand_pose_scan_folder(active_dir, context.temp_allocator)
+		folder_entries := _get_cached_pose_folder_entries(active_dir)
 
 		im.TextColoredUnformatted({0.35, 0.85, 1.0, 1.0}, fmt.ctprintf("1. Folder Pose Library (%d files):", len(folder_entries)))
+		im.SameLine(0, 6)
+		if im.SmallButton("Refresh##PoseFolderRefresh") {
+			_pose_folder_cache_invalidate()
+		}
 
 		if im.TreeNode("Folder Path & Library Management##PoseFolderCfg") {
 			im.SetNextItemWidth(240 * _hand_toolbar_scale)
-			im.InputText("Folder##PoseFolderPath", cstring(&_pose_folder_buf[0]), len(_pose_folder_buf))
+			if im.InputText("Folder##PoseFolderPath", cstring(&_pose_folder_buf[0]), len(_pose_folder_buf)) {
+				_pose_folder_cache_invalidate()
+			}
 			widgets.tooltip("Subfolder scanned dynamically for .mhpose binary pose files.")
 
-			if im.SmallButton("Restore 8 Starter Poses") {
-				crig.hand_pose_seed_default_folder(_get_active_pose_folder(), true)
+			dir_readonly := engine.has_active_project() && engine.path_is_readonly_engine_asset(active_dir)
+			im.BeginDisabled(dir_readonly)
+			if im.SmallButton("Restore 8 Starter Poses") && !dir_readonly {
+				crig.hand_pose_seed_default_folder(active_dir, true)
+				_pose_folder_cache_invalidate()
 				_set_cstr_buf(_folder_status_msg[:], "Restored 8 default .mhpose files!")
 			}
-			widgets.tooltip("Re-writes the 8 calibrated default poses to the folder.")
+			im.EndDisabled()
+			widgets.tooltip(dir_readonly ? "Read-only engine pose folder cannot be modified while a project is open." : "Re-writes the 8 calibrated default poses to the folder.")
 			im.TreePop()
 		}
 
@@ -506,16 +713,20 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 				_selected_folder_idx = 0
 			}
 			btn_w := 88.0 * _hand_toolbar_scale
-			for entry, idx in folder_entries {
+			for &entry, idx in folder_entries {
 				if idx > 0 && idx % 4 != 0 do im.SameLine(0, 4)
-				is_sel := (idx == _selected_folder_idx) && (side.pose.name == entry.profile.name || side.pose.name == entry.display_name)
+				cur_pose_name := crig.hand_pose_profile_name(&side.pose)
+				entry_pose_name := crig.hand_pose_profile_name(&entry.profile)
+				is_sel := (idx == _selected_folder_idx) && (cur_pose_name == entry_pose_name || cur_pose_name == entry.display_name)
 				if is_sel do im.PushStyleColorImVec4(.Button, {0.25, 0.70, 0.40, 0.92})
 				if im.Button(fmt.ctprintf("%s##FolderPose_%d", entry.display_name, idx), {btn_w, 0}) {
+					hooks.motion_notify_rig_edited()
 					owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
 					sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Select Folder Hand Pose")
 					_selected_folder_idx = idx
 					_set_cstr_buf(_save_pose_name_buf[:], entry.display_name)
 					crig.hand_side_apply_profile(side, entry.profile, .Custom)
+					crig.hand_pose_driver_evaluate(hpd, 0.0)
 					changed = true
 					undo.edit_session_end(&sess)
 				}
@@ -526,39 +737,54 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 			// Quick Save / Overwrite / New / Delete Bar right under the grid!
 			im.Spacing()
 			sel_entry := folder_entries[_selected_folder_idx]
+			sel_readonly := engine.has_active_project() && (engine.path_is_readonly_engine_asset(sel_entry.full_path) || engine.path_is_readonly_engine_asset(active_dir))
+			im.BeginDisabled(sel_readonly)
 			im.PushStyleColorImVec4(.Button, {0.18, 0.55, 0.32, 0.95})
-			if im.Button(fmt.ctprintf("%s Update '%s'", icons.ICON_MD_SAVE, sel_entry.display_name)) {
-				side.pose.name = sel_entry.display_name
+			if im.Button(fmt.ctprintf("%s Update '%s'", icons.ICON_MD_SAVE, sel_entry.display_name)) && !sel_readonly {
+				crig.hand_pose_profile_set_name(&side.pose, sel_entry.display_name)
 				if crig.hand_pose_profile_save_to_folder(side.pose, sel_entry.filename, active_dir) {
+					_pose_folder_cache_invalidate()
 					_set_cstr_buf(_folder_status_msg[:], fmt.tprintf("Updated %s", sel_entry.filename))
+				} else {
+					_set_cstr_buf(_folder_status_msg[:], "Cannot overwrite read-only pose file")
 				}
 			}
 			im.PopStyleColor()
-			widgets.tooltip("Overwrites the selected .mhpose binary file on disk with your current finger, thumb, and BoxCollider adjustments!")
+			widgets.tooltip(sel_readonly ? "Read-only engine pose cannot be overwritten; save to a project folder instead." : "Overwrites the selected .mhpose binary file on disk with your current finger, thumb, and BoxCollider adjustments!")
 
 			im.SameLine(0, 4)
-			if im.Button(fmt.ctprintf("%s Delete", icons.ICON_MD_DELETE)) {
+			if im.Button(fmt.ctprintf("%s Delete", icons.ICON_MD_DELETE)) && !sel_readonly {
 				if crig.hand_pose_delete_from_disk(sel_entry.full_path) {
+					_pose_folder_cache_invalidate()
 					_set_cstr_buf(_folder_status_msg[:], fmt.tprintf("Deleted %s", sel_entry.filename))
 					if _selected_folder_idx > 0 do _selected_folder_idx -= 1
+				} else {
+					_set_cstr_buf(_folder_status_msg[:], "Cannot delete read-only pose file")
 				}
 			}
-			widgets.tooltip("Deletes the selected .mhpose file from the folder.")
+			im.EndDisabled()
+			widgets.tooltip(sel_readonly ? "Read-only engine pose cannot be deleted." : "Deletes the selected .mhpose file from the folder.")
 		}
 
 		// Save as New Pose input row
 		im.SetNextItemWidth(165 * _hand_toolbar_scale)
 		im.InputText("##NewPoseNameBuf", cstring(&_save_pose_name_buf[0]), len(_save_pose_name_buf))
 		im.SameLine(0, 4)
-		if im.Button("+ Save as New Pose") {
+		save_dir_ro := engine.has_active_project() && engine.path_is_readonly_engine_asset(active_dir)
+		im.BeginDisabled(save_dir_ro)
+		if im.Button("+ Save as New Pose") && !save_dir_ro {
 			name_str := strings.trim_space(strings.clone_from_cstring(cstring(&_save_pose_name_buf[0]), context.temp_allocator))
 			if len(name_str) > 0 {
-				side.pose.name = name_str
+				crig.hand_pose_profile_set_name(&side.pose, name_str)
 				if crig.hand_pose_profile_save_to_folder(side.pose, name_str, active_dir) {
+					_pose_folder_cache_invalidate()
 					_set_cstr_buf(_folder_status_msg[:], fmt.tprintf("Saved %s.mhpose", name_str))
+				} else {
+					_set_cstr_buf(_folder_status_msg[:], "Failed to save pose file")
 				}
 			}
 		}
+		im.EndDisabled()
 		widgets.tooltip("Saves current hand pose & BoxCollider as a new .mhpose binary file in the folder.")
 
 		if _folder_status_msg[0] != 0 {
@@ -661,26 +887,30 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 		im.BeginGroup()
 		im.PushItemWidth(145 * _hand_toolbar_scale)
 
-		c_tsweep := im.SliderFloat("Sweep", &side.pose.thumb_sweep, -0.50, 1.40, "%.2f")
+		tsweep := side.pose.thumb_sweep
+		c_tsweep := im.SliderFloat("Sweep", &tsweep, -0.50, 1.40, "%.2f")
 		_begin_hpd_undo(hpd, "Adjust Thumb Sweep")
-		if c_tsweep { side.preset = .Custom; changed = true }
+		if c_tsweep { side.pose.thumb_sweep = tsweep; side.preset = .Custom; changed = true }
 		_end_hpd_undo()
 		widgets.tooltip("Sweeps thumb across the palm toward the pinky.")
 
-		c_troll := im.SliderFloat("Roll", &side.pose.thumb_roll, -1.00, 1.40, "%.2f")
+		troll := side.pose.thumb_roll
+		c_troll := im.SliderFloat("Roll", &troll, -1.00, 1.40, "%.2f")
 		_begin_hpd_undo(hpd, "Adjust Thumb Roll")
-		if c_troll { side.preset = .Custom; changed = true }
+		if c_troll { side.pose.thumb_roll = troll; side.preset = .Custom; changed = true }
 		_end_hpd_undo()
 		widgets.tooltip("Axial opposition roll along the thumb bone length.")
 
-		c_tmid := im.SliderFloat("Mid Curl", &side.pose.thumb_mid_curl, -0.40, 1.30, "%.2f")
+		tmid := side.pose.thumb_mid_curl
+		c_tmid := im.SliderFloat("Mid Curl", &tmid, -0.40, 1.30, "%.2f")
 		_begin_hpd_undo(hpd, "Adjust Thumb Mid Curl")
-		if c_tmid { side.preset = .Custom; changed = true }
+		if c_tmid { side.pose.thumb_mid_curl = tmid; side.preset = .Custom; changed = true }
 		_end_hpd_undo()
 
-		c_ttip := im.SliderFloat("Tip Curl", &side.pose.thumb_tip_curl, -0.40, 1.30, "%.2f")
+		ttip := side.pose.thumb_tip_curl
+		c_ttip := im.SliderFloat("Tip Curl", &ttip, -0.40, 1.30, "%.2f")
 		_begin_hpd_undo(hpd, "Adjust Thumb Tip Curl")
-		if c_ttip { side.preset = .Custom; changed = true }
+		if c_ttip { side.pose.thumb_tip_curl = ttip; side.preset = .Custom; changed = true }
 		_end_hpd_undo()
 
 		im.PopItemWidth()
@@ -717,9 +947,11 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 
 			im.SameLine(0, 6)
 			im.SetNextItemWidth(95 * _hand_toolbar_scale)
-			c_fsplay := im.SliderFloat(fmt.ctprintf("##QuickSpread_%d", f), &fv.w, -0.80, 0.80, "Spr %.2f")
+			fsplay := fv.w
+			c_fsplay := im.SliderFloat(fmt.ctprintf("##QuickSpread_%d", f), &fsplay, -0.80, 0.80, "Spr %.2f")
 			_begin_hpd_undo(hpd, "Spread Finger")
 			if c_fsplay {
+				fv.w = fsplay
 				side.preset = .Custom
 				changed = true
 			}
@@ -727,19 +959,22 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 
 			im.SameLine(0, 4)
 			if im.TreeNode(fmt.ctprintf("Knuckles##Knuck_%d", f)) {
-				c_bx := im.SliderFloat(fmt.ctprintf("Base (MCP)##bx_%d", f), &fv.x, -0.45, 1.30, "%.2f")
+				bx := fv.x
+				c_bx := im.SliderFloat(fmt.ctprintf("Base (MCP)##bx_%d", f), &bx, -0.45, 1.30, "%.2f")
 				_begin_hpd_undo(hpd, "Adjust Finger Base")
-				if c_bx { side.preset = .Custom; changed = true }
+				if c_bx { fv.x = bx; side.preset = .Custom; changed = true }
 				_end_hpd_undo()
 
-				c_my := im.SliderFloat(fmt.ctprintf("Mid (PIP)##my_%d", f), &fv.y, -0.35, 1.30, "%.2f")
+				my := fv.y
+				c_my := im.SliderFloat(fmt.ctprintf("Mid (PIP)##my_%d", f), &my, -0.35, 1.30, "%.2f")
 				_begin_hpd_undo(hpd, "Adjust Finger Mid")
-				if c_my { side.preset = .Custom; changed = true }
+				if c_my { fv.y = my; side.preset = .Custom; changed = true }
 				_end_hpd_undo()
 
-				c_tz := im.SliderFloat(fmt.ctprintf("Tip (DIP)##tz_%d", f), &fv.z, -0.35, 1.30, "%.2f")
+				tz := fv.z
+				c_tz := im.SliderFloat(fmt.ctprintf("Tip (DIP)##tz_%d", f), &tz, -0.35, 1.30, "%.2f")
 				_begin_hpd_undo(hpd, "Adjust Finger Tip")
-				if c_tz { side.preset = .Custom; changed = true }
+				if c_tz { fv.z = tz; side.preset = .Custom; changed = true }
 				_end_hpd_undo()
 				im.TreePop()
 			}
@@ -754,7 +989,37 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 
 		cmode := i32(hpd.collider_mode)
 		if im.Combo("Collider Mode", &cmode, "Per-Pose Blended + Auto-Fit\x00Pure Math (Live Finger AABB)\x00Custom Per-Pose Box\x00Disabled\x00") {
-			hpd.collider_mode = crig.Hand_Collider_Mode(cmode)
+			hooks.motion_notify_rig_edited()
+			w_cur := engine.ctx_world()
+			owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
+			grp := undo.group_begin("Change Hand Collider Mode")
+			defer undo.group_end(&grp)
+			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Change Hand Collider Mode")
+			new_mode := crig.Hand_Collider_Mode(cmode)
+			hand_bones := [2]engine.Transform_Handle{hpd.left_calib.hand_bone, hpd.right_calib.hand_bone}
+			box_sess: [2]undo.Edit_Session
+			box_sess_active: [2]bool
+			if new_mode != .Disabled {
+				for hb, hi in hand_bones {
+					if hb == {} do continue
+					if obox, bc := engine.transform_get_comp(hb, physics3d.BoxCollider); bc != nil {
+						box_sess[hi] = undo.edit_session_begin({undo.edit_target_whole(obox.handle)}, "Update Hand BoxCollider")
+						box_sess_active[hi] = true
+					}
+				}
+			}
+			hpd.collider_mode = new_mode
+			if new_mode != .Disabled {
+				_ensure_hand_box_colliders_undoable(w_cur, hpd)
+			}
+			crig.hand_pose_driver_evaluate(hpd, 0.0)
+			for _, hi in hand_bones {
+				if box_sess_active[hi] {
+					undo.edit_session_end(&box_sess[hi])
+				}
+			}
+			undo.edit_session_end(&sess)
+			undo.group_commit(&grp)
 			changed = true
 		}
 		widgets.tooltip(
@@ -766,28 +1031,55 @@ draw_hand_poses_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 
 		if hpd.collider_mode != .Disabled {
 			if im.Button(fmt.ctprintf("%s Auto-Fit Box from Current Fingers", icons.ICON_MD_CROP_FREE)) {
+				hooks.motion_notify_rig_edited()
+				w_cur := engine.ctx_world()
 				owned, _ := engine.transform_get_comp(hpd.owner, crig.HandPoseDriver)
+				grp := undo.group_begin("Auto-Fit Hand BoxCollider")
+				defer undo.group_end(&grp)
 				sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Auto-Fit Hand BoxCollider")
+				hand_bones := [2]engine.Transform_Handle{hpd.left_calib.hand_bone, hpd.right_calib.hand_bone}
+				box_sess: [2]undo.Edit_Session
+				box_sess_active: [2]bool
+				for hb, hi in hand_bones {
+					if hb == {} do continue
+					if obox, bc := engine.transform_get_comp(hb, physics3d.BoxCollider); bc != nil {
+						box_sess[hi] = undo.edit_session_begin({undo.edit_target_whole(obox.handle)}, "Update Hand BoxCollider")
+						box_sess_active[hi] = true
+					}
+				}
+				_ensure_hand_box_colliders_undoable(w_cur, hpd)
 				crig.hand_pose_driver_evaluate(hpd, 0.0)
-				auto_sz, auto_ctr := crig.hand_pose_compute_auto_box(calib)
+				auto_sz, auto_ctr := crig.hand_pose_compute_auto_box(calib, hpd.owner)
 				side.pose.collider_size   = auto_sz
 				side.pose.collider_center = auto_ctr
-				changed = true
+				side.authored_box_sig     = 0
+				crig.hand_pose_driver_evaluate(hpd, 0.0)
+				for _, hi in hand_bones {
+					if box_sess_active[hi] {
+						undo.edit_session_end(&box_sess[hi])
+					}
+				}
 				undo.edit_session_end(&sess)
+				undo.group_commit(&grp)
+				changed = true
 			}
 			widgets.tooltip("Mathematically computes the exact oriented bounding box enclosing the wrist and all 5 posed fingers.")
 
-			c_csz := im.DragFloat3("Box Size (Thick/Len/Wid)", &side.pose.collider_size, 0.002, 0.02, 0.35, "%.3f m")
+			csz := side.pose.collider_size
+			c_csz := im.DragFloat3("Box Size (Thick/Len/Wid)", &csz, 0.002, 0.02, 0.35, "%.3f m")
 			_begin_hpd_undo(hpd, "Adjust Hand Collider Size")
 			if c_csz {
+				side.pose.collider_size = csz
 				hpd.collider_mode = .Custom_Pose_Box
 				changed = true
 			}
 			_end_hpd_undo()
 
-			c_cctr := im.DragFloat3("Box Center (Palm/Dist/Rad)", &side.pose.collider_center, 0.002, -0.25, 0.25, "%.3f m")
+			cctr := side.pose.collider_center
+			c_cctr := im.DragFloat3("Box Center (Palm/Dist/Rad)", &cctr, 0.002, -0.25, 0.25, "%.3f m")
 			_begin_hpd_undo(hpd, "Adjust Hand Collider Center")
 			if c_cctr {
+				side.pose.collider_center = cctr
 				hpd.collider_mode = .Custom_Pose_Box
 				changed = true
 			}
@@ -819,6 +1111,7 @@ _on_h3d_drag_lost :: proc(user: rawptr) {
 // Grab: snapshot the whole hand and the mouse, open one undo step for the drag.
 @(private = "file")
 _h3d_begin :: proc(driver: ^crig.HandPoseDriver, side: ^crig.Hand_Side_State, id: u64, start_val: f32, label: string) {
+	hooks.motion_notify_rig_edited()
 	_h3d_drag_id     = id
 	_h3d_start_val   = start_val
 	_h3d_last_val    = start_val
@@ -1081,6 +1374,24 @@ _draw_hand_poses_3d_sliders :: proc(hpd: ^crig.HandPoseDriver) {
 	distal_w := linalg.quaternion128_mul_vector3(hand_wrot, calib.distal_local)
 	radial_w := linalg.quaternion128_mul_vector3(hand_wrot, calib.radial_local)
 
+	// Scale 3D rail offsets proportionally to actual hand span (canonical wrist -> middle knuckle ~ 0.085m)
+	hand_scale := f32(1.0)
+	ref_knuckle := calib.phalanges[2][0]
+	if ref_knuckle == {} {
+		for d_fb in 1 ..< 5 {
+			if calib.phalanges[d_fb][0] != {} {
+				ref_knuckle = calib.phalanges[d_fb][0]
+				break
+			}
+		}
+	}
+	if ref_knuckle != {} && engine.pool_valid(&w.transforms, engine.Handle(ref_knuckle)) {
+		span := linalg.distance(hand_wpos, engine.transform_world_position(ref_knuckle))
+		if span > 1e-4 {
+			hand_scale = max(span / 0.085, f32(0.05))
+		}
+	}
+
 	changed := false
 
 	// -------------------------------------------------------------------------
@@ -1104,8 +1415,8 @@ _draw_hand_poses_3d_sliders :: proc(hpd: ^crig.HandPoseDriver) {
 		k_wpos := engine.transform_world_position(knuckle_h)
 		is_sel := (_active_3d_digit == d)
 
-		rail_a := k_wpos + distal_w * 0.095 - palmar_w * 0.032
-		rail_b := k_wpos + distal_w * 0.015 + palmar_w * 0.055
+		rail_a := k_wpos + distal_w * (0.095 * hand_scale) - palmar_w * (0.032 * hand_scale)
+		rail_b := k_wpos + distal_w * (0.015 * hand_scale) + palmar_w * (0.055 * hand_scale)
 
 		// Subtle leader line connecting the knuckle bone directly to its 3D rail with shadow
 		col := finger_colors[f]
@@ -1140,15 +1451,15 @@ _draw_hand_poses_3d_sliders :: proc(hpd: ^crig.HandPoseDriver) {
 				jh := calib.phalanges[d][p]
 				if jh == {} do continue
 				j_wpos := engine.transform_world_position(jh)
-				ja := j_wpos - palmar_w * 0.024
-				jb := j_wpos + palmar_w * 0.026
+				ja := j_wpos - palmar_w * (0.024 * hand_scale)
+				jb := j_wpos + palmar_w * (0.026 * hand_scale)
 				if cj, _ := _draw_3d_slider_rail(hpd, side, handles.id_of(hpd.owner, u64(0x8840 + d * 8 + p)), ja, jb, j_kinds[p], d, j_mins[p], 1.30, col, j_labels[p]); cj {
 					changed = true
 				}
 			}
 			// Splay rail across the base knuckle along the radial/ulnar axis
-			sp_a := k_wpos + radial_w * 0.024 - palmar_w * 0.018
-			sp_b := k_wpos - radial_w * 0.024 - palmar_w * 0.018
+			sp_a := k_wpos + radial_w * (0.024 * hand_scale) - palmar_w * (0.018 * hand_scale)
+			sp_b := k_wpos - radial_w * (0.024 * hand_scale) - palmar_w * (0.018 * hand_scale)
 			if csp, _ := _draw_3d_slider_rail(hpd, side, handles.id_of(hpd.owner, u64(0x8840 + d * 8 + 3)), sp_a, sp_b, .Finger_Splay, d, -0.80, 0.80, col, "Splay"); csp {
 				changed = true
 			}
@@ -1163,8 +1474,8 @@ _draw_hand_poses_3d_sliders :: proc(hpd: ^crig.HandPoseDriver) {
 		thumb_col := [4]f32{0.20, 1.00, 0.65, 1.0}
 		is_thumb_sel := (_active_3d_digit == 0)
 
-		t_rail_a := t0_wpos + radial_w * 0.065 - palmar_w * 0.015 + distal_w * 0.025
-		t_rail_b := t0_wpos - radial_w * 0.015 + palmar_w * 0.060 + distal_w * 0.035
+		t_rail_a := t0_wpos + radial_w * (0.065 * hand_scale) - palmar_w * (0.015 * hand_scale) + distal_w * (0.025 * hand_scale)
+		t_rail_b := t0_wpos - radial_w * (0.015 * hand_scale) + palmar_w * (0.060 * hand_scale) + distal_w * (0.035 * hand_scale)
 		c_tsw, clk_tsw := _draw_3d_slider_rail(hpd, side, handles.id_of(hpd.owner, 0x8810), t_rail_a, t_rail_b, .Thumb_Sweep, 0, -0.40, 1.35, thumb_col, "Thumb Sweep", is_thumb_sel)
 		if clk_tsw do _active_3d_digit = 0
 		if c_tsw do changed = true
@@ -1172,23 +1483,23 @@ _draw_hand_poses_3d_sliders :: proc(hpd: ^crig.HandPoseDriver) {
 		// When the thumb is selected, show Roll, Mid, and Tip 3D sliders right on the thumb joints!
 		if is_thumb_sel {
 			// Roll rail at thumb base
-			r_a := t0_wpos - palmar_w * 0.028
-			r_b := t0_wpos + palmar_w * 0.028
+			r_a := t0_wpos - palmar_w * (0.028 * hand_scale)
+			r_b := t0_wpos + palmar_w * (0.028 * hand_scale)
 			if cr, _ := _draw_3d_slider_rail(hpd, side, handles.id_of(hpd.owner, 0x8831), r_a, r_b, .Thumb_Roll, 0, -1.00, 1.40, thumb_col, "Roll"); cr {
 				changed = true
 			}
 			if calib.phalanges[0][1] != {} {
 				t1_wpos := engine.transform_world_position(calib.phalanges[0][1])
-				m_a := t1_wpos + radial_w * 0.024 - palmar_w * 0.015
-				m_b := t1_wpos - radial_w * 0.015 + palmar_w * 0.028
+				m_a := t1_wpos + radial_w * (0.024 * hand_scale) - palmar_w * (0.015 * hand_scale)
+				m_b := t1_wpos - radial_w * (0.015 * hand_scale) + palmar_w * (0.028 * hand_scale)
 				if cm, _ := _draw_3d_slider_rail(hpd, side, handles.id_of(hpd.owner, 0x8832), m_a, m_b, .Thumb_Mid, 0, -0.40, 1.30, thumb_col, "Mid"); cm {
 					changed = true
 				}
 			}
 			if calib.phalanges[0][2] != {} {
 				t2_wpos := engine.transform_world_position(calib.phalanges[0][2])
-				tp_a := t2_wpos + radial_w * 0.022 - palmar_w * 0.015
-				tp_b := t2_wpos - radial_w * 0.015 + palmar_w * 0.026
+				tp_a := t2_wpos + radial_w * (0.022 * hand_scale) - palmar_w * (0.015 * hand_scale)
+				tp_b := t2_wpos - radial_w * (0.015 * hand_scale) + palmar_w * (0.026 * hand_scale)
 				if ct, _ := _draw_3d_slider_rail(hpd, side, handles.id_of(hpd.owner, 0x8833), tp_a, tp_b, .Thumb_Tip, 0, -0.40, 1.30, thumb_col, "Tip"); ct {
 					changed = true
 				}
@@ -1198,8 +1509,8 @@ _draw_hand_poses_3d_sliders :: proc(hpd: ^crig.HandPoseDriver) {
 		// Camera-Facing (Billboard) 2D Thumb Aim Box anchored right next to `thumb_01` (`t0_wpos`)!
 		// Its center stays locked next to the thumb in 3D space, while its 2D square plane uses
 		// `(cam_right, cam_up)` so it ALWAYS faces the camera from every angle!
-		pad_center := t0_wpos + radial_w * 0.055 - distal_w * 0.015
-		pad_radius: f32 = 0.030 * 0.95
+		pad_center := t0_wpos + radial_w * (0.055 * hand_scale) - distal_w * (0.015 * hand_scale)
+		pad_radius: f32 = 0.030 * 0.95 * hand_scale
 		pad_id := handles.id_of(hpd.owner, 0x8811)
 
 		vm := handles.frame().view.view
@@ -1413,7 +1724,8 @@ _draw_single_hand_gizmos :: proc(
 					has_tip = true
 				} else {
 					brot := linalg.quaternion_normalize(engine.quat_to_native(engine.transform_world_rotation(bh)))
-					tip_pos = bpos + linalg.quaternion128_mul_vector3(brot, [3]f32{0, calib.segment_length[d][2], 0})
+					tip_axis := linalg.length2(calib.distal_axis_local[d]) > 0.25 ? calib.distal_axis_local[d] : [3]f32{0, 1, 0}
+					tip_pos = bpos + linalg.quaternion128_mul_vector3(brot, tip_axis * calib.segment_length[d][2])
 					has_tip = true
 				}
 				if has_tip {
@@ -1447,7 +1759,7 @@ draw_hand_poses_viewport_gizmos :: proc(target_owner: engine.Transform_Handle) {
 	w := engine.ctx_world()
 	if w == nil do return
 
-	hpd := ensure_character_hand_pose_driver(target_owner)
+	hpd := find_character_hand_pose_driver(target_owner)
 	if hpd == nil do return
 
 	crig.hand_pose_driver_ensure_bound(hpd)

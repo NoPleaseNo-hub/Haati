@@ -97,6 +97,15 @@ _parse_cleanup_attr :: proc(attr_set: ^gen_facts.Attrs_GenComp) -> (target_type:
 	return tt, gen_facts.attr_int(args, "priority"), true
 }
 
+_is_editor_pkg_path :: proc(pkg_path: string) -> bool {
+	return pkg_path == "haati/editor" ||
+		strings.has_prefix(pkg_path, "haati/editor/") ||
+		pkg_path == "haati/engine_editor" ||
+		strings.has_prefix(pkg_path, "haati/engine_editor/") ||
+		strings.has_suffix(pkg_path, "/editor") ||
+		strings.contains(pkg_path, "/editor/")
+}
+
 provide :: proc(w: ^db.World) -> bool {
 	guids    := db.get_or_create_comps(w, TypeGuid_GenComp)
 	cleanups := db.get_or_create_comps(w, Cleanup_GenComp)
@@ -118,20 +127,23 @@ provide :: proc(w: ^db.World) -> bool {
 		// @typ_guid structs/unions. Editor subpackages are excluded: their
 		// types can't be referenced from the app-side registration file.
 		type_name := decl.name
-		if type_name != "" && db.has(structs, entity) && !strings.has_suffix(decl.pkg_path, "/editor") {
+		if type_name != "" && db.has(structs, entity) && !_is_editor_pkg_path(decl.pkg_path) {
 			guid, make_proc, create, has_create_menu, found := _has_typ_guid_attr(attr_set, decl)
 			if !found {
 				_, is_comp := gen_facts.attr_find(attr_set, "component")
 				_, is_pool := gen_facts.attr_find(attr_set, "poolable")
 				if is_comp || is_pool {
-					// Auto-derive a deterministic UUID if @(typ_guid) was omitted on a @(component) struct
+					// Auto-derive a deterministic 128-bit UUID if @(typ_guid) was omitted on a @(component) struct.
+					// Uses two domain-separated FNV-1a64 hashes with the true FNV-1a64 prime (1099511628211).
+					FNV_PRIME :: u64(1099511628211)
 					h1: u64 = 14695981039346656037
-					h2: u64 = 1099511628211
+					h2: u64 = 14695981039346656037 ~ 0x9e3779b97f4a7c15
 					seed := fmt.tprintf("%s.%s", pkg_name, type_name)
 					for b_ch in transmute([]u8)seed {
-						h1 = (h1 ~ u64(b_ch)) * 1099511628211
-						h2 = (h2 ~ u64(b_ch)) * 14695981039346656037
+						h1 = (h1 ~ u64(b_ch)) * FNV_PRIME
+						h2 = (h2 ~ u64(b_ch)) * FNV_PRIME
 					}
+					h2 = (h2 ~ u64(0xFF)) * FNV_PRIME
 					guid = fmt.aprintf(
 						"%08x-%04x-4%03x-8%03x-%012x",
 						u32(h1 & 0xffffffff),
@@ -157,9 +169,9 @@ provide :: proc(w: ^db.World) -> bool {
 					pkg_name        = pkg_name,
 					pkg_path        = decl.pkg_path,
 					guid            = guid,
-					has_reset       = gen_core.FileHasProc(decl.file, reset_name),
-					has_cleanup     = gen_core.FileHasProc(decl.file, cleanup_name),
-					has_on_validate = gen_core.FileHasProc(decl.file, on_validate_name),
+					has_reset       = gen_core.PkgHasProc(decl.pkg, decl.file, reset_name),
+					has_cleanup     = gen_core.PkgHasProc(decl.pkg, decl.file, cleanup_name),
+					has_on_validate = gen_core.PkgHasProc(decl.pkg, decl.file, on_validate_name),
 				}
 				delete(reset_name)
 				delete(cleanup_name)
@@ -258,6 +270,7 @@ generate :: proc(w: ^db.World) -> bool {
 	for r in _synthetic {
 		append(&entries, r)
 	}
+	defer clear(&_synthetic)
 
 	{
 		cleanups := db.get_comps(w, Cleanup_GenComp)
@@ -273,25 +286,78 @@ generate :: proc(w: ^db.World) -> bool {
 		}
 	}
 
-	// Old collect_finalize: ensure string key, then sort.
+	// Old collect_finalize: ensure string key, then sort deterministically.
+	// Real declarations (pkg_path != "") MUST sort before synthetic rows (pkg_path == "")
+	// so dedup keeps the real declaration's pkg_path, import, and lifecycle hooks.
 	_ensure_string_type_key(&entries)
 	slice.sort_by(entries[:], proc(a, b: _TypeGuidRow) -> bool {
-		return a.type_name < b.type_name
+		if a.type_name != b.type_name do return a.type_name < b.type_name
+		a_real := a.pkg_path != ""
+		b_real := b.pkg_path != ""
+		if a_real != b_real do return a_real
+		if a.pkg_path != b.pkg_path do return a.pkg_path < b.pkg_path
+		if a.pkg_name != b.pkg_name do return a.pkg_name < b.pkg_name
+		return a.guid < b.guid
 	})
 
 	// A synthetic type (e.g. TweenUnion, emitted by tween_gen) can be present
 	// BOTH as a TypeGuid_GenComp a sibling module attached AND as a real decl parsed
-	// from the previously-generated file on disk. Drop adjacent duplicates by
-	// type_name (sorted above) so the in-memory provider path is authoritative
-	// and works on a clean tree without a second generator pass.
+	// from the previously-generated file on disk in the SAME package.
+	// Deduplicate only same-package duplicates (merging metadata); fail loudly on cross-package type name collisions!
 	dedup: [dynamic]_TypeGuidRow
 	defer delete(dedup)
 	for e in entries {
-		if len(dedup) > 0 && dedup[len(dedup) - 1].type_name == e.type_name do continue
+		if len(dedup) > 0 && dedup[len(dedup) - 1].type_name == e.type_name {
+			prev := &dedup[len(dedup) - 1]
+			same_pkg_synthetic := (prev.pkg_path == "" || e.pkg_path == "") && (prev.pkg_name == "" || e.pkg_name == "" || prev.pkg_name == e.pkg_name)
+			if prev.pkg_path == e.pkg_path || same_pkg_synthetic {
+				if prev.pkg_path == "" && e.pkg_path != "" {
+					prev.pkg_path = e.pkg_path
+				}
+				if prev.pkg_name == "" && e.pkg_name != "" {
+					prev.pkg_name = e.pkg_name
+				}
+				if prev.guid == "" && e.guid != "" {
+					prev.guid = e.guid
+				}
+				if prev.tid_expr == "" && e.tid_expr != "" {
+					prev.tid_expr = e.tid_expr
+				}
+				prev.has_reset = prev.has_reset || e.has_reset
+				prev.has_cleanup = prev.has_cleanup || e.has_cleanup
+				prev.has_on_validate = prev.has_on_validate || e.has_on_validate
+				if prev.create_menu_name == "" && e.create_menu_name != "" {
+					prev.create_file_name = e.create_file_name
+					prev.create_menu_name = e.create_menu_name
+					prev.create_order = e.create_order
+					prev.create_origin = e.create_origin
+				}
+				continue
+			}
+			fmt.eprintfln(
+				"type_guid_gen: duplicate TypeKey name %q across packages %q and %q — rename one type to avoid silent collision",
+				e.type_name, prev.pkg_path, e.pkg_path,
+			)
+			return false
+		}
 		append(&dedup, e)
 	}
 	clear(&entries)
 	append(&entries, ..dedup[:])
+
+	// Reject duplicate GUIDs across distinct types so the runtime GUID->type table never silently overwrites.
+	seen_guids := make(map[string]string, len(entries), context.temp_allocator)
+	for e in entries {
+		gl := strings.to_lower(e.guid, context.temp_allocator)
+		if prev_type, exists := seen_guids[gl]; exists {
+			fmt.eprintfln(
+				"type_guid_gen: duplicate GUID %q shared by %q and %q — each type must have a unique GUID",
+				e.guid, prev_type, e.type_name,
+			)
+			return false
+		}
+		seen_guids[gl] = e.type_name
+	}
 	slice.sort_by(cleanup_bindings[:], proc(a, b: _CleanupRow) -> bool {
 		if a.target_type != b.target_type do return a.target_type < b.target_type
 		if a.priority != b.priority do return a.priority < b.priority
@@ -363,17 +429,13 @@ _write_registration :: proc(entries: []_TypeGuidRow, w: ^db.World, pkg_name, out
 	defer strings.builder_destroy(&b)
 
 	fmt.sbprintf(&b, "package %s\n\n", pkg_name)
-	if host_name != "" {
-		// Self-import: the host's own types reference as <host>.T like every
-		// other package's, via the packages: collection.
-		fmt.sbprintf(&b, "import \"haati:packages/%s\"\n", host_name)
-	}
 	fmt.sbprintf(&b, "import \"%s\"\n", engine_rel)
 	strings.write_string(&b, "import \"core:sync\"\n")
-	// Types declared by installed packages are reached through the moonhug:
-	// collection (docs/Plugins.md). Import path comes from the pkg_path —
+	// Types declared by installed packages or engine subpackages are reached
+	// through the haati: collection. Import path comes from the pkg_path —
 	// subpackages (foo/util) live below their folder name — with the
-	// declared package name as the alias.
+	// declared package name as the alias. The runnable host itself never
+	// self-imports; its own types and lifecycle procs are emitted unqualified.
 	_Pkg_Import :: struct {
 		name: string,
 		path: string,
@@ -381,9 +443,10 @@ _write_registration :: proc(entries: []_TypeGuidRow, w: ^db.World, pkg_name, out
 	pkg_imports: [dynamic]_Pkg_Import
 	defer delete(pkg_imports)
 	for e in entries {
-		if !gen_facts.is_included_for_host(runnables, host_name, e.pkg_name) do continue
-		if !strings.has_prefix(e.pkg_path, _PACKAGES_PREFIX) do continue
-		if e.pkg_name == host_name do continue
+		owner_root := gen_facts.package_root(e.pkg_path, e.pkg_name)
+		if !gen_facts.is_included_for_host(runnables, host_name, owner_root) do continue
+		if e.pkg_path == "" || e.pkg_path == "haati/engine" || !strings.has_prefix(e.pkg_path, "haati/") do continue
+		if e.pkg_name == host_name || e.pkg_name == "engine" do continue
 		found := false
 		for p in pkg_imports do if p.name == e.pkg_name { found = true; break }
 		if !found do append(&pkg_imports, _Pkg_Import{name = e.pkg_name, path = e.pkg_path})
@@ -401,20 +464,14 @@ _write_registration :: proc(entries: []_TypeGuidRow, w: ^db.World, pkg_name, out
 	strings.write_string(&b, "register_type_guids :: proc() {\n")
 	strings.write_string(&b, "\tsync.once_do(&_register_type_guids_once, proc() {\n")
 	for e in entries {
-		if !gen_facts.is_included_for_host(runnables, host_name, e.pkg_name) do continue
-		type_arg := fmt.tprintf("%s.%s", e.pkg_name, e.type_name)
+		owner_root := gen_facts.package_root(e.pkg_path, e.pkg_name)
+		if !gen_facts.is_included_for_host(runnables, host_name, owner_root) do continue
+		is_self := host_name != "" && e.pkg_name == host_name
+		type_arg := is_self ? e.type_name : fmt.tprintf("%s.%s", e.pkg_name, e.type_name)
 		if e.tid_expr != "" {
 			type_arg = e.tid_expr
 		}
-		fmt.sbprintf(&b, "\t\tengine.register_type(%s, engine.%s__Guid)\n", type_arg, e.type_name)
-	}
-	for e in entries {
-		if !gen_facts.is_included_for_host(runnables, host_name, e.pkg_name) do continue
-		type_arg := fmt.tprintf("%s.%s", e.pkg_name, e.type_name)
-		if e.tid_expr != "" {
-			type_arg = e.tid_expr
-		}
-		fmt.sbprintf(&b, "\t\tengine.register_type_key(%s, engine.TypeKey.%s)\n", type_arg, e.type_name)
+		fmt.sbprintf(&b, "\t\tengine.register_type_with_key(%s, engine.%s__Guid, engine.TypeKey.%s)\n", type_arg, e.type_name, e.type_name)
 	}
 	// The lifecycle tables, engine types first (type_procs_generated.odin),
 	// then the package types'. Here, not in w_init: a type's procs exist as
@@ -423,16 +480,19 @@ _write_registration :: proc(entries: []_TypeGuidRow, w: ^db.World, pkg_name, out
 	strings.write_string(&b, "\t\tengine.__type_cleanups_init()\n")
 	strings.write_string(&b, "\t\tengine.__type_on_validates_init()\n")
 	for e in entries {
-		if !gen_facts.is_included_for_host(runnables, host_name, e.pkg_name) || e.pkg_name == "engine" do continue
-		t := fmt.tprintf("%s.%s", e.pkg_name, e.type_name)
+		owner_root := gen_facts.package_root(e.pkg_path, e.pkg_name)
+		if !gen_facts.is_included_for_host(runnables, host_name, owner_root) || e.pkg_name == "engine" do continue
+		is_self := host_name != "" && e.pkg_name == host_name
+		t := is_self ? e.type_name : fmt.tprintf("%s.%s", e.pkg_name, e.type_name)
+		qual_prefix := is_self ? "" : fmt.tprintf("%s.", e.pkg_name)
 		if e.has_reset {
-			fmt.sbprintf(&b, "\t\tengine.type_register_reset(engine.TypeKey.%s, proc(ptr: rawptr) {{ %s.reset_%s(cast(^%s)ptr) }})\n", e.type_name, e.pkg_name, e.type_name, t)
+			fmt.sbprintf(&b, "\t\tengine.type_register_reset(engine.TypeKey.%s, proc(ptr: rawptr) {{ %sreset_%s(cast(^%s)ptr) }})\n", e.type_name, qual_prefix, e.type_name, t)
 		}
 		if e.has_cleanup {
-			fmt.sbprintf(&b, "\t\tengine.type_register_cleanup(engine.TypeKey.%s, proc(ptr: rawptr) {{ %s.cleanup_%s(cast(^%s)ptr) }})\n", e.type_name, e.pkg_name, e.type_name, t)
+			fmt.sbprintf(&b, "\t\tengine.type_register_cleanup(engine.TypeKey.%s, proc(ptr: rawptr) {{ %scleanup_%s(cast(^%s)ptr) }})\n", e.type_name, qual_prefix, e.type_name, t)
 		}
 		if e.has_on_validate {
-			fmt.sbprintf(&b, "\t\tengine.type_register_on_validate(engine.TypeKey.%s, proc(ptr: rawptr) {{ %s.on_validate_%s(cast(^%s)ptr) }})\n", e.type_name, e.pkg_name, e.type_name, t)
+			fmt.sbprintf(&b, "\t\tengine.type_register_on_validate(engine.TypeKey.%s, proc(ptr: rawptr) {{ %son_validate_%s(cast(^%s)ptr) }})\n", e.type_name, qual_prefix, e.type_name, t)
 		}
 	}
 	strings.write_string(&b, "\t})\n")
@@ -446,9 +506,10 @@ _generate_create_asset_menus :: proc(entries: []_TypeGuidRow, w: ^db.World) -> b
 	defer strings.builder_destroy(&b)
 
 	strings.write_string(&b, "package editor\n\n")
-	strings.write_string(&b, "import \"core:path/filepath\"\n")
 	strings.write_string(&b, "import \"../engine\"\n")
 	strings.write_string(&b, "import \"../engine/serialization\"\n")
+	strings.write_string(&b, "import \"haati:engine_editor/asset_pipeline\"\n")
+	strings.write_string(&b, "import file_exp \"haati:editor/file_explorer\"\n")
 	strings.write_string(&b, "import \"menu\"\n\n")
 	strings.write_string(&b, "// Code generated by type_guid_gen. Do not edit.\n\n")
 
@@ -456,11 +517,17 @@ _generate_create_asset_menus :: proc(entries: []_TypeGuidRow, w: ^db.World) -> b
 		if e.create_menu_name == "" do continue
 		fmt.sbprintf(&b, "__create_asset__%s :: proc() ", e.type_name)
 		strings.write_string(&b, "{\n")
-		strings.write_string(&b, "\tfull_path, _ := filepath.join({projectViewData.currentPath, ")
+		strings.write_string(&b, "\tdir := projectViewData.currentPath\n")
+		strings.write_string(&b, "\tif dir == \"\" || file_exp.fe_canonical_path(dir) == file_exp.fe_canonical_path(project_packages_path()) || !engine.path_is_writable_in_active_project(dir) do return\n")
+		strings.write_string(&b, "\tfull_path, ok_u := _project_unique_dest(dir, ")
 		fmt.sbprintf(&b, "%q", e.create_file_name)
-		strings.write_string(&b, "}, context.temp_allocator)\n")
+		strings.write_string(&b, ")\n")
+		strings.write_string(&b, "\tif !ok_u || !engine.path_is_writable_in_active_project(full_path) do return\n")
 		fmt.sbprintf(&b, "\tinstance := engine.create_instance_by_type_key(engine.TypeKey.%s)\n", e.type_name)
-		fmt.sbprintf(&b, "\tserialization.write_asset_to_path(full_path, engine.get_guid_by_type_key(engine.TypeKey.%s), instance)\n", e.type_name)
+		fmt.sbprintf(&b, "\tif serialization.write_asset_to_path(full_path, engine.get_guid_by_type_key(engine.TypeKey.%s), instance) {{\n", e.type_name)
+		strings.write_string(&b, "\t\tasset_pipeline.asset_db_refresh_async()\n")
+		strings.write_string(&b, "\t\tproject_dir_cache_invalidate()\n")
+		strings.write_string(&b, "\t}\n")
 		strings.write_string(&b, "}\n\n")
 	}
 

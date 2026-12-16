@@ -18,6 +18,7 @@ import "core:c"
 import "core:crypto"
 import "core:encoding/base64"
 import "core:encoding/json"
+import "core:encoding/uuid"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -32,13 +33,17 @@ import gfx "../engine/gfx"
 import "../engine/log"
 import "menu"
 import "inspector"
+import "haati:editor/handles"
+import hooks "haati:editor/plugin_hooks"
 import "haati:editor/widgets"
+import wnd "haati:editor/window"
 import sim "./simulate"
 
 _MCP_PORT_FIRST :: 6600
 _MCP_PORT_COUNT :: 100
 _MCP_SCREENSHOT_DIR :: "library/screenshots"
 _MCP_DEFAULT_IMAGE_MAX :: 640
+_MCP_MAX_OUT_BUF :: mcp.MAX_FRAME * 2
 
 _Mcp_Shot :: struct {
 	id:       i64,
@@ -65,6 +70,8 @@ _Mcp_Window_Shot :: struct {
 	authed:       bool,
 	token:        string,
 	fb:           mcp.Frame_Buffer,
+	out_buf:      [dynamic]u8,
+	out_off:      int,
 	shots:        [dynamic]_Mcp_Shot,
 	shot_counter: int,
 	pending_window_shot: _Mcp_Window_Shot,
@@ -85,10 +92,11 @@ mcp_bridge_status :: proc() -> (active: bool, port: int) {
 mcp_bridge_has_pending_work :: proc() -> bool {
 	if !_mcp.active do return false
 	if len(_mcp.shots) > 0 || _mcp.pending_window_shot.wanted do return true
-	return _mcp.has_client && len(_mcp.fb.data) > 0
+	return _mcp.has_client && (len(_mcp.fb.data) > 0 || _mcp.out_off < len(_mcp.out_buf))
 }
 
 mcp_bridge_set_enabled :: proc(enable: bool) {
+	if engine.is_project_hub_startup() do return
 	engine.mcp_settings.enabled = enable
 	_ = engine.project_settings_save("MCP", &engine.mcp_settings, typeid_of(type_of(engine.mcp_settings)))
 	if enable {
@@ -101,6 +109,7 @@ mcp_bridge_set_enabled :: proc(enable: bool) {
 }
 
 mcp_bridge_init :: proc() {
+	if engine.is_project_hub_startup() do return
 	engine.project_settings_load("MCP", &engine.mcp_settings)
 	if !engine.mcp_settings.enabled {
 		// A file left by an earlier enabled run would send shims to a port
@@ -144,17 +153,12 @@ mcp_bridge_init :: proc() {
 	}
 	os.make_directory("library")
 	os.make_directory("library/state_cache")
-	local_ok := os.write_entire_file(mcp.BRIDGE_FILE_FROM_EDITOR, data) == nil
+	local_ok := engine.os_write_file_atomic(mcp.BRIDGE_FILE_FROM_EDITOR, data)
 
 	us_ok := false
 	if us_p := engine.engine_file_path(mcp.BRIDGE_FILE_USER_SETTINGS, context.temp_allocator); us_p != "" {
-		dir_us: string
-		{
-			context.allocator = context.temp_allocator
-			dir_us = filepath.dir(us_p)
-		}
-		if dir_us != "" do _ = os.make_directory_all(dir_us)
-		us_ok = os.write_entire_file(us_p, data) == nil
+		if dir_us := filepath.dir(us_p); dir_us != "" do _ = os.make_directory_all(dir_us)
+		us_ok = engine.os_write_file_atomic(us_p, data)
 	}
 	if !local_ok && !us_ok {
 		log.error("[MCP] Bridge file write failed — bridge disabled")
@@ -177,6 +181,7 @@ mcp_bridge_shutdown :: proc() {
 	}
 	delete(_mcp.shots)
 	mcp.frame_buffer_destroy(&_mcp.fb)
+	delete(_mcp.out_buf)
 	delete(_mcp.token)
 	_mcp = {}
 }
@@ -186,7 +191,55 @@ _mcp_drop_client :: proc() {
 	if _mcp.has_client do net.close(_mcp.client)
 	_mcp.has_client = false
 	_mcp.authed = false
+	for shot in _mcp.shots {
+		gfx.texture_download_cancel(shot.dl)
+	}
+	clear(&_mcp.shots)
+	_mcp.pending_window_shot = {}
 	clear(&_mcp.fb.data)
+	clear(&_mcp.out_buf)
+	_mcp.out_off = 0
+}
+
+@(private = "file")
+_mcp_flush_out :: proc() {
+	for _mcp.has_client && _mcp.out_off < len(_mcp.out_buf) {
+		n, serr := net.send_tcp(_mcp.client, _mcp.out_buf[_mcp.out_off:])
+		if serr != nil {
+			if serr == .Would_Block do break
+			_mcp_drop_client()
+			return
+		}
+		if n <= 0 {
+			_mcp_drop_client()
+			return
+		}
+		_mcp.out_off += n
+	}
+	if _mcp.out_off >= len(_mcp.out_buf) {
+		clear(&_mcp.out_buf)
+		_mcp.out_off = 0
+	} else if _mcp.out_off >= 65536 {
+		rem := len(_mcp.out_buf) - _mcp.out_off
+		copy(_mcp.out_buf[:rem], _mcp.out_buf[_mcp.out_off:])
+		resize(&_mcp.out_buf, rem)
+		_mcp.out_off = 0
+	}
+}
+
+@(private = "file")
+_mcp_enqueue_raw :: proc(bytes: []u8) {
+	if !_mcp.has_client || len(bytes) == 0 do return
+	pending := len(_mcp.out_buf) - _mcp.out_off
+	if pending + len(bytes) > _MCP_MAX_OUT_BUF {
+		_mcp_drop_client()
+		return
+	}
+	if _mcp.out_buf == nil {
+		_mcp.out_buf = make([dynamic]u8, 0, max(len(bytes), 4096), runtime.default_allocator())
+	}
+	append(&_mcp.out_buf, ..bytes)
+	_mcp_flush_out()
 }
 
 mcp_bridge_tick :: proc() {
@@ -197,19 +250,17 @@ mcp_bridge_tick :: proc() {
 		_mcp_drop_client()
 		_mcp.client = client
 		_mcp.has_client = true
-		_ = net.set_blocking(client, true)
-		if !mcp.send_all(client, transmute([]u8)string(mcp.HANDSHAKE)) {
-			_mcp_drop_client()
-		} else {
-			_ = net.set_blocking(client, false)
-		}
+		_ = net.set_blocking(client, false)
+		_mcp_enqueue_raw(transmute([]u8)string(mcp.HANDSHAKE))
 	}
 
+	_mcp_flush_out()
 	_mcp_poll_shots()
 
 	if !_mcp.has_client do return
 	buf: [65536]u8
-	for {
+	total_read := 0
+	for total_read < mcp.MAX_FRAME + 4 {
 		n, rerr := net.recv_tcp(_mcp.client, buf[:])
 		if rerr != nil {
 			if rerr == .Would_Block do break
@@ -220,7 +271,12 @@ mcp_bridge_tick :: proc() {
 			_mcp_drop_client()
 			return
 		}
+		if len(_mcp.fb.data) + n > mcp.MAX_FRAME + 4 {
+			_mcp_drop_client()
+			return
+		}
 		mcp.frame_buffer_push(&_mcp.fb, buf[:n])
+		total_read += n
 		if n < len(buf) do break
 	}
 
@@ -238,6 +294,7 @@ mcp_bridge_tick :: proc() {
 			return
 		}
 	}
+	_mcp_flush_out()
 }
 
 // --- Envelope ------------------------------------------------------------------
@@ -245,12 +302,27 @@ mcp_bridge_tick :: proc() {
 @(private = "file")
 _mcp_send :: proc(payload: string) {
 	if !_mcp.has_client do return
-	_ = net.set_blocking(_mcp.client, true)
-	if !mcp.write_frame(_mcp.client, transmute([]u8)payload) {
+	if len(payload) > mcp.MAX_FRAME {
 		_mcp_drop_client()
 		return
 	}
-	_ = net.set_blocking(_mcp.client, false)
+	hdr: [4]u8
+	n := u32(len(payload))
+	hdr[0] = u8(n >> 24)
+	hdr[1] = u8(n >> 16)
+	hdr[2] = u8(n >> 8)
+	hdr[3] = u8(n)
+	pending := len(_mcp.out_buf) - _mcp.out_off
+	if pending + 4 + len(payload) > _MCP_MAX_OUT_BUF {
+		_mcp_drop_client()
+		return
+	}
+	if _mcp.out_buf == nil {
+		_mcp.out_buf = make([dynamic]u8, 0, max(len(payload) + 4, 4096), runtime.default_allocator())
+	}
+	append(&_mcp.out_buf, hdr[0], hdr[1], hdr[2], hdr[3])
+	append(&_mcp.out_buf, ..transmute([]u8)payload)
+	_mcp_flush_out()
 }
 
 // result_json must be valid JSON (object/array/scalar). NOTE: fmt treats
@@ -455,13 +527,14 @@ mcp_tool_editor_state :: proc(id: i64, params: json.Object) -> (string, Mcp_Erro
 	param_max="integer:How many entries to return (default 30)",
 })
 mcp_tool_read_log :: proc(id: i64, params: json.Object) -> (string, Mcp_Error) {
-	max_entries := int(_json_int(params, "max", 30))
+	raw_max := _json_int(params, "max", 30)
+	max_entries := int(clamp(raw_max, i64(0), i64(len(log.entries))))
 	Entry :: struct {
 		level:   string,
 		message: string,
 	}
 	out := make([dynamic]Entry, context.temp_allocator)
-	first := max(0, len(log.entries) - max_entries)
+	first := len(log.entries) - max_entries
 	for e in log.entries[first:] {
 		append(&out, Entry{level = fmt.tprintf("%v", e.level), message = e.message})
 	}
@@ -482,21 +555,125 @@ mcp_tool_scene_dump :: proc(id: i64, params: json.Object) -> (string, Mcp_Error)
 		data, ok := engine.scene_serialize(s)
 		if !ok do return _mcp_fail("serialize_failed", "scene_serialize failed")
 		defer delete(data)
+
+		sf: engine.SceneFile
+		if engine.scene_file_unmarshal(data, &sf) != nil {
+			return _mcp_fail("serialize_failed", "failed to decode serialized scene")
+		}
+		defer engine.scene_file_destroy(&sf)
+
+		Dump_Transform :: struct {
+			local_id:     engine.Local_ID,
+			name:         string,
+			is_active:    bool,
+			position:     [3]f32,
+			rotation:     [4]f32,
+			scale:        [3]f32,
+			parent:       engine.Local_ID,
+			children:     []engine.Local_ID,
+			components:   []engine.Local_ID,
+			render_layer: u32,
+			tags:         []string,
+		}
+		Dump_Override :: struct {
+			target_local_id: engine.Local_ID,
+			property_path:   string,
+			value:           json.Value,
+		}
+		Dump_Nested :: struct {
+			local_id:      engine.Local_ID,
+			source_prefab: string,
+			overrides:     []Dump_Override,
+		}
+		Dump_Scene :: struct {
+			schema_version: int,
+			root:           engine.Local_ID,
+			transforms:     []Dump_Transform,
+			components:     []json.Value,
+			nested_scenes:  []Dump_Nested,
+		}
+
+		d_transforms := make([dynamic]Dump_Transform, 0, len(sf.transforms), context.temp_allocator)
+		for &tr in sf.transforms {
+			kids := make([]engine.Local_ID, len(tr.children), context.temp_allocator)
+			for ch, i in tr.children do kids[i] = ch.pptr.local_id
+			comps := make([]engine.Local_ID, len(tr.components), context.temp_allocator)
+			for c, i in tr.components do comps[i] = c.local_id
+			tag_names := make([dynamic]string, 0, int(tr.tags.count), context.temp_allocator)
+			for ti in 0 ..< int(tr.tags.count) {
+				if nm := engine.gameplay_tag_name(tr.tags.tags[ti]); nm != "" {
+					append(&tag_names, nm)
+				}
+			}
+			append(&d_transforms, Dump_Transform{
+				local_id     = tr.local_id,
+				name         = tr.name,
+				is_active    = tr.is_active,
+				position     = tr.position,
+				rotation     = tr.rotation,
+				scale        = tr.scale,
+				parent       = tr.parent.pptr.local_id,
+				children     = kids,
+				components   = comps,
+				render_layer = tr.render_layer,
+				tags         = tag_names[:],
+			})
+		}
+
+		d_comps := make([dynamic]json.Value, 0, len(sf.components), context.temp_allocator)
+		for cv in sf.components {
+			if jv, jok := engine.tlv_to_json_value(cv, context.temp_allocator); jok {
+				append(&d_comps, jv)
+			}
+		}
+
+		d_nested := make([dynamic]Dump_Nested, 0, len(sf.nested_scenes), context.temp_allocator)
+		for &ns in sf.nested_scenes {
+			ovs := make([dynamic]Dump_Override, 0, len(ns.overrides), context.temp_allocator)
+			for &ov in ns.overrides {
+				jv, _ := engine.tlv_to_json_value(ov.value, context.temp_allocator)
+				append(&ovs, Dump_Override{
+					target_local_id = ov.target.local_id,
+					property_path   = ov.property_path,
+					value           = jv,
+				})
+			}
+			prefab_str := ""
+			if !engine.asset_guid_is_empty(ns.source_prefab) {
+				prefab_str, _ = uuid.to_string_allocated(uuid.Identifier(ns.source_prefab), context.temp_allocator)
+			}
+			append(&d_nested, Dump_Nested{
+				local_id      = ns.local_id,
+				source_prefab = prefab_str,
+				overrides     = ovs[:],
+			})
+		}
+
+		dump_bytes, merr := json.marshal(Dump_Scene{
+			schema_version = sf.schema_version,
+			root           = sf.root,
+			transforms     = d_transforms[:],
+			components     = d_comps[:],
+			nested_scenes  = d_nested[:],
+		}, {pretty = false}, context.temp_allocator)
+		if merr != nil {
+			return _mcp_fail("serialize_failed", "failed to encode scene JSON dump")
+		}
 		// 8000 bytes is roughly 2000 tokens. Half the sample scenes fit under
 		// it; the ones that do not are exactly the ones worth refusing, since
 		// a 32 KB dump costs more context than every other call in a session
 		// put together and almost always answers a question list_objects and
 		// get_property would have answered for a fraction.
 		max_bytes := int(_json_int(params, "max_bytes", 8000))
-		if max_bytes > 0 && len(data) > max_bytes {
+		if max_bytes > 0 && len(dump_bytes) > max_bytes {
 			return _mcp_fail("too_large",
-				"the full scene is %d bytes, over max_bytes %d — raise max_bytes deliberately, or use list_objects and get_property",
-				len(data), max_bytes)
+				"the full scene JSON is %d bytes, over max_bytes %d — raise max_bytes deliberately, or use list_objects and get_property",
+				len(dump_bytes), max_bytes)
 		}
 		return _mcp_ok(struct {
 			path:  string,
 			scene: string,
-		}{path = s.path, scene = string(data)})
+		}{path = s.path, scene = string(dump_bytes)})
 	}
 
 	w := engine.ctx_world()
@@ -560,6 +737,8 @@ mcp_tool_batch :: proc(id: i64, params: json.Object) -> (string, Mcp_Error) {
 			err = {"bad_request", "command has no tool"}
 		case tool == "batch":
 			err = {"bad_request", "batch cannot nest"}
+		case tool == "screenshot":
+			err = {"bad_request", "screenshot answers across frames and cannot run in a batch"}
 		case:
 			cmd_params, _ := cmd["params"].(json.Object)
 			result, err = _mcp_invoke(id, tool, cmd_params)
@@ -618,10 +797,10 @@ _describe_elem :: proc(tid: typeid) -> typeid {
 	for {
 		ti := runtime.type_info_base(type_info_of(cur))
 		#partial switch v in ti.variant {
-		case runtime.Type_Info_Array:         cur = v.elem.id
-		case runtime.Type_Info_Dynamic_Array: cur = v.elem.id
-		case runtime.Type_Info_Slice:         cur = v.elem.id
-		case runtime.Type_Info_Pointer:
+		case ^runtime.Type_Info_Array:         cur = v.elem.id
+		case ^runtime.Type_Info_Dynamic_Array: cur = v.elem.id
+		case ^runtime.Type_Info_Slice:         cur = v.elem.id
+		case ^runtime.Type_Info_Pointer:
 			if v.elem == nil do return cur
 			cur = v.elem.id
 		case:
@@ -637,7 +816,7 @@ _describe_fields_json :: proc(tid: typeid) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "[")
 	ti := runtime.type_info_base(type_info_of(tid))
-	if _, is_struct := ti.variant.(runtime.Type_Info_Struct); !is_struct {
+	if _, is_struct := ti.variant.(^runtime.Type_Info_Struct); !is_struct {
 		strings.write_string(&b, "]")
 		return strings.to_string(b)
 	}
@@ -737,7 +916,7 @@ mcp_tool_list_menus :: proc(id: i64, params: json.Object) -> (string, Mcp_Error)
 
 @(mcp_tool={
 	description="Open a scene file as the active scene — same flow as double-clicking it in the project view (unloads every loaded scene first).",
-	param_path="string:Scene path relative to the project root, e.g. packages/app/assets/demo_prefabs/bullet.scene",
+	param_path="string:Scene path relative to the project root, e.g. assets/scenes/main.scene",
 })
 mcp_tool_open_scene :: proc(id: i64, params: json.Object) -> (string, Mcp_Error) {
 	path, ok := params["path"].(json.String)
@@ -925,12 +1104,17 @@ mcp_tool_select :: proc(id: i64, params: json.Object) -> (string, Mcp_Error) {
 		missing := make([dynamic]i64, 0, len(raw_ids), context.temp_allocator)
 		count := 0
 		for entry in raw_ids {
-			f, is_num := entry.(json.Float)
-			if !is_num do return _mcp_fail("bad_param", "local_ids must contain numbers")
-			lid := engine.Local_ID(i64(f))
+			raw_id: i64
+			#partial switch v in entry {
+			case json.Integer: raw_id = i64(v)
+			case json.Float:   raw_id = i64(v)
+			case:
+				return _mcp_fail("bad_param", "local_ids must contain numbers")
+			}
+			lid := engine.Local_ID(raw_id)
 			tH, found := engine.scene_find_selectable_transform_local_id(s, lid)
 			if !found {
-				append(&missing, i64(f))
+				append(&missing, raw_id)
 				continue
 			}
 			sel_scene_add(tH)
@@ -1138,7 +1322,7 @@ mcp_tool_rename_object :: proc(id: i64, params: json.Object) -> (string, Mcp_Err
 
 @(mcp_tool={
 	description="Read editor settings (no args) or set ONE scalar field.",
-	param_name="string:Setting field name, e.g. project_zoom",
+	param_name="string:Setting field name, e.g. scene_fly_speed",
 	param_value="string:JSON-encoded scalar, e.g. 0.5 or true",
 })
 mcp_tool_editor_setting :: proc(id: i64, params: json.Object) -> (string, Mcp_Error) {
@@ -1147,10 +1331,129 @@ mcp_tool_editor_setting :: proc(id: i64, params: json.Object) -> (string, Mcp_Er
 	value, has_value := params["value"].(json.String)
 	if !has_value do return _mcp_fail("bad_request", "set needs value (JSON-encoded scalar as string)")
 
-	patch := fmt.tprintf(`{{"%s": %s}}`, name, value)
-	if json.unmarshal(transmute([]u8)patch, &editor_settings) != nil {
+	// Validate value parses as JSON and properly quote/escape the field name to prevent injection.
+	val_parsed, perr := json.parse(transmute([]u8)value, .JSON, false, context.temp_allocator)
+	if perr != nil {
+		return _mcp_fail("bad_value", "invalid JSON value %s", value)
+	}
+	name_json, nerr := json.marshal(name, {}, context.temp_allocator)
+	if nerr != nil {
+		return _mcp_fail("bad_value", "could not encode setting name")
+	}
+	val_json, verr := json.marshal(val_parsed, {}, context.temp_allocator)
+	if verr != nil {
+		return _mcp_fail("bad_value", "could not encode setting value")
+	}
+	patch := fmt.tprintf("{%s: %s}", string(name_json), string(val_json))
+	// Validate that `name` is an actual patchable field on `editor_settings`
+	// (rejecting unknown names and dynamic/map containers that would leak on overwrite).
+	def_alloc := runtime.default_allocator()
+	old_str_field: ^string = nil
+	old_str_val: string
+	found_field := false
+	field_patchable := false
+	if ti := reflect.type_info_base(type_info_of(type_of(editor_settings))); ti != nil {
+		if si, is_s := ti.variant.(^reflect.Type_Info_Struct); is_s {
+			for fi in 0 ..< int(si.field_count) {
+				if si.names[fi] != name do continue
+				found_field = true
+				fti := reflect.type_info_base(si.types[fi])
+				if fti != nil {
+					#partial switch v in fti.variant {
+					case ^reflect.Type_Info_Integer, ^reflect.Type_Info_Float, ^reflect.Type_Info_Boolean, ^reflect.Type_Info_Enum:
+						field_patchable = true
+					case ^reflect.Type_Info_String:
+						field_patchable = true
+						old_str_field = cast(^string)(uintptr(&editor_settings) + si.offsets[fi])
+						old_str_val = old_str_field^
+					case ^reflect.Type_Info_Array:
+						field_patchable = true
+					case ^reflect.Type_Info_Struct:
+						// Allow plain value structs (e.g. Grid_Settings, Snap_Settings) with no heap containers.
+						plain := true
+						for sfi in 0 ..< int(v.field_count) {
+							sb := reflect.type_info_base(v.types[sfi])
+							if sb == nil { plain = false; break }
+							#partial switch _ in sb.variant {
+							case ^reflect.Type_Info_Dynamic_Array, ^reflect.Type_Info_Map, ^reflect.Type_Info_Slice, ^reflect.Type_Info_String:
+								plain = false
+							}
+						}
+						field_patchable = plain
+					}
+				}
+				break
+			}
+		}
+	}
+	if !found_field {
+		return _mcp_fail("unknown_setting", "unknown editor setting %q", name)
+	}
+	if !field_patchable {
+		return _mcp_fail("unsupported_setting", "editor setting %q is a collection and cannot be patched directly", name)
+	}
+	if json.unmarshal(transmute([]u8)patch, &editor_settings, allocator = def_alloc) != nil {
 		return _mcp_fail("bad_value", "could not apply %s = %s", name, value)
 	}
+	if old_str_field != nil && raw_data(old_str_val) != raw_data(old_str_field^) && len(old_str_val) > 0 {
+		delete(old_str_val, def_alloc)
+	}
+	// Sync ALL live runtime globals mirrored from `editor_settings` so changes take effect immediately
+	// and are not overwritten by the next `save_editor_settings()` call.
+	switch name {
+	case "theme", "theme_id", "ui_density", "corner_style", "use_custom_accent", "custom_accent":
+		if name == "ui_density" do editor_settings.has_ui_density = true
+		apply_editor_theme()
+	case "main_scale":
+		if editor_settings.main_scale > 0.1 do wnd.set_main_scale(editor_settings.main_scale)
+	case "show_console":        menu.show_console        = editor_settings.show_console
+	case "show_scene":          menu.show_scene          = editor_settings.show_scene
+	case "show_scene_2d":       menu.show_scene_2d       = editor_settings.show_scene_2d
+	case "show_game":           menu.show_game           = editor_settings.show_game
+	case "show_output":         menu.show_output         = editor_settings.show_output
+	case "show_history":        menu.show_history        = editor_settings.show_history
+	case "grid":                grid_settings            = editor_settings.grid
+	case "snap":                snap_settings            = editor_settings.snap
+	case "scene_ortho":
+		scene_cam_ortho = editor_settings.scene_ortho
+		_pre_2d_ortho = editor_settings.scene_ortho
+	case "scene_2d":            scene_2d_mode            = editor_settings.scene_2d
+	case "scene_2d_angle":      scene_2d_angle           = editor_settings.scene_2d_angle
+	case "scene_2d_wheel_step": scene_2d_wheel_step      = editor_settings.scene_2d_wheel_step
+	case "gizmo_mode":          gizmo_mode               = editor_settings.gizmo_mode
+	case "gizmo_space":         gizmo_space              = editor_settings.gizmo_space
+	case "gizmo_pivot":         gizmo_pivot              = editor_settings.gizmo_pivot
+	case "viewport_mode":       hooks.rig_set_viewport_mode(editor_settings.viewport_mode)
+	case "char_edit_mode":      hooks.rig_set_char_edit_mode(editor_settings.char_edit_mode)
+	case "game_size_index":     game_size_index          = editor_settings.game_size_index
+	case "game_scale":
+		if editor_settings.game_scale > 0 do game_scale = editor_settings.game_scale
+	case "game_size_flipped":   game_size_flipped        = editor_settings.game_size_flipped
+	case "game_gizmos":         game_gizmos              = editor_settings.game_gizmos
+	case "scene_gizmos_off":    scene_gizmos             = !editor_settings.scene_gizmos_off
+	case "gizmo_icon_px":
+		if editor_settings.gizmo_icon_px > 0 do handles.icon_px = editor_settings.gizmo_icon_px
+	case "scene_fly_smooth_tau":
+		if editor_settings.scene_fly_smooth_tau > 0 do scene_fly_move_smooth_tau = editor_settings.scene_fly_smooth_tau
+	case "scene_look_sensitivity":
+		if editor_settings.scene_look_sensitivity > 0 do scene_look_sensitivity = editor_settings.scene_look_sensitivity
+	case "scene_fly_speed":
+		if editor_settings.scene_fly_speed > 0 {
+			scene_fly_speed = clamp(editor_settings.scene_fly_speed, FLYTHROUGH_MIN_SPEED, FLYTHROUGH_MAX_SPEED)
+			_fly_speed_cur = scene_fly_speed
+		}
+	case "scene_cam_pos":       scene_cam_pos            = editor_settings.scene_cam_pos
+	case "scene_cam_yaw":
+		scene_cam_yaw = editor_settings.scene_cam_yaw
+		_pre_2d_yaw = editor_settings.scene_cam_yaw
+	case "scene_cam_pitch":
+		scene_cam_pitch = editor_settings.scene_cam_pitch
+		_pre_2d_pitch = editor_settings.scene_cam_pitch
+	case "scene_cam_dist":      scene_cam_dist           = editor_settings.scene_cam_dist
+	case "dock_drawers":        dock_apply_drawer_settings(editor_settings.dock_drawers)
+	case "bp_dock_drawers":     wnd.dock_drawer_apply_settings(&wnd.bp_studio_dock_drawers, editor_settings.bp_dock_drawers)
+	}
+	save_editor_settings()
 	return _mcp_ok(struct{ applied: bool }{true})
 }
 
@@ -1252,8 +1555,20 @@ mcp_tool_screenshot :: proc(id: i64, params: json.Object) -> (string, Mcp_Error)
 	dl := gfx.rt_download_begin(rt)
 	if dl == nil do return _mcp_fail("readback_failed", "could not begin GPU readback")
 
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
 	append(&_mcp.shots, _Mcp_Shot{id = id, dl = dl, view = view, max_size = max(max_size, 16)})
+	context.allocator = prev_a
 	return MCP_DEFERRED, {} // _mcp_poll_shots responds when the pixels land
+}
+
+// Rejects a queued full-window screenshot when the frame was skipped (minimized/hidden
+// window or failed `frame_begin`) so MCP callers never hang waiting on a swapchain copy.
+mcp_bridge_cancel_pending_window_shot :: proc() {
+	if !_mcp.active || !_mcp.pending_window_shot.wanted do return
+	req := _mcp.pending_window_shot
+	_mcp.pending_window_shot = {}
+	_mcp_respond_error(req.id, "capture_failed", "no swapchain image this frame (window minimized?)")
 }
 
 // Services a queued full-window capture. Called at the END of the frame, after
@@ -1273,7 +1588,10 @@ mcp_bridge_capture_frame :: proc() {
 		_mcp_respond_error(req.id, "capture_failed", "no swapchain image this frame (window minimized?)")
 		return
 	}
+	prev_a := context.allocator
+	context.allocator = runtime.default_allocator()
 	append(&_mcp.shots, _Mcp_Shot{id = req.id, dl = dl, view = "editor", max_size = req.max_size})
+	context.allocator = prev_a
 }
 
 @(private = "file")

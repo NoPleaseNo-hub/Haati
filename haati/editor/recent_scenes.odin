@@ -11,6 +11,8 @@ package editor
 
 import "base:runtime"
 import "core:encoding/uuid"
+import "core:fmt"
+import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import im "haati:external/odin-imgui"
@@ -42,27 +44,70 @@ _set_pending_open_scene :: proc(path: string) {
 	}
 }
 
-@(private = "file")
+@(private)
 _request_open_scene_impl :: proc(path: string, prompt_save: bool) -> bool {
 	if len(path) == 0 do return false
+	if sim_is_active() {
+		fmt.println("[Editor] Stop Play Mode before opening another scene.")
+		return true
+	}
 	clean_p, _ := filepath.clean(path, context.temp_allocator)
 	norm_p, _ := strings.replace_all(clean_p, "\\", "/", context.temp_allocator)
 	engine.asset_db_request_refresh()
 
-	if prompt_save {
-		if cur := engine.sm_scene_get_active(); cur != nil && cur.dirty && !strings.equal_fold(cur.path, norm_p) {
+	if prompt_save && !sim_is_active() {
+		any_dirty := false
+		if sm := engine.ctx_scene_manager(); sm != nil {
+			for i in 0 ..< sm.count {
+				if sm.loaded[i] != nil && sm.loaded[i].dirty {
+					any_dirty = true
+					break
+				}
+			}
+		}
+		if any_dirty {
 			_set_pending_open_scene(norm_p)
 			btns := [3]widgets.Dialog_Button{
 				{
 					label = "Save",
 					is_default = true,
 					action = proc() {
-						if cur_sc := engine.sm_scene_get_active(); cur_sc != nil && len(cur_sc.path) > 0 {
-							engine.scene_save(cur_sc, cur_sc.path)
+						if sim_is_active() {
+							fmt.println("[Editor] Stop Play Mode before saving scenes.")
+							_set_pending_open_scene("")
+							return
+						}
+						saved_ok := true
+						scene_2d_stop_previews()
+						if sm := engine.ctx_scene_manager(); sm != nil {
+							for i in 0 ..< sm.count {
+								sc := sm.loaded[i]
+								if sc == nil || !sc.dirty do continue
+								save_path := sc.path
+								if len(save_path) == 0 {
+									save_dir := projectViewData.currentPath if len(projectViewData.currentPath) > 0 else "assets"
+									if engine.path_is_readonly_engine_asset(save_dir) {
+										if pr := engine.active_project_root(context.temp_allocator); pr != "" {
+											save_dir, _ = filepath.join({pr, "assets"}, context.temp_allocator)
+										}
+									}
+									save_path, _ = filepath.join({save_dir, "Untitled.scene"}, context.temp_allocator)
+									for n := 2; os.exists(save_path) && n < 1000; n += 1 {
+										save_path, _ = filepath.join({save_dir, fmt.tprintf("Untitled_%d.scene", n)}, context.temp_allocator)
+									}
+								} else if engine.path_is_readonly_engine_asset(save_path) {
+									fmt.printfln("[Editor] Refusing to overwrite read-only engine scene '%s' — Save As into your project assets/ first.", save_path)
+									saved_ok = false
+									continue
+								}
+								if !engine.scene_save(sc, save_path) {
+									saved_ok = false
+								}
+							}
 						}
 						target := strings.clone(_pending_open_scene_path, context.temp_allocator)
 						_set_pending_open_scene("")
-						if len(target) > 0 do editor_open_scene(target)
+						if saved_ok && len(target) > 0 do editor_open_scene(target)
 					},
 				},
 				{
@@ -84,7 +129,7 @@ _request_open_scene_impl :: proc(path: string, prompt_save: bool) -> bool {
 			}
 			widgets.dialog_open(widgets.Dialog{
 				title       = "Unsaved Scene Changes",
-				description = "The active scene has unsaved changes. Save before switching scenes?",
+				description = "You have unsaved scene changes. Save before opening another scene?",
 				icon        = icons.ICON_MD_WARNING,
 				buttons     = btns[:],
 			})
@@ -99,6 +144,7 @@ _request_open_scene_impl :: proc(path: string, prompt_save: bool) -> bool {
 // Fresh navigation to `path`: the nested-scene edit stack resets, undo for
 // the scenes being replaced is purged, and the scene becomes active.
 editor_open_scene :: proc(path: string) {
+	scene_2d_stop_previews()
 	undo.purge_scenes(undo.get())
 	hierarchy_edit_stack_clear()
 	scene := engine.scene_load_single_path(path)
@@ -139,7 +185,7 @@ _recent_scenes_menu :: proc() {
 		if !ok do continue // deleted since: skipped, dropped on the next push
 		label := strings.clone_to_cstring(strings.trim_suffix(filepath.base(path), ".scene"), context.temp_allocator)
 		im.PushIDInt(i32(shown))
-		if im.MenuItem(label) do editor_open_scene(path)
+		if im.MenuItem(label) do _ = _request_open_scene_impl(path, true)
 		widgets.tooltip(strings.clone_to_cstring(path, context.temp_allocator), im.HoveredFlags_ForTooltip)
 		im.PopID()
 		shown += 1

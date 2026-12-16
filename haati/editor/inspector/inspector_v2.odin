@@ -76,9 +76,8 @@ struct_has_visible_match :: proc(
 		if types[i].id == typeid_of(engine.CompData) do continue
 		fi := reflect.struct_field_at(tid, i)
 		inspect_val, has_inspect := reflect.struct_tag_lookup(fi.tag, "inspect")
-		if (has_inspect && inspect_val == "-") || _tag_has_flag(fi.tag, "hide") do continue
-		json_val, has_json := reflect.struct_tag_lookup(fi.tag, "json")
-		if !has_inspect && has_json && json_val == "-" do continue
+		if (has_inspect && inspect_val == "-") || _tag_has_flag(fi.tag, "hide") || _tag_has_flag(fi.tag, "transient") do continue
+		if !has_inspect && engine.struct_tag_is_transient(string(fi.tag)) do continue
 		fname := names[i]
 		if strings.has_prefix(fname, "_") do continue
 
@@ -90,7 +89,7 @@ struct_has_visible_match :: proc(
 		if filter_matches(fname, humanized, comp_name, is_mod) do return true
 
 		// Recurse into non-drawer nested structs.
-		if _, has_drawer := mapPropertyDrawer[types[i].id]; !has_drawer && !is_array_type(types[i].id) && !is_enum_type(types[i].id) {
+		if _, has_drawer := mapPropertyDrawer[types[i].id]; !has_drawer && !is_array_type(types[i].id) && !is_enum_type(types[i].id) && !is_bit_set_type(types[i].id) {
 			if reflect.is_struct(types[i]) {
 				if struct_has_visible_match(fptr, types[i].id, comp_name, full_path, depth + 1) do return true
 			}
@@ -235,10 +234,10 @@ field_is_resettable :: proc(field_tid: typeid) -> bool {
 	}
 	ti := runtime.type_info_base(type_info_of(field_tid))
 	if ti == nil do return false
-	if reflect.is_integer(ti) || reflect.is_float(ti) || reflect.is_boolean(ti) || reflect.is_enum(ti) {
+	if reflect.is_integer(ti) || reflect.is_float(ti) || reflect.is_boolean(ti) || reflect.is_enum(ti) || is_bit_set_type(field_tid) {
 		return true
 	}
-	if arr, is_arr := ti.variant.(runtime.Type_Info_Array); is_arr && arr.elem != nil {
+	if arr, is_arr := ti.variant.(^runtime.Type_Info_Array); is_arr && arr.elem != nil {
 		eti := runtime.type_info_base(arr.elem)
 		return reflect.is_integer(eti) || reflect.is_float(eti) || reflect.is_boolean(eti) || reflect.is_enum(eti)
 	}
@@ -303,7 +302,7 @@ field_is_modified :: proc(
 	fti := type_info_of(field_tid)
 	if fti == nil || fti.size <= 0 do return false
 	base_ti := runtime.type_info_base(fti)
-	is_plain_pod := reflect.is_integer(base_ti) || reflect.is_boolean(base_ti) || reflect.is_enum(base_ti) ||
+	is_plain_pod := reflect.is_integer(base_ti) || reflect.is_boolean(base_ti) || reflect.is_enum(base_ti) || is_bit_set_type(field_tid) ||
 		field_tid == typeid_of(engine.Asset_GUID) || field_tid == typeid_of(engine.Gameplay_Tag)
 	if !is_plain_pod do return false
 
@@ -324,12 +323,15 @@ field_reset_to_default :: proc(
 	field_tid:    typeid,
 	field_offset: uintptr,
 	record:       Override_Field,
+	peer_offset:  uintptr = max(uintptr),
 ) -> bool {
 	if field_ptr == nil || field_tid == nil do return false
 	if engine.inspector_is_readonly() do return false
 
 	full_ti := type_info_of(field_tid)
 	if full_ti == nil do return false
+
+	eff_peer_offset := peer_offset if peer_offset != max(uintptr) else (_multi_base_offset + field_offset)
 
 	// Build undo targets for owner + multi-selected peers.
 	targets := make([dynamic]undo.Edit_Target, 0, len(_multi_peers) + 1, context.temp_allocator)
@@ -340,7 +342,7 @@ field_reset_to_default :: proc(
 			append(&targets, undo.edit_target_pooled(o.handle, field_ptr, field_tid))
 		case .Asset:
 			append(&targets, undo.Edit_Target{
-				kind = .Asset, asset_guid = o.asset_guid, asset_tid = o.asset_tid,
+				kind = .Asset, asset_guid = o.asset_guid, asset_tid = o.asset_tid, asset_doc = o.asset_doc,
 				field_ptr = field_ptr, field_tid = field_tid,
 			})
 		case .Raw:
@@ -348,10 +350,14 @@ field_reset_to_default :: proc(
 				kind = .Raw, raw_ptr = o.base_ptr, raw_tid = o.raw_tid,
 				field_ptr = field_ptr, field_tid = field_tid,
 			})
+		case .Scene:
+			if sc := undo.resolve_scene(o.scene); sc != nil {
+				append(&targets, undo.edit_target_scene(sc, field_ptr, field_tid))
+			}
 		}
 	}
 	for peer in _multi_peers {
-		if p := _multi_peer_ptr(peer, field_offset); p != nil {
+		if p := _multi_peer_ptr(peer, eff_peer_offset); p != nil {
 			append(&targets, undo.edit_target_pooled(peer.handle, p, field_tid))
 		}
 	}
@@ -377,25 +383,43 @@ field_reset_to_default :: proc(
 		def_ptr := field_default_ptr(owner_tid, field_offset)
 		if field_tid == typeid_of(string) {
 			sp := cast(^string)dst
-			if sp^ != "" do delete(sp^)
 			def_s := (cast(^string)def_ptr)^ if def_ptr != nil else ""
+			// Guard against bad-freeing a compile-time `.rdata` default literal still sitting in `dst`.
+			if sp^ != "" && raw_data(sp^) != raw_data(def_s) {
+				delete(sp^)
+			}
 			sp^ = def_s != "" ? strings.clone(def_s) : ""
 			return
 		}
 		if key, ok := engine.get_type_key_by_typeid(field_tid); ok && engine.type_has_reset(key) {
+			if engine.type_has_cleanup(key) {
+				engine.type_cleanup(key, dst)
+			} else {
+				engine.binary_snapshot_cleanup_value(dst, field_tid, false, context.allocator)
+			}
 			engine.type_reset(key, dst)
 			return
 		}
+		// Never raw `mem.copy` / `mem.zero` over heap containers (`[]T`, `[dynamic]T`, `map[K]V`,
+		// structs containing strings/slices/maps): encode the default prototype and atomically
+		// deep-replace `dst` so existing heap memory is freed and prototype storage is never aliased!
 		if def_ptr != nil {
+			if snap, enc_ok := engine.binary_snapshot_encode_tagged(def_ptr, field_tid, false, context.temp_allocator); enc_ok {
+				if engine.binary_snapshot_replace_tagged(snap, dst, field_tid, false, context.allocator) {
+					return
+				}
+			}
+			engine.binary_snapshot_cleanup_value(dst, field_tid, false, context.allocator)
 			mem.copy(dst, def_ptr, ti.size)
 		} else {
+			engine.binary_snapshot_cleanup_value(dst, field_tid, false, context.allocator)
 			mem.zero(dst, ti.size)
 		}
 	}
 
 	_apply_default_to_ptr(field_ptr, owner_tid, field_tid, field_offset, record.path, full_ti)
 	for peer in _multi_peers {
-		if p := _multi_peer_ptr(peer, field_offset); p != nil {
+		if p := _multi_peer_ptr(peer, eff_peer_offset); p != nil {
 			_apply_default_to_ptr(p, owner_tid, field_tid, field_offset, record.path, full_ti)
 		}
 	}
@@ -406,7 +430,7 @@ field_reset_to_default :: proc(
 
 	record_nested_override(record.ptr, record.tid, record.path, true)
 	for peer in _multi_peers {
-		if p := _multi_peer_ptr(peer, field_offset); p != nil {
+		if p := _multi_peer_ptr(peer, eff_peer_offset); p != nil {
 			record_peer_override(peer, p, field_tid, record.path)
 		}
 	}
@@ -458,23 +482,57 @@ field_toggle_color_mode_id :: proc(id: u64, current_is_color: bool, is_vec4: boo
 	}
 }
 
+@(private = "file")
+_stable_field_override_id :: proc(ptr: rawptr, field_name: string) -> u64 {
+	// Key by stable `(entity_handle, raw_field_name, field_name)` when inspecting a scene entity
+	// so overrides survive undo/reload/pool reallocations instead of aliasing raw heap pointers.
+	if current_entity_owner != {} || current_field_raw_name != "" {
+		h: u64 = 0xcbf29ce484222325
+		mix_u64 :: proc(hv: ^u64, v: u64) {
+			hv^ ~= v
+			hv^ *= 0x100000001b3
+		}
+		mix_str :: proc(hv: ^u64, s: string) {
+			for i in 0 ..< len(s) {
+				hv^ ~= u64(s[i])
+				hv^ *= 0x100000001b3
+			}
+			hv^ ~= 0xff
+			hv^ *= 0x100000001b3
+		}
+		eh := engine.Handle(current_entity_owner)
+		mix_u64(&h, (u64(eh.index) << 32) | u64(eh.generation))
+		mix_str(&h, current_field_raw_name)
+		mix_str(&h, field_name)
+		if h == 0 do h = 1
+		return h
+	}
+	return u64(uintptr(ptr))
+}
+
 field_is_color_mode :: proc(ptr: rawptr, field_name: string, tag: reflect.Struct_Tag) -> (is_color: bool, auto_detected: bool) {
-	return field_is_color_mode_id(u64(uintptr(ptr)), field_name, tag)
+	return field_is_color_mode_id(_stable_field_override_id(ptr, field_name), field_name, tag)
 }
 
 field_toggle_color_mode :: proc(ptr: rawptr, current_is_color: bool, is_vec4: bool = true) {
-	field_toggle_color_mode_id(u64(uintptr(ptr)), current_is_color, is_vec4)
+	field_toggle_color_mode_id(_stable_field_override_id(ptr, current_field_raw_name), current_is_color, is_vec4)
 }
 
 inspector_v2_shutdown :: proc() {
+	def_alloc := runtime.default_allocator()
+	prev_alloc := context.allocator
+	context.allocator = def_alloc
 	for tid, proto in _default_proto_cache {
 		if proto != nil {
 			if key, ok := engine.get_type_key_by_typeid(tid); ok && engine.type_has_cleanup(key) {
 				engine.type_cleanup(key, proto)
+			} else {
+				engine.binary_snapshot_cleanup_value(proto, tid, false, def_alloc)
 			}
-			mem.free(proto, runtime.default_allocator())
+			mem.free(proto, def_alloc)
 		}
 	}
+	context.allocator = prev_alloc
 	delete(_default_proto_cache)
 	_default_proto_cache = nil
 	delete(_field_semantic_overrides)

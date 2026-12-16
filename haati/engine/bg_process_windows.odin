@@ -12,14 +12,18 @@ import "core:strings"
 import win "core:sys/windows"
 
 BG_Process :: struct {
-	handle: rawptr,
-	pid:    int,
+	handle:     rawptr,
+	job_handle: rawptr,
+	pid:        int,
 }
 
 foreign import kernel32 "system:Kernel32.lib"
 
 @(private = "file")
 PROC_THREAD_ATTRIBUTE_HANDLE_LIST :: uintptr(0x00020002)
+
+@(private = "file")
+CREATE_SUSPENDED :: win.DWORD(0x00000004)
 
 @(private = "file")
 STARTUPINFOEXW :: struct {
@@ -47,6 +51,21 @@ foreign kernel32 {
 	DeleteProcThreadAttributeList :: proc(
 		lpAttributeList: rawptr,
 	) ---
+	CreateJobObjectW :: proc(
+		lpJobAttributes: rawptr,
+		lpName:          win.wstring,
+	) -> win.HANDLE ---
+	AssignProcessToJobObject :: proc(
+		hJob:     win.HANDLE,
+		hProcess: win.HANDLE,
+	) -> win.BOOL ---
+	TerminateJobObject :: proc(
+		hJob:      win.HANDLE,
+		uExitCode: win.UINT,
+	) -> win.BOOL ---
+	ResumeThread :: proc(
+		hThread: win.HANDLE,
+	) -> win.DWORD ---
 }
 
 @(private = "file")
@@ -187,7 +206,7 @@ bg_process_start_to_file :: proc(
 
 	pi: win.PROCESS_INFORMATION
 	BELOW_NORMAL_PRIORITY_CLASS :: win.DWORD(0x00004000)
-	creation_flags: win.DWORD = win.CREATE_NO_WINDOW | win.CREATE_UNICODE_ENVIRONMENT
+	creation_flags: win.DWORD = win.CREATE_NO_WINDOW | win.CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
 	if below_normal_priority {
 		creation_flags |= BELOW_NORMAL_PRIORITY_CLASS
 	}
@@ -255,16 +274,31 @@ bg_process_start_to_file :: proc(
 		return {}, false
 	}
 
+	// Assign the suspended child into an anonymous Win32 Job Object BEFORE resuming so
+	// `bg_process_kill` atomically terminates the entire descendant process tree (including
+	// grandchildren like `odin run -> mh_relaunch -> odin build`) without affecting `bg_process_detach`.
+	job_h := CreateJobObjectW(nil, nil)
+	if job_h != nil && job_h != win.INVALID_HANDLE_VALUE {
+		if AssignProcessToJobObject(job_h, pi.hProcess) == win.FALSE {
+			win.CloseHandle(job_h)
+			job_h = nil
+		}
+	} else {
+		job_h = nil
+	}
+
 	if pi.hThread != nil && pi.hThread != win.INVALID_HANDLE_VALUE {
+		_ = ResumeThread(pi.hThread)
 		win.CloseHandle(pi.hThread)
 	}
 	return BG_Process{
-		handle = rawptr(pi.hProcess),
-		pid    = int(pi.dwProcessId),
+		handle     = rawptr(pi.hProcess),
+		job_handle = rawptr(job_h),
+		pid        = int(pi.dwProcessId),
 	}, true
 }
 
-// Non-blocking poll (`0 ms`). Closes the kernel handle automatically when exited.
+// Non-blocking poll (`0 ms`). Closes kernel handles automatically when exited.
 bg_process_poll :: proc(p: ^BG_Process) -> (exited: bool, exit_code: int) {
 	if p == nil || p.handle == nil do return true, 0
 	h := win.HANDLE(p.handle)
@@ -274,12 +308,15 @@ bg_process_poll :: proc(p: ^BG_Process) -> (exited: bool, exit_code: int) {
 	}
 	code: win.DWORD = 0
 	_ = win.GetExitCodeProcess(h, &code)
+	if p.job_handle != nil {
+		win.CloseHandle(win.HANDLE(p.job_handle))
+	}
 	win.CloseHandle(h)
 	p^ = {}
 	return true, int(code)
 }
 
-// Blocking wait up to `timeout_ms`. Kills and closes handle on timeout.
+// Blocking wait up to `timeout_ms`. Kills the entire process tree and closes handles on timeout.
 bg_process_wait :: proc(p: ^BG_Process, timeout_ms: u32 = 25000) -> (exited: bool, exit_code: int) {
 	if p == nil || p.handle == nil do return true, 0
 	if timeout_ms > 250 {
@@ -291,6 +328,10 @@ bg_process_wait :: proc(p: ^BG_Process, timeout_ms: u32 = 25000) -> (exited: boo
 	h := win.HANDLE(p.handle)
 	res := win.WaitForSingleObject(h, timeout_ms)
 	if res == win.WAIT_TIMEOUT {
+		if p.job_handle != nil {
+			_ = TerminateJobObject(win.HANDLE(p.job_handle), 1)
+			win.CloseHandle(win.HANDLE(p.job_handle))
+		}
 		_ = win.TerminateProcess(h, 1)
 		_ = win.WaitForSingleObject(h, 250)
 		win.CloseHandle(h)
@@ -299,6 +340,9 @@ bg_process_wait :: proc(p: ^BG_Process, timeout_ms: u32 = 25000) -> (exited: boo
 	}
 	code: win.DWORD = 0
 	_ = win.GetExitCodeProcess(h, &code)
+	if p.job_handle != nil {
+		win.CloseHandle(win.HANDLE(p.job_handle))
+	}
 	win.CloseHandle(h)
 	p^ = {}
 	return true, int(code)
@@ -307,25 +351,52 @@ bg_process_wait :: proc(p: ^BG_Process, timeout_ms: u32 = 25000) -> (exited: boo
 bg_process_kill :: proc(p: ^BG_Process) {
 	if p == nil || p.handle == nil do return
 	h := win.HANDLE(p.handle)
+	if p.job_handle != nil {
+		_ = TerminateJobObject(win.HANDLE(p.job_handle), 1)
+		win.CloseHandle(win.HANDLE(p.job_handle))
+	}
 	_ = win.TerminateProcess(h, 1)
+	// Wait briefly for OS termination so child releases exclusive file handles (e.g. .cbor temp files)
+	// before callers immediately unlink them.
+	_ = win.WaitForSingleObject(h, 250)
 	win.CloseHandle(h)
+	p^ = {}
+}
+
+// Releases our handles to a still-running child process without killing or blocking on it.
+bg_process_detach :: proc(p: ^BG_Process) {
+	if p == nil || p.handle == nil do return
+	if p.job_handle != nil {
+		win.CloseHandle(win.HANDLE(p.job_handle))
+	}
+	win.CloseHandle(win.HANDLE(p.handle))
 	p^ = {}
 }
 
 bg_process_spawn_detached :: proc(working_dir: string, command: []string, env: []string = nil) -> bool {
 	p, ok := bg_process_start_to_file(working_dir, command, env, "")
 	if !ok do return false
-	if p.handle != nil {
-		win.CloseHandle(win.HANDLE(p.handle))
-	}
+	bg_process_detach(&p)
 	return true
 }
 
+@(private = "file")
+_win_path_has_cmd_metachars :: proc(s: string) -> bool {
+	for i := 0; i < len(s); i += 1 {
+		switch s[i] {
+		case '"', '\r', '\n', '&', '|', '<', '>', '^', '%', '!', ';', '`', 0:
+			return true
+		}
+	}
+	return false
+}
+
 // Creates an NTFS directory junction (`mklink /J`) safely even when `link_path` or `target_dir`
-// contains spaces, hyphens, or parentheses (e.g. `Haati_Engine - Copy`), bypassing CRT `\"`
-// escaping which `cmd.exe` does not parse and using `cmd.exe /S /C ""mklink" /J "..." "...""`.
+// contains spaces, hyphens, or parentheses (e.g. `Haati_Engine - Copy`), rejecting cmd.exe
+// metacharacters to prevent shell injection.
 bg_process_create_ntfs_junction :: proc(win_link, win_target: string) -> bool {
 	if len(win_link) == 0 || len(win_target) == 0 do return false
+	if _win_path_has_cmd_metachars(win_link) || _win_path_has_cmd_metachars(win_target) do return false
 	b := strings.builder_make(0, len(win_link) + len(win_target) + 48, context.temp_allocator)
 	strings.write_string(&b, `cmd.exe /S /C "mklink /J "`)
 	strings.write_string(&b, win_link)

@@ -37,8 +37,10 @@ vertex main0_out main0(main0_in in [[stage_in]], constant UBO& _13 [[buffer(0)]]
     float3 m0 = _13.model[0].xyz;
     float3 m1 = _13.model[1].xyz;
     float3 m2 = _13.model[2].xyz;
-    float3x3 normal_mat = float3x3(float3(cross(m1, m2)), float3(cross(m2, m0)), float3(cross(m0, m1)));
-    out.frag_normal = normal_mat * in.in_normal;
+    float3 c0 = cross(m1, m2);
+    float det_sign = (dot(m0, c0) < 0.0) ? (-1.0) : 1.0;
+    float3x3 normal_mat = float3x3(float3(c0), float3(cross(m2, m0)), float3(cross(m0, m1)));
+    out.frag_normal = (normal_mat * in.in_normal) * det_sign;
     out.frag_world_pos = world.xyz;
     return out;
 }

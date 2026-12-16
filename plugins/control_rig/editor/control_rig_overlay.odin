@@ -9,6 +9,7 @@ package control_rig_editor
 // 5. Drive IK: One-click toggle to allow IK solvers to drive the skeleton.
 // 6. Reset T-Pose: Restore authentic bind pose geometry for all humanoid bones.
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:math"
@@ -19,6 +20,7 @@ import im "haati:external/odin-imgui"
 import engine "haati:engine"
 import "haati:engine/gizmos"
 import "haati:editor/handles"
+import hooks "haati:editor/plugin_hooks"
 import icons "haati:editor/icons"
 import thm "haati:editor/theme"
 import widgets "haati:editor/widgets"
@@ -31,10 +33,22 @@ import physics3d "haati:packages/physics3d"
 _slider_undo_sess:   undo.Edit_Session
 @(private="file")
 _slider_undo_active: bool
+@(private="file")
+_toe_auto_key_side:  i8 // 0=none, 1=left, 2=right
+@(private="file")
+_toe_auto_key_deg:   f32
 
 @(private="file")
-_begin_slider_undo :: proc(rig: ^crig.ControlRig, label: string) {
+_begin_slider_undo :: proc(rig: ^crig.ControlRig, label: string, canonical_keyable := false) {
 	if im.IsItemActivated() {
+		if canonical_keyable && hooks.motion_is_auto_key_armed() {
+			return
+		}
+		hooks.motion_notify_rig_edited()
+		if _slider_undo_active {
+			undo.edit_session_end(&_slider_undo_sess)
+			_slider_undo_active = false
+		}
 		owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 		_slider_undo_sess = undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, label)
 		_slider_undo_active = true
@@ -43,7 +57,7 @@ _begin_slider_undo :: proc(rig: ^crig.ControlRig, label: string) {
 
 @(private="file")
 _end_slider_undo :: proc() {
-	if _slider_undo_active && im.IsItemDeactivatedAfterEdit() {
+	if _slider_undo_active && im.IsItemDeactivated() {
 		undo.edit_session_end(&_slider_undo_sess)
 		_slider_undo_active = false
 	}
@@ -57,6 +71,11 @@ _bone_undo_active: bool
 @(private="file")
 _begin_slider_undo_bone :: proc(bone_h: engine.Transform_Handle, label: string) {
 	if im.IsItemActivated() {
+		hooks.motion_notify_rig_edited()
+		if _bone_undo_active {
+			undo.edit_session_end(&_bone_undo_sess)
+			_bone_undo_active = false
+		}
 		w := engine.ctx_world()
 		if w != nil && bone_h != {} && engine.pool_valid(&w.transforms, engine.Handle(bone_h)) {
 			_bone_undo_sess = undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, label)
@@ -68,6 +87,10 @@ _begin_slider_undo_bone :: proc(bone_h: engine.Transform_Handle, label: string) 
 @(private="file")
 _begin_slider_undo_comp :: proc(h: engine.Handle, label: string) {
 	if im.IsItemActivated() {
+		if _bone_undo_active {
+			undo.edit_session_end(&_bone_undo_sess)
+			_bone_undo_active = false
+		}
 		if h != {} {
 			_bone_undo_sess = undo.edit_session_begin({undo.edit_target_whole(h)}, label)
 			_bone_undo_active = true
@@ -77,28 +100,131 @@ _begin_slider_undo_comp :: proc(h: engine.Handle, label: string) {
 
 @(private="file")
 _end_slider_undo_bone :: proc() {
-	if _bone_undo_active && im.IsItemDeactivatedAfterEdit() {
+	if _bone_undo_active && im.IsItemDeactivated() {
 		undo.edit_session_end(&_bone_undo_sess)
 		_bone_undo_active = false
 	}
 }
 
-Scene_Viewport_Mode :: enum {
-	Default,
-	Control_Rig,
-	UI_Canvas,
-	CAD_Blockout,
+@(private = "file")
+_adm_comp_handle :: proc(owner: engine.Transform_Handle) -> engine.Handle {
+	owned, _ := engine.transform_get_comp(owner, crig.ArmatureDeformedMesh)
+	return owned.handle
 }
+
+@(private = "package")
+_find_comp_index :: proc(w: ^engine.World, owner: engine.Transform_Handle, comp_h: engine.Handle) -> int {
+	t := engine.pool_get(&w.transforms, engine.Handle(owner))
+	if t == nil do return -1
+	for c, i in t.components {
+		if c.handle == comp_h do return i
+	}
+	return -1
+}
+
+@(private = "file")
+_remove_bone_colliders_with_undo :: proc(bone_h: engine.Transform_Handle) {
+	if owned, c := engine.transform_get_comp(bone_h, physics3d.CapsuleCollider); c != nil {
+		undo.record_remove_component(bone_h, owned.handle)
+	}
+	if owned, c := engine.transform_get_comp(bone_h, physics3d.BoxCollider); c != nil {
+		undo.record_remove_component(bone_h, owned.handle)
+	}
+	if owned, c := engine.transform_get_comp(bone_h, physics3d.SphereCollider); c != nil {
+		undo.record_remove_component(bone_h, owned.handle)
+	}
+}
+
+@(private = "file")
+_record_bone_colliders_added :: proc(bone_h: engine.Transform_Handle) {
+	w := engine.ctx_world()
+	if w == nil do return
+	if owned, c := engine.transform_get_comp(bone_h, physics3d.CapsuleCollider); c != nil {
+		if idx := _find_comp_index(w, bone_h, owned.handle); idx >= 0 {
+			undo.record_add_component(bone_h, owned.handle, idx)
+		}
+	}
+	if owned, c := engine.transform_get_comp(bone_h, physics3d.BoxCollider); c != nil {
+		if idx := _find_comp_index(w, bone_h, owned.handle); idx >= 0 {
+			undo.record_add_component(bone_h, owned.handle, idx)
+		}
+	}
+	if owned, c := engine.transform_get_comp(bone_h, physics3d.SphereCollider); c != nil {
+		if idx := _find_comp_index(w, bone_h, owned.handle); idx >= 0 {
+			undo.record_add_component(bone_h, owned.handle, idx)
+		}
+	}
+}
+
+@(private = "file")
+_Bone_Coll_Add_Kind :: enum u8 { Auto, Capsule, Box, Sphere }
+
+@(private = "file")
+_replace_bone_collider_with_undo :: proc(bone_h: engine.Transform_Handle, label: string, kind: _Bone_Coll_Add_Kind) {
+	g := undo.group_begin(label)
+	defer undo.group_end(&g)
+	_remove_bone_colliders_with_undo(bone_h)
+	switch kind {
+	case .Auto:    smart_collider_add_bone_auto(bone_h)
+	case .Capsule: smart_collider_add_capsule(bone_h)
+	case .Box:     smart_collider_add_box(bone_h)
+	case .Sphere:  smart_collider_add_sphere(bone_h)
+	}
+	_record_bone_colliders_added(bone_h)
+	undo.group_commit(&g)
+}
+
+@(private = "package")
+_collect_adm_and_bone_targets :: proc(w: ^engine.World, adm: ^crig.ArmatureDeformedMesh) -> [dynamic]undo.Edit_Target {
+	targets := make([dynamic]undo.Edit_Target, 0, len(adm.joints) + 1, context.temp_allocator)
+	if h := _adm_comp_handle(adm.owner); h != {} {
+		append(&targets, undo.edit_target_whole(h))
+	}
+	for j in adm.joints {
+		if j != {} && engine.pool_valid(&w.transforms, engine.Handle(j)) {
+			append(&targets, undo.edit_target_whole(engine.Handle(j)))
+		}
+	}
+	return targets
+}
+
+@(private = "file")
+_end_all_overlay_undo_sessions :: proc() {
+	if _slider_undo_active {
+		undo.edit_session_end(&_slider_undo_sess)
+		_slider_undo_active = false
+	}
+	if _bone_undo_active {
+		undo.edit_session_end(&_bone_undo_sess)
+		_bone_undo_active = false
+	}
+	end_collider_mode_gizmo_drag()
+}
+
+@(phase={key=engine.Phase.ExitingEditMode, mode=Editor})
+_control_rig_overlay_exiting_edit_mode :: proc() {
+	_end_all_overlay_undo_sessions()
+	hand_pose_overlay_end_drags()
+	if smart_rig_async_state.active {
+		smart_rig_async_cancel()
+	}
+}
+
+@(phase={key=engine.Phase.Shutdown, mode=Editor})
+_control_rig_overlay_undo_shutdown :: proc() {
+	_end_all_overlay_undo_sessions()
+	hand_pose_overlay_end_drags()
+	if smart_rig_async_state.active {
+		smart_rig_async_cancel()
+	}
+}
+
+Scene_Viewport_Mode :: hooks.Scene_Viewport_Mode
 
 scene_viewport_mode:     Scene_Viewport_Mode = .Default
 request_frame_ui_canvas: bool = false
 
-Character_Edit_Mode :: enum {
-	Bone_Mode,     // Direct skeleton joint articulation & rest pose editing
-	Rig_Controls,  // Posing with Control Rig IK handles (pelvis, hands, feet, look-at)
-	Hand_Poses,    // Calibrated Hand Pose Driver & Dynamic Morphing Hand BoxCollider authoring
-	Colliders,     // Physics hitbox & ragdoll collider generation, sizing, and editing
-}
+Character_Edit_Mode :: hooks.Character_Edit_Mode
 
 character_edit_mode: Character_Edit_Mode = .Rig_Controls
 
@@ -106,25 +232,6 @@ character_edit_mode: Character_Edit_Mode = .Rig_Controls
 show_rig_controls:   bool = true
 show_bone_colliders: bool = true
 show_all_rig_labels: bool = false
-
-// Synchronized viewport gizmo tool state (bridged cleanly with editor/gizmo.odin)
-current_gizmo_tool: handles.Tool = .Translate
-@(private = "file") _has_requested_gizmo_tool: bool = false
-@(private = "file") _requested_gizmo_tool:     handles.Tool = .Translate
-
-request_gizmo_tool :: proc(t: handles.Tool) {
-	_requested_gizmo_tool = t
-	_has_requested_gizmo_tool = true
-	current_gizmo_tool = t
-}
-
-consume_requested_gizmo_tool :: proc() -> (handles.Tool, bool) {
-	if _has_requested_gizmo_tool {
-		_has_requested_gizmo_tool = false
-		return _requested_gizmo_tool, true
-	}
-	return current_gizmo_tool, false
-}
 
 Collider_Shading_Mode :: enum {
 	Semi_Transparent, // Translucent solid volume + crisp wireframe edges (Unreal PhAT style)
@@ -139,7 +246,7 @@ collider_solid_alpha:  f32 = 0.35
 bone_falloff_radius:     f32 = 0.12
 bone_falloff_max_weight: f32 = 0.85
 spring_stiffness:        f32 = 45.0
-spring_damping:          f32 = 8.0
+spring_damping:          f32 = 0.35
 spring_max_angle_deg:    f32 = 35.0
 spring_gravity_y:        f32 = -2.5
 new_bone_name_buf:       [64]u8
@@ -242,8 +349,16 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 	w := engine.ctx_world()
 	if w == nil do return
 
-	if crig.smart_rig_async_state.active {
-		crig.smart_rig_async_tick(0.016)
+	if scene_viewport_mode != .Control_Rig || character_edit_mode != .Hand_Poses {
+		hand_pose_overlay_end_drags()
+	}
+
+	if smart_rig_async_state.active {
+		if engine.application_is_playing() {
+			smart_rig_async_cancel()
+		} else {
+			smart_rig_async_tick(0.016)
+		}
 	}
 
 	// 1. Resolve active character actor or armature
@@ -311,6 +426,16 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 			}
 		}
 	}
+	if scene_viewport_mode != .Control_Rig || character_edit_mode != .Bone_Mode || target_adm == nil {
+		weight_painter_deactivate()
+	}
+	if scene_viewport_mode != .Control_Rig || character_edit_mode != .Rig_Controls {
+		_toe_auto_key_side = 0
+	}
+	if scene_viewport_mode != .Control_Rig || character_edit_mode != .Colliders {
+		end_collider_mode_gizmo_drag()
+	}
+	hand_pose_overlay_poll_undo(w)
 
 	// -------------------------------------------------------------
 	// UNREAL / GODOT-STYLE MODE DROPDOWN SELECTOR (ANTIGRAVITY STUDIO THEME)
@@ -452,95 +577,89 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 
 		im.SameLine(0, 4)
 
-		// 1. Mutually Exclusive Character Edit Mode Dropdown Selector
-		edit_mode_label: cstring = ""
-		btn_tint: im.Vec4 = pal.bg_elevated
-		switch character_edit_mode {
-		case .Bone_Mode:
-			edit_mode_label = fmt.ctprintf("%s Mode: Bones %s", icons.ICON_MD_ACCOUNT_TREE, icons.ICON_MD_EXPAND_MORE)
-			btn_tint = thm.with_alpha(pal.status_success, 0.22)
-		case .Rig_Controls:
-			edit_mode_label = fmt.ctprintf("%s Mode: Rig Controls %s", icons.ICON_MD_WIDGETS, icons.ICON_MD_EXPAND_MORE)
-			btn_tint = thm.with_alpha(pal.accent, 0.24)
-		case .Hand_Poses:
-			edit_mode_label = fmt.ctprintf("%s Mode: Hand Poses %s", icons.ICON_MD_TUNE, icons.ICON_MD_EXPAND_MORE)
-			btn_tint = thm.with_alpha(pal.axis_w, 0.24)
-		case .Colliders:
-			edit_mode_label = fmt.ctprintf("%s Mode: Colliders %s", icons.ICON_MD_CROP_FREE, icons.ICON_MD_EXPAND_MORE)
-			btn_tint = thm.with_alpha(pal.status_warning, 0.24)
+		// 1. Direct 1-Click Character Sub-Mode Pills (Bones / Rig Controls / Hand Poses / Colliders)
+		_draw_char_mode_pill :: proc(
+			label:     cstring,
+			tip:       cstring,
+			is_active: bool,
+			tint:      im.Vec4,
+			pal:       thm.Theme_Palette,
+		) -> bool {
+			if is_active {
+				im.PushStyleColorImVec4(.Button, tint)
+				im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(tint, min(tint.w + 0.14, 0.95)))
+				im.PushStyleColorImVec4(.Text, pal.text_primary)
+			} else {
+				im.PushStyleColorImVec4(.Button, pal.bg_elevated)
+				im.PushStyleColorImVec4(.ButtonHovered, pal.bg_hover)
+				im.PushStyleColorImVec4(.Text, pal.text_secondary)
+			}
+			clicked := im.Button(label)
+			im.PopStyleColor(3)
+			widgets.tooltip(tip)
+			return clicked
 		}
 
-		im.PushStyleColorImVec4(.Button, btn_tint)
-		im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(btn_tint, min(btn_tint.w + 0.14, 0.95)))
-		if im.Button(edit_mode_label) {
-			im.OpenPopup("##char_edit_mode_popup")
+		if _draw_char_mode_pill(
+			fmt.ctprintf("%s Bones##CharModeBones", icons.ICON_MD_ACCOUNT_TREE),
+			"Bone Mode: Direct skeleton joint articulation & bone hierarchy posing (use left Tools bar W/E/R to transform)",
+			character_edit_mode == .Bone_Mode,
+			thm.with_alpha(pal.status_success, 0.28),
+			pal,
+		) {
+			character_edit_mode = .Bone_Mode
+			show_rig_controls = false
+			show_bone_colliders = false
+			clear_rig_selection()
 		}
-		edit_mode_popup_pos := im.Vec2{im.GetItemRectMin().x, im.GetItemRectMax().y + 2}
-		im.PopStyleColor(2)
-		widgets.tooltip("Switch Character Workspace Mode:\n- Bones: Articulate & view skeleton joints\n- Rig Controls: Pose using Control Rig IK handles\n- Hand Poses: Calibrated finger & thumb pose studio + Dynamic Hand BoxCollider\n- Colliders: PhAT-style hitbox & ragdoll authoring")
+		im.SameLine(0, 2)
 
-		im.SetNextWindowPos(edit_mode_popup_pos, .Appearing)
-		if im.BeginPopup("##char_edit_mode_popup") {
-			if im.Selectable(fmt.ctprintf("%s Bone Mode (Direct Skeleton Articulation)", icons.ICON_MD_ACCOUNT_TREE), character_edit_mode == .Bone_Mode) {
-				character_edit_mode = .Bone_Mode
-				show_rig_controls = false
-				show_bone_colliders = false
-				clear_rig_selection()
-			}
-			if im.Selectable(fmt.ctprintf("%s Rig Controls (IK Posing & Shape Styling)", icons.ICON_MD_WIDGETS), character_edit_mode == .Rig_Controls) {
-				character_edit_mode = .Rig_Controls
-				show_rig_controls = true
-				show_bone_colliders = false
-			}
-			if im.Selectable(fmt.ctprintf("%s Hand Poses (Calibrated Fingers, Thumb Pad & Dynamic Hand BoxCollider)", icons.ICON_MD_TUNE), character_edit_mode == .Hand_Poses) {
-				character_edit_mode = .Hand_Poses
-				show_rig_controls = false
-				show_bone_colliders = false
-				clear_rig_selection()
-			}
-			if im.Selectable(fmt.ctprintf("%s Colliders (PhAT Ragdoll & Hitbox Setup)", icons.ICON_MD_CROP_FREE), character_edit_mode == .Colliders) {
-				character_edit_mode = .Colliders
-				show_rig_controls = false
-				show_bone_colliders = true
-				clear_rig_selection()
-			}
-			im.EndPopup()
+		if _draw_char_mode_pill(
+			fmt.ctprintf("%s Rig Controls##CharModeRig", icons.ICON_MD_WIDGETS),
+			"Rig Controls Mode: Pose using IK control handles (use left Tools bar W/E/R/T for Move, Rotate, Shape Scale & Free Drag)",
+			character_edit_mode == .Rig_Controls,
+			thm.with_alpha(pal.accent, 0.28),
+			pal,
+		) {
+			character_edit_mode = .Rig_Controls
+			show_rig_controls = true
+			show_bone_colliders = false
+		}
+		im.SameLine(0, 2)
+
+		if _draw_char_mode_pill(
+			fmt.ctprintf("%s Hand Poses##CharModeHands", icons.ICON_MD_TUNE),
+			"Hand Poses Mode: Calibrated finger & thumb pose studio + Dynamic Hand BoxCollider",
+			character_edit_mode == .Hand_Poses,
+			thm.with_alpha(pal.axis_w, 0.28),
+			pal,
+		) {
+			character_edit_mode = .Hand_Poses
+			show_rig_controls = false
+			show_bone_colliders = false
+			clear_rig_selection()
+		}
+		im.SameLine(0, 2)
+
+		if _draw_char_mode_pill(
+			fmt.ctprintf("%s Colliders##CharModeColl", icons.ICON_MD_CROP_FREE),
+			"Colliders Mode: PhAT-style ragdoll & hitbox authoring (use left Tools bar W/E/R to edit collider bounds)",
+			character_edit_mode == .Colliders,
+			thm.with_alpha(pal.status_warning, 0.28),
+			pal,
+		) {
+			character_edit_mode = .Colliders
+			show_rig_controls = false
+			show_bone_colliders = true
+			clear_rig_selection()
 		}
 
 		im.SameLine(0, 6)
 
-		// 2. Mode-Specific Top-Bar Tools
+		// 2. Mode-Specific Top-Bar Tools (Transform gizmos W/E/R/T live solely in the left Scene3D Tools bar!)
 		switch character_edit_mode {
 		case .Rig_Controls:
-			// A. 1-Click Tool Mode Pills (Move / Rotate / Scale / Free Drag)
-			_draw_rig_tool_pill :: proc(label: cstring, tip: cstring, tool_val: handles.Tool, is_active: bool, pal: thm.Theme_Palette) {
-				if is_active {
-					im.PushStyleColorImVec4(.Button, thm.with_alpha(pal.accent, 0.28))
-					im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(pal.accent, 0.40))
-					im.PushStyleColorImVec4(.Text, pal.text_primary)
-				} else {
-					im.PushStyleColorImVec4(.Button, pal.bg_elevated)
-					im.PushStyleColorImVec4(.ButtonHovered, pal.bg_hover)
-					im.PushStyleColorImVec4(.Text, pal.text_secondary)
-				}
-				if im.Button(label) {
-					request_gizmo_tool(tool_val)
-				}
-				im.PopStyleColor(3)
-				widgets.tooltip(tip)
-				im.SameLine(0, 2)
-			}
-
-			eff_t := current_gizmo_tool
-			if eff_t == .Picker do eff_t = .Translate
-			_draw_rig_tool_pill("Move (W)##RigToolW", "Translate selected rig control(s) along 3D axes (Shortcut: W)", .Translate, eff_t == .Translate, pal)
-			_draw_rig_tool_pill("Rotate (E)##RigToolE", "Rotate selected rig control(s) or roll toe hinge (Shortcut: E)", .Rotate, eff_t == .Rotate, pal)
-			_draw_rig_tool_pill("Scale (R)##RigToolR", "Resize 3D visual control shape scale (Shortcut: R)", .Scale, eff_t == .Scale, pal)
-			_draw_rig_tool_pill("Free Drag (T)##RigToolT", "Animator Screen-Plane Drag: Click and drag directly on any 3D control contour without axis arrows (Shortcut: T)", .Handles, eff_t == .Handles, pal)
-
-			im.SameLine(0, 6)
-
-			// B. Quick Rig Picker Dropdown (Select any control in 1 click even when occluded)
+			// A. Quick Rig Picker Dropdown (Select any control in 1 click even when occluded)
 			if target_rig != nil {
 				if im.Button(fmt.ctprintf("%s Controls %s##QuickRigPickBtn", icons.ICON_MD_WIDGETS, icons.ICON_MD_EXPAND_MORE)) {
 					im.OpenPopup("##quick_rig_picker_popup")
@@ -585,11 +704,21 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 					im.PushStyleColorImVec4(.Text, pal.status_success)
 				}
 				if im.Button(fmt.ctprintf("%s IK Active", icons.ICON_MD_PLAY_ARROW if pushed_act else icons.ICON_MD_STOP)) {
+					hooks.motion_notify_rig_edited()
+					targets := make([dynamic]undo.Edit_Target, 0, 2, context.temp_allocator)
+					if owned_rig, _ := engine.transform_get_comp(target_rig.owner, crig.ControlRig); owned_rig.handle != {} {
+						append(&targets, undo.edit_target_whole(owned_rig.handle))
+					}
+					if owned_s, _ := engine.transform_get_comp(target_rig.owner, crig.HumanoidIkSolver); owned_s.handle != {} {
+						append(&targets, undo.edit_target_whole(owned_s.handle))
+					}
+					sess := undo.edit_session_begin(targets[:], "Toggle IK Active")
 					new_val := !is_act
 					if target_solver != nil {
 						target_solver.active = new_val
 					}
 					target_rig.active = new_val
+					undo.edit_session_end(&sess)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				widgets.tooltip("Toggle Rig & Solver Active: when active, IK solvers and rig controls actively pose the character.")
@@ -602,16 +731,17 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 			// E. Reset to Bind Pose (T-Pose) Button
 			if target_adm != nil {
 				if im.Button(fmt.ctprintf("%s Reset T-Pose", icons.ICON_MD_REFRESH)) {
+					hooks.motion_notify_rig_edited()
+					targets := _collect_adm_and_bone_targets(w, target_adm)
 					if target_rig != nil {
-						owned, _ := engine.transform_get_comp(target_rig.owner, crig.ControlRig)
-						sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Reset T-Pose")
-						crig.armature_deformed_mesh_reset_bind_pose(target_adm)
-						clear_rig_selection()
-						undo.edit_session_end(&sess)
-					} else {
-						crig.armature_deformed_mesh_reset_bind_pose(target_adm)
-						clear_rig_selection()
+						if owned, _ := engine.transform_get_comp(target_rig.owner, crig.ControlRig); owned.handle != {} {
+							append(&targets, undo.edit_target_whole(owned.handle))
+						}
 					}
+					sess := undo.edit_session_begin(targets[:], "Reset T-Pose")
+					crig.armature_deformed_mesh_reset_bind_pose(target_adm)
+					clear_rig_selection()
+					undo.edit_session_end(&sess)
 				}
 				widgets.tooltip("Restore authentic bind pose (T-Pose) for all bones and sync rig controls.")
 			}
@@ -643,16 +773,17 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 			// Reset to Bind Pose (T-Pose) Button
 			if target_adm != nil {
 				if im.Button(fmt.ctprintf("%s Reset T-Pose", icons.ICON_MD_REFRESH)) {
+					hooks.motion_notify_rig_edited()
+					targets := _collect_adm_and_bone_targets(w, target_adm)
 					if target_rig != nil {
-						owned, _ := engine.transform_get_comp(target_rig.owner, crig.ControlRig)
-						sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Reset T-Pose")
-						crig.armature_deformed_mesh_reset_bind_pose(target_adm)
-						clear_rig_selection()
-						undo.edit_session_end(&sess)
-					} else {
-						crig.armature_deformed_mesh_reset_bind_pose(target_adm)
-						clear_rig_selection()
+						if owned, _ := engine.transform_get_comp(target_rig.owner, crig.ControlRig); owned.handle != {} {
+							append(&targets, undo.edit_target_whole(owned.handle))
+						}
 					}
+					sess := undo.edit_session_begin(targets[:], "Reset T-Pose")
+					crig.armature_deformed_mesh_reset_bind_pose(target_adm)
+					clear_rig_selection()
+					undo.edit_session_end(&sess)
 				}
 				widgets.tooltip("Restore authentic bind pose (T-Pose) for all bones.")
 				im.SameLine(0, 4)
@@ -686,7 +817,6 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 				}
 
 				im.Separator()
-				bone_shape_names := [5]cstring{"Cylinder", "Capsule", "Box", "Stick", "Diamond"}
 				cur_bshape := i32(crig.skeleton_settings.bone_solid_shape)
 				im.SetNextItemWidth(150)
 				if im.Combo("Bone Shape", &cur_bshape, "Cylinder\x00Capsule\x00Box\x00Stick\x00Diamond\x00") {
@@ -702,15 +832,15 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 						crig.active_heatmap_bone_h = active_h
 						crig.active_heatmap_joint_idx = crig.armature_get_bone_joint_index(target_adm, active_h)
 					}
-					if target_adm != nil do target_adm.posed_frame = 0
+					if target_adm != nil do target_adm.posed_frame = max(u64)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				if im.Checkbox("Unlit Heatmap Shading", &crig.heatmap_shading_unlit) {
-					if target_adm != nil do target_adm.posed_frame = 0
+					if target_adm != nil do target_adm.posed_frame = max(u64)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				if im.Checkbox("Mesh Wireframe Overlay", &crig.show_mesh_wireframe) {
-					if target_adm != nil do target_adm.posed_frame = 0
+					if target_adm != nil do target_adm.posed_frame = max(u64)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				if crig.show_mesh_wireframe {
@@ -718,8 +848,6 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 					im.SliderFloat("Wireframe Opacity", &crig.wireframe_overlay_color.a, 0.05, 1.00, "%.2f")
 				}
 				im.Checkbox("Dim Other Bones in Paint Mode", &crig.skeleton_settings.dim_inactive_bones_in_paint_mode)
-				let_unused := bone_shape_names
-				_ = let_unused
 				im.EndPopup()
 			}
 
@@ -737,7 +865,7 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 					crig.active_heatmap_bone_h = active_h
 					crig.active_heatmap_joint_idx = crig.armature_get_bone_joint_index(target_adm, active_h)
 				}
-				if target_adm != nil do target_adm.posed_frame = 0
+				if target_adm != nil do target_adm.posed_frame = max(u64)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			widgets.tooltip("Toggle vertex skin weight heatmap visualization in viewport (Cold blue = 0.0, Green = 0.5, Bright Red = 1.0)")
@@ -812,7 +940,7 @@ draw_control_rig_mode_overlay :: proc(vertical: bool) {
 			if (crig.show_bone_weights_heatmap || weight_painter.enabled) && active_h != crig.active_heatmap_bone_h {
 				crig.active_heatmap_bone_h = active_h
 				crig.active_heatmap_joint_idx = crig.armature_get_bone_joint_index(target_adm, active_h)
-				target_adm.posed_frame = 0
+				target_adm.posed_frame = max(u64)
 			}
 			_draw_bones_left_toolbar(target_owner, target_adm, active_h)
 			weight_painter_frame(target_adm, crig.active_heatmap_joint_idx)
@@ -863,40 +991,62 @@ _mirror_quat_x :: proc(q: [4]f32) -> [4]f32 {
 	return {q.x, -q.y, -q.z, q.w}
 }
 
+// Mirrors a bone-rest-local `relative_rotation` across the actor sagittal YZ plane by
+// conjugating into actor space via `src_rest_tip`, reflecting, and mapping into `dst_rest_tip`.
+@(private = "file")
+_mirror_tip_rel_rot :: proc(rel: [4]f32, src_rest_tip, dst_rest_tip: [4]f32, valid: bool) -> [4]f32 {
+	if !valid do return _mirror_quat_x(rel)
+	q_rel := crig.safe_quat_native(engine.quat_to_native(rel))
+	q_src := crig.safe_quat_native(engine.quat_to_native(src_rest_tip))
+	q_dst := crig.safe_quat_native(engine.quat_to_native(dst_rest_tip))
+	delta_actor := crig.safe_quat_native(q_src * q_rel * linalg.quaternion_inverse(q_src))
+	delta_mir   := crig.safe_quat_native(engine.quat_to_native(_mirror_quat_x(engine.quat_from_native(delta_actor))))
+	res         := crig.safe_quat_native(linalg.quaternion_inverse(q_dst) * delta_mir * q_dst)
+	return engine.quat_from_native(res)
+}
+
 @(private = "file")
 _mirror_rig_pose :: proc(rig: ^crig.ControlRig, mode: Rig_Mirror_Mode) {
 	if rig == nil do return
+	bones := crig.control_rig_ensure_bones(rig)
+	legs_valid := bones != nil && bones.left_leg_rest.valid && bones.right_leg_rest.valid
+	arms_valid := bones != nil && bones.left_arm_rest.valid && bones.right_arm_rest.valid
+	lf_rt := bones.left_leg_rest.tip_rot if legs_valid else engine.QUAT_IDENTITY
+	rf_rt := bones.right_leg_rest.tip_rot if legs_valid else engine.QUAT_IDENTITY
+	lh_rt := bones.left_arm_rest.tip_rot if arms_valid else engine.QUAT_IDENTITY
+	rh_rt := bones.right_arm_rest.tip_rot if arms_valid else engine.QUAT_IDENTITY
+
 	switch mode {
 	case .Left_To_Right:
 		rig.right_foot.position          = _mirror_vec3_x(rig.left_foot.position)
 		rig.right_foot.rotation          = _mirror_quat_x(rig.left_foot.rotation)
-		rig.right_foot.relative_rotation = _mirror_quat_x(rig.left_foot.relative_rotation)
+		rig.right_foot.relative_rotation = _mirror_tip_rel_rot(rig.left_foot.relative_rotation, lf_rt, rf_rt, legs_valid)
 		rig.right_toe_pitch              = rig.left_toe_pitch
 		rig.right_knee_pole              = _mirror_vec3_x(rig.left_knee_pole)
 		rig.right_hand.position          = _mirror_vec3_x(rig.left_hand.position)
 		rig.right_hand.rotation          = _mirror_quat_x(rig.left_hand.rotation)
-		rig.right_hand.relative_rotation = _mirror_quat_x(rig.left_hand.relative_rotation)
+		rig.right_hand.relative_rotation = _mirror_tip_rel_rot(rig.left_hand.relative_rotation, lh_rt, rh_rt, arms_valid)
 		rig.right_elbow_pole             = _mirror_vec3_x(rig.left_elbow_pole)
 
 	case .Right_To_Left:
 		rig.left_foot.position          = _mirror_vec3_x(rig.right_foot.position)
 		rig.left_foot.rotation          = _mirror_quat_x(rig.right_foot.rotation)
-		rig.left_foot.relative_rotation = _mirror_quat_x(rig.right_foot.relative_rotation)
+		rig.left_foot.relative_rotation = _mirror_tip_rel_rot(rig.right_foot.relative_rotation, rf_rt, lf_rt, legs_valid)
 		rig.left_toe_pitch              = rig.right_toe_pitch
 		rig.left_knee_pole              = _mirror_vec3_x(rig.right_knee_pole)
 		rig.left_hand.position          = _mirror_vec3_x(rig.right_hand.position)
 		rig.left_hand.rotation          = _mirror_quat_x(rig.right_hand.rotation)
-		rig.left_hand.relative_rotation = _mirror_quat_x(rig.right_hand.relative_rotation)
+		rig.left_hand.relative_rotation = _mirror_tip_rel_rot(rig.right_hand.relative_rotation, rh_rt, lh_rt, arms_valid)
 		rig.left_elbow_pole             = _mirror_vec3_x(rig.right_elbow_pole)
 
 	case .Swap_Left_Right:
 		lf_p, lf_r, lf_rr := rig.left_foot.position, rig.left_foot.rotation, rig.left_foot.relative_rotation
 		rig.left_foot.position           = _mirror_vec3_x(rig.right_foot.position)
 		rig.left_foot.rotation           = _mirror_quat_x(rig.right_foot.rotation)
-		rig.left_foot.relative_rotation  = _mirror_quat_x(rig.right_foot.relative_rotation)
+		rig.left_foot.relative_rotation  = _mirror_tip_rel_rot(rig.right_foot.relative_rotation, rf_rt, lf_rt, legs_valid)
 		rig.right_foot.position          = _mirror_vec3_x(lf_p)
 		rig.right_foot.rotation          = _mirror_quat_x(lf_r)
-		rig.right_foot.relative_rotation = _mirror_quat_x(lf_rr)
+		rig.right_foot.relative_rotation = _mirror_tip_rel_rot(lf_rr, lf_rt, rf_rt, legs_valid)
 
 		ltp := rig.left_toe_pitch
 		rig.left_toe_pitch  = rig.right_toe_pitch
@@ -909,10 +1059,10 @@ _mirror_rig_pose :: proc(rig: ^crig.ControlRig, mode: Rig_Mirror_Mode) {
 		lh_p, lh_r, lh_rr := rig.left_hand.position, rig.left_hand.rotation, rig.left_hand.relative_rotation
 		rig.left_hand.position           = _mirror_vec3_x(rig.right_hand.position)
 		rig.left_hand.rotation           = _mirror_quat_x(rig.right_hand.rotation)
-		rig.left_hand.relative_rotation  = _mirror_quat_x(rig.right_hand.relative_rotation)
+		rig.left_hand.relative_rotation  = _mirror_tip_rel_rot(rig.right_hand.relative_rotation, rh_rt, lh_rt, arms_valid)
 		rig.right_hand.position          = _mirror_vec3_x(lh_p)
 		rig.right_hand.rotation          = _mirror_quat_x(lh_r)
-		rig.right_hand.relative_rotation = _mirror_quat_x(lh_rr)
+		rig.right_hand.relative_rotation = _mirror_tip_rel_rot(lh_rr, lh_rt, rh_rt, arms_valid)
 
 		lep := rig.left_elbow_pole
 		rig.left_elbow_pole  = _mirror_vec3_x(rig.right_elbow_pole)
@@ -1004,6 +1154,7 @@ _draw_quick_rig_picker_popup_content :: proc(rig: ^crig.ControlRig, pal: thm.The
 	im.TextDisabled("POSE SYMMETRY")
 	w3 := (bw_full - 8.0 * ui_s) / 3.0
 	if im.Button("L -> R", {w3, 0}) {
+		hooks.motion_notify_rig_edited()
 		owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 		sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Mirror Rig Pose L -> R")
 		_mirror_rig_pose(rig, .Left_To_Right)
@@ -1014,6 +1165,7 @@ _draw_quick_rig_picker_popup_content :: proc(rig: ^crig.ControlRig, pal: thm.The
 	widgets.tooltip("Copy Left limbs & poles symmetrically onto Right side")
 	im.SameLine(0, 4 * ui_s)
 	if im.Button("R -> L", {w3, 0}) {
+		hooks.motion_notify_rig_edited()
 		owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 		sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Mirror Rig Pose R -> L")
 		_mirror_rig_pose(rig, .Right_To_Left)
@@ -1024,6 +1176,7 @@ _draw_quick_rig_picker_popup_content :: proc(rig: ^crig.ControlRig, pal: thm.The
 	widgets.tooltip("Copy Right limbs & poles symmetrically onto Left side")
 	im.SameLine(0, 4 * ui_s)
 	if im.Button("Flip Pose", {w3, 0}) {
+		hooks.motion_notify_rig_edited()
 		owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 		sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Flip Full Rig Pose L <-> R")
 		_mirror_rig_pose(rig, .Swap_Left_Right)
@@ -1081,40 +1234,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 		}
 		im.Separator()
 
-		// 1. 1-Click Tool Mode Strip
-		eff_t := current_gizmo_tool
-		if eff_t == .Picker do eff_t = .Translate
-		tool_defs := [4]struct {
-			label: cstring,
-			tool:  handles.Tool,
-			tip:   cstring,
-		}{
-			{"Move (W)", .Translate, "Axis Translate Gizmo (W)"},
-			{"Rotate (E)", .Rotate, "Axis Rotate Gizmo (E)"},
-			{"Scale (R)", .Scale, "Control Shape Scale (R)"},
-			{"Free (T)", .Handles, "Direct Screen-Plane Contour Drag (T)"},
-		}
-		for td, ti in tool_defs {
-			is_act := (eff_t == td.tool)
-			if is_act {
-				im.PushStyleColorImVec4(.Button, thm.with_alpha(pal.accent, 0.28))
-				im.PushStyleColorImVec4(.ButtonHovered, thm.with_alpha(pal.accent, 0.40))
-				im.PushStyleColorImVec4(.Text, pal.text_primary)
-			} else {
-				im.PushStyleColorImVec4(.Button, pal.bg_elevated)
-				im.PushStyleColorImVec4(.ButtonHovered, pal.bg_hover)
-				im.PushStyleColorImVec4(.Text, pal.text_secondary)
-			}
-			if im.SmallButton(td.label) {
-				request_gizmo_tool(td.tool)
-			}
-			im.PopStyleColor(3)
-			widgets.tooltip(td.tip)
-			if ti < 3 do im.SameLine(0, 4 * ui_s)
-		}
-		im.Separator()
-
-		// 2. Control Properties
+		// 1. Control Properties (use left Tools bar W/E/R/T for Move, Rotate, Shape Scale & Free Drag)
 		im.PushItemWidth(175.0 * ui_s)
 		primary_rc := _get_primary_rig_control(rig)
 		if primary_rc != nil {
@@ -1193,41 +1313,71 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 			im.Separator()
 			im.TextColored(pal.status_info, "Eye Level Socket (Camera Mount)")
 			eye_off := rig.eye_level_socket.position
-			changed_eye := false
 
 			c_y := im.SliderFloat("Eye Height (Y)", &eye_off.y, -0.10, 0.35, "%.3f m")
 			_begin_slider_undo(rig, "Adjust Eye Level Height")
-			if c_y do changed_eye = true
+			if c_y {
+				rig.eye_level_socket.position.y = eye_off.y
+				_activate_rig_and_solver(rig)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
 			_end_slider_undo()
 
 			c_z := im.SliderFloat("Eye Forward (Z)", &eye_off.z, -0.10, 0.35, "%.3f m")
 			_begin_slider_undo(rig, "Adjust Eye Level Forward")
-			if c_z do changed_eye = true
+			if c_z {
+				rig.eye_level_socket.position.z = eye_off.z
+				_activate_rig_and_solver(rig)
+				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+			}
 			_end_slider_undo()
 
 			c_x := im.SliderFloat("Eye Lateral (X)", &eye_off.x, -0.25, 0.25, "%.3f m")
 			_begin_slider_undo(rig, "Adjust Eye Level Lateral")
-			if c_x do changed_eye = true
-			_end_slider_undo()
-
-			if changed_eye {
-				rig.eye_level_socket.position = eye_off
+			if c_x {
+				rig.eye_level_socket.position.x = eye_off.x
 				_activate_rig_and_solver(rig)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
+			_end_slider_undo()
 			widgets.tooltip("Offset relative to head bone pivot (Y = Eye Level Height, Z = Forward Face Depth, X = Lateral Center)")
 		}
 
-		// F. Toe Pitch Slider
+		// F. Toe Pitch Slider (canonical Motion_Clip channel: supports both Auto-Key and Scene Undo)
 		if .Left_Foot in selected_rig_controls || .Left_Toe in selected_rig_controls {
 			im.Separator()
-			left_toe_deg := linalg.to_degrees(rig.left_toe_pitch)
+			auto_key := hooks.motion_is_auto_key_armed()
+			left_toe_deg := _toe_auto_key_deg if (_toe_auto_key_side == 1 && auto_key) else linalg.to_degrees(rig.left_toe_pitch)
 			changed_l_toe := im.SliderFloat("L Toe Pitch", &left_toe_deg, -45.0, 70.0, "%.1f°")
-			_begin_slider_undo(rig, "Adjust Left Toe Pitch")
-			if changed_l_toe {
+			if im.IsItemActivated() && auto_key {
+				_toe_auto_key_side = 1
+				_toe_auto_key_deg = left_toe_deg
+			}
+			_begin_slider_undo(rig, "Adjust Left Toe Pitch", canonical_keyable = true)
+			if changed_l_toe || (_toe_auto_key_side == 1 && auto_key) {
+				if auto_key do _toe_auto_key_deg = left_toe_deg
 				rig.left_toe_pitch = linalg.to_radians(left_toe_deg)
-				_activate_rig_and_solver(rig)
-				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+				if !auto_key {
+					_activate_rig_and_solver(rig)
+					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+				} else if w_ik := engine.ctx_world(); w_ik != nil {
+					if bones := crig.control_rig_ensure_bones(rig); bones != nil && bones.bound {
+						crig.humanoid_ik_solve(bones, rig.owner, rig, 85.0, 0.5)
+						crig.invalidate_character_smr_palettes(w_ik, rig.owner)
+						if _, adm_ik := engine.transform_get_comp(rig.owner, crig.ArmatureDeformedMesh); adm_ik != nil {
+							adm_ik.posed_frame = max(u64)
+						}
+					}
+				}
+			}
+			if im.IsItemDeactivated() {
+				if _toe_auto_key_side == 1 {
+					if auto_key && im.IsItemDeactivatedAfterEdit() {
+						rig.left_toe_pitch = linalg.to_radians(_toe_auto_key_deg)
+						_ = auto_key_rig_controls(rig, {.Left_Toe}, include_pos = false, include_rot = true)
+					}
+					_toe_auto_key_side = 0
+				}
 			}
 			_end_slider_undo()
 			widgets.tooltip("Ball of foot / toe roll hinge angle along foot Right axis (also rotatable in 3D via L_Toe)")
@@ -1237,13 +1387,38 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 			if !(.Left_Foot in selected_rig_controls || .Left_Toe in selected_rig_controls) {
 				im.Separator()
 			}
-			right_toe_deg := linalg.to_degrees(rig.right_toe_pitch)
+			auto_key := hooks.motion_is_auto_key_armed()
+			right_toe_deg := _toe_auto_key_deg if (_toe_auto_key_side == 2 && auto_key) else linalg.to_degrees(rig.right_toe_pitch)
 			changed_r_toe := im.SliderFloat("R Toe Pitch", &right_toe_deg, -45.0, 70.0, "%.1f°")
-			_begin_slider_undo(rig, "Adjust Right Toe Pitch")
-			if changed_r_toe {
+			if im.IsItemActivated() && auto_key {
+				_toe_auto_key_side = 2
+				_toe_auto_key_deg = right_toe_deg
+			}
+			_begin_slider_undo(rig, "Adjust Right Toe Pitch", canonical_keyable = true)
+			if changed_r_toe || (_toe_auto_key_side == 2 && auto_key) {
+				if auto_key do _toe_auto_key_deg = right_toe_deg
 				rig.right_toe_pitch = linalg.to_radians(right_toe_deg)
-				_activate_rig_and_solver(rig)
-				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+				if !auto_key {
+					_activate_rig_and_solver(rig)
+					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+				} else if w_ik := engine.ctx_world(); w_ik != nil {
+					if bones := crig.control_rig_ensure_bones(rig); bones != nil && bones.bound {
+						crig.humanoid_ik_solve(bones, rig.owner, rig, 85.0, 0.5)
+						crig.invalidate_character_smr_palettes(w_ik, rig.owner)
+						if _, adm_ik := engine.transform_get_comp(rig.owner, crig.ArmatureDeformedMesh); adm_ik != nil {
+							adm_ik.posed_frame = max(u64)
+						}
+					}
+				}
+			}
+			if im.IsItemDeactivated() {
+				if _toe_auto_key_side == 2 {
+					if auto_key && im.IsItemDeactivatedAfterEdit() {
+						rig.right_toe_pitch = linalg.to_radians(_toe_auto_key_deg)
+						_ = auto_key_rig_controls(rig, {.Right_Toe}, include_pos = false, include_rot = true)
+					}
+					_toe_auto_key_side = 0
+				}
 			}
 			_end_slider_undo()
 			widgets.tooltip("Ball of foot / toe roll hinge angle along foot Right axis (also rotatable in 3D via R_Toe)")
@@ -1255,31 +1430,29 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 			im.TextColored(pal.status_warning, "Hand Relative / Weapon Posture")
 			hand_rel := primary_rc.relative_rotation
 			euler := engine.quat_to_euler_xyz(hand_rel)
-			changed_h := false
-
-			hx := im.SliderFloat("Wrist Pitch", &euler.x, -180.0, 180.0, "%.1f°")
-			_begin_slider_undo(rig, "Adjust Hand Relative Pitch")
-			if hx do changed_h = true
-			_end_slider_undo()
-
-			hy := im.SliderFloat("Wrist Yaw", &euler.y, -180.0, 180.0, "%.1f°")
-			_begin_slider_undo(rig, "Adjust Hand Relative Yaw")
-			if hy do changed_h = true
-			_end_slider_undo()
-
-			hz := im.SliderFloat("Wrist Roll", &euler.z, -180.0, 180.0, "%.1f°")
-			_begin_slider_undo(rig, "Adjust Hand Relative Roll")
-			if hz do changed_h = true
-			_end_slider_undo()
-
-			if changed_h {
-				new_q := engine.quat_from_euler_xyz(euler.x, euler.y, euler.z)
+			apply_hand_euler :: proc(rig: ^crig.ControlRig, e: [3]f32) {
+				new_q := engine.quat_from_euler_xyz(e.x, e.y, e.z)
 				_for_each_selected_rig_control(rig, proc(c: ^crig.Rig_Control, val: rawptr) {
 					c.relative_rotation = (cast(^[4]f32)val)^
 				}, &new_q)
 				_activate_rig_and_solver(rig)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
+
+			hx := im.SliderFloat("Wrist Pitch", &euler.x, -180.0, 180.0, "%.1f°")
+			_begin_slider_undo(rig, "Adjust Hand Relative Pitch")
+			if hx do apply_hand_euler(rig, euler)
+			_end_slider_undo()
+
+			hy := im.SliderFloat("Wrist Yaw", &euler.y, -180.0, 180.0, "%.1f°")
+			_begin_slider_undo(rig, "Adjust Hand Relative Yaw")
+			if hy do apply_hand_euler(rig, euler)
+			_end_slider_undo()
+
+			hz := im.SliderFloat("Wrist Roll", &euler.z, -180.0, 180.0, "%.1f°")
+			_begin_slider_undo(rig, "Adjust Hand Relative Roll")
+			if hz do apply_hand_euler(rig, euler)
+			_end_slider_undo()
 			widgets.tooltip("Relaxed local hand offset (e.g. holding hammer/rifle, relaxed posture while running)")
 		}
 		im.PopItemWidth()
@@ -1289,6 +1462,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 		// H. Pose Symmetry Row
 		im.TextDisabled("POSE SYMMETRY")
 		if im.SmallButton("Mirror L -> R") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Mirror Rig Pose L -> R")
 			_mirror_rig_pose(rig, .Left_To_Right)
@@ -1298,6 +1472,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 		}
 		im.SameLine(0, 4 * ui_s)
 		if im.SmallButton("Mirror R -> L") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Mirror Rig Pose R -> L")
 			_mirror_rig_pose(rig, .Right_To_Left)
@@ -1307,6 +1482,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 		}
 		im.SameLine(0, 4 * ui_s)
 		if im.SmallButton("Flip L <-> R") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Flip Rig Pose L <-> R")
 			_mirror_rig_pose(rig, .Swap_Left_Right)
@@ -1319,6 +1495,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 
 		// I. Reset & Deselect Action Buttons
 		if im.Button(fmt.ctprintf("%s Reset Pos", icons.ICON_MD_REFRESH)) {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Reset Rig Control Position")
 			_reset_selected_positions(rig)
@@ -1330,6 +1507,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 
 		im.SameLine(0, 4 * ui_s)
 		if im.Button("Reset Rot") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Reset Rig Control Rotation")
 			_reset_selected_rotations(rig)
@@ -1341,6 +1519,7 @@ draw_rig_control_inspector_floating :: proc(rig: ^crig.ControlRig) {
 
 		im.SameLine(0, 4 * ui_s)
 		if im.Button("Reset Both") {
+			hooks.motion_notify_rig_edited()
 			owned, _ := engine.transform_get_comp(rig.owner, crig.ControlRig)
 			sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Reset Rig Control Pos & Rot")
 			_reset_selected_positions(rig)
@@ -1477,7 +1656,7 @@ _reset_selected_rotations :: proc(rig: ^crig.ControlRig) {
 
 @(private = "file")
 _attach_capsule_to_bone :: proc(bone_h: engine.Transform_Handle) {
-	crig.smart_collider_add_bone_auto(bone_h)
+	smart_collider_add_bone_auto(bone_h)
 }
 
 @(private = "file")
@@ -1546,32 +1725,75 @@ _mirror_bone_collider :: proc(bone_h: engine.Transform_Handle, adm: ^crig.Armatu
 	if w == nil do return false
 
 	// Clean out any existing colliders on opposite bone
-	crig.smart_collider_remove_from_bone(opp_h)
+	smart_collider_remove_from_bone(opp_h)
 
 	_, cap := engine.transform_get_comp(bone_h, physics3d.CapsuleCollider)
 	_, box := engine.transform_get_comp(bone_h, physics3d.BoxCollider)
 	_, sph := engine.transform_get_comp(bone_h, physics3d.SphereCollider)
 
+	actor_h := engine.Transform_Handle(adm.owner) if adm != nil else engine.Transform_Handle{}
+	actor_tw := engine.transform_world(actor_h) if actor_h != {} else engine.Transform_World{rotation = engine.QUAT_IDENTITY, scale = {1, 1, 1}}
+	bone_tw := engine.transform_world(bone_h)
+	opp_tw  := engine.transform_world(opp_h)
+	actor_m := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
+	bone_m  := engine.trs_matrix(bone_tw.position, bone_tw.rotation, bone_tw.scale)
+	opp_m   := engine.trs_matrix(opp_tw.position, opp_tw.rotation, opp_tw.scale)
+	has_frames := actor_h != {} && abs(linalg.determinant(actor_m)) > 1e-12 && abs(linalg.determinant(opp_m)) > 1e-12
+	inv_actor_m := linalg.inverse(actor_m) if has_frames else linalg.MATRIX4F32_IDENTITY
+	inv_opp_m   := linalg.inverse(opp_m) if has_frames else linalg.MATRIX4F32_IDENTITY
+	q_actor := crig.safe_quat_native(engine.quat_to_native(actor_tw.rotation))
+	q_bone  := crig.safe_quat_native(engine.quat_to_native(bone_tw.rotation))
+	q_opp   := crig.safe_quat_native(engine.quat_to_native(opp_tw.rotation))
+
+	mirror_center :: proc(
+		c: [3]f32,
+		has_frames: bool,
+		actor_m, inv_actor_m, bone_m, inv_opp_m: matrix[4, 4]f32,
+	) -> [3]f32 {
+		if !has_frames do return {-c.x, c.y, c.z}
+		cw := (bone_m * [4]f32{c.x, c.y, c.z, 1.0}).xyz
+		ca := (inv_actor_m * [4]f32{cw.x, cw.y, cw.z, 1.0}).xyz
+		cmw := (actor_m * [4]f32{-ca.x, ca.y, ca.z, 1.0}).xyz
+		return (inv_opp_m * [4]f32{cmw.x, cmw.y, cmw.z, 1.0}).xyz
+	}
+
+	mirror_col_rot :: proc(
+		rot: [4]f32,
+		has_frames: bool,
+		q_actor, q_bone, q_opp: quaternion128,
+	) -> [4]f32 {
+		q_col := crig.safe_quat_native(engine.quat_to_native(rot if rot != {} else engine.QUAT_IDENTITY))
+		if !has_frames {
+			return _mirror_quat_x(engine.quat_from_native(q_col))
+		}
+		q_a := crig.safe_quat_native(linalg.quaternion_inverse(q_actor) * (q_bone * q_col))
+		q_a_mir := crig.safe_quat_native(quaternion(x = q_a.x, y = -q_a.y, z = -q_a.z, w = q_a.w))
+		q_local := crig.safe_quat_native(linalg.quaternion_inverse(q_opp) * (q_actor * q_a_mir))
+		res := engine.quat_from_native(q_local)
+		if abs(res.x) < 1e-5 && abs(res.y) < 1e-5 && abs(res.z) < 1e-5 {
+			return engine.QUAT_IDENTITY
+		}
+		return res
+	}
+
+	s_ratio_v := [3]f32{
+		max(abs(bone_tw.scale.x), f32(1e-4)) / max(abs(opp_tw.scale.x), f32(1e-4)),
+		max(abs(bone_tw.scale.y), f32(1e-4)) / max(abs(opp_tw.scale.y), f32(1e-4)),
+		max(abs(bone_tw.scale.z), f32(1e-4)) / max(abs(opp_tw.scale.z), f32(1e-4)),
+	}
+	s_ratio_avg := (s_ratio_v.x + s_ratio_v.y + s_ratio_v.z) / 3.0
+
 	if cap != nil {
-		rot := cap.rotation
-		if rot != {} && rot != {0, 0, 0, 1} {
-			euler := engine.quat_to_euler_xyz(rot)
-			mirrored_rot := engine.quat_from_euler_xyz(euler.x, -euler.y, -euler.z)
-			crig.smart_collider_add_capsule(opp_h, cap.radius, cap.height, cap.direction, {-cap.center.x, cap.center.y, cap.center.z}, mirrored_rot)
-		} else {
-			crig.smart_collider_add_capsule(opp_h, cap.radius, cap.height, cap.direction, {-cap.center.x, cap.center.y, cap.center.z})
-		}
+		mir_c := mirror_center(cap.center, has_frames, actor_m, inv_actor_m, bone_m, inv_opp_m)
+		mir_r := mirror_col_rot(cap.rotation, has_frames, q_actor, q_bone, q_opp)
+		smart_collider_add_capsule(opp_h, cap.radius * s_ratio_avg, cap.height * s_ratio_avg, cap.direction, mir_c, mir_r)
 	} else if box != nil {
-		rot := box.rotation
-		if rot != {} && rot != {0, 0, 0, 1} {
-			euler := engine.quat_to_euler_xyz(rot)
-			mirrored_rot := engine.quat_from_euler_xyz(euler.x, -euler.y, -euler.z)
-			crig.smart_collider_add_box(opp_h, box.size, {-box.center.x, box.center.y, box.center.z}, mirrored_rot)
-		} else {
-			crig.smart_collider_add_box(opp_h, box.size, {-box.center.x, box.center.y, box.center.z})
-		}
+		mir_c := mirror_center(box.center, has_frames, actor_m, inv_actor_m, bone_m, inv_opp_m)
+		mir_r := mirror_col_rot(box.rotation, has_frames, q_actor, q_bone, q_opp)
+		smart_collider_add_box(opp_h, box.size * s_ratio_v, mir_c, mir_r)
 	} else if sph != nil {
-		crig.smart_collider_add_sphere(opp_h, sph.radius, {-sph.center.x, sph.center.y, sph.center.z})
+		mir_c := mirror_center(sph.center, has_frames, actor_m, inv_actor_m, bone_m, inv_opp_m)
+		smart_collider_add_sphere(opp_h, sph.radius * s_ratio_avg, mir_c)
 	} else {
 		return false
 	}
@@ -1624,17 +1846,61 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 		// 0. SKELETON MANAGEMENT
 		im.TextDisabled("SKELETON MANAGEMENT")
+		adm_h := _adm_comp_handle(target_owner)
 		if im.Button(fmt.ctprintf("%s Spawn Skeleton Bones", icons.ICON_MD_ACCOUNT_TREE)) {
-			sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(target_owner))}, "Spawn Skeleton Bones")
+			w := engine.ctx_world()
+			existing := make(map[engine.Transform_Handle]bool, 16, context.temp_allocator)
+			old_armatures := make([dynamic]engine.Transform_Handle, 0, 2, context.temp_allocator)
+			if w != nil {
+				if ot := engine.pool_get(&w.transforms, engine.Handle(target_owner)); ot != nil {
+					for ch in ot.children {
+						ch_h := engine.Transform_Handle(ch.handle)
+						if ct := engine.pool_get(&w.transforms, engine.Handle(ch_h)); ct != nil && strings.equal_fold(ct.name, "Armature") {
+							append(&old_armatures, ch_h)
+						} else {
+							existing[ch_h] = true
+						}
+					}
+				}
+			}
+			g := undo.group_begin("Spawn Skeleton Bones")
+			del_cmds := make([dynamic]undo.Delete_Subtree_Command, 0, len(old_armatures), context.temp_allocator)
+			del_handles := make([dynamic]engine.Transform_Handle, 0, len(old_armatures), context.temp_allocator)
+			for arm_h in old_armatures {
+				if cmd, ok := undo.record_delete_pre(arm_h); ok {
+					append(&del_cmds, cmd)
+					append(&del_handles, arm_h)
+				}
+			}
+			sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Spawn Skeleton Bones")
 			crig.armature_deformed_mesh_spawn_skeleton(adm)
 			undo.edit_session_end(&sess)
+			for i in 0 ..< len(del_cmds) {
+				if w != nil && !engine.pool_valid(&w.transforms, engine.Handle(del_handles[i])) {
+					undo.record_commit(&del_cmds[i])
+				} else {
+					undo.record_cleanup(&del_cmds[i])
+				}
+			}
+			if w != nil {
+				if ot := engine.pool_get(&w.transforms, engine.Handle(target_owner)); ot != nil {
+					for ch in ot.children {
+						ch_h := engine.Transform_Handle(ch.handle)
+						if !(ch_h in existing) {
+							undo.record_create(ch_h, target_owner)
+						}
+					}
+				}
+			}
+			undo.group_commit(&g)
+			undo.group_end(&g)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 		widgets.tooltip("Reconstructs the authentic hierarchical bone tree transforms under this character actor.")
 
 		im.SameLine(0, 4)
 		if im.Button(fmt.ctprintf("%s Rebind", icons.ICON_MD_REFRESH)) {
-			sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(target_owner))}, "Rebind Armature")
+			sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Rebind Armature")
 			crig.armature_deformed_mesh_rebind(adm)
 			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -1642,7 +1908,13 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 		widgets.tooltip("Forces GPU dynamic mesh to rebind and re-find all bones in the hierarchy.")
 
 		if im.Button(fmt.ctprintf("%s Reset T-Pose", icons.ICON_MD_REFRESH)) {
-			sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(target_owner))}, "Reset T-Pose")
+			hooks.motion_notify_rig_edited()
+			w := engine.ctx_world()
+			targets := _collect_adm_and_bone_targets(w, adm)
+			if owned_r, _ := engine.transform_get_comp(adm.owner, crig.ControlRig); owned_r.handle != {} {
+				append(&targets, undo.edit_target_whole(owned_r.handle))
+			}
+			sess := undo.edit_session_begin(targets[:], "Reset T-Pose")
 			crig.armature_deformed_mesh_reset_bind_pose(adm)
 			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -1651,7 +1923,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 		im.SameLine(0, 4)
 		if im.Button(fmt.ctprintf("%s Purge Ghost Bones", icons.ICON_MD_DELETE)) {
-			sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(target_owner))}, "Purge Ghost Bones")
+			sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Purge Ghost Bones")
 			crig.armature_clean_ghost_bones(adm)
 			undo.edit_session_end(&sess)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -1660,22 +1932,22 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 		im.Separator()
 		im.TextColoredUnformatted({0.95, 0.72, 0.25, 1.0}, fmt.ctprintf("%s Smart Anatomy Auto-Tools (Ray-Traced)", icons.ICON_MD_TUNE))
-		im.Checkbox("Use Bone Heatmap Bounds##bone_hm_bounds", &crig.smart_rig_async_state.use_heatmap_bounds)
+		im.Checkbox("Use Bone Heatmap Bounds##bone_hm_bounds", &smart_rig_async_state.use_heatmap_bounds)
 		widgets.tooltip("Uses each bone's vertex skin weight heatmap (w >= 0.25) to determine where its collider starts, ends, and centers in volume before ray-tracing.")
-		im.Checkbox("Character Has Breasts", &crig.smart_rig_async_state.has_breasts)
+		im.Checkbox("Character Has Breasts", &smart_rig_async_state.has_breasts)
 		widgets.tooltip("Enable if this character mesh has breasts: flattens the main chest collider baseline to the ribcage and enables breast hill auto-rigging, recursive weight painting, and fitted breast SphereColliders.")
 
-		if crig.smart_rig_async_state.has_breasts {
-			rec_passes := i32(crig.smart_rig_async_state.recursion_passes)
+		if smart_rig_async_state.has_breasts {
+			rec_passes := i32(smart_rig_async_state.recursion_passes)
 			if im.SliderInt("Weight Smooth Passes", &rec_passes, 1, 6) {
-				crig.smart_rig_async_state.recursion_passes = int(rec_passes)
+				smart_rig_async_state.recursion_passes = int(rec_passes)
 			}
 			widgets.tooltip("Number of recursive topological smoothing + hill-apex anchoring passes when auto-painting breast weights.")
-			im.Checkbox("Attach Fitted Breast SphereColliders", &crig.smart_rig_async_state.attach_breast_colls)
+			im.Checkbox("Attach Fitted Breast SphereColliders", &smart_rig_async_state.attach_breast_colls)
 			widgets.tooltip("Attaches fitted SphereColliders to breast_l / breast_r while keeping the main chest collider slim on the flattened ribcage.")
 
 			if im.Button(fmt.ctprintf("%s Auto-Rig & Weight Breasts (Hill Trace)", icons.ICON_MD_TUNE)) {
-				crig.smart_rig_async_start(target_owner, fit_colliders = false, rig_breasts = true)
+				smart_rig_async_start(target_owner, fit_colliders = false, rig_breasts = true)
 			}
 			widgets.tooltip("Virtually flattens the chest baseline via 2D front-to-back line traces, detects the Left & Right breast hills + gravity sag vectors, spawns breast_l & breast_r with SpringBone dynamics, and recursively paints smooth weights.")
 
@@ -1683,18 +1955,18 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 		}
 
 		if im.Button(fmt.ctprintf("%s Full Auto-Rig + Colliders", icons.ICON_MD_CROP_FREE)) {
-			crig.smart_rig_async_start(target_owner, fit_colliders = true, rig_breasts = crig.smart_rig_async_state.has_breasts)
+			smart_rig_async_start(target_owner, fit_colliders = true, rig_breasts = smart_rig_async_state.has_breasts)
 		}
 		widgets.tooltip("Runs the async multi-pass ray-trace pipeline for spine, wrist-to-finger hand OBBs, and floor-planted foot boxes (plus breast hills if 'Character Has Breasts' is checked).")
 
-		if crig.smart_rig_async_state.active {
-			im.ProgressBar(crig.smart_rig_async_state.progress, {-70, 0}, strings.clone_to_cstring(crig.smart_rig_async_state.status_text, context.temp_allocator))
+		if smart_rig_async_state.active {
+			im.ProgressBar(smart_rig_async_state.progress, {-70, 0}, strings.clone_to_cstring(smart_rig_async_state.status_text, context.temp_allocator))
 			im.SameLine(0, 4)
 			if im.SmallButton("Cancel##cancel_async_bones") {
-				crig.smart_rig_async_cancel()
+				smart_rig_async_cancel()
 			}
-		} else if len(crig.smart_rig_async_state.last_summary) > 0 {
-			im.TextColored({0.35, 0.92, 0.55, 1.0}, "%s", strings.clone_to_cstring(crig.smart_rig_async_state.last_summary, context.temp_allocator))
+		} else if len(smart_rig_async_state.last_summary) > 0 {
+			im.TextColored({0.35, 0.92, 0.55, 1.0}, "%s", strings.clone_to_cstring(smart_rig_async_state.last_summary, context.temp_allocator))
 		}
 
 		im.Separator()
@@ -1723,9 +1995,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 						}
 					}
 					if !is_custom {
-						mesh_guid := adm.mesh
-						mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-						base_joints := mok && mesh != nil ? len(mesh.joint_names) : 0
+						base_joints, _ := crig.armature_resolve_base_joint_count(adm)
 						for j in 0 ..< len(adm.joints) {
 							if adm.joints[j] == active_h && j >= base_joints {
 								is_custom = true
@@ -1767,7 +2037,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 						engine.inspector_request_select(j)
 						crig.active_heatmap_bone_h = j
 						crig.active_heatmap_joint_idx = idx
-						adm.posed_frame = 0
+						adm.posed_frame = max(u64)
 						if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 					}
 					if is_sel do im.SetItemDefaultFocus()
@@ -1784,24 +2054,32 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 				im.TextColored({0.25, 0.85, 0.95, 1.0}, "[Custom Bone]")
 			}
 
-			// Bone Rename Tool
+			// Bone Rename Tool (custom bones only — renaming base glTF joints would orphan mesh bindings)
 			if bone_rename_tracked_h != active_h {
 				bone_rename_tracked_h = active_h
 				copy(bone_rename_buf[:], bone_name)
 				bone_rename_buf[min(len(bone_name), len(bone_rename_buf)-1)] = 0
 			}
+			if !is_custom do im.BeginDisabled(true)
 			im.InputText("##rename_b_name", cstring(raw_data(bone_rename_buf[:])), len(bone_rename_buf))
 			im.SameLine(0, 4)
-			if im.Button(fmt.ctprintf("%s Rename", icons.ICON_MD_EDIT)) {
+			if im.Button(fmt.ctprintf("%s Rename", icons.ICON_MD_EDIT)) && is_custom {
 				raw_renamed := strings.string_from_null_terminated_ptr(raw_data(bone_rename_buf[:]), len(bone_rename_buf))
 				cleaned := strings.trim_space(raw_renamed)
 				if len(cleaned) > 0 && cleaned != bone_name {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Rename Bone")
+					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h)), undo.edit_target_whole(adm_h)}, "Rename Bone")
 					crig.armature_rename_bone(adm, active_h, cleaned)
 					undo.edit_session_end(&sess)
 				}
 			}
-			widgets.tooltip("Safely renames this bone transform and synchronizes all custom bone registrations so no ghost bones are created.")
+			if !is_custom {
+				im.EndDisabled()
+				if im.IsItemHovered(im.HoveredFlags_AllowWhenDisabled) {
+					widgets.tooltip("Base mesh skeleton bones cannot be renamed (would break glTF bind mapping); only custom bones can be renamed.")
+				}
+			} else {
+				widgets.tooltip("Safely renames this custom bone transform and synchronizes custom bone registrations.")
+			}
 
 			// Weight stats
 			cnt, max_w, avg_w := crig.armature_get_bone_weight_stats(adm, active_h)
@@ -1809,15 +2087,63 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 			im.TextDisabledUnformatted(fmt.ctprintf("Max Weight: %.2f | Avg: %.2f", max_w, avg_w))
 
 			if im.Button(fmt.ctprintf("%s Reset Orientation", icons.ICON_MD_REFRESH)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Reset Bone Orientation")
+				hooks.motion_notify_rig_edited()
+				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h)), undo.edit_target_whole(adm_h)}, "Reset Bone Orientation")
 				if bt := engine.pool_get(&w.transforms, engine.Handle(active_h)); bt != nil {
-					bt.rotation = {0, 0, 0, 1}
+					rest_q := [4]f32{0, 0, 0, 1}
+					if !is_custom {
+						j_idx := crig.armature_get_bone_joint_index(adm, active_h)
+						if j_idx >= 0 {
+							m_guid := adm.mesh
+							m_part := i32(0)
+							if engine.asset_guid_is_empty(m_guid) {
+								if _, mf := engine.transform_get_comp(adm.owner, engine.MeshFilter); mf != nil && !engine.asset_guid_is_empty(mf.mesh.guid) {
+									m_guid = mf.mesh.guid
+									if mp, pok := engine.mesh_filter_part(mf); pok do m_part = mp
+								}
+							}
+							if !engine.asset_guid_is_empty(m_guid) {
+								if loaded, lok := engine.mesh_load(m_guid, m_part); lok && loaded != nil && j_idx < len(loaded.skeleton.rest_local_rot) {
+									skel := loaded.skeleton
+									rest_q = skel.rest_local_rot[j_idx]
+									// Unfold non-joint wrapper parents (e.g. Mixamo `Armature` 90° X / 0.01x) just like `armature_deformed_mesh_reset_bind_pose`!
+									p_idx := int(skel.parent_indices[j_idx]) if j_idx < len(skel.parent_indices) else -1
+									scene_parent := engine.Transform_Handle(bt.parent.handle)
+									expected_parent := engine.Transform_Handle(adm.owner)
+									if p_idx >= 0 && p_idx < len(adm.joints) {
+										expected_parent = adm.joints[p_idx]
+									}
+									is_folded := (p_idx < 0 && scene_parent != engine.Transform_Handle(adm.owner)) ||
+										(p_idx >= 0 && expected_parent != {} && scene_parent != expected_parent)
+									if is_folded && scene_parent != {} && engine.pool_valid(&w.transforms, engine.Handle(scene_parent)) {
+										chain := make([dynamic]int, 0, 16, context.temp_allocator)
+										cur_j := j_idx
+										for _ in 0 ..< 64 {
+											if cur_j < 0 || cur_j >= len(skel.rest_local_rot) do break
+											append(&chain, cur_j)
+											cur_j = int(skel.parent_indices[cur_j]) if cur_j < len(skel.parent_indices) else -1
+										}
+										actor_tw := engine.transform_world(engine.Transform_Handle(adm.owner))
+										desired_w := engine.trs_matrix(actor_tw.position, actor_tw.rotation, actor_tw.scale)
+										for ci := len(chain) - 1; ci >= 0; ci -= 1 {
+											cj := chain[ci]
+											desired_w = desired_w * engine.trs_matrix(skel.rest_local_pos[cj], skel.rest_local_rot[cj], skel.rest_local_scale[cj])
+										}
+										ptw := engine.transform_world(scene_parent)
+										pw := engine.trs_matrix(ptw.position, ptw.rotation, ptw.scale)
+										if abs(linalg.determinant(pw)) > 1e-15 {
+											_, rest_q, _ = engine.trs_decompose(linalg.matrix4_inverse(pw) * desired_w)
+										}
+									}
+								}
+							}
+						}
+					}
+					bt.rotation = rest_q
+					engine.wg_mark_transform_dirty(engine.Handle(active_h))
 				}
 				undo.edit_session_end(&sess)
-				if is_custom {
-					crig.armature_set_bone_rest_pose(adm, active_h)
-				}
-				adm.posed_frame = 0
+				adm.posed_frame = max(u64)
 				if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true
 			}
 			widgets.tooltip("Resets orientation of this bone back to rest orientation")
@@ -1825,7 +2151,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 			if is_custom {
 				im.SameLine(0, 4)
 				if im.Button(fmt.ctprintf("%s Set as Rest Pose", icons.ICON_MD_CHECK)) {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Set Bone Rest Pose")
+					sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Set Bone Rest Pose")
 					crig.armature_set_bone_rest_pose(adm, active_h)
 					undo.edit_session_end(&sess)
 				}
@@ -1834,7 +2160,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 			if len(adm.custom_joint_names) > 0 {
 				if im.Button(fmt.ctprintf("%s Set All Custom Bones as Rest Pose", icons.ICON_MD_SAVE)) {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Set All Custom Bones Rest Pose")
+					sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Set All Custom Bones Rest Pose")
 					crig.armature_set_all_custom_bones_rest_pose(adm)
 					undo.edit_session_end(&sess)
 				}
@@ -1852,25 +2178,38 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 				cleaned := strings.trim_space(raw_name)
 				if len(cleaned) == 0 do cleaned = fmt.tprintf("%s_child", bone_name)
 
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Add Child Bone")
+				g := undo.group_begin("Add Child Bone")
+				sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Add Child Bone")
 				new_h, ok := crig.armature_add_child_bone(adm, active_h, cleaned, new_bone_offset)
 				undo.edit_session_end(&sess)
 				if ok && new_h != {} {
+					undo.record_create(new_h, active_h)
 					engine.inspector_request_select(new_h)
 					crig.active_heatmap_bone_h = new_h
 					crig.active_heatmap_joint_idx = crig.armature_get_bone_joint_index(adm, new_h)
-					adm.posed_frame = 0
+					adm.posed_frame = max(u64)
+					undo.group_commit(&g)
 				}
+				undo.group_end(&g)
 			}
 			widgets.tooltip("Spawns a new bone as a child of the selected bone, derives exact inverse bind matrix so no mesh popping occurs, and appends to armature joints.")
 
 			if is_custom {
 				im.SameLine(0, 4)
 				if im.Button(fmt.ctprintf("%s Remove Bone", icons.ICON_MD_DELETE)) {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Remove Custom Bone")
-					crig.armature_remove_custom_bone(adm, active_h)
+					g := undo.group_begin("Remove Custom Bone")
+					del_cmd, del_ok := undo.record_delete_pre(active_h)
+					sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Remove Custom Bone")
+					removed := crig.armature_remove_custom_bone(adm, active_h)
 					undo.edit_session_end(&sess)
-					adm.posed_frame = 0
+					if removed && del_ok {
+						undo.record_commit(&del_cmd)
+					} else if del_ok {
+						undo.record_cleanup(&del_cmd)
+					}
+					if removed do undo.group_commit(&g)
+					undo.group_end(&g)
+					adm.posed_frame = max(u64)
 				}
 				widgets.tooltip("Removes this custom bone, restores all stolen skin weights back to parent bone, and cleans up joint entries.")
 			}
@@ -1890,7 +2229,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 					crig.active_heatmap_bone_h = active_h
 					crig.active_heatmap_joint_idx = crig.armature_get_bone_joint_index(adm, active_h)
 				}
-				adm.posed_frame = 0
+				adm.posed_frame = max(u64)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			if h_active do im.PopStyleColor(2)
@@ -1898,13 +2237,13 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 			if crig.show_bone_weights_heatmap || weight_painter.enabled {
 				if im.Checkbox("Unlit Shading (Vibrant Colors)", &crig.heatmap_shading_unlit) {
-					adm.posed_frame = 0
+					adm.posed_frame = max(u64)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				widgets.tooltip("When checked (recommended), renders mesh in 100% emissive flat shading so bone heat colors are vibrant and not darkened by shadows, lighting, or character textures.")
 
 				if im.Checkbox("Mesh Wireframe Overlay", &crig.show_mesh_wireframe) {
-					adm.posed_frame = 0
+					adm.posed_frame = max(u64)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				widgets.tooltip("Displays geometric polygon wireframe of the skinned mesh so you can see exact triangles and vertices being painted.")
@@ -1943,7 +2282,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 					crig.active_heatmap_bone_h = active_h
 					crig.active_heatmap_joint_idx = crig.armature_get_bone_joint_index(adm, active_h)
 				}
-				adm.posed_frame = 0
+				adm.posed_frame = max(u64)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			if paint_active do im.PopStyleColor(2)
@@ -1995,10 +2334,37 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 			im.Separator()
 			if im.Button(fmt.ctprintf("%s Mirror Bone & Weights (L <-> R)", icons.ICON_MD_CONTENT_COPY)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Mirror Bone & Weights")
+				prev_joints := make(map[engine.Transform_Handle]bool, len(adm.joints), context.temp_allocator)
+				prev_sb := make(map[engine.Transform_Handle]bool, len(adm.joints), context.temp_allocator)
+				for j in adm.joints {
+					if j == {} do continue
+					prev_joints[j] = true
+					if _, sb_e := engine.transform_get_comp(j, crig.SpringBone); sb_e != nil do prev_sb[j] = true
+				}
+				g := undo.group_begin("Mirror Bone & Weights")
+				targets := _collect_adm_and_bone_targets(w, adm)
+				sess := undo.edit_session_begin(targets[:], "Mirror Bone & Weights")
 				crig.armature_mirror_bone_and_weights(adm, active_h)
 				undo.edit_session_end(&sess)
-				adm.posed_frame = 0
+				for j in adm.joints {
+					if j == {} || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+					if !(j in prev_joints) {
+						parent_h := target_owner
+						if jt := engine.pool_get(&w.transforms, engine.Handle(j)); jt != nil && jt.parent.handle != {} {
+							parent_h = engine.Transform_Handle(jt.parent.handle)
+						}
+						undo.record_create(j, parent_h)
+					} else if !(j in prev_sb) {
+						if owned_new, sb_new := engine.transform_get_comp(j, crig.SpringBone); sb_new != nil {
+							if idx := _find_comp_index(w, j, owned_new.handle); idx >= 0 {
+								undo.record_add_component(j, owned_new.handle, idx)
+							}
+						}
+					}
+				}
+				undo.group_commit(&g)
+				undo.group_end(&g)
+				crig.armature_mark_skin_dirty(adm)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			widgets.tooltip("Symmetrically copies 1:1 vertex weights and SpringBone settings across the character's sagittal (lateral X) symmetry plane.")
@@ -2007,11 +2373,11 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 			// 4. SECONDARY DYNAMICS (SPRING BONE)
 			im.TextDisabled("SECONDARY DYNAMICS (SPRING BONE)")
-			_, sb := engine.transform_get_comp(active_h, crig.SpringBone)
+			owned_sb, sb := engine.transform_get_comp(active_h, crig.SpringBone)
 			if sb == nil {
 				if im.Button(fmt.ctprintf("%s Add SpringBone Dynamics", icons.ICON_MD_ANIMATION)) {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Add SpringBone")
-					_, raw := engine.transform_add_comp(active_h, .SpringBone)
+					w := engine.ctx_world()
+					owned_new, raw := engine.transform_add_comp(active_h, .SpringBone)
 					if raw != nil {
 						sbc := cast(^crig.SpringBone)raw
 						crig.reset_SpringBone(sbc)
@@ -2021,8 +2387,10 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 						sbc.damping = spring_damping
 						sbc.gravity = {0, spring_gravity_y, 0}
 						sbc.max_angle_deg = spring_max_angle_deg
+						if idx := _find_comp_index(w, active_h, owned_new.handle); idx >= 0 {
+							undo.record_add_component(active_h, owned_new.handle, idx)
+						}
 					}
-					undo.edit_session_end(&sess)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				widgets.tooltip("Attaches physical particle-tip spring dynamics to this bone for realistic jiggle and inertia.")
@@ -2031,7 +2399,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 				stiff := sb.stiffness
 				changed_stiff := im.SliderFloat("Stiffness", &stiff, 1.0, 150.0, "%.1f")
-				_begin_slider_undo_bone(active_h, "Adjust Spring Stiffness")
+				_begin_slider_undo_comp(owned_sb.handle, "Adjust Spring Stiffness")
 				if changed_stiff {
 					sb.stiffness = stiff
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -2040,7 +2408,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 				damp := sb.damping
 				changed_damp := im.SliderFloat("Damping", &damp, 0.05, 1.0, "%.2f")
-				_begin_slider_undo_bone(active_h, "Adjust Spring Damping")
+				_begin_slider_undo_comp(owned_sb.handle, "Adjust Spring Damping")
 				if changed_damp {
 					sb.damping = damp
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -2049,7 +2417,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 				cone_deg := sb.max_angle_deg
 				changed_cone := im.SliderFloat("Max Cone Angle", &cone_deg, 5.0, 45.0, "%.1f°")
-				_begin_slider_undo_bone(active_h, "Adjust Spring Safety Cone")
+				_begin_slider_undo_comp(owned_sb.handle, "Adjust Spring Safety Cone")
 				if changed_cone {
 					sb.max_angle_deg = cone_deg
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -2058,7 +2426,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 				grav_y := sb.gravity.y
 				changed_grav := im.SliderFloat("Gravity Y", &grav_y, -20.0, 10.0, "%.1f m/s²")
-				_begin_slider_undo_bone(active_h, "Adjust Spring Gravity")
+				_begin_slider_undo_comp(owned_sb.handle, "Adjust Spring Gravity")
 				if changed_grav {
 					sb.gravity.y = grav_y
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -2067,7 +2435,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 
 				bl := sb.bone_length
 				changed_bl := im.SliderFloat("Bone Length", &bl, 0.02, 0.40, "%.3f m")
-				_begin_slider_undo_bone(active_h, "Adjust Spring Bone Length")
+				_begin_slider_undo_comp(owned_sb.handle, "Adjust Spring Bone Length")
 				if changed_bl {
 					sb.bone_length = max(0.01, bl)
 					sb.initialized = false
@@ -2076,10 +2444,7 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 				_end_slider_undo_bone()
 
 				if im.Button(fmt.ctprintf("%s Remove SpringBone", icons.ICON_MD_DELETE)) {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Remove SpringBone")
-					owned, sb_comp := engine.transform_get_comp(active_h, crig.SpringBone)
-					if sb_comp != nil do engine.transform_remove_comp(active_h, owned.handle)
-					undo.edit_session_end(&sess)
+					if sb != nil do undo.record_remove_component(active_h, owned_sb.handle)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				widgets.tooltip("Removes spring physics simulation from this bone.")
@@ -2095,40 +2460,58 @@ _draw_bones_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm: ^cr
 		nested_inst := engine.scene_find_nested_scene_for_host(cur_scene, target_owner) if cur_scene != nil else nil
 		if nested_inst != nil {
 			ov_entries := engine.nested_scene_list_overrides(cur_scene, nested_inst)
+			prefab_path := ""
 			prefab_name := "Prefab"
 			if p, pok := engine.asset_db_get_path(uuid.Identifier(nested_inst.source_prefab)); pok {
+				prefab_path = p
 				prefab_name = filepath.base(p)
 			}
+			prefab_readonly := engine.has_active_project() && prefab_path != "" && engine.path_is_readonly_engine_asset(prefab_path)
+			playing_now := engine.application_is_playing()
 			im.TextColoredUnformatted({0.20, 0.85, 0.95, 1.0}, fmt.ctprintf("Prefab: %s (%d Overrides)", prefab_name, len(ov_entries)))
 			if len(ov_entries) > 0 {
-				if im.Button(fmt.ctprintf("%s Save Overrides to Prefab", icons.ICON_MD_SAVE)) {
+				im.BeginDisabled(prefab_readonly || playing_now)
+				if im.Button(fmt.ctprintf("%s Save Overrides to Prefab", icons.ICON_MD_SAVE)) && !prefab_readonly && !playing_now {
 					undo.apply_to_prefab(cur_scene, target_owner, nested_inst.source_prefab, ov_entries, nil)
 					if cur_scene != nil do cur_scene.dirty = true
 				}
-				widgets.tooltip("Applies all bone additions, skin weight edits, and collider changes back into the source prefab file.")
+				im.EndDisabled()
+				if prefab_readonly {
+					widgets.tooltip("Read-only engine prefab cannot be overwritten while a user project is open.")
+				} else if playing_now {
+					widgets.tooltip("Stop Play Mode before applying overrides back to the prefab asset.")
+				} else {
+					widgets.tooltip("Applies all bone additions, skin weight edits, and collider changes back into the source prefab file.")
+				}
 
 				im.SameLine(0, 4)
-				if im.Button(fmt.ctprintf("%s Revert Overrides", icons.ICON_MD_REFRESH)) {
+				im.BeginDisabled(playing_now)
+				if im.Button(fmt.ctprintf("%s Revert Overrides", icons.ICON_MD_REFRESH)) && !playing_now {
+					targets := _collect_adm_and_bone_targets(w, adm)
+					sess := undo.edit_session_begin(targets[:], "Revert Prefab Overrides")
 					for e in ov_entries {
 						engine.nested_scene_revert_override(cur_scene, nested_inst, e.target, e.property_path)
 					}
-					adm.posed_frame = 0
+					undo.edit_session_end(&sess)
+					adm.posed_frame = max(u64)
 					if cur_scene != nil do cur_scene.dirty = true
 				}
-				widgets.tooltip("Reverts all modifications back to the clean prefab state.")
+				im.EndDisabled()
+				widgets.tooltip(playing_now ? "Stop Play Mode before reverting prefab overrides." : "Reverts all modifications back to the clean prefab state.")
 			} else {
 				im.TextDisabled("All overrides saved and up-to-date with Prefab.")
 			}
 		} else {
 			im.TextDisabled("Actor: Scene Standalone Instance")
 			if im.Button(fmt.ctprintf("%s Bake Mesh Rest Pose", icons.ICON_MD_SAVE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Bake Mesh Rest Pose")
+				sess := undo.edit_session_begin({undo.edit_target_whole(adm_h)}, "Bake Mesh Rest Pose")
+				crig.armature_set_all_custom_bones_rest_pose(adm)
 				crig.armature_deformed_mesh_rebind(adm)
 				undo.edit_session_end(&sess)
-				adm.posed_frame = 0
+				adm.posed_frame = max(u64)
 				if cur_scene != nil do cur_scene.dirty = true
 			}
-			widgets.tooltip("Bakes current joint transforms into authentic bind matrices so current pose becomes the rest T-pose.")
+			widgets.tooltip("Bakes current custom bone transforms into inverse bind matrices and rebinds the armature.")
 		}
 		// 5. SKELETON EDITS & PRESETS (FILE SAVE / LOAD / DELETE)
 		im.Separator()
@@ -2147,9 +2530,19 @@ skeleton_preset_name_buf: [64]u8
 @(private = "file")
 selected_skel_file_idx:   int = -1
 @(private = "file")
-skeleton_status_msg:      string = ""
+skeleton_status_buf:      [256]u8
 @(private = "file")
 skeleton_status_is_err:   bool = false
+
+@(private = "file")
+_set_skeleton_status :: proc(msg: string, is_err: bool) {
+	n := min(len(msg), len(skeleton_status_buf) - 1)
+	if n > 0 {
+		copy(skeleton_status_buf[:n], msg[:n])
+	}
+	skeleton_status_buf[n] = 0
+	skeleton_status_is_err = is_err
+}
 
 @(private = "file")
 cached_skel_files:       [dynamic]string
@@ -2201,17 +2594,14 @@ _draw_skeleton_edits_file_ui :: proc(target_owner: engine.Transform_Handle, adm:
 
 	if im.Button(fmt.ctprintf("%s Save Skeleton Edits to File", icons.ICON_MD_SAVE)) {
 		if len(cleaned_buf_name) == 0 {
-			skeleton_status_msg = "Error: File name cannot be empty."
-			skeleton_status_is_err = true
+			_set_skeleton_status("Error: File name cannot be empty.", true)
 		} else {
 			path, count, ok := skeleton_edits_save_to_file(adm, cleaned_buf_name)
 			if ok {
-				skeleton_status_msg = fmt.tprintf("Saved %d bones to %s", count, path)
-				skeleton_status_is_err = false
+				_set_skeleton_status(fmt.tprintf("Saved %d bones to %s", count, path), false)
 				_refresh_skel_files_cache()
 			} else {
-				skeleton_status_msg = "Failed to save skeleton edits file."
-				skeleton_status_is_err = true
+				_set_skeleton_status("Failed to save skeleton edits file.", true)
 			}
 		}
 	}
@@ -2245,46 +2635,111 @@ _draw_skeleton_edits_file_ui :: proc(target_owner: engine.Transform_Handle, adm:
 		im.SameLine(0, 4)
 		if im.SmallButton(fmt.ctprintf("%s##RefreshPresets", icons.ICON_MD_REFRESH)) {
 			_refresh_skel_files_cache()
+			files = cached_skel_files[:]
 		}
 		widgets.tooltip("Scan assets/skeleton_edits/ for newly added or renamed files")
 
-		selected_preset := files[selected_skel_file_idx]
-
-		if im.Button(fmt.ctprintf("%s Load Selected Preset", icons.ICON_MD_FOLDER_OPEN)) {
-			sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(adm.owner))}, "Load Skeleton Edits")
-			b_cnt, c_cnt, ok := skeleton_edits_load_from_file(adm, selected_preset)
-			undo.edit_session_end(&sess)
-			if ok {
-				skeleton_status_msg = fmt.tprintf("Loaded %d bones (%d custom) from %s.mhskel", b_cnt, c_cnt, selected_preset)
-				skeleton_status_is_err = false
-			} else {
-				skeleton_status_msg = fmt.tprintf("Failed to load %s.mhskel", selected_preset)
-				skeleton_status_is_err = true
+		if len(files) > 0 {
+			if selected_skel_file_idx < 0 || selected_skel_file_idx >= len(files) {
+				selected_skel_file_idx = 0
 			}
-		}
-		widgets.tooltip("Loads bone transforms, custom bones, and skin weights from assets/skeleton_edits/<name>.mhskel and updates rest pose.")
+			selected_preset := files[selected_skel_file_idx]
 
-		im.SameLine(0, 4)
-		if im.Button(fmt.ctprintf("%s Delete File", icons.ICON_MD_DELETE)) {
-			if skeleton_edits_delete_file(selected_preset) {
-				skeleton_status_msg = fmt.tprintf("Deleted %s.mhskel", selected_preset)
-				skeleton_status_is_err = false
-				_refresh_skel_files_cache()
-				if selected_skel_file_idx >= len(cached_skel_files) - 1 {
-					selected_skel_file_idx = max(0, len(cached_skel_files) - 2)
+			if im.Button(fmt.ctprintf("%s Load Selected Preset", icons.ICON_MD_FOLDER_OPEN)) {
+				w := engine.ctx_world()
+				prev_joints := make(map[engine.Transform_Handle]bool, len(adm.joints), context.temp_allocator)
+				prev_sb := make(map[engine.Transform_Handle]bool, len(adm.joints), context.temp_allocator)
+				for j in adm.joints {
+					if j == {} do continue
+					prev_joints[j] = true
+					if _, sb_e := engine.transform_get_comp(j, crig.SpringBone); sb_e != nil do prev_sb[j] = true
 				}
+				g := undo.group_begin("Load Skeleton Edits")
+				targets := _collect_adm_and_bone_targets(w, adm)
+				for j in adm.joints {
+					if j == {} do continue
+					if owned_sb, sb_e := engine.transform_get_comp(j, crig.SpringBone); sb_e != nil {
+						append(&targets, undo.edit_target_whole(owned_sb.handle))
+					}
+				}
+				sess := undo.edit_session_begin(targets[:], "Load Skeleton Edits")
+				b_cnt, c_cnt, ok := skeleton_edits_load_from_file(adm, selected_preset)
+				undo.edit_session_end(&sess)
+				if w != nil {
+					for j in adm.joints {
+						if j == {} || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+						if !(j in prev_joints) {
+							parent_h := target_owner
+							if jt := engine.pool_get(&w.transforms, engine.Handle(j)); jt != nil && jt.parent.handle != {} {
+								parent_h = engine.Transform_Handle(jt.parent.handle)
+							}
+							undo.record_create(j, parent_h)
+						} else if !(j in prev_sb) {
+							if owned_new, sb_new := engine.transform_get_comp(j, crig.SpringBone); sb_new != nil {
+								if idx := _find_comp_index(w, j, owned_new.handle); idx >= 0 {
+									undo.record_add_component(j, owned_new.handle, idx)
+								}
+							}
+						}
+					}
+				}
+				if ok do undo.group_commit(&g)
+				undo.group_end(&g)
+				if ok {
+					_set_skeleton_status(fmt.tprintf("Loaded %d bones (%d custom) from %s.mhskel", b_cnt, c_cnt, selected_preset), false)
+				} else {
+					_set_skeleton_status(fmt.tprintf("Failed to load %s.mhskel", selected_preset), true)
+				}
+			}
+			widgets.tooltip("Loads bone transforms, custom bones, and skin weights from assets/skeleton_edits/<name>.mhskel and updates rest pose.")
+
+			im.SameLine(0, 4)
+			@(static) confirm_delete_idx: int = -1
+			if confirm_delete_idx != selected_skel_file_idx {
+				if im.Button(fmt.ctprintf("%s Delete File", icons.ICON_MD_DELETE)) {
+					confirm_delete_idx = selected_skel_file_idx
+				}
+				widgets.tooltip("Deletes the selected .mhskel preset file (click again to confirm).")
 			} else {
-				skeleton_status_msg = fmt.tprintf("Failed to delete %s.mhskel", selected_preset)
-				skeleton_status_is_err = true
+				im.PushStyleColorImVec4(.Button, {0.72, 0.18, 0.18, 0.96})
+				if im.Button("Confirm Delete?") {
+					confirm_delete_idx = -1
+					if skeleton_edits_delete_file(selected_preset) {
+						_set_skeleton_status(fmt.tprintf("Deleted %s.mhskel", selected_preset), false)
+						_refresh_skel_files_cache()
+						if len(cached_skel_files) == 0 {
+							selected_skel_file_idx = 0
+						} else if selected_skel_file_idx >= len(cached_skel_files) {
+							selected_skel_file_idx = len(cached_skel_files) - 1
+						}
+					} else {
+						_set_skeleton_status(fmt.tprintf("Failed to delete %s.mhskel", selected_preset), true)
+					}
+				}
+				im.PopStyleColor(1)
+				im.SameLine(0, 4)
+				if im.SmallButton("Cancel##CancelDelSkel") {
+					confirm_delete_idx = -1
+				}
 			}
 		}
-		widgets.tooltip("Permanently deletes the selected .mhskel preset file from assets/skeleton_edits/.")
 	}
 
-	if len(skeleton_status_msg) > 0 {
+	if skeleton_status_buf[0] != 0 {
 		col := [4]f32{0.95, 0.35, 0.35, 1.0} if skeleton_status_is_err else [4]f32{0.30, 0.90, 0.40, 1.0}
-		im.TextColoredUnformatted(col, fmt.ctprintf("%s", skeleton_status_msg))
+		im.TextColoredUnformatted(col, cstring(&skeleton_status_buf[0]))
 	}
+}
+
+@(phase={key=Shutdown, mode=Editor})
+_control_rig_overlay_shutdown :: proc() {
+	prev := context.allocator
+	context.allocator = runtime.default_allocator()
+	defer context.allocator = prev
+	for s in cached_skel_files do delete(s)
+	delete(cached_skel_files)
+	cached_skel_files = nil
+	cached_skel_files_valid = false
 }
 
 @(private = "file")
@@ -2337,48 +2792,64 @@ _draw_colliders_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 
 		// 1. GLOBAL RIG TOOLS
 		im.TextDisabled("GLOBAL RAY-TRACED RIG TOOLS")
-		mp_cnt := i32(crig.smart_rig_async_state.multipass_count)
+		mp_cnt := i32(smart_rig_async_state.multipass_count)
 		if im.SliderInt("Ray-Trace Passes", &mp_cnt, 1, 4) {
-			crig.smart_rig_async_state.multipass_count = int(mp_cnt)
+			smart_rig_async_state.multipass_count = int(mp_cnt)
 		}
 		widgets.tooltip("Number of multi-pass cross-section & OBB ray-trace slices per bone (higher = tighter fit on complex meshes).")
 
-		im.Checkbox("Use Bone Heatmap Bounds##coll_hm_bounds", &crig.smart_rig_async_state.use_heatmap_bounds)
+		im.Checkbox("Use Bone Heatmap Bounds##coll_hm_bounds", &smart_rig_async_state.use_heatmap_bounds)
 		widgets.tooltip("Uses each bone's vertex skin weight heatmap (w >= 0.25) to determine where its collider starts, ends, and centers in volume before ray-tracing.")
 
-		im.Checkbox("Character Has Breasts##coll_has_breasts", &crig.smart_rig_async_state.has_breasts)
+		im.Checkbox("Character Has Breasts##coll_has_breasts", &smart_rig_async_state.has_breasts)
 		widgets.tooltip("When checked: flattens the main chest collider to the ribcage baseline (so it doesn't oversize over the breasts) and fits dedicated SphereColliders to breast_l / breast_r.")
 
 		if im.Button(fmt.ctprintf("%s Auto-Fit All (Async Ray-Trace)", icons.ICON_MD_REFRESH)) {
-			crig.smart_rig_async_start(target_owner, fit_colliders = true, rig_breasts = crig.smart_rig_async_state.has_breasts)
+			smart_rig_async_start(target_owner, fit_colliders = true, rig_breasts = smart_rig_async_state.has_breasts)
 		}
 		widgets.tooltip("Asynchronously traces spine segments, wrist-to-fingertip hand OBBs, and floor-planted foot boxes (plus flattened ribcage & breast SphereColliders if 'Character Has Breasts' is checked).")
 
 		im.SameLine(0, 4)
 		if im.Button(fmt.ctprintf("%s Clear All", icons.ICON_MD_DELETE)) {
-			sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(target_owner))}, "Clear All Colliders")
-			crig.smart_collider_remove_humanoid(target_owner)
-			undo.edit_session_end(&sess)
+			w_clr := engine.ctx_world()
+			g := undo.group_begin("Clear All Colliders")
+			all_bones := _smart_rig_collect_char_bones(w_clr, target_owner, adm)
+			for j in all_bones {
+				if j != {} do _remove_bone_colliders_with_undo(j)
+			}
+			bones_clr: crig.Humanoid_Bones
+			crig.skeleton_bind_humanoid(&bones_clr, target_owner)
+			for hb in ([?]engine.Transform_Handle{
+				bones_clr.pelvis, bones_clr.spine, bones_clr.chest, bones_clr.head,
+				bones_clr.left_upperarm, bones_clr.left_lowerarm, bones_clr.left_hand,
+				bones_clr.right_upperarm, bones_clr.right_lowerarm, bones_clr.right_hand,
+				bones_clr.left_thigh, bones_clr.left_calf, bones_clr.left_foot,
+				bones_clr.right_thigh, bones_clr.right_calf, bones_clr.right_foot,
+			}) {
+				if hb != {} do _remove_bone_colliders_with_undo(hb)
+			}
+			undo.group_commit(&g)
+			undo.group_end(&g)
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 		}
 		widgets.tooltip("Removes all collider components across all bones of this character.")
 
-		if crig.smart_rig_async_state.has_breasts {
+		if smart_rig_async_state.has_breasts {
 			if im.Button(fmt.ctprintf("%s Auto-Rig Breasts + Colliders (Hill Trace)", icons.ICON_MD_TUNE)) {
-				crig.smart_rig_async_state.attach_breast_colls = true
-				crig.smart_rig_async_start(target_owner, fit_colliders = false, rig_breasts = true)
+				smart_rig_async_state.attach_breast_colls = true
+				smart_rig_async_start(target_owner, fit_colliders = false, rig_breasts = true)
 			}
 			widgets.tooltip("Cuts a virtual flat chest baseline via line traces to detect breast hills, spawns breast_l/breast_r + SpringBone + fitted SphereColliders, and refits the chest collider to the ribcage.")
 		}
 
-		if crig.smart_rig_async_state.active {
-			im.ProgressBar(crig.smart_rig_async_state.progress, {-70, 0}, strings.clone_to_cstring(crig.smart_rig_async_state.status_text, context.temp_allocator))
+		if smart_rig_async_state.active {
+			im.ProgressBar(smart_rig_async_state.progress, {-70, 0}, strings.clone_to_cstring(smart_rig_async_state.status_text, context.temp_allocator))
 			im.SameLine(0, 4)
 			if im.SmallButton("Cancel##cancel_async_colls") {
-				crig.smart_rig_async_cancel()
+				smart_rig_async_cancel()
 			}
-		} else if len(crig.smart_rig_async_state.last_summary) > 0 {
-			im.TextColored({0.35, 0.92, 0.55, 1.0}, "%s", strings.clone_to_cstring(crig.smart_rig_async_state.last_summary, context.temp_allocator))
+		} else if len(smart_rig_async_state.last_summary) > 0 {
+			im.TextColored({0.35, 0.92, 0.55, 1.0}, "%s", strings.clone_to_cstring(smart_rig_async_state.last_summary, context.temp_allocator))
 		}
 
 		im.Separator()
@@ -2390,19 +2861,85 @@ _draw_colliders_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 
 		im.PushStyleColorImVec4(.Button, {0.68, 0.22, 0.20, 0.96})
 		if im.Button(fmt.ctprintf("%s Build Ghoul CSG Colliders (All Bones)", icons.ICON_MD_WIDGETS)) {
-			built := crig.smart_collider_build_ghoul_csg_humanoid(target_owner, ghoul_tight_hm)
-			crig.smart_rig_async_state.last_summary = fmt.aprintf("Built %d Ghoul CSG Limb Volumes!", built)
+			w := engine.ctx_world()
+			all_bones := _smart_rig_collect_char_bones(w, target_owner, adm)
+			prev_vols := make(map[engine.Transform_Handle]bool, len(all_bones), context.temp_allocator)
+			targets := make([dynamic]undo.Edit_Target, 0, len(all_bones) * 2 + 1, context.temp_allocator)
+			if adm_h := _adm_comp_handle(target_owner); adm_h != {} do append(&targets, undo.edit_target_whole(adm_h))
+			for j in all_bones {
+				if j == {} || w == nil || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+				if ov, v := engine.transform_get_comp(j, cad_csg.CSGVolume); v != nil {
+					prev_vols[j] = true
+					append(&targets, undo.edit_target_whole(ov.handle))
+				}
+				if oc, c := engine.transform_get_comp(j, physics3d.CapsuleCollider); c != nil do append(&targets, undo.edit_target_whole(oc.handle))
+				if ob, b := engine.transform_get_comp(j, physics3d.BoxCollider);     b != nil do append(&targets, undo.edit_target_whole(ob.handle))
+				if os, sp := engine.transform_get_comp(j, physics3d.SphereCollider); sp != nil do append(&targets, undo.edit_target_whole(os.handle))
+			}
+			g := undo.group_begin("Build Ghoul CSG Colliders")
+			sess := undo.edit_session_begin(targets[:], "Build Ghoul CSG Colliders")
+			built := smart_collider_build_ghoul_csg_humanoid(target_owner, ghoul_tight_hm)
+			undo.edit_session_end(&sess)
+			if w != nil {
+				for j in all_bones {
+					if j == {} || (j in prev_vols) || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+					if ov, v := engine.transform_get_comp(j, cad_csg.CSGVolume); v != nil {
+						if idx := _find_comp_index(w, j, ov.handle); idx >= 0 {
+							undo.record_add_component(j, ov.handle, idx)
+						}
+					}
+				}
+			}
+			undo.group_commit(&g)
+			undo.group_end(&g)
+			smart_rig_async_state.last_summary = fmt.bprintf(smart_rig_async_state.last_summary_buf[:], "Built %d Ghoul CSG Limb Volumes!", built)
 		}
 		im.PopStyleColor(1)
 		widgets.tooltip("Converts all bone colliders on this character into destructible Ghoul CSGVolumes (keeps your Capsule/Box/Sphere colliders intact!). Shoot/blast limbs with the Geo-Mod Blast Tool or test below.")
 
 		if im.SmallButton("Heal All Wounds") {
-			_ = crig.smart_collider_reset_ghoul_wounds(target_owner)
+			w := engine.ctx_world()
+			all_bones := _smart_rig_collect_char_bones(w, target_owner, adm)
+			targets := make([dynamic]undo.Edit_Target, 0, len(all_bones) + 1, context.temp_allocator)
+			if adm_h := _adm_comp_handle(target_owner); adm_h != {} do append(&targets, undo.edit_target_whole(adm_h))
+			for j in all_bones {
+				if j == {} || w == nil || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+				if ov, v := engine.transform_get_comp(j, cad_csg.CSGVolume); v != nil {
+					append(&targets, undo.edit_target_whole(ov.handle))
+				}
+			}
+			sess := undo.edit_session_begin(targets[:], "Heal All Ghoul Wounds")
+			_ = smart_collider_reset_ghoul_wounds(target_owner)
+			undo.edit_session_end(&sess)
 		}
 		widgets.tooltip("Resets all recorded Geo-Mod blasts on all bone Ghoul CSGVolumes and restores the character mesh to 100% pristine.")
 		im.SameLine(0, 6)
 		if im.SmallButton("Remove Ghoul CSG") {
-			_ = crig.smart_collider_remove_ghoul_csg_humanoid(target_owner)
+			w := engine.ctx_world()
+			all_bones := _smart_rig_collect_char_bones(w, target_owner, adm)
+			targets := make([dynamic]undo.Edit_Target, 0, len(all_bones) + 1, context.temp_allocator)
+			if adm_h := _adm_comp_handle(target_owner); adm_h != {} do append(&targets, undo.edit_target_whole(adm_h))
+			g := undo.group_begin("Remove Ghoul CSG")
+			for j in all_bones {
+				if j == {} || w == nil || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+				if ov, v := engine.transform_get_comp(j, cad_csg.CSGVolume); v != nil {
+					undo.record_remove_component(j, ov.handle)
+				}
+				if oc, c := engine.transform_get_comp(j, physics3d.CapsuleCollider); c != nil do append(&targets, undo.edit_target_whole(oc.handle))
+				if ob, b := engine.transform_get_comp(j, physics3d.BoxCollider);     b != nil do append(&targets, undo.edit_target_whole(ob.handle))
+				if os, sp := engine.transform_get_comp(j, physics3d.SphereCollider); sp != nil do append(&targets, undo.edit_target_whole(os.handle))
+			}
+			sess := undo.edit_session_begin(targets[:], "Restore Bone Colliders")
+			_ = smart_collider_remove_ghoul_csg_humanoid(target_owner)
+			for j in all_bones {
+				if j == {} || w == nil || !engine.pool_valid(&w.transforms, engine.Handle(j)) do continue
+				if _, c := engine.transform_get_comp(j, physics3d.CapsuleCollider); c != nil do c.enabled = true
+				if _, b := engine.transform_get_comp(j, physics3d.BoxCollider);     b != nil do b.enabled = true
+				if _, sp := engine.transform_get_comp(j, physics3d.SphereCollider); sp != nil do sp.enabled = true
+			}
+			undo.edit_session_end(&sess)
+			undo.group_commit(&g)
+			undo.group_end(&g)
 		}
 		widgets.tooltip("Removes bone-attached CSGVolume components while keeping your Capsule/Box/Sphere colliders untouched.")
 
@@ -2448,32 +2985,24 @@ _draw_colliders_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 			im.TextDisabled("CREATION & FITTING")
 
 			if im.Button(fmt.ctprintf("%s Auto-Fit Bone", icons.ICON_MD_CROP_FREE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Auto-Fit Bone Collider")
-				crig.smart_collider_add_bone_auto(active_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(active_h, "Auto-Fit Bone Collider", .Auto)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			widgets.tooltip("Measures vector to child bone and generates a perfectly oriented capsule.")
 
 			im.SameLine(0, 4)
 			if im.Button("+ Capsule") {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Attach Capsule Collider")
-				crig.smart_collider_add_capsule(active_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(active_h, "Attach Capsule Collider", .Capsule)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 
 			if im.Button("+ Box") {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Attach Box Collider")
-				crig.smart_collider_add_box(active_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(active_h, "Attach Box Collider", .Box)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			im.SameLine(0, 4)
 			if im.Button("+ Sphere") {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Attach Sphere Collider")
-				crig.smart_collider_add_sphere(active_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(active_h, "Attach Sphere Collider", .Sphere)
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 
@@ -2486,9 +3015,12 @@ _draw_colliders_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 					im.Checkbox("Auto-Mirror 3D Gizmo (L <-> R)##col_auto_mir", &auto_mirror_collider_gizmo)
 					widgets.tooltip("When enabled, moving/rotating/scaling a left or right collider with the 3D gizmo automatically mirrors to the opposite bone!")
 					if im.Button(fmt.ctprintf("%s Mirror to Opposite Bone", icons.ICON_MD_CONTENT_COPY)) {
-						sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(opp_h))}, "Mirror Bone Collider")
+						g := undo.group_begin("Mirror Bone Collider")
+						_remove_bone_colliders_with_undo(opp_h)
 						_mirror_bone_collider(active_h, adm)
-						undo.edit_session_end(&sess)
+						_record_bone_colliders_added(opp_h)
+						undo.group_commit(&g)
+						undo.group_end(&g)
 					}
 					opp_t := engine.pool_get(&w.transforms, engine.Handle(opp_h))
 					opp_name := opp_t != nil ? opp_t.name : "opposite"
@@ -2496,9 +3028,10 @@ _draw_colliders_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 				}
 
 				if im.Button(fmt.ctprintf("%s Remove Collider", icons.ICON_MD_DELETE)) {
-					sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(active_h))}, "Remove Bone Collider")
-					crig.smart_collider_remove_from_bone(active_h)
-					undo.edit_session_end(&sess)
+					g := undo.group_begin("Remove Bone Collider")
+					_remove_bone_colliders_with_undo(active_h)
+					undo.group_commit(&g)
+					undo.group_end(&g)
 					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				widgets.tooltip("Removes collider component from this bone (bone entity is kept).")
@@ -2508,7 +3041,32 @@ _draw_colliders_left_toolbar :: proc(target_owner: engine.Transform_Handle, adm:
 				im.SliderFloat("Blast Rad##ghoul_r", &ghoul_test_rad, 0.06, 0.35, "%.2f m")
 				im.PushStyleColorImVec4(.Button, {0.75, 0.22, 0.22, 0.95})
 				if im.Button("Test Ghoul Blast / Dismember Bone") {
-					crig.smart_collider_test_ghoul_blast_on_bone(active_h, ghoul_test_rad)
+					all_bones := _smart_rig_collect_char_bones(w, target_owner, adm)
+					_, had_vol := engine.transform_get_comp(active_h, cad_csg.CSGVolume)
+					targets := make([dynamic]undo.Edit_Target, 0, len(all_bones) + 4, context.temp_allocator)
+					if adm_h := _adm_comp_handle(target_owner); adm_h != {} do append(&targets, undo.edit_target_whole(adm_h))
+					for j in all_bones {
+						if ov, v := engine.transform_get_comp(j, cad_csg.CSGVolume); v != nil {
+							append(&targets, undo.edit_target_whole(ov.handle))
+						}
+					}
+					if oc, c := engine.transform_get_comp(active_h, physics3d.CapsuleCollider); c != nil do append(&targets, undo.edit_target_whole(oc.handle))
+					if ob, b := engine.transform_get_comp(active_h, physics3d.BoxCollider);     b != nil do append(&targets, undo.edit_target_whole(ob.handle))
+					if os, sp := engine.transform_get_comp(active_h, physics3d.SphereCollider); sp != nil do append(&targets, undo.edit_target_whole(os.handle))
+					g := undo.group_begin("Test Ghoul Blast")
+					sess := undo.edit_session_begin(targets[:], "Test Ghoul Blast")
+					smart_collider_test_ghoul_blast_on_bone(active_h, ghoul_test_rad)
+					undo.edit_session_end(&sess)
+					if had_vol == nil {
+						if ov, v := engine.transform_get_comp(active_h, cad_csg.CSGVolume); v != nil {
+							if idx := _find_comp_index(w, active_h, ov.handle); idx >= 0 {
+								undo.record_add_component(active_h, ov.handle, idx)
+							}
+						}
+					}
+					undo.group_commit(&g)
+					undo.group_end(&g)
+					if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 				}
 				im.PopStyleColor(1)
 				widgets.tooltip("Fires a test Geo-Mod Ghoul blast at this bone's collider center (carves a wound if Blast Rad < bone thickness, or severs the limb & downstream bones if Blast Rad >= bone thickness!).")
@@ -2549,41 +3107,52 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 		im.TextColoredUnformatted({1.0, 0.85, 0.20, 1.0}, fmt.ctprintf("%s Bone: %s", icons.ICON_MD_CROP_FREE, bone_t.name))
 		im.Separator()
 
+		bt_w := engine.transform_world(bone_h)
+		bs   := [3]f32{max(abs(bt_w.scale.x), f32(1e-4)), max(abs(bt_w.scale.y), f32(1e-4)), max(abs(bt_w.scale.z), f32(1e-4))}
+		sph_s := max(bs.x, max(bs.y, bs.z))
+
 		if cap != nil {
 			im.TextColored({0.25, 0.85, 0.35, 1.0}, "Collider: Capsule")
 			im.Spacing()
 
-			// Radius
-			r := cap.radius
+			cap_h_s, cap_r_s: f32
+			switch cap.direction {
+			case .X_Axis: cap_h_s = bs.x; cap_r_s = max(bs.y, bs.z)
+			case .Z_Axis: cap_h_s = bs.z; cap_r_s = max(bs.x, bs.y)
+			case .Y_Axis: cap_h_s = bs.y; cap_r_s = max(bs.x, bs.z)
+			}
+
+			// Radius (displayed & edited in world meters matching physics3d perp-max scaling)
+			r := cap.radius * cap_r_s
 			if math.is_nan(r) do r = 0.05
 			changed_r := im.SliderFloat("Radius", &r, 0.01, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_cap.handle, "Adjust Collider Radius")
 			if changed_r {
-				cap.radius = max(0.005, r)
+				cap.radius = max(0.005, r) / cap_r_s
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			_end_slider_undo_bone()
 
-			// Height
-			h := cap.height
+			// Height (displayed & edited in world meters matching physics3d axis scaling)
+			h := cap.height * cap_h_s
 			if math.is_nan(h) do h = 0.10
 			changed_h := im.SliderFloat("Height", &h, 0.02, 1.50, "%.3f m")
 			_begin_slider_undo_comp(owned_cap.handle, "Adjust Collider Height")
 			if changed_h {
-				cap.height = max(cap.radius * 2.0, h)
+				cap.height = max(r * 2.0, h) / cap_h_s
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			_end_slider_undo_bone()
 
 			// Center Offset X, Y, Z
-			c := cap.center
+			c := cap.center * bs
 			if math.is_nan(c.x) do c.x = 0
 			if math.is_nan(c.y) do c.y = 0
 			if math.is_nan(c.z) do c.z = 0
 			changed_cx := im.SliderFloat("Center X", &c.x, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_cap.handle, "Adjust Collider Center X")
 			if changed_cx {
-				cap.center.x = c.x
+				cap.center.x = c.x / bs.x
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			_end_slider_undo_bone()
@@ -2591,7 +3160,7 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 			changed_cy := im.SliderFloat("Center Y", &c.y, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_cap.handle, "Adjust Collider Center Y")
 			if changed_cy {
-				cap.center.y = c.y
+				cap.center.y = c.y / bs.y
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			_end_slider_undo_bone()
@@ -2599,7 +3168,7 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 			changed_cz := im.SliderFloat("Center Z", &c.z, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_cap.handle, "Adjust Collider Center Z")
 			if changed_cz {
-				cap.center.z = c.z
+				cap.center.z = c.z / bs.z
 				if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 			}
 			_end_slider_undo_bone()
@@ -2663,17 +3232,16 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 
 			// Auto-Fit button
 			if im.Button(fmt.ctprintf("%s Auto-Fit to Bone", icons.ICON_MD_CROP_FREE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Auto-Fit Bone Collider")
-				crig.smart_collider_add_bone_auto(bone_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(bone_h, "Auto-Fit Bone Collider", .Auto)
 			}
 			widgets.tooltip("Measures distance to child bone and automatically sizes radius, height, and axis")
 
 			im.SameLine(0, 4)
 			if im.Button(fmt.ctprintf("%s Remove", icons.ICON_MD_DELETE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Remove Bone Collider")
-				crig.smart_collider_remove_from_bone(bone_h)
-				undo.edit_session_end(&sess)
+				g := undo.group_begin("Remove Bone Collider")
+				_remove_bone_colliders_with_undo(bone_h)
+				undo.group_commit(&g)
+				undo.group_end(&g)
 			}
 			widgets.tooltip("Removes collider component (bone remains intact)")
 
@@ -2683,43 +3251,43 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 			im.TextColored({0.25, 0.85, 0.35, 1.0}, "Collider: Box")
 			im.Spacing()
 
-			s := box.size
+			s := box.size * bs
 			if math.is_nan(s.x) do s.x = 0.1
 			if math.is_nan(s.y) do s.y = 0.1
 			if math.is_nan(s.z) do s.z = 0.1
-			c := box.center
+			c := box.center * bs
 			if math.is_nan(c.x) do c.x = 0
 			if math.is_nan(c.y) do c.y = 0
 			if math.is_nan(c.z) do c.z = 0
 
 			changed_sx := im.SliderFloat("Size X", &s.x, 0.01, 0.80, "%.3f m")
 			_begin_slider_undo_comp(owned_box.handle, "Adjust Box Size X")
-			if changed_sx { box.size.x = max(0.01, s.x); if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_sx { box.size.x = max(0.01, s.x) / bs.x; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_sy := im.SliderFloat("Size Y", &s.y, 0.01, 0.80, "%.3f m")
 			_begin_slider_undo_comp(owned_box.handle, "Adjust Box Size Y")
-			if changed_sy { box.size.y = max(0.01, s.y); if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_sy { box.size.y = max(0.01, s.y) / bs.y; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_sz := im.SliderFloat("Size Z", &s.z, 0.01, 0.80, "%.3f m")
 			_begin_slider_undo_comp(owned_box.handle, "Adjust Box Size Z")
-			if changed_sz { box.size.z = max(0.01, s.z); if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_sz { box.size.z = max(0.01, s.z) / bs.z; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_cx := im.SliderFloat("Center X", &c.x, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_box.handle, "Adjust Box Center X")
-			if changed_cx { box.center.x = c.x; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_cx { box.center.x = c.x / bs.x; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_cy := im.SliderFloat("Center Y", &c.y, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_box.handle, "Adjust Box Center Y")
-			if changed_cy { box.center.y = c.y; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_cy { box.center.y = c.y / bs.y; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_cz := im.SliderFloat("Center Z", &c.z, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_box.handle, "Adjust Box Center Z")
-			if changed_cz { box.center.z = c.z; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_cz { box.center.z = c.z / bs.z; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			im.Separator()
@@ -2753,7 +3321,7 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 
 			if im.Button(fmt.ctprintf("%s Flatten to Floor", icons.ICON_MD_SNAP)) {
 				sess := undo.edit_session_begin({undo.edit_target_whole(owned_box.handle)}, "Flatten Box to Floor")
-				flat_rot := crig.calculate_flat_floor_rotation(bone_h)
+				flat_rot := calculate_flat_floor_rotation(bone_h)
 				if flat_rot != {} && (flat_rot.x*flat_rot.x + flat_rot.y*flat_rot.y + flat_rot.z*flat_rot.z + flat_rot.w*flat_rot.w) > 1e-4 {
 					box.rotation = flat_rot
 				}
@@ -2773,73 +3341,67 @@ draw_bone_collider_inspector_floating :: proc(bone_h: engine.Transform_Handle, a
 
 			im.Separator()
 			if im.Button(fmt.ctprintf("%s Remove", icons.ICON_MD_DELETE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Remove Bone Collider")
-				crig.smart_collider_remove_from_bone(bone_h)
-				undo.edit_session_end(&sess)
+				g := undo.group_begin("Remove Bone Collider")
+				_remove_bone_colliders_with_undo(bone_h)
+				undo.group_commit(&g)
+				undo.group_end(&g)
 			}
 		} else if sph != nil {
 			im.TextColored({0.25, 0.85, 0.35, 1.0}, "Collider: Sphere")
 			im.Spacing()
 
-			r := sph.radius
+			r := sph.radius * sph_s
 			if math.is_nan(r) do r = 0.05
-			c := sph.center
+			c := sph.center * bs
 			if math.is_nan(c.x) do c.x = 0
 			if math.is_nan(c.y) do c.y = 0
 			if math.is_nan(c.z) do c.z = 0
 
 			changed_r := im.SliderFloat("Radius", &r, 0.01, 0.50, "%.3f m")
 			_begin_slider_undo_comp(owned_sph.handle, "Adjust Sphere Radius")
-			if changed_r { sph.radius = max(0.005, r); if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_r { sph.radius = max(0.005, r) / sph_s; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_cx := im.SliderFloat("Center X", &c.x, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_sph.handle, "Adjust Sphere Center X")
-			if changed_cx { sph.center.x = c.x; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_cx { sph.center.x = c.x / bs.x; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_cy := im.SliderFloat("Center Y", &c.y, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_sph.handle, "Adjust Sphere Center Y")
-			if changed_cy { sph.center.y = c.y; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_cy { sph.center.y = c.y / bs.y; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			changed_cz := im.SliderFloat("Center Z", &c.z, -0.40, 0.40, "%.3f m")
 			_begin_slider_undo_comp(owned_sph.handle, "Adjust Sphere Center Z")
-			if changed_cz { sph.center.z = c.z; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
+			if changed_cz { sph.center.z = c.z / bs.z; if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true }
 			_end_slider_undo_bone()
 
 			im.Separator()
 			if im.Button(fmt.ctprintf("%s Remove", icons.ICON_MD_DELETE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Remove Bone Collider")
-				crig.smart_collider_remove_from_bone(bone_h)
-				undo.edit_session_end(&sess)
+				g := undo.group_begin("Remove Bone Collider")
+				_remove_bone_colliders_with_undo(bone_h)
+				undo.group_commit(&g)
+				undo.group_end(&g)
 			}
 		} else {
 			im.TextDisabled("No collider attached to this bone.")
 			im.Spacing()
 			if im.Button(fmt.ctprintf("%s Auto-Fit Capsule", icons.ICON_MD_CROP_FREE)) {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Attach Bone Collider")
-				crig.smart_collider_add_bone_auto(bone_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(bone_h, "Attach Bone Collider", .Auto)
 			}
 			widgets.tooltip("Measures distance to child bone and automatically sizes radius, height, and axis")
 
 			im.SameLine(0, 4)
 			if im.Button("+ Capsule") {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Attach Capsule Collider")
-				crig.smart_collider_add_capsule(bone_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(bone_h, "Attach Capsule Collider", .Capsule)
 			}
 			if im.Button("+ Box") {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Attach Box Collider")
-				crig.smart_collider_add_box(bone_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(bone_h, "Attach Box Collider", .Box)
 			}
 			im.SameLine(0, 4)
 			if im.Button("+ Sphere") {
-				sess := undo.edit_session_begin({undo.edit_target_whole(engine.Handle(bone_h))}, "Attach Sphere Collider")
-				crig.smart_collider_add_sphere(bone_h)
-				undo.edit_session_end(&sess)
+				_replace_bone_collider_with_undo(bone_h, "Attach Sphere Collider", .Sphere)
 			}
 		}
 	}
@@ -3041,9 +3603,13 @@ draw_control_visuals_popup_content :: proc(rig: ^crig.ControlRig) {
 // =============================================================================
 
 @(private = "file")
-_col_gizmo_undo_sess:   undo.Edit_Session
+_col_gizmo_undo_sess:    undo.Edit_Session
 @(private = "file")
-_col_gizmo_undo_active: bool
+_col_gizmo_undo_active:  bool
+@(private = "file")
+_col_gizmo_start_radius: f32
+@(private = "file")
+_col_gizmo_start_height: f32
 auto_mirror_collider_gizmo: bool = false
 
 end_collider_mode_gizmo_drag :: proc() {
@@ -3123,9 +3689,16 @@ draw_collider_mode_transform_gizmo :: proc(bone_h: engine.Transform_Handle, tool
 	d: handles.Drag
 	#partial switch tool {
 	case .Translate:
-		bone_rot_inv := linalg.quaternion_inverse(linalg.normalize(engine.quat_to_native(tw.rotation)))
+		bone_rot_inv := linalg.quaternion_inverse(crig.safe_quat_native(engine.quat_to_native(tw.rotation)))
 		handle_rot   := rot_local if local_space else bone_rot_inv
 		d = handles.position_handle(handles.id_of(bone_h, 0xC011_0001), &pos_local, handle_rot, size, prio = handles.PRIO_TOOL)
+		if d.started {
+			end_collider_mode_gizmo_drag()
+			if comp_h != {} {
+				_col_gizmo_undo_sess   = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Transform Bone Collider")
+				_col_gizmo_undo_active = true
+			}
+		}
 		if d.dragging || d.released {
 			new_c := pos_local / s
 			if cap != nil      do cap.center = new_c
@@ -3134,9 +3707,27 @@ draw_collider_mode_transform_gizmo :: proc(bone_h: engine.Transform_Handle, tool
 		}
 
 	case .Rotate:
-		d = handles.rotation_handle(handles.id_of(bone_h, 0xC011_0002), &rot_local, pos_local, size, local = local_space, prio = handles.PRIO_TOOL)
+		if local_space {
+			d = handles.rotation_handle(handles.id_of(bone_h, 0xC011_0002), &rot_local, pos_local, size, local = true, prio = handles.PRIO_TOOL)
+		} else {
+			gizmos.in_world_space()
+			bone_rot := crig.safe_quat_native(engine.quat_to_native(tw.rotation))
+			world_rot := crig.safe_quat_native(bone_rot * rot_local)
+			world_c := tw.position + linalg.quaternion128_mul_vector3(bone_rot, pos_local)
+			d = handles.rotation_handle(handles.id_of(bone_h, 0xC011_0002), &world_rot, world_c, size, local = false, prio = handles.PRIO_TOOL)
+			if d.dragging || d.released {
+				rot_local = crig.safe_quat_native(linalg.quaternion_inverse(bone_rot) * world_rot)
+			}
+		}
+		if d.started {
+			end_collider_mode_gizmo_drag()
+			if comp_h != {} {
+				_col_gizmo_undo_sess   = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Transform Bone Collider")
+				_col_gizmo_undo_active = true
+			}
+		}
 		if d.dragging || d.released {
-			new_q := engine.quat_from_native(linalg.normalize(rot_local))
+			new_q := engine.quat_from_native(crig.safe_quat_native(rot_local))
 			if cap != nil      do cap.rotation = new_q
 			else if box != nil do box.rotation = new_q
 		}
@@ -3145,74 +3736,86 @@ draw_collider_mode_transform_gizmo :: proc(bone_h: engine.Transform_Handle, tool
 		if box != nil {
 			cur_sz := box.size
 			d = handles.scale_handle(handles.id_of(bone_h, 0xC011_0003), &cur_sz, pos_local, rot_local, size, prio = handles.PRIO_TOOL)
+			if d.started {
+				end_collider_mode_gizmo_drag()
+				if comp_h != {} {
+					_col_gizmo_undo_sess   = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Transform Bone Collider")
+					_col_gizmo_undo_active = true
+				}
+			}
 			if d.dragging || d.released {
 				box.size = {max(cur_sz.x, 0.005), max(cur_sz.y, 0.005), max(cur_sz.z, 0.005)}
 			}
 		} else if cap != nil {
-			old_r := cap.radius
-			old_h := cap.height
-			cap_dims: [3]f32
-			switch cap.direction {
-			case .X_Axis: cap_dims = {old_h, old_r, old_r}
-			case .Y_Axis: cap_dims = {old_r, old_h, old_r}
-			case .Z_Axis: cap_dims = {old_r, old_r, old_h}
+			scale_vec := [3]f32{1, 1, 1}
+			d = handles.scale_handle(handles.id_of(bone_h, 0xC011_0003), &scale_vec, pos_local, rot_local, size, prio = handles.PRIO_TOOL)
+			if d.started {
+				end_collider_mode_gizmo_drag()
+				_col_gizmo_start_radius = cap.radius
+				_col_gizmo_start_height = cap.height
+				if comp_h != {} {
+					_col_gizmo_undo_sess   = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Transform Bone Collider")
+					_col_gizmo_undo_active = true
+				}
 			}
-			d = handles.scale_handle(handles.id_of(bone_h, 0xC011_0003), &cap_dims, pos_local, rot_local, size, prio = handles.PRIO_TOOL)
 			if d.dragging || d.released {
-				new_r := old_r
-				new_h := old_h
+				h_fac, r_fac: f32 = 1.0, 1.0
 				switch cap.direction {
 				case .X_Axis:
-					new_h = cap_dims.x
-					new_r = abs(cap_dims.y - old_r) >= abs(cap_dims.z - old_r) ? cap_dims.y : cap_dims.z
+					h_fac = scale_vec.x
+					r_fac = abs(scale_vec.y - 1.0) >= abs(scale_vec.z - 1.0) ? scale_vec.y : scale_vec.z
 				case .Y_Axis:
-					new_h = cap_dims.y
-					new_r = abs(cap_dims.x - old_r) >= abs(cap_dims.z - old_r) ? cap_dims.x : cap_dims.z
+					h_fac = scale_vec.y
+					r_fac = abs(scale_vec.x - 1.0) >= abs(scale_vec.z - 1.0) ? scale_vec.x : scale_vec.z
 				case .Z_Axis:
-					new_h = cap_dims.z
-					new_r = abs(cap_dims.x - old_r) >= abs(cap_dims.y - old_r) ? cap_dims.x : cap_dims.y
+					h_fac = scale_vec.z
+					r_fac = abs(scale_vec.x - 1.0) >= abs(scale_vec.y - 1.0) ? scale_vec.x : scale_vec.y
 				}
-				cap.radius = max(new_r, 0.005)
-				cap.height = max(new_h, cap.radius * 2.0)
+				cap.radius = max(_col_gizmo_start_radius * max(r_fac, 0.01), 0.005)
+				cap.height = max(_col_gizmo_start_height * max(h_fac, 0.01), cap.radius * 2.0)
 			}
 		} else if sph != nil {
-			old_r := sph.radius
-			sph_dims := [3]f32{old_r, old_r, old_r}
-			d = handles.scale_handle(handles.id_of(bone_h, 0xC011_0003), &sph_dims, pos_local, rot_local, size, prio = handles.PRIO_TOOL)
-			if d.dragging || d.released {
-				new_r := old_r
-				if abs(sph_dims.x - old_r) >= abs(sph_dims.y - old_r) && abs(sph_dims.x - old_r) >= abs(sph_dims.z - old_r) {
-					new_r = sph_dims.x
-				} else if abs(sph_dims.y - old_r) >= abs(sph_dims.z - old_r) {
-					new_r = sph_dims.y
-				} else {
-					new_r = sph_dims.z
+			scale_vec := [3]f32{1, 1, 1}
+			d = handles.scale_handle(handles.id_of(bone_h, 0xC011_0003), &scale_vec, pos_local, rot_local, size, prio = handles.PRIO_TOOL)
+			if d.started {
+				end_collider_mode_gizmo_drag()
+				_col_gizmo_start_radius = sph.radius
+				if comp_h != {} {
+					_col_gizmo_undo_sess   = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Transform Bone Collider")
+					_col_gizmo_undo_active = true
 				}
-				sph.radius = max(new_r, 0.005)
+			}
+			if d.dragging || d.released {
+				s_fac := scale_vec.x
+				if abs(scale_vec.y - 1.0) > abs(s_fac - 1.0) do s_fac = scale_vec.y
+				if abs(scale_vec.z - 1.0) > abs(s_fac - 1.0) do s_fac = scale_vec.z
+				sph.radius = max(_col_gizmo_start_radius * max(s_fac, 0.01), 0.005)
 			}
 		}
 	}
 
-	if d.started {
-		end_collider_mode_gizmo_drag()
-		if comp_h != {} {
-			_col_gizmo_undo_sess   = undo.edit_session_begin({undo.edit_target_whole(comp_h)}, "Transform Bone Collider")
-			_col_gizmo_undo_active = true
-		}
-	}
 	if d.dragging || d.released {
-		if auto_mirror_collider_gizmo {
-			owner_h := get_active_character_owner()
-			if owner_h != {} {
-				if _, adm := engine.transform_get_comp(owner_h, crig.ArmatureDeformedMesh); adm != nil {
-					_mirror_bone_collider(bone_h, adm)
-				}
-			}
-		}
 		if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true
 	}
 	if d.released {
-		end_collider_mode_gizmo_drag()
+		if auto_mirror_collider_gizmo {
+			g := undo.group_begin("Transform & Mirror Bone Collider")
+			defer undo.group_end(&g)
+			end_collider_mode_gizmo_drag()
+			owner_h := get_active_character_owner()
+			if owner_h != {} {
+				if _, adm := engine.transform_get_comp(owner_h, crig.ArmatureDeformedMesh); adm != nil {
+					if opp_h, has_opp := _find_opposite_bone(bone_h, adm); has_opp && opp_h != {} {
+						_remove_bone_colliders_with_undo(opp_h)
+						_mirror_bone_collider(bone_h, adm)
+						_record_bone_colliders_added(opp_h)
+					}
+				}
+			}
+			undo.group_commit(&g)
+		} else {
+			end_collider_mode_gizmo_drag()
+		}
 	}
 }
 

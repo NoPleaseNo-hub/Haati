@@ -54,18 +54,6 @@ struct BrickGrid
     uint brick_grid[1];
 };
 
-struct BrickGeom
-{
-    uint4 occ_coord;
-    float4 albedo_rough;
-    float4 emissive_pad;
-};
-
-struct BrickGeomBuf
-{
-    BrickGeom brick_geom[1];
-};
-
 struct LumenEmitter
 {
     float4 pos_radius;
@@ -82,6 +70,18 @@ struct BrickmapShadeUBO
     LumenEmitter emitters[32];
 };
 
+struct BrickGeom
+{
+    uint4 occ_coord;
+    float4 albedo_rough;
+    float4 emissive_pad;
+};
+
+struct BrickGeomBuf
+{
+    BrickGeom brick_geom[1];
+};
+
 struct BrickGeom_1
 {
     uint4 occ_coord;
@@ -91,7 +91,7 @@ struct BrickGeom_1
 
 struct BrickRad
 {
-    float4 face_rad[6];
+    uint2 face_rad[6];
 };
 
 struct BrickRadBuf
@@ -101,7 +101,8 @@ struct BrickRadBuf
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-constant spvUnsafeArray<int3, 6> _1071 = spvUnsafeArray<int3, 6>({ int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1) });
+constant spvUnsafeArray<int3, 6> _1117 = spvUnsafeArray<int3, 6>({ int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1) });
+constant spvUnsafeArray<float3, 6> _1940 = spvUnsafeArray<float3, 6>({ float3(1.0, 0.0, 0.0), float3(-1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), float3(0.0, -1.0, 0.0), float3(0.0, 0.0, 1.0), float3(0.0, 0.0, -1.0) });
 
 // Implementation of the GLSL findLSB() function
 template<typename T>
@@ -120,24 +121,24 @@ inline T spvFindUMSB(T x)
 static inline __attribute__((always_inline))
 bool brick_bit_is_set(thread const uint2& occ, thread const int& bit)
 {
-    bool _80;
+    bool _96;
     if (bit < 32)
     {
-        _80 = ((occ.x >> uint(bit)) & 1u) != 0u;
+        _96 = ((occ.x >> uint(bit)) & 1u) != 0u;
     }
     else
     {
-        _80 = ((occ.y >> uint(bit - 32)) & 1u) != 0u;
+        _96 = ((occ.y >> uint(bit - 32)) & 1u) != 0u;
     }
-    return _80;
+    return _96;
 }
 
 static inline __attribute__((always_inline))
-bool super_has_brick(thread const int3& bc, const device SuperGrid& v_127)
+bool super_has_brick(thread const int3& bc, const device SuperGrid& v_267)
 {
     int3 sc = bc >> int3(2);
     int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
-    uint2 sm = v_127.super_grid[s_idx];
+    uint2 sm = v_267.super_grid[s_idx];
     int s_bit = (((bc.z & 3) << 4) | ((bc.y & 3) << 2)) | (bc.x & 3);
     uint2 param = sm;
     int param_1 = s_bit;
@@ -145,41 +146,51 @@ bool super_has_brick(thread const int3& bc, const device SuperGrid& v_127)
 }
 
 static inline __attribute__((always_inline))
-uint load_brick_idx(thread const int3& bc, const device BrickGrid& v_173)
+uint load_brick_idx(thread const int3& bc, const device BrickGrid& v_310)
 {
     uint idx = uint((((bc.z * 64) + bc.y) * 128) + bc.x);
-    return (v_173.brick_grid[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u;
+    return (v_310.brick_grid[idx >> 1u] >> ((idx & 1u) * 16u)) & 65535u;
 }
 
 static inline __attribute__((always_inline))
-uint2 load_neighbor_occ(thread const int3& nbc, const device SuperGrid& v_127, const device BrickGrid& v_173, const device BrickGeomBuf& v_227)
+uint2 load_neighbor_occ(thread const int3& nbc, const device SuperGrid& v_267, const device BrickGrid& v_310, constant BrickmapShadeUBO& v_364, const device BrickGeomBuf& v_376)
 {
-    bool _192 = any(nbc < int3(0));
-    bool _200;
-    if (!_192)
+    bool _328 = any(nbc < int3(0));
+    bool _336;
+    if (!_328)
     {
-        _200 = any(nbc >= int3(128, 64, 128));
+        _336 = any(nbc >= int3(128, 64, 128));
     }
     else
     {
-        _200 = _192;
+        _336 = _328;
     }
-    if (_200)
+    if (_336)
     {
         return uint2(0u);
     }
     int3 param = nbc;
-    if (!super_has_brick(param, v_127))
+    if (!super_has_brick(param, v_267))
     {
         return uint2(0u);
     }
     int3 param_1 = nbc;
-    uint bi1 = load_brick_idx(param_1, v_173);
-    if (bi1 == 0u)
+    uint bi1 = load_brick_idx(param_1, v_310);
+    bool _353 = bi1 == 0u;
+    bool _368;
+    if (!_353)
+    {
+        _368 = bi1 > v_364.counts.x;
+    }
+    else
+    {
+        _368 = _353;
+    }
+    if (_368)
     {
         return uint2(0u);
     }
-    return v_227.brick_geom[bi1 - 1u].occ_coord.xy;
+    return v_376.brick_geom[bi1 - 1u].occ_coord.xy;
 }
 
 static inline __attribute__((always_inline))
@@ -237,38 +248,48 @@ float3 exposed_local_centroid(thread const uint2& m, thread const int& cnt)
 }
 
 static inline __attribute__((always_inline))
-bool bm_point_is_solid(thread const float3& wp, const device SuperGrid& v_127, const device BrickGrid& v_173, const device BrickGeomBuf& v_227, constant BrickmapShadeUBO& v_469)
+bool bm_point_is_solid(thread const float3& wp, const device SuperGrid& v_267, const device BrickGrid& v_310, constant BrickmapShadeUBO& v_364, const device BrickGeomBuf& v_376)
 {
-    float inv_vx = 1.0 / fast::max(v_469.bm_origin_voxel.w, 9.9999997473787516355514526367188e-05);
-    int3 iv = int3(floor((wp - v_469.bm_origin_voxel.xyz) * inv_vx));
-    bool _633 = any(iv < int3(0));
-    bool _643;
-    if (!_633)
+    float inv_vx = 1.0 / fast::max(v_364.bm_origin_voxel.w, 9.9999997473787516355514526367188e-05);
+    int3 iv = int3(floor((wp - v_364.bm_origin_voxel.xyz) * inv_vx));
+    bool _656 = any(iv < int3(0));
+    bool _666;
+    if (!_656)
     {
-        _643 = any(iv >= int3(512, 256, 512));
+        _666 = any(iv >= int3(512, 256, 512));
     }
     else
     {
-        _643 = _633;
+        _666 = _656;
     }
-    if (_643)
+    if (_666)
     {
         return false;
     }
     int3 bc = iv >> int3(2);
     int3 param = bc;
-    if (!super_has_brick(param, v_127))
+    if (!super_has_brick(param, v_267))
     {
         return false;
     }
     int3 param_1 = bc;
-    uint bi1 = load_brick_idx(param_1, v_173);
-    if (bi1 == 0u)
+    uint bi1 = load_brick_idx(param_1, v_310);
+    bool _687 = bi1 == 0u;
+    bool _695;
+    if (!_687)
+    {
+        _695 = bi1 > v_364.counts.x;
+    }
+    else
+    {
+        _695 = _687;
+    }
+    if (_695)
     {
         return false;
     }
     int vbit = (((iv.z & 3) << 4) | ((iv.y & 3) << 2)) | (iv.x & 3);
-    uint2 param_2 = v_227.brick_geom[bi1 - 1u].occ_coord.xy;
+    uint2 param_2 = v_376.brick_geom[bi1 - 1u].occ_coord.xy;
     int param_3 = vbit;
     return brick_bit_is_set(param_2, param_3);
 }
@@ -284,119 +305,120 @@ int first_exposed_bit(thread const uint2& m)
 }
 
 static inline __attribute__((always_inline))
-float3 exposed_bit_air_pt(thread const int3& base_iv, thread const int& bit, thread const float3& nf, thread const float& vox, constant BrickmapShadeUBO& v_469)
+float3 exposed_bit_air_pt(thread const int3& base_iv, thread const int& bit, thread const float3& nf, thread const float& vox, constant BrickmapShadeUBO& v_364)
 {
     int3 loc = int3(bit & 3, (bit >> 2) & 3, (bit >> 4) & 3);
-    return v_469.bm_origin_voxel.xyz + (((float3(base_iv + loc) + float3(0.5)) + (nf * 0.62000000476837158203125)) * vox);
+    return v_364.bm_origin_voxel.xyz + (((float3(base_iv + loc) + float3(0.5)) + (nf * 0.62000000476837158203125)) * vox);
 }
 
 static inline __attribute__((always_inline))
 float slab_exit_t(thread const float3& ro_v, thread const float3& rd, thread const float3& inv_rd, thread const int3& iv, thread const int& cell_sz)
 {
     int3 cmin = (iv / int3(cell_sz)) * int3(cell_sz);
-    float _520;
+    float _543;
     if (rd.x >= 0.0)
     {
-        _520 = float(cell_sz);
+        _543 = float(cell_sz);
     }
     else
     {
-        _520 = 0.0;
+        _543 = 0.0;
     }
-    float _530;
+    float _553;
     if (rd.y >= 0.0)
     {
-        _530 = float(cell_sz);
+        _553 = float(cell_sz);
     }
     else
     {
-        _530 = 0.0;
+        _553 = 0.0;
     }
-    float _540;
+    float _563;
     if (rd.z >= 0.0)
     {
-        _540 = float(cell_sz);
+        _563 = float(cell_sz);
     }
     else
     {
-        _540 = 0.0;
+        _563 = 0.0;
     }
-    float3 bnd = float3(cmin) + float3(_520, _530, _540);
-    float _555;
+    float3 bnd = float3(cmin) + float3(_543, _553, _563);
+    float _578;
     if (abs(rd.x) > 9.9999999747524270787835121154785e-07)
     {
-        _555 = (bnd.x - ro_v.x) * inv_rd.x;
+        _578 = (bnd.x - ro_v.x) * inv_rd.x;
     }
     else
     {
-        _555 = 1000000015047466219876688855040.0;
+        _578 = 1000000015047466219876688855040.0;
     }
-    float tx = _555;
-    float _574;
+    float tx = _578;
+    float _597;
     if (abs(rd.y) > 9.9999999747524270787835121154785e-07)
     {
-        _574 = (bnd.y - ro_v.y) * inv_rd.y;
+        _597 = (bnd.y - ro_v.y) * inv_rd.y;
     }
     else
     {
-        _574 = 1000000015047466219876688855040.0;
+        _597 = 1000000015047466219876688855040.0;
     }
-    float ty = _574;
-    float _592;
+    float ty = _597;
+    float _615;
     if (abs(rd.z) > 9.9999999747524270787835121154785e-07)
     {
-        _592 = (bnd.z - ro_v.z) * inv_rd.z;
+        _615 = (bnd.z - ro_v.z) * inv_rd.z;
     }
     else
     {
-        _592 = 1000000015047466219876688855040.0;
+        _615 = 1000000015047466219876688855040.0;
     }
-    float tz = _592;
+    float tz = _615;
     return fast::max(fast::min(tx, fast::min(ty, tz)), 0.0);
 }
 
 static inline __attribute__((always_inline))
-float trace_brickmap_shadow(thread const float3& ro_world, thread const float3& rd, thread const float& max_dist_m, thread const bool& ignore_emissive, const device SuperGrid& v_127, const device BrickGrid& v_173, const device BrickGeomBuf& v_227, constant BrickmapShadeUBO& v_469)
+float trace_brickmap_shadow(thread const float3& ro_world, thread const float3& rd, thread const float& max_dist_m, thread const bool& ignore_emissive, const device SuperGrid& v_267, const device BrickGrid& v_310, constant BrickmapShadeUBO& v_364, const device BrickGeomBuf& v_376)
 {
-    float vox = v_469.bm_origin_voxel.w;
+    float vox = v_364.bm_origin_voxel.w;
     float inv_vx = 1.0 / fast::max(vox, 9.9999997473787516355514526367188e-05);
-    float3 ro_v = (ro_world - v_469.bm_origin_voxel.xyz) * inv_vx;
+    float3 ro_v = (ro_world - v_364.bm_origin_voxel.xyz) * inv_vx;
     float t_cur = 0.0500000007450580596923828125;
     float t_max = max_dist_m * inv_vx;
     if (t_max <= t_cur)
     {
         return 1.0;
     }
-    float _725;
+    float _756;
     if (abs(rd.x) > 9.9999999747524270787835121154785e-07)
     {
-        _725 = 1.0 / rd.x;
+        _756 = 1.0 / rd.x;
     }
     else
     {
-        _725 = 1000000015047466219876688855040.0;
+        _756 = 1000000015047466219876688855040.0;
     }
-    float _737;
+    float _768;
     if (abs(rd.y) > 9.9999999747524270787835121154785e-07)
     {
-        _737 = 1.0 / rd.y;
+        _768 = 1.0 / rd.y;
     }
     else
     {
-        _737 = 1000000015047466219876688855040.0;
+        _768 = 1000000015047466219876688855040.0;
     }
-    float _749;
+    float _780;
     if (abs(rd.z) > 9.9999999747524270787835121154785e-07)
     {
-        _749 = 1.0 / rd.z;
+        _780 = 1.0 / rd.z;
     }
     else
     {
-        _749 = 1000000015047466219876688855040.0;
+        _780 = 1000000015047466219876688855040.0;
     }
-    float3 inv_rd = float3(_725, _737, _749);
+    float3 inv_rd = float3(_756, _768, _780);
+    bool exited_vol = false;
     BrickGeom_1 hit_g;
-    for (int _step = 0; _step < 96; _step++)
+    for (int _step = 0; _step < 160; _step++)
     {
         if (t_cur >= t_max)
         {
@@ -404,24 +426,25 @@ float trace_brickmap_shadow(thread const float3& ro_world, thread const float3& 
         }
         float3 p = ro_v + (rd * t_cur);
         int3 iv = int3(floor(p));
-        bool _785 = any(iv < int3(0));
-        bool _792;
-        if (!_785)
+        bool _817 = any(iv < int3(0));
+        bool _824;
+        if (!_817)
         {
-            _792 = any(iv >= int3(512, 256, 512));
+            _824 = any(iv >= int3(512, 256, 512));
         }
         else
         {
-            _792 = _785;
+            _824 = _817;
         }
-        if (_792)
+        if (_824)
         {
+            exited_vol = true;
             break;
         }
         int3 bc = iv >> int3(2);
         int3 sc = bc >> int3(2);
         int s_idx = (((sc.z * 16) + sc.y) * 32) + sc.x;
-        uint2 sm = v_127.super_grid[s_idx];
+        uint2 sm = v_267.super_grid[s_idx];
         if ((sm.x | sm.y) == 0u)
         {
             float3 param = ro_v;
@@ -429,7 +452,7 @@ float trace_brickmap_shadow(thread const float3& ro_world, thread const float3& 
             float3 param_2 = inv_rd;
             int3 param_3 = iv;
             int param_4 = 16;
-            t_cur = fast::max(slab_exit_t(param, param_1, param_2, param_3, param_4) + 0.001000000047497451305389404296875, t_cur + 1.0);
+            t_cur = fast::max(slab_exit_t(param, param_1, param_2, param_3, param_4) + 0.001000000047497451305389404296875, t_cur + 0.039999999105930328369140625);
             continue;
         }
         int s_bit = (((bc.z & 3) << 4) | ((bc.y & 3) << 2)) | (bc.x & 3);
@@ -442,41 +465,51 @@ float trace_brickmap_shadow(thread const float3& ro_world, thread const float3& 
             float3 param_9 = inv_rd;
             int3 param_10 = iv;
             int param_11 = 4;
-            t_cur = fast::max(slab_exit_t(param_7, param_8, param_9, param_10, param_11) + 0.001000000047497451305389404296875, t_cur + 0.5);
+            t_cur = fast::max(slab_exit_t(param_7, param_8, param_9, param_10, param_11) + 0.001000000047497451305389404296875, t_cur + 0.039999999105930328369140625);
             continue;
         }
         int3 param_12 = bc;
-        uint bi1 = load_brick_idx(param_12, v_173);
-        if (bi1 == 0u)
+        uint bi1 = load_brick_idx(param_12, v_310);
+        bool _919 = bi1 == 0u;
+        bool _927;
+        if (!_919)
+        {
+            _927 = bi1 > v_364.counts.x;
+        }
+        else
+        {
+            _927 = _919;
+        }
+        if (_927)
         {
             float3 param_13 = ro_v;
             float3 param_14 = rd;
             float3 param_15 = inv_rd;
             int3 param_16 = iv;
             int param_17 = 4;
-            t_cur = fast::max(slab_exit_t(param_13, param_14, param_15, param_16, param_17) + 0.001000000047497451305389404296875, t_cur + 0.5);
+            t_cur = fast::max(slab_exit_t(param_13, param_14, param_15, param_16, param_17) + 0.001000000047497451305389404296875, t_cur + 0.039999999105930328369140625);
             continue;
         }
-        uint _907 = bi1 - 1u;
-        hit_g.occ_coord = v_227.brick_geom[_907].occ_coord;
-        hit_g.albedo_rough = v_227.brick_geom[_907].albedo_rough;
-        hit_g.emissive_pad = v_227.brick_geom[_907].emissive_pad;
+        uint _949 = bi1 - 1u;
+        hit_g.occ_coord = v_376.brick_geom[_949].occ_coord;
+        hit_g.albedo_rough = v_376.brick_geom[_949].albedo_rough;
+        hit_g.emissive_pad = v_376.brick_geom[_949].emissive_pad;
         int vbit = (((iv.z & 3) << 4) | ((iv.y & 3) << 2)) | (iv.x & 3);
         uint2 param_18 = hit_g.occ_coord.xy;
         int param_19 = vbit;
         if (brick_bit_is_set(param_18, param_19))
         {
-            bool _943 = !ignore_emissive;
-            bool _950;
-            if (!_943)
+            bool _984 = !ignore_emissive;
+            bool _991;
+            if (!_984)
             {
-                _950 = hit_g.emissive_pad.w < 0.5;
+                _991 = hit_g.emissive_pad.w < 0.5;
             }
             else
             {
-                _950 = _943;
+                _991 = _984;
             }
-            if (_950)
+            if (_991)
             {
                 return 0.0;
             }
@@ -486,43 +519,50 @@ float trace_brickmap_shadow(thread const float3& ro_world, thread const float3& 
         float3 param_22 = inv_rd;
         int3 param_23 = iv;
         int param_24 = 1;
-        t_cur = fast::max(slab_exit_t(param_20, param_21, param_22, param_23, param_24) + 0.001000000047497451305389404296875, t_cur + 0.25);
+        t_cur = fast::max(slab_exit_t(param_20, param_21, param_22, param_23, param_24) + 0.001000000047497451305389404296875, t_cur + 0.039999999105930328369140625);
     }
-    return 1.0;
+    return float((t_cur >= t_max) || exited_vol);
 }
 
-kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant BrickmapShadeUBO& v_469 [[buffer(0)]], device BrickRadBuf& _1111 [[buffer(0)]], const device BrickGrid& v_173 [[buffer(1)]], const device BrickGeomBuf& v_227 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+static inline __attribute__((always_inline))
+uint2 pack_face_rad(thread const float4& fr)
+{
+    return uint2(as_type<uint>(half2(fr.xy)), as_type<uint>(half2(fr.zw)));
+}
+
+kernel void main0(const device SuperGrid& v_267 [[buffer(1)]], constant BrickmapShadeUBO& v_364 [[buffer(0)]], device BrickRadBuf& _1157 [[buffer(4)]], const device BrickGrid& v_310 [[buffer(2)]], const device BrickGeomBuf& v_376 [[buffer(3)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint bi = gl_GlobalInvocationID.x;
-    if (bi >= v_469.counts.x)
+    if (bi >= v_364.counts.x)
     {
         return;
     }
     BrickGeom_1 g;
-    g.occ_coord = v_227.brick_geom[bi].occ_coord;
-    g.albedo_rough = v_227.brick_geom[bi].albedo_rough;
-    g.emissive_pad = v_227.brick_geom[bi].emissive_pad;
+    g.occ_coord = v_376.brick_geom[bi].occ_coord;
+    g.albedo_rough = v_376.brick_geom[bi].albedo_rough;
+    g.emissive_pad = v_376.brick_geom[bi].emissive_pad;
     uint2 occ = g.occ_coord.xy;
     int3 bc = int3(int(g.occ_coord.z & 65535u), int(g.occ_coord.z >> 16u), int(g.occ_coord.w));
     int3 base_iv = bc << int3(2);
     float3 albedo = g.albedo_rough.xyz;
     float3 emissive = g.emissive_pad.xyz;
-    float vox = v_469.bm_origin_voxel.w;
-    bool has_sun = v_469.sun_dir_int.w > 0.5;
-    float3 sun_dir = v_469.sun_dir_int.xyz;
-    float3 sun_col = v_469.sun_col_amb.xyz;
-    float amb = v_469.sun_col_amb.w;
-    float3 sky_col = v_469.sky_col_pad.xyz;
-    uint n_emit = min(v_469.counts.y, 32u);
+    float vox = v_364.bm_origin_voxel.w;
+    bool has_sun = v_364.sun_dir_int.w > 0.5;
+    float3 sun_dir = v_364.sun_dir_int.xyz;
+    float3 sun_col = v_364.sun_col_amb.xyz;
+    float amb = v_364.sun_col_amb.w;
+    float3 sky_col = v_364.sky_col_pad.xyz;
+    uint n_emit = min(v_364.counts.y, 32u);
     spvUnsafeArray<int, 4> taps;
-    float _1295;
-    float _1472;
+    float _1527;
+    float _1756;
+    float _1882;
     for (int f = 0; f < 6; f++)
     {
-        int3 nf_i = _1071[f];
+        int3 nf_i = _1117[f];
         float3 nf = float3(nf_i);
         int3 param = bc + nf_i;
-        uint2 nb_occ = load_neighbor_occ(param, v_127, v_173, v_227);
+        uint2 nb_occ = load_neighbor_occ(param, v_267, v_310, v_364, v_376);
         uint2 param_1 = occ;
         uint2 param_2 = nb_occ;
         int param_3 = f;
@@ -530,22 +570,22 @@ kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant Brickmap
         int exposed_cnt = int(popcount(exp_mask.x)) + int(popcount(exp_mask.y));
         if (exposed_cnt == 0)
         {
-            _1111.brick_rad[bi].face_rad[f] = float4(0.0);
+            _1157.brick_rad[bi].face_rad[f] = uint2(0u);
             continue;
         }
         uint2 param_4 = exp_mask;
         int param_5 = exposed_cnt;
         float3 centroid_v = float3(base_iv) + exposed_local_centroid(param_4, param_5);
-        float3 p_face = v_469.bm_origin_voxel.xyz + (((centroid_v + float3(0.5)) + (nf * 0.62000000476837158203125)) * vox);
+        float3 p_face = v_364.bm_origin_voxel.xyz + (((centroid_v + float3(0.5)) + (nf * 0.62000000476837158203125)) * vox);
         float3 param_6 = p_face;
-        if (bm_point_is_solid(param_6, v_127, v_173, v_227, v_469))
+        if (bm_point_is_solid(param_6, v_267, v_310, v_364, v_376))
         {
             uint2 param_7 = exp_mask;
             int3 param_8 = base_iv;
             int param_9 = first_exposed_bit(param_7);
             float3 param_10 = nf;
             float param_11 = vox;
-            p_face = exposed_bit_air_pt(param_8, param_9, param_10, param_11, v_469);
+            p_face = exposed_bit_air_pt(param_8, param_9, param_10, param_11, v_364);
         }
         float sun_vis = 0.0;
         float ndotl = 0.0;
@@ -559,28 +599,28 @@ kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant Brickmap
                 {
                     int b0 = int(spvFindLSB(exp_mask.x));
                     int b1 = int(spvFindUMSB(exp_mask.x));
-                    int _1185 = n_taps;
-                    n_taps = _1185 + 1;
-                    taps[_1185] = b0;
+                    int _1230 = n_taps;
+                    n_taps = _1230 + 1;
+                    taps[_1230] = b0;
                     if (b1 != b0)
                     {
-                        int _1194 = n_taps;
-                        n_taps = _1194 + 1;
-                        taps[_1194] = b1;
+                        int _1239 = n_taps;
+                        n_taps = _1239 + 1;
+                        taps[_1239] = b1;
                     }
                 }
                 if (exp_mask.y != 0u)
                 {
                     int b2 = 32 + int(spvFindLSB(exp_mask.y));
                     int b3 = 32 + int(spvFindUMSB(exp_mask.y));
-                    int _1213 = n_taps;
-                    n_taps = _1213 + 1;
-                    taps[_1213] = b2;
+                    int _1258 = n_taps;
+                    n_taps = _1258 + 1;
+                    taps[_1258] = b2;
                     if (b3 != b2)
                     {
-                        int _1222 = n_taps;
-                        n_taps = _1222 + 1;
-                        taps[_1222] = b3;
+                        int _1267 = n_taps;
+                        n_taps = _1267 + 1;
+                        taps[_1267] = b3;
                     }
                 }
                 float vis_sum = 0.0;
@@ -593,9 +633,9 @@ kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant Brickmap
                     int param_13 = taps[ti];
                     float3 param_14 = nf;
                     float param_15 = vox;
-                    float3 tap_p = exposed_bit_air_pt(param_12, param_13, param_14, param_15, v_469);
+                    float3 tap_p = exposed_bit_air_pt(param_12, param_13, param_14, param_15, v_364);
                     float3 param_16 = tap_p;
-                    if (bm_point_is_solid(param_16, v_127, v_173, v_227, v_469))
+                    if (bm_point_is_solid(param_16, v_267, v_310, v_364, v_376))
                     {
                         continue;
                     }
@@ -603,7 +643,7 @@ kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant Brickmap
                     float3 param_18 = sun_dir;
                     float param_19 = 64.0;
                     bool param_20 = false;
-                    float v = trace_brickmap_shadow(param_17, param_18, param_19, param_20, v_127, v_173, v_227, v_469);
+                    float v = trace_brickmap_shadow(param_17, param_18, param_19, param_20, v_267, v_310, v_364, v_376);
                     vis_sum += v;
                     vis_cnt += 1.0;
                     vis_min = fast::min(vis_min, v);
@@ -611,57 +651,249 @@ kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant Brickmap
                 }
                 if (vis_cnt > 0.5)
                 {
-                    float vis_avg = vis_sum / vis_cnt;
-                    if (((exposed_cnt < 16) && (vis_min < 0.00999999977648258209228515625)) && (vis_max > 0.5))
+                    bool straddling = (vis_min < 0.00999999977648258209228515625) && (vis_max > 0.5);
+                    bool _1347;
+                    if (straddling)
                     {
-                        _1295 = mix(vis_avg, vis_min, 0.7200000286102294921875);
+                        float3 param_21 = p_face;
+                        float3 param_22 = float3(0.0, 1.0, 0.0);
+                        float param_23 = 10.0;
+                        bool param_24 = false;
+                        _1347 = trace_brickmap_shadow(param_21, param_22, param_23, param_24, v_267, v_310, v_364, v_376) < 0.5;
                     }
                     else
                     {
-                        _1295 = vis_avg;
+                        _1347 = straddling;
                     }
-                    sun_vis = _1295;
+                    bool enclosed_straddle = _1347;
+                    if ((straddling && (!enclosed_straddle)) && (exposed_cnt >= 4))
+                    {
+                        float3 param_25 = p_face;
+                        if (!bm_point_is_solid(param_25, v_267, v_310, v_364, v_376))
+                        {
+                            float3 param_26 = p_face;
+                            float3 param_27 = sun_dir;
+                            float param_28 = 64.0;
+                            bool param_29 = false;
+                            vis_sum += trace_brickmap_shadow(param_26, param_27, param_28, param_29, v_267, v_310, v_364, v_376);
+                            vis_cnt += 1.0;
+                        }
+                        uint mid_x = exp_mask.x & 4294901760u;
+                        if (mid_x != 0u)
+                        {
+                            int3 param_30 = base_iv;
+                            int param_31 = int(spvFindLSB(mid_x));
+                            float3 param_32 = nf;
+                            float param_33 = vox;
+                            float3 mp = exposed_bit_air_pt(param_30, param_31, param_32, param_33, v_364);
+                            float3 param_34 = mp;
+                            if (!bm_point_is_solid(param_34, v_267, v_310, v_364, v_376))
+                            {
+                                float3 param_35 = mp;
+                                float3 param_36 = sun_dir;
+                                float param_37 = 64.0;
+                                bool param_38 = false;
+                                vis_sum += trace_brickmap_shadow(param_35, param_36, param_37, param_38, v_267, v_310, v_364, v_376);
+                                vis_cnt += 1.0;
+                            }
+                            int msb_mx = int(spvFindUMSB(mid_x));
+                            if (msb_mx != int(spvFindLSB(mid_x)))
+                            {
+                                int3 param_39 = base_iv;
+                                int param_40 = msb_mx;
+                                float3 param_41 = nf;
+                                float param_42 = vox;
+                                float3 mp2 = exposed_bit_air_pt(param_39, param_40, param_41, param_42, v_364);
+                                float3 param_43 = mp2;
+                                if (!bm_point_is_solid(param_43, v_267, v_310, v_364, v_376))
+                                {
+                                    float3 param_44 = mp2;
+                                    float3 param_45 = sun_dir;
+                                    float param_46 = 64.0;
+                                    bool param_47 = false;
+                                    vis_sum += trace_brickmap_shadow(param_44, param_45, param_46, param_47, v_267, v_310, v_364, v_376);
+                                    vis_cnt += 1.0;
+                                }
+                            }
+                        }
+                        uint mid_y = exp_mask.y & 65535u;
+                        if (mid_y != 0u)
+                        {
+                            int lsb_my = int(spvFindLSB(mid_y));
+                            int3 param_48 = base_iv;
+                            int param_49 = 32 + lsb_my;
+                            float3 param_50 = nf;
+                            float param_51 = vox;
+                            float3 mp_lo = exposed_bit_air_pt(param_48, param_49, param_50, param_51, v_364);
+                            float3 param_52 = mp_lo;
+                            if (!bm_point_is_solid(param_52, v_267, v_310, v_364, v_376))
+                            {
+                                float3 param_53 = mp_lo;
+                                float3 param_54 = sun_dir;
+                                float param_55 = 64.0;
+                                bool param_56 = false;
+                                vis_sum += trace_brickmap_shadow(param_53, param_54, param_55, param_56, v_267, v_310, v_364, v_376);
+                                vis_cnt += 1.0;
+                            }
+                            int msb_my = int(spvFindUMSB(mid_y));
+                            if (msb_my != lsb_my)
+                            {
+                                int3 param_57 = base_iv;
+                                int param_58 = 32 + msb_my;
+                                float3 param_59 = nf;
+                                float param_60 = vox;
+                                float3 mp_hi = exposed_bit_air_pt(param_57, param_58, param_59, param_60, v_364);
+                                float3 param_61 = mp_hi;
+                                if (!bm_point_is_solid(param_61, v_267, v_310, v_364, v_376))
+                                {
+                                    float3 param_62 = mp_hi;
+                                    float3 param_63 = sun_dir;
+                                    float param_64 = 64.0;
+                                    bool param_65 = false;
+                                    vis_sum += trace_brickmap_shadow(param_62, param_63, param_64, param_65, v_267, v_310, v_364, v_376);
+                                    vis_cnt += 1.0;
+                                }
+                            }
+                        }
+                    }
+                    float vis_avg = vis_sum / vis_cnt;
+                    if (enclosed_straddle)
+                    {
+                        _1527 = mix(vis_avg, 0.0, 0.920000016689300537109375);
+                    }
+                    else
+                    {
+                        _1527 = vis_avg;
+                    }
+                    sun_vis = _1527;
                 }
                 else
                 {
-                    float3 param_21 = p_face;
-                    float3 param_22 = sun_dir;
-                    float param_23 = 64.0;
-                    bool param_24 = false;
-                    sun_vis = trace_brickmap_shadow(param_21, param_22, param_23, param_24, v_127, v_173, v_227, v_469);
+                    float3 param_66 = p_face;
+                    float3 param_67 = sun_dir;
+                    float param_68 = 64.0;
+                    bool param_69 = false;
+                    sun_vis = trace_brickmap_shadow(param_66, param_67, param_68, param_69, v_267, v_310, v_364, v_376);
                 }
             }
         }
         float sky_vis = 0.0;
-        bool _1315 = amb > 9.9999997473787516355514526367188e-05;
-        bool _1322;
-        if (_1315)
+        bool _1546 = amb > 9.9999997473787516355514526367188e-05;
+        bool _1553;
+        if (_1546)
         {
-            _1322 = nf.y >= (-0.1500000059604644775390625);
+            _1553 = nf.y >= (-0.1500000059604644775390625);
         }
         else
         {
-            _1322 = _1315;
+            _1553 = _1546;
         }
-        if (_1322)
+        if (_1553)
         {
-            float3 dir_z = normalize((nf * 0.3499999940395355224609375) + float3(0.0, 0.939999997615814208984375, 0.0));
-            float3 dir_h = normalize((nf * 0.819999992847442626953125) + float3(0.0, 0.569999992847442626953125, 0.0));
-            float3 param_25 = p_face;
-            float3 param_26 = dir_z;
-            float param_27 = 14.0;
-            bool param_28 = false;
-            float3 param_29 = p_face;
-            float3 param_30 = dir_h;
-            float param_31 = 14.0;
-            bool param_32 = false;
-            sky_vis = (0.64999997615814208984375 * trace_brickmap_shadow(param_25, param_26, param_27, param_28, v_127, v_173, v_227, v_469)) + (0.3499999940395355224609375 * trace_brickmap_shadow(param_29, param_30, param_31, param_32, v_127, v_173, v_227, v_469));
+            if (nf.y > 0.550000011920928955078125)
+            {
+                float3 param_70 = p_face;
+                float3 param_71 = float3(0.0, 1.0, 0.0);
+                float param_72 = 14.0;
+                bool param_73 = false;
+                float vz = trace_brickmap_shadow(param_70, param_71, param_72, param_73, v_267, v_310, v_364, v_376);
+                float3 param_74 = p_face;
+                float3 param_75 = float3(0.71899998188018798828125, 0.694999992847442626953125, 0.0);
+                float param_76 = 10.0;
+                bool param_77 = false;
+                float3 param_78 = p_face;
+                float3 param_79 = float3(-0.71899998188018798828125, 0.694999992847442626953125, 0.0);
+                float param_80 = 10.0;
+                bool param_81 = false;
+                float3 param_82 = p_face;
+                float3 param_83 = float3(0.0, 0.694999992847442626953125, 0.71899998188018798828125);
+                float param_84 = 10.0;
+                bool param_85 = false;
+                float3 param_86 = p_face;
+                float3 param_87 = float3(0.0, 0.694999992847442626953125, -0.71899998188018798828125);
+                float param_88 = 10.0;
+                bool param_89 = false;
+                float vd = 0.25 * (((trace_brickmap_shadow(param_74, param_75, param_76, param_77, v_267, v_310, v_364, v_376) + trace_brickmap_shadow(param_78, param_79, param_80, param_81, v_267, v_310, v_364, v_376)) + trace_brickmap_shadow(param_82, param_83, param_84, param_85, v_267, v_310, v_364, v_376)) + trace_brickmap_shadow(param_86, param_87, param_88, param_89, v_267, v_310, v_364, v_376));
+                sky_vis = (0.20000000298023223876953125 * vz) + (0.800000011920928955078125 * vd);
+            }
+            else
+            {
+                float3 dir_z = normalize((nf * 0.3499999940395355224609375) + float3(0.0, 0.939999997615814208984375, 0.0));
+                float3 dir_h = normalize((nf * 0.819999992847442626953125) + float3(0.0, 0.569999992847442626953125, 0.0));
+                float3 param_90 = p_face;
+                float3 param_91 = dir_z;
+                float param_92 = 14.0;
+                bool param_93 = false;
+                float vz_c = trace_brickmap_shadow(param_90, param_91, param_92, param_93, v_267, v_310, v_364, v_376);
+                float3 param_94 = p_face;
+                float3 param_95 = dir_h;
+                float param_96 = 14.0;
+                bool param_97 = false;
+                float vh_c = trace_brickmap_shadow(param_94, param_95, param_96, param_97, v_267, v_310, v_364, v_376);
+                float sv_min = (0.64999997615814208984375 * vz_c) + (0.3499999940395355224609375 * vh_c);
+                float sv_max = sv_min;
+                if (exp_mask.x != 0u)
+                {
+                    int3 param_98 = base_iv;
+                    int param_99 = int(spvFindLSB(exp_mask.x));
+                    float3 param_100 = nf;
+                    float param_101 = vox;
+                    float3 tp0 = exposed_bit_air_pt(param_98, param_99, param_100, param_101, v_364);
+                    float3 param_102 = tp0;
+                    if (!bm_point_is_solid(param_102, v_267, v_310, v_364, v_376))
+                    {
+                        float3 param_103 = tp0;
+                        float3 param_104 = dir_z;
+                        float param_105 = 14.0;
+                        bool param_106 = false;
+                        float3 param_107 = tp0;
+                        float3 param_108 = dir_h;
+                        float param_109 = 14.0;
+                        bool param_110 = false;
+                        float s0 = (0.64999997615814208984375 * trace_brickmap_shadow(param_103, param_104, param_105, param_106, v_267, v_310, v_364, v_376)) + (0.3499999940395355224609375 * trace_brickmap_shadow(param_107, param_108, param_109, param_110, v_267, v_310, v_364, v_376));
+                        sv_min = fast::min(sv_min, s0);
+                        sv_max = fast::max(sv_max, s0);
+                    }
+                }
+                if (exp_mask.y != 0u)
+                {
+                    int3 param_111 = base_iv;
+                    int param_112 = 32 + int(spvFindUMSB(exp_mask.y));
+                    float3 param_113 = nf;
+                    float param_114 = vox;
+                    float3 tp1 = exposed_bit_air_pt(param_111, param_112, param_113, param_114, v_364);
+                    float3 param_115 = tp1;
+                    if (!bm_point_is_solid(param_115, v_267, v_310, v_364, v_376))
+                    {
+                        float3 param_116 = tp1;
+                        float3 param_117 = dir_z;
+                        float param_118 = 14.0;
+                        bool param_119 = false;
+                        float3 param_120 = tp1;
+                        float3 param_121 = dir_h;
+                        float param_122 = 14.0;
+                        bool param_123 = false;
+                        float s1 = (0.64999997615814208984375 * trace_brickmap_shadow(param_116, param_117, param_118, param_119, v_267, v_310, v_364, v_376)) + (0.3499999940395355224609375 * trace_brickmap_shadow(param_120, param_121, param_122, param_123, v_267, v_310, v_364, v_376));
+                        sv_min = fast::min(sv_min, s1);
+                        sv_max = fast::max(sv_max, s1);
+                    }
+                }
+                if ((sv_min < 0.0500000007450580596923828125) && (sv_max > 0.3499999940395355224609375))
+                {
+                    _1756 = sv_min;
+                }
+                else
+                {
+                    _1756 = 0.5 * (sv_min + sv_max);
+                }
+                sky_vis = _1756;
+            }
         }
-        float3 rad = (albedo * ((sun_col * (ndotl * sun_vis)) + (sky_col * (amb * sky_vis)))) + (emissive * 0.4000000059604644775390625);
+        float3 rad = (((albedo * 0.3183098733425140380859375) * (sun_col * (ndotl * sun_vis))) + (albedo * (sky_col * (amb * sky_vis)))) + (emissive * 0.4000000059604644775390625);
         for (uint ei = 0u; ei < n_emit; ei++)
         {
-            float3 to_l = v_469.emitters[ei].pos_radius.xyz - p_face;
-            float radius = fast::max(v_469.emitters[ei].pos_radius.w, 0.3499999940395355224609375);
+            float3 to_l = v_364.emitters[ei].pos_radius.xyz - p_face;
+            float radius = fast::max(v_364.emitters[ei].pos_radius.w, 0.3499999940395355224609375);
             float d2 = dot(to_l, to_l);
             if (d2 >= (radius * radius))
             {
@@ -677,25 +909,26 @@ kernel void main0(const device SuperGrid& v_127 [[buffer(0)]], constant Brickmap
             float norm_d = dist / radius;
             float win = fast::clamp(1.0 - (((norm_d * norm_d) * norm_d) * norm_d), 0.0, 1.0);
             win *= win;
-            float src_r = fast::max(v_469.emitters[ei].rad_kind.w, 0.25);
+            float src_r = fast::max(v_364.emitters[ei].rad_kind.w, 0.25);
             float att = win / (1.0 + (d2 * 0.37999999523162841796875));
             float sh_dist = dist - fast::max(src_r * 1.14999997615814208984375, 0.3499999940395355224609375);
             if (sh_dist > 0.1500000059604644775390625)
             {
-                float3 param_33 = p_face;
-                float3 param_34 = L;
-                float param_35 = sh_dist;
-                bool param_36 = true;
-                _1472 = trace_brickmap_shadow(param_33, param_34, param_35, param_36, v_127, v_173, v_227, v_469);
+                float3 param_124 = p_face;
+                float3 param_125 = L;
+                float param_126 = sh_dist;
+                bool param_127 = true;
+                _1882 = trace_brickmap_shadow(param_124, param_125, param_126, param_127, v_267, v_310, v_364, v_376);
             }
             else
             {
-                _1472 = 1.0;
+                _1882 = 1.0;
             }
-            float vis_e = _1472;
-            rad += ((fast::max(v_469.emitters[ei].rad_kind.xyz, float3(0.0)) * (((ndotl_e * att) * vis_e) * 0.64999997615814208984375)) * albedo);
+            float vis_e = _1882;
+            rad += ((fast::max(v_364.emitters[ei].rad_kind.xyz, float3(0.0)) * (((ndotl_e * att) * vis_e) * 0.64999997615814208984375)) * (albedo * 0.3183098733425140380859375));
         }
-        _1111.brick_rad[bi].face_rad[f] = float4(fast::max(rad, float3(0.0)), 1.0);
+        float4 param_128 = float4(fast::clamp(rad, float3(0.0), float3(65000.0)), 1.0);
+        _1157.brick_rad[bi].face_rad[f] = pack_face_rad(param_128);
     }
 }
 

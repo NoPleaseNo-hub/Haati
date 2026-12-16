@@ -16,6 +16,7 @@ layout(std140, set = 2, binding = 0) uniform FinalizeUBO {
 void main() {
     uint gsize = max(params.z, 64u);
     if (params.x == 2u) {
+        ctr.dead_count = clamp(ctr.dead_count, 0, int(params.y));
         uint alive_n = min(ctr.alive_count, params.y);
         indirect.disp_sim[0] = alive_n > 0u ? ((alive_n + gsize - 1u) / gsize) : 0u;
         indirect.disp_sim[1] = 1u;
@@ -33,6 +34,7 @@ void main() {
         return;
     }
 
+    ctr.dead_count = clamp(ctr.dead_count, 0, int(params.y));
     uint next_alive = min(ctr.next_alive_count, params.y);
     ctr.alive_count = next_alive;
     ctr.alive_parity = ctr.alive_parity ^ 1u;
@@ -42,11 +44,12 @@ void main() {
     indirect.disp_sim[2] = 1u;
     indirect.disp_sim[3] = 0u;
 
-    uint n_add   = min(ctr.draw_sprite_add, params.y);
-    uint n_alpha = min(ctr.draw_sprite_alpha, params.y);
-    uint n_smoke = min(ctr.draw_smoke_alpha, params.y);
-    uint r_add   = min(ctr.ribbon_add_count, VFX_MAX_RIBBONS);
-    uint r_alpha = min(ctr.ribbon_alpha_count, VFX_MAX_RIBBONS);
+    uint n_add    = min(ctr.draw_sprite_add, params.y);
+    uint n_alpha  = min(ctr.draw_sprite_alpha, params.y);
+    uint n_smoke  = min(ctr.draw_smoke_alpha, params.y);
+    uint n_liquid = min(ctr.draw_liquid, params.y);
+    uint r_add    = min(ctr.ribbon_add_count, VFX_MAX_RIBBONS);
+    uint r_alpha  = min(ctr.ribbon_alpha_count, VFX_MAX_RIBBONS);
 
     // 6 vertices (2 triangles) per billboard quad instance
     indirect.draw_sprite_add[0] = n_add > 0u ? 6u : 0u;
@@ -75,6 +78,11 @@ void main() {
     indirect.draw_ribbon_alpha[1] = r_alpha;
     indirect.draw_ribbon_alpha[2] = 0u;
     indirect.draw_ribbon_alpha[3] = 0u;
+
+    indirect.draw_liquid[0] = n_liquid > 0u ? 6u : 0u;
+    indirect.draw_liquid[1] = n_liquid;
+    indirect.draw_liquid[2] = 0u;
+    indirect.draw_liquid[3] = 0u;
 
     telemetry.alive_count        = next_alive;
     telemetry.dead_count         = uint(max(ctr.dead_count, 0));

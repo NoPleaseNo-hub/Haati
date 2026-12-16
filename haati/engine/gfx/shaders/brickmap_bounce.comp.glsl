@@ -10,15 +10,7 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-struct BrickGeom {
-    uvec4 occ_coord;    // x = occ_lo, y = occ_hi, z = (bx & 0xFFFF) | ((by & 0xFFFF) << 16), w = bz
-    vec4  albedo_rough; // rgb = linear surface albedo, w = roughness
-    vec4  emissive_pad; // rgb = linear HDR emission, w = emissive flag
-};
-
-struct BrickRad {
-    vec4 face_rad[6];   // +X, -X, +Y, -Y, +Z, -Z (.a = exposed flag)
-};
+#include "brickmap_common.glsl"
 
 layout(std430, set = 0, binding = 0) readonly buffer SuperGrid         { uvec2     super_grid[];      };
 layout(std430, set = 0, binding = 1) readonly buffer BrickGrid         { uint      brick_grid[];      };
@@ -32,32 +24,6 @@ layout(set = 2, binding = 0) uniform BrickmapBounceUBO {
     uvec4 counts;          // x = brick_count, y = unused, z = unused, w = unused
     vec4  sky_col_pad;     // rgb = linear sky tint, w = ambient floor
 };
-
-const ivec3 BM_VOX_DIM   = ivec3(512, 256, 512);
-const ivec3 BM_BRICK_DIM = ivec3(128, 64, 128);
-const ivec3 BM_SUPER_DIM = ivec3(32, 16, 32);
-
-const vec3 BM_FACE_N[6] = vec3[6](
-    vec3( 1.0,  0.0,  0.0),
-    vec3(-1.0,  0.0,  0.0),
-    vec3( 0.0,  1.0,  0.0),
-    vec3( 0.0, -1.0,  0.0),
-    vec3( 0.0,  0.0,  1.0),
-    vec3( 0.0,  0.0, -1.0)
-);
-
-const ivec3 FACE_N_I[6] = ivec3[6](
-    ivec3( 1,  0,  0),
-    ivec3(-1,  0,  0),
-    ivec3( 0,  1,  0),
-    ivec3( 0, -1,  0),
-    ivec3( 0,  0,  1),
-    ivec3( 0,  0, -1)
-);
-
-bool brick_bit_is_set(uvec2 occ, int bit) {
-    return (bit < 32) ? (((occ.x >> uint(bit)) & 1u) != 0u) : (((occ.y >> uint(bit - 32)) & 1u) != 0u);
-}
 
 uint load_brick_idx(ivec3 bc) {
     uint idx = uint((bc.z * BM_BRICK_DIM.y + bc.y) * BM_BRICK_DIM.x + bc.x);
@@ -74,28 +40,8 @@ uvec2 load_neighbor_occ(ivec3 nbc) {
     int s_bit = ((nbc.z & 3) << 4) | ((nbc.y & 3) << 2) | (nbc.x & 3);
     if (!brick_bit_is_set(sm, s_bit)) return uvec2(0u);
     uint bi1 = load_brick_idx(nbc);
-    if (bi1 == 0u) return uvec2(0u);
+    if (bi1 == 0u || bi1 > counts.x) return uvec2(0u);
     return brick_geom[bi1 - 1u].occ_coord.xy;
-}
-
-uvec2 compute_exposed_mask(uvec2 occ, uvec2 nb, int f) {
-    uvec2 nb_solid;
-    if (f == 0) { // +X
-        nb_solid = ((occ >> 1u) & uvec2(0x77777777u)) | ((nb & uvec2(0x11111111u)) << 3u);
-    } else if (f == 1) { // -X
-        nb_solid = ((occ << 1u) & uvec2(0xEEEEEEEEu)) | ((nb & uvec2(0x88888888u)) >> 3u);
-    } else if (f == 2) { // +Y
-        nb_solid = ((occ >> 4u) & uvec2(0x0FFF0FFFu)) | ((nb & uvec2(0x000F000Fu)) << 12u);
-    } else if (f == 3) { // -Y
-        nb_solid = ((occ << 4u) & uvec2(0xFFF0FFF0u)) | ((nb & uvec2(0xF000F000u)) >> 12u);
-    } else if (f == 4) { // +Z
-        nb_solid.x = (occ.x >> 16u) | (occ.y << 16u);
-        nb_solid.y = (occ.y >> 16u) | (nb.x  << 16u);
-    } else { // -Z
-        nb_solid.x = (nb.y  >> 16u) | (occ.x << 16u);
-        nb_solid.y = (occ.x >> 16u) | (occ.y << 16u);
-    }
-    return occ & ~nb_solid;
 }
 
 vec3 exposed_local_centroid(uvec2 m, int cnt) {
@@ -150,7 +96,7 @@ bool bm_point_is_solid(vec3 wp) {
     int s_bit = ((bc.z & 3) << 4) | ((bc.y & 3) << 2) | (bc.x & 3);
     if (!brick_bit_is_set(sm, s_bit)) return false;
     uint bi1 = load_brick_idx(bc);
-    if (bi1 == 0u) return false;
+    if (bi1 == 0u || bi1 > counts.x) return false;
     int vbit = ((iv.z & 3) << 4) | ((iv.y & 3) << 2) | (iv.x & 3);
     return brick_bit_is_set(brick_geom[bi1 - 1u].occ_coord.xy, vbit);
 }
@@ -192,7 +138,7 @@ vec3 trace_direct_bounce_ray(vec3 ro_world, vec3 rd, float max_dist_m) {
                 step_sz = 4;
             } else {
                 uint bi1 = load_brick_idx(bc);
-                if (bi1 == 0u) {
+                if (bi1 == 0u || bi1 > counts.x) {
                     step_sz = 4;
                 } else {
                     uint bi = bi1 - 1u;
@@ -200,7 +146,7 @@ vec3 trace_direct_bounce_ray(vec3 ro_world, vec3 rd, float max_dist_m) {
                     int vbit = ((iv.z & 3) << 4) | ((iv.y & 3) << 2) | (iv.x & 3);
                     if (brick_bit_is_set(occ, vbit)) {
                         int hit_face = enter_axis * 2 + (rd[enter_axis] > 0.0 ? 1 : 0);
-                        vec4 fr = brick_rad_direct[bi].face_rad[hit_face];
+                        vec4 fr = unpack_face_rad(brick_rad_direct[bi].face_rad[hit_face]);
                         // Never borrow sunlit exterior faces onto an unexposed interior corner seam.
                         if (fr.a < 0.5) return vec3(0.0);
                         return max(fr.rgb, vec3(0.0));
@@ -233,9 +179,10 @@ void main() {
     float vox = bm_origin_voxel.w;
 
     for (int f = 0; f < 6; ++f) {
-        vec4 direct = brick_rad_direct[bi].face_rad[f];
+        uvec2 direct_pk = brick_rad_direct[bi].face_rad[f];
+        vec4 direct = unpack_face_rad(direct_pk);
         if (direct.a < 0.5) {
-            brick_rad_out[bi].face_rad[f] = vec4(0.0);
+            brick_rad_out[bi].face_rad[f] = uvec2(0u);
             continue;
         }
 
@@ -245,7 +192,7 @@ void main() {
         uvec2 exp_mask = compute_exposed_mask(occ, nb_occ, f);
         int exposed_cnt = bitCount(exp_mask.x) + bitCount(exp_mask.y);
         if (exposed_cnt == 0) {
-            brick_rad_out[bi].face_rad[f] = direct;
+            brick_rad_out[bi].face_rad[f] = direct_pk;
             continue;
         }
 
@@ -276,6 +223,6 @@ void main() {
         float sec_pk = max(sec.r, max(sec.g, sec.b));
         if (sec_pk > 2.5) sec *= 2.5 / sec_pk;
 
-        brick_rad_out[bi].face_rad[f] = vec4(max(direct.rgb + sec, vec3(0.0)), 1.0);
+        brick_rad_out[bi].face_rad[f] = pack_face_rad(vec4(clamp(direct.rgb + sec, vec3(0.0), vec3(65000.0)), 1.0));
     }
 }

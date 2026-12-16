@@ -1,6 +1,5 @@
 package tests
 
-import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -157,13 +156,21 @@ test_visual_script_escaped_overrides_and_scene_epsilon :: proc(t: ^testing.T) {
 		applied := bb.slots[0].val_cstr != nil ? string(bb.slots[0].val_cstr) : ""
 		testing.expectf(t, applied == val1, "expected blackboard String slot to receive unescaped '%s', got '%s'", val1, applied)
 
-		base_json := `{"transforms":[{"local_id":101,"pos_x":1.0,"pos_y":2.0}]}`
-		work_json := `{"transforms":[{"local_id":101,"pos_x":1.0000004,"pos_y":2.5}]}`
-		ovs := engine.nested_scene_diff_overrides(transmute([]u8)base_json, transmute([]u8)work_json)
+		base_c, ok_bc := engine.tlv_from_json_bytes(transmute([]u8)string(`{"base":{"local_id":101},"pos_x":1.0,"pos_y":2.0}`), context.temp_allocator)
+		work_c, ok_wc := engine.tlv_from_json_bytes(transmute([]u8)string(`{"base":{"local_id":101},"pos_x":1.0000004,"pos_y":2.5}`), context.temp_allocator)
+		testing.expect(t, ok_bc && ok_wc)
+		base_sf := engine.SceneFile{root = 1, components = make([dynamic]engine.Scene_TLV, context.temp_allocator)}
+		work_sf := engine.SceneFile{root = 1, components = make([dynamic]engine.Scene_TLV, context.temp_allocator)}
+		append(&base_sf.components, base_c)
+		append(&work_sf.components, work_c)
+		base_bin, ok_bb := engine.scene_binary_encode(&base_sf, context.temp_allocator)
+		work_bin, ok_wb := engine.scene_binary_encode(&work_sf, context.temp_allocator)
+		testing.expect(t, ok_bb && ok_wb)
+		ovs := engine.nested_scene_diff_overrides(base_bin, work_bin)
 		defer {
 			for &o in ovs {
 				delete(o.property_path)
-				json.destroy_value(o.value)
+				delete(o.value)
 			}
 			delete(ovs)
 		}

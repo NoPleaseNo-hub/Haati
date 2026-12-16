@@ -31,18 +31,21 @@ ScriptSetActive :: struct {
 }
 
 enter_ScriptSetActive :: proc(s: ^ScriptSetActive, ctx: ^core.Script_Ctx) {
-	_set_active(s, s.active)
+	_set_active(s, ctx, s.active)
 }
 
 exit_ScriptSetActive :: proc(s: ^ScriptSetActive, ctx: ^core.Script_Ctx) {
-	_set_active(s, !s.active)
+	_set_active(s, ctx, !s.active)
 }
 
 @(private = "file")
-_set_active :: proc(s: ^ScriptSetActive, active: bool) {
+_set_active :: proc(s: ^ScriptSetActive, ctx: ^core.Script_Ctx, active: bool) {
 	w := engine.ctx_world()
-	if !engine.pool_valid(&w.transforms, s.target.handle) do return
-	if t := engine.pool_get(&w.transforms, s.target.handle); t != nil {
+	if w == nil do return
+	h := s.target.handle
+	if h == {} && ctx != nil do h = ctx.target.handle
+	if !engine.pool_valid(&w.transforms, h) do return
+	if t := engine.pool_get(&w.transforms, h); t != nil {
 		t.is_active = active
 	}
 }

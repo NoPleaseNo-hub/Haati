@@ -31,7 +31,6 @@ Light :: struct {
     ambient:          f32 `decor:min(0)`, // unlit floor 0..1, first enabled light wins
     cast_shadows:     bool,               // cast real-time planar/atlas shadows
     shadow_strength:  f32 `decor:min(0)`, // shadow opacity 0..1
-    shadow_ground_y:  f32,                // receiver plane Y height (default 0.0m)
     shadow_bias:      f32 `decor:min(0)`, // depth bias for shadow atlas sampling
 }
 
@@ -45,7 +44,6 @@ reset_Light :: proc(l: ^Light) {
     l.ambient = 0.0
     l.cast_shadows = true
     l.shadow_strength = clamp(graphics_settings.default_shadow_strength, 0.0, 1.0)
-    l.shadow_ground_y = 0.0
     l.shadow_bias = 0.0015
 }
 
@@ -60,17 +58,19 @@ light_to_gfx :: proc(l: ^Light, tw: Transform_World) -> gfx.Light {
     case .Point:       kind = .Point
     case .Spot:        kind = .Spot
     }
+    inner_deg := clamp(l.inner_spot_angle, f32(0.0), f32(179.0))
+    outer_deg := clamp(max(l.spot_angle, inner_deg), f32(0.0), f32(179.0))
     return gfx.Light{
         kind            = kind,
         position        = tw.position,
         direction       = forward,
-        color           = l.color.rgb,
-        intensity       = l.intensity,
-        range           = l.range,
-        inner_cos       = math.cos(math.to_radians(l.inner_spot_angle) * 0.5),
-        outer_cos       = math.cos(math.to_radians(max(l.spot_angle, l.inner_spot_angle)) * 0.5),
+        color           = srgb_to_linear_rgb(l.color.rgb),
+        intensity       = max(l.intensity, f32(0.0)),
+        range           = max(l.range, f32(0.0)),
+        inner_cos       = math.cos(math.to_radians(inner_deg) * 0.5),
+        outer_cos       = math.cos(math.to_radians(outer_deg) * 0.5),
         cast_shadows    = l.cast_shadows,
-        shadow_strength = l.shadow_strength,
+        shadow_strength = clamp(l.shadow_strength, f32(0.0), f32(1.0)),
         shadow_bias     = l.shadow_bias > 0 ? l.shadow_bias : 0.0015,
     }
 }

@@ -17,10 +17,12 @@ import "base:runtime"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:sync"
 import core "haati:engine/core"
+import ai "haati:engine/ai"
 import hot "haati:engine/hot_api"
 
 EQS_RING_SLAB_BYTES      :: 512 * 1024
@@ -110,9 +112,11 @@ _EQS_Job :: struct {
 _eqs: struct {
 	active_jobs:    [dynamic]^_EQS_Job,
 	next_id:        u64,
+	reset_gen:      u64,
 	ring_slab:      []u8,
 	ring_cursor:    int,
 	ring_results:   [EQS_RESULT_HISTORY]hot.Hot_EQS_Result,
+	ring_spans:     [EQS_RESULT_HISTORY][2]int, // [start, end) byte range inside `ring_slab` for overlap eviction
 	ring_idx:       u64,
 	debug_capture:  bool,
 	debug_ring:     [EQS_DEBUG_HISTORY]EQS_Debug_Query_Record,
@@ -138,17 +142,17 @@ _eqs_generate_candidates :: proc(job: ^_EQS_Job, out: ^[dynamic][3]f32) {
 		return
 
 	case .Nav2D_Grid, .Nav2D_Donut:
-		rad := max(desc.radius, f32(1.0))
-		in_r := desc.generator == .Nav2D_Donut ? clamp(desc.inner_radius, f32(0.0), rad * 0.95) : f32(0.0)
+		rad := (!math.is_nan(desc.radius) && !math.is_inf(desc.radius)) ? clamp(desc.radius, f32(1.0), f32(4096.0)) : f32(16.0)
+		in_r := desc.generator == .Nav2D_Donut && !math.is_nan(desc.inner_radius) && !math.is_inf(desc.inner_radius) ? clamp(desc.inner_radius, f32(0.0), rad * 0.95) : f32(0.0)
 		in_r2 := in_r * in_r
 		rad2 := rad * rad
-		step := max(desc.step_size, f32(0.5))
-		est_n := int(math.ceil((rad * 2.0) / step)) + 1
-		if est_n * est_n > EQS_MAX_CANDIDATES {
+		step := (!math.is_nan(desc.step_size) && !math.is_inf(desc.step_size)) ? max(desc.step_size, f32(0.5)) : f32(1.0)
+		est_n_f := math.ceil((rad * 2.0) / step) + 1.0
+		if est_n_f > f32(EQS_MAX_CANDIDATES) || est_n_f * est_n_f > f32(EQS_MAX_CANDIDATES) {
 			max_side := math.floor(math.sqrt(f32(EQS_MAX_CANDIDATES)))
 			step = max((rad * 2.0) / max(max_side - 1.0, f32(1.0)), step)
 		}
-		n := int(math.floor(rad / step))
+		n := clamp(int(math.floor(rad / step)), 0, EQS_MAX_CANDIDATES)
 		snap_tol := max(step * 0.85, f32(1.25))
 
 		nm := navmesh_read_lock()
@@ -180,24 +184,25 @@ _eqs_generate_candidates :: proc(job: ^_EQS_Job, out: ^[dynamic][3]f32) {
 		}
 
 	case .Air3D_Grid, .Air3D_Donut:
-		rad := max(desc.radius, f32(1.0))
-		in_r := desc.generator == .Air3D_Donut ? clamp(desc.inner_radius, f32(0.0), rad * 0.95) : f32(0.0)
+		rad := (!math.is_nan(desc.radius) && !math.is_inf(desc.radius)) ? clamp(desc.radius, f32(1.0), f32(4096.0)) : f32(16.0)
+		in_r := desc.generator == .Air3D_Donut && !math.is_nan(desc.inner_radius) && !math.is_inf(desc.inner_radius) ? clamp(desc.inner_radius, f32(0.0), rad * 0.95) : f32(0.0)
 		in_r2 := in_r * in_r
 		rad2 := rad * rad
-		step := max(desc.step_size, f32(0.5))
-		vspan := desc.vertical_span >= 0 ? desc.vertical_span : f32(4.0)
-		vstep := max(desc.vertical_step, step)
+		step := (!math.is_nan(desc.step_size) && !math.is_inf(desc.step_size)) ? max(desc.step_size, f32(0.5)) : f32(1.0)
+		vspan := (!math.is_nan(desc.vertical_span) && !math.is_inf(desc.vertical_span)) && desc.vertical_span >= 0 ? min(desc.vertical_span, f32(1024.0)) : f32(4.0)
+		vstep := (!math.is_nan(desc.vertical_step) && !math.is_inf(desc.vertical_step)) ? max(desc.vertical_step, step) : step
 
-		nx := int(math.floor((rad * 2.0) / step)) + 1
-		ny := int(math.floor((vspan * 2.0) / vstep)) + 1
-		if nx * nx * ny > EQS_MAX_CANDIDATES {
-			scale := math.pow(f32(nx * nx * ny) / f32(EQS_MAX_CANDIDATES), f32(1.0) / f32(3.0))
+		nx_f := math.floor((rad * 2.0) / step) + 1.0
+		ny_f := math.floor((vspan * 2.0) / vstep) + 1.0
+		total_f := nx_f * nx_f * ny_f
+		if math.is_nan(total_f) || math.is_inf(total_f) || total_f > f32(EQS_MAX_CANDIDATES) {
+			scale := math.pow(max(total_f, f32(EQS_MAX_CANDIDATES)) / f32(EQS_MAX_CANDIDATES), f32(1.0) / f32(3.0))
 			step *= scale
 			vstep *= scale
 		}
 
-		n_xz := int(math.floor(rad / step))
-		n_y := int(math.floor(vspan / vstep))
+		n_xz := clamp(int(math.floor(rad / step)), 0, EQS_MAX_CANDIDATES)
+		n_y := clamp(int(math.floor(vspan / vstep)), 0, EQS_MAX_CANDIDATES)
 
 		for iy in -n_y ..= n_y {
 			dy := f32(iy) * vstep
@@ -260,7 +265,16 @@ _eqs_eval_one_scorer :: proc(job: ^_EQS_Job, spec: ^hot.Hot_EQS_Scorer_Spec, pt:
 			ok := !spec.filter_only
 			return spec.invert ? f32(1.0) : f32(0.0), ok
 		}
-		path, ok := navmesh_find_path(nm, desc.origin, pt, context.temp_allocator, 0.0)
+		// Route context.temp_allocator into an isolated scratch arena so 2048 A* calls
+		// inside parallel_for workers never blow up worker temp_allocator memory.
+		path_arena: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&path_arena, runtime.default_allocator(), runtime.default_allocator())
+		defer mem.dynamic_arena_destroy(&path_arena)
+		pa := mem.dynamic_arena_allocator(&path_arena)
+		prev_ta := context.temp_allocator
+		context.temp_allocator = pa
+		path, ok := navmesh_find_path(nm, desc.origin, pt, pa, 0.0)
+		context.temp_allocator = prev_ta
 		reachable := ok && len(path) > 0
 		pass := spec.invert ? !reachable : reachable
 		if spec.filter_only && !pass do return 0.0, false
@@ -328,8 +342,10 @@ _eqs_score_batch_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
 		weighted_sum := f32(0.0)
 		weight_total := f32(0.0)
 
+		ran_custom := false
 		for si in 0 ..< n_scorers {
 			spec := &job.desc.scorers[si]
+			if spec.kind == .Custom_Proc do ran_custom = true
 			s, ok := _eqs_eval_one_scorer(job, spec, pt, sc.is_2d)
 			if !ok {
 				keep = false
@@ -342,7 +358,7 @@ _eqs_score_batch_worker :: proc(start_idx, end_idx: int, user_data: rawptr) {
 			}
 		}
 
-		if keep && job.custom_scorer != nil {
+		if keep && !ran_custom && job.custom_scorer != nil {
 			cs, cok := job.custom_scorer(&job.desc, pt, job.user_data)
 			if !cok {
 				keep = false
@@ -400,7 +416,9 @@ _eqs_job_worker :: proc(user_data: rawptr) {
 	ranked := make([dynamic]_EQS_Ranked, 0, len(cands), context.temp_allocator)
 	for i in 0 ..< len(cands) {
 		if keeps[i] {
-			append(&ranked, _EQS_Ranked{pos = cands[i], score = scores[i], idx = i})
+			sc := scores[i]
+			if math.is_nan(sc) || math.is_inf(sc) do continue // reject NaN/Inf scores so slice.sort_by keeps strict weak ordering
+			append(&ranked, _EQS_Ranked{pos = cands[i], score = sc, idx = i})
 		}
 	}
 	if len(ranked) > 1 {
@@ -411,10 +429,7 @@ _eqs_job_worker :: proc(user_data: rawptr) {
 	}
 
 	if job.capture_debug {
-		prev_dalloc := context.allocator
-		context.allocator = runtime.default_allocator()
-		defer context.allocator = prev_dalloc
-
+		dalloc := runtime.default_allocator()
 		kept_n := len(ranked)
 		filt_n := len(cands) - kept_n
 		job.debug_total_generated = i32(len(cands))
@@ -422,7 +437,7 @@ _eqs_job_worker :: proc(user_data: rawptr) {
 		job.debug_total_filtered  = i32(filt_n)
 
 		cap_n := min(len(cands), EQS_DEBUG_MAX_CANDIDATES)
-		job.debug_cands = make([dynamic]EQS_Debug_Candidate, 0, cap_n)
+		job.debug_cands = make([dynamic]EQS_Debug_Candidate, 0, cap_n, dalloc)
 		if len(cands) <= EQS_DEBUG_MAX_CANDIDATES {
 			for i in 0 ..< len(cands) {
 				append(&job.debug_cands, EQS_Debug_Candidate{pos = cands[i], score = scores[i], kept = keeps[i]})
@@ -456,16 +471,13 @@ _eqs_job_worker :: proc(user_data: rawptr) {
 		return
 	}
 
-	prev_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_alloc
-
+	out_alloc := runtime.default_allocator()
 	out_count := len(ranked)
 	switch job.desc.run_mode {
 	case .Single_Best:
 		out_count = 1
-		job.out_points = make([dynamic][3]f32, 1, 1)
-		job.out_scores = make([dynamic]f32, 1, 1)
+		job.out_points = make([dynamic][3]f32, 1, 1, out_alloc)
+		job.out_scores = make([dynamic]f32, 1, 1, out_alloc)
 		job.out_points[0] = ranked[0].pos
 		job.out_scores[0] = ranked[0].score
 
@@ -474,8 +486,8 @@ _eqs_job_worker :: proc(user_data: rawptr) {
 		pool_n := clamp(int(math.ceil(f32(len(ranked)) * pct)), 1, len(ranked))
 		rng_seed := job.desc.seed != 0 ? job.desc.seed : u32(job.query_id)
 		pick := int(_eqs_splitmix32(rng_seed) % u32(pool_n))
-		job.out_points = make([dynamic][3]f32, 1, 1)
-		job.out_scores = make([dynamic]f32, 1, 1)
+		job.out_points = make([dynamic][3]f32, 1, 1, out_alloc)
+		job.out_scores = make([dynamic]f32, 1, 1, out_alloc)
 		job.out_points[0] = ranked[pick].pos
 		job.out_scores[0] = ranked[pick].score
 
@@ -484,8 +496,8 @@ _eqs_job_worker :: proc(user_data: rawptr) {
 			out_count = min(out_count, int(job.desc.max_results))
 		}
 		out_count = min(out_count, EQS_MAX_CANDIDATES)
-		job.out_points = make([dynamic][3]f32, out_count, out_count)
-		job.out_scores = make([dynamic]f32, out_count, out_count)
+		job.out_points = make([dynamic][3]f32, out_count, out_count, out_alloc)
+		job.out_scores = make([dynamic]f32, out_count, out_count, out_alloc)
 		for i in 0 ..< out_count {
 			job.out_points[i] = ranked[i].pos
 			job.out_scores[i] = ranked[i].score
@@ -500,24 +512,31 @@ _align16 :: #force_inline proc(v: int) -> int {
 	return (v + 15) & ~int(15)
 }
 
+// Allocates one contiguous 16-byte-aligned block from the ring slab and evicts any older
+// `ring_results` entries whose byte range overlaps `[start, end)` so wrap-around NEVER corrupts live results.
 @(private = "file")
-_eqs_ring_alloc :: proc(bytes: int) -> rawptr {
-	if bytes <= 0 do return nil
+_eqs_ring_alloc :: proc(bytes: int) -> (ptr: rawptr, start, end: int) {
+	if bytes <= 0 do return nil, 0, 0
 	if _eqs.ring_slab == nil {
-		prev_alloc := context.allocator
-		context.allocator = runtime.default_allocator()
-		_eqs.ring_slab = make([]u8, EQS_RING_SLAB_BYTES)
+		_eqs.ring_slab = make([]u8, EQS_RING_SLAB_BYTES, runtime.default_allocator())
 		_eqs.ring_cursor = 0
-		context.allocator = prev_alloc
 	}
 	aligned := _align16(bytes)
-	if aligned > len(_eqs.ring_slab) do return nil
+	if aligned > len(_eqs.ring_slab) do return nil, 0, 0
 	off := _align16(_eqs.ring_cursor)
 	if off + aligned > len(_eqs.ring_slab) {
 		off = 0
 	}
-	_eqs.ring_cursor = off + aligned
-	return &_eqs.ring_slab[off]
+	end = off + aligned
+	for k in 0 ..< EQS_RESULT_HISTORY {
+		sp := _eqs.ring_spans[k]
+		if sp[1] > sp[0] && off < sp[1] && end > sp[0] {
+			_eqs.ring_results[k] = {}
+			_eqs.ring_spans[k]   = {}
+		}
+	}
+	_eqs.ring_cursor = end
+	return &_eqs.ring_slab[off], off, end
 }
 
 // Submits an async EQS query to run on worker threads and notify on the main thread.
@@ -529,17 +548,14 @@ eqs_submit_query :: proc(
 	custom_scorer: EQS_Custom_Scorer_Proc = nil,
 	bp_node_uid:   int = 0,
 ) -> u64 {
-	prev_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_alloc
-
+	alloc := runtime.default_allocator()
 	if _eqs.active_jobs == nil {
-		_eqs.active_jobs = make([dynamic]^_EQS_Job, 0, 16)
+		_eqs.active_jobs = make([dynamic]^_EQS_Job, 0, 16, alloc)
 	}
 	_eqs.next_id += 1
 	qid := _eqs.next_id
 
-	job := new(_EQS_Job)
+	job := new(_EQS_Job, alloc)
 	job.query_id      = qid
 	job.desc          = desc
 	job.on_complete   = on_complete
@@ -552,7 +568,7 @@ eqs_submit_query :: proc(
 	if desc.on_complete_proc != nil {
 		s := string(desc.on_complete_proc)
 		if s != "" {
-			job.on_complete_proc_name = strings.clone(s)
+			job.on_complete_proc_name = strings.clone(s, alloc)
 		}
 	}
 	job.desc.on_complete_proc = nil
@@ -587,19 +603,23 @@ eqs_update :: proc(dt: f32) {
 			count     = i32(n),
 		}
 
+		res_span: [2]int
 		if n > 0 && job.status == .Success {
-			pts_bytes := n * size_of([3]f32)
-			scr_bytes := n * size_of(f32)
+			pts_bytes := _align16(n * size_of([3]f32))
+			scr_bytes := _align16(n * size_of(f32))
 			max_fit := len(_eqs.ring_slab) > 0 ? len(_eqs.ring_slab) : EQS_RING_SLAB_BYTES
-			if _align16(pts_bytes) + _align16(scr_bytes) > max_fit {
+			if pts_bytes + scr_bytes > max_fit {
 				n = min(n, max_fit / (size_of([3]f32) + size_of(f32) + 16))
 				res.count = i32(n)
-				pts_bytes = n * size_of([3]f32)
-				scr_bytes = n * size_of(f32)
+				pts_bytes = _align16(n * size_of([3]f32))
+				scr_bytes = _align16(n * size_of(f32))
 			}
-			pts_dst := cast([^][3]f32)_eqs_ring_alloc(pts_bytes)
-			scr_dst := cast([^]f32)_eqs_ring_alloc(scr_bytes)
-			if pts_dst != nil && scr_dst != nil {
+			// Single contiguous allocation guarantees points + scores never straddle a slab wrap boundary.
+			raw_blk, blk_s, blk_e := _eqs_ring_alloc(pts_bytes + scr_bytes)
+			if raw_blk != nil {
+				blk_u8  := cast([^]u8)raw_blk
+				pts_dst := cast([^][3]f32)blk_u8
+				scr_dst := cast([^]f32)(blk_u8[pts_bytes:])
 				for k in 0 ..< n {
 					pts_dst[k] = job.out_points[k]
 					scr_dst[k] = job.out_scores[k]
@@ -608,6 +628,7 @@ eqs_update :: proc(dt: f32) {
 				res.scores_ptr = scr_dst
 				res.best_pos   = job.out_points[0]
 				res.best_score = job.out_scores[0]
+				res_span       = {blk_s, blk_e}
 			} else {
 				res.status = .Failed
 				res.count  = 0
@@ -616,6 +637,7 @@ eqs_update :: proc(dt: f32) {
 
 		slot := int(_eqs.ring_idx % EQS_RESULT_HISTORY)
 		_eqs.ring_results[slot] = res
+		_eqs.ring_spans[slot]   = res_span
 		_eqs.ring_idx += 1
 
 		if job.capture_debug {
@@ -641,10 +663,7 @@ eqs_update :: proc(dt: f32) {
 				// Current job is strictly older than all `EQS_DEBUG_HISTORY` already-recorded queries; skip overwriting.
 			} else {
 				if prev_rec.candidates != nil {
-					prev_dalloc := context.allocator
-					context.allocator = runtime.default_allocator()
 					delete(prev_rec.candidates)
-					context.allocator = prev_dalloc
 				}
 				_eqs.debug_ring[dslot] = EQS_Debug_Query_Record{
 					query_id        = job.query_id,
@@ -669,19 +688,21 @@ eqs_update :: proc(dt: f32) {
 
 		if job.desc.debug_draw && res.status == .Success && res.count > 0 {
 			draw_n := min(int(res.count), 16)
-			pts := hot.eqs_result_points(&res)
-			scs := hot.eqs_result_scores(&res)
+			pts := ai.eqs_result_points(&res)
+			scs := ai.eqs_result_scores(&res)
 			for k in 0 ..< draw_n {
-				col := k == 0 ? [4]f32{0.2, 1.0, 0.35, 1.0} : [4]f32{1.0, 0.85, 0.25, 1.0}
+				col := k == 0 ? [3]u8{51, 255, 89} : [3]u8{255, 217, 64}
 				lbl := fmt.tprintf("#%d: %.2f", k, scs[k])
 				print_world_3d(lbl, pts[k], 1.5, col, k == 0 ? 1.15 : 0.9, 0, false)
 			}
 		}
 
+		pre_reset_gen := _eqs.reset_gen
 		if job.on_complete != nil {
 			job.on_complete(&res, job.user_data)
 		}
-		if job.on_complete_proc_name != "" || job.bp_node_uid > 0 {
+		// Guard against re-entrant `eqs_reset()` inside `on_complete` freeing `_eqs.ring_slab`!
+		if _eqs.reset_gen == pre_reset_gen && (job.on_complete_proc_name != "" || job.bp_node_uid > 0) {
 			visual_script_dispatch_eqs_complete(
 				hot_entity_to_transform(job.desc.owner),
 				job.on_complete_proc_name,
@@ -691,10 +712,7 @@ eqs_update :: proc(dt: f32) {
 		}
 
 		if job.debug_cands != nil {
-			prev_dalloc := context.allocator
-			context.allocator = runtime.default_allocator()
 			delete(job.debug_cands)
-			context.allocator = prev_dalloc
 		}
 		if job.out_points != nil do delete(job.out_points)
 		if job.out_scores != nil do delete(job.out_scores)
@@ -717,9 +735,6 @@ eqs_pending_count :: proc() -> int {
 }
 
 eqs_clear_debug_history :: proc() {
-	prev_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_alloc
 	for &rec in _eqs.debug_ring {
 		if rec.candidates != nil {
 			delete(rec.candidates)
@@ -767,10 +782,7 @@ eqs_flush_all :: proc() {
 }
 
 eqs_reset :: proc() {
-	prev_alloc := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_alloc
-
+	_eqs.reset_gen += 1
 	if _eqs.active_jobs != nil {
 		for job in _eqs.active_jobs {
 			core.job_wait(&job.fence, assist_bg = true)
@@ -792,6 +804,9 @@ eqs_reset :: proc() {
 	_eqs.next_id = 0
 	for &r in _eqs.ring_results {
 		r = {}
+	}
+	for &sp in _eqs.ring_spans {
+		sp = {}
 	}
 	eqs_clear_debug_history()
 	eqs_set_debug_capture(false)

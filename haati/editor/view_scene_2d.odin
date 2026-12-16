@@ -18,12 +18,11 @@ package editor
 //      - One-click `+Panel`, `+Image`, `+Button`, `+Text`, `+Layout`, plus Menu Templates
 //        (`+Build QuickMenu Canvas`, `+Sci-Fi Button`, `+Slider Row`, `+Toggle Row`, `+HUD Overlay`).
 //      - Interactive `[Test Menu / Live Overlay]` mode to test `QuickMenu`, `Console`, and
-//        `mhgui.Button` hover/click transitions directly inside Scene 2D.
+//        `haati_ui.Button` hover/click transitions directly inside Scene 2D.
 //      - Inline Quick-Styling bar (Color tint swatch + Text string & font size editor),
 //        drag-and-drop texture import from Void File Explorer, right-click context menu,
 //        and keyboard shortcuts (Arrow nudge, Ctrl+D duplicate, Delete).
 
-import "core:encoding/uuid"
 import "core:fmt"
 import "core:math"
 import "core:math/linalg"
@@ -39,7 +38,7 @@ import "undo"
 import "haati:editor/icons"
 import "haati:editor/widgets"
 import wnd "haati:editor/window"
-import mhgui "haati:packages/mhgui"
+import haati_ui "haati:packages/haati_ui"
 import physics2d "haati:packages/physics2d"
 import sprites "haati:packages/sprites"
 import text_pkg "haati:packages/text"
@@ -66,9 +65,7 @@ SCENE_2D_RESOLUTIONS :: []Scene_2D_Resolution{
 	{"Custom Resolution...", 0, 0},
 }
 
-// Built-in 2D sprite asset GUIDs (fallback to mhgui.white_texture_guid() if absent)
-@(private = "file") _S2D_SQUARE_SPRITE_GUID_STR :: "a42ddfb5-859d-43cc-81ca-c51438ab63e9"
-@(private = "file") _S2D_CIRCLE_SPRITE_GUID_STR :: "f763e80e-c7e4-4d58-9a39-50b64585018f"
+// Built-in 2D default white sprite texture comes from haati_ui.white_texture_guid().
 
 // What layer / source `Scene 2D` renders into its offscreen viewport
 @(private = "file")
@@ -82,9 +79,9 @@ _S2D_Render_Mode :: enum u8 {
 // Which menu system `[Test Menu]` activates inside `Scene 2D`
 @(private = "file")
 _S2D_Test_Menu_Source :: enum u8 {
-	Both_Canvas_And_QuickMenu = 0, // Interactive Scene Canvas UI + Void QuickMenu / Console Overlay
+	Both_Canvas_And_QuickMenu = 0, // Interactive Scene Canvas UI + QuickMenu / Console Overlay
 	Scene_Canvas_Only         = 1, // Interactive Scene Canvas UI Only (Buttons with Raked-Leaf Physics)
-	Void_QuickMenu_Only       = 2, // Void QuickMenu (Main / Settings / Dev Console ~) Overlay Only
+	QuickMenu_Only            = 2, // QuickMenu (Main / Settings / Dev Console ~) Overlay Only
 }
 
 // 2D Canvas viewport state (independent of 3D Scene camera)
@@ -104,12 +101,15 @@ _S2D_Test_Menu_Source :: enum u8 {
 @(private = "file") _s2d_show_capture_cam_gizmo: bool = true
 @(private = "file") _s2d_test_menu_source: _S2D_Test_Menu_Source = .Both_Canvas_And_QuickMenu
 
-// Raked-Leaf Hover Physics state for Scene `Canvas` `mhgui.Button` nodes during `[Test Menu]`
+// Raked-Leaf Hover Physics state for Scene `Canvas` `haati_ui.Button` nodes during `[Test Menu]`
 @(private = "file")
 _S2D_Canvas_Btn_Physics :: struct {
 	tH:            engine.Transform_Handle,
+	target_tH:     engine.Transform_Handle,
 	orig_rot:      [4]f32,
 	orig_pos:      [3]f32,
+	orig_tinted:   bool,
+	orig_tint:     [4]f32,
 	target_rot:    f32,
 	target_off:    [2]f32,
 	cur_rot:       f32,
@@ -168,6 +168,11 @@ _S2D_Drag_Kind :: enum u8 {
 // Inline text edit buffer for quick label editing in toolbar
 @(private = "file") _s2d_inline_text_buf: [256]u8
 @(private = "file") _s2d_inline_text_last_tH: engine.Transform_Handle
+@(private = "file") _s2d_inline_text_active: bool = false
+@(private = "file") _s2d_inline_text_sess: undo.Edit_Session
+@(private = "file") _s2d_inline_sess: undo.Edit_Session
+@(private = "file") _s2d_inline_kind: u8 // 0=none, 1=z_index, 2=img_col, 3=sr_col
+@(private = "file") _s2d_inline_handle: engine.Handle
 
 // 2D AutoCAD Ruler state in Scene 2D (in canvas pixel coordinates)
 @(private = "file")
@@ -183,13 +188,37 @@ _S2D_Ruler_Meas :: struct {
 
 init_scene_2d_view :: proc() {
 	scene_2d_rt = gfx.rt_create(1, 1)
+	engine.scene_register_before_save_hook(scene_2d_stop_previews)
 }
 
-shutdown_scene_2d_view :: proc() {
+scene_2d_stop_previews :: proc() {
 	if _s2d_sim_running {
 		_s2d_stop_physics_sim()
 	}
-	_s2d_restore_canvas_btn_physics()
+	if _s2d_live_menu_preview || len(_s2d_canvas_btn_phys) > 0 {
+		_s2d_live_menu_preview = false
+		_s2d_restore_canvas_btn_physics()
+	}
+}
+
+scene_2d_is_preview_active :: proc() -> bool {
+	return _s2d_sim_running || _s2d_live_menu_preview
+}
+
+@(phase={key=engine.Phase.ExitingEditMode, mode=Editor})
+_scene_2d_on_exiting_edit_mode :: proc() {
+	scene_2d_stop_previews()
+}
+
+shutdown_scene_2d_view :: proc() {
+	undo.edit_session_abort(&_s2d_drag_sess)
+	undo.edit_session_abort(&_s2d_inline_text_sess)
+	undo.edit_session_abort(&_s2d_inline_sess)
+	_s2d_inline_kind = 0
+	_s2d_inline_handle = {}
+	_s2d_inline_text_active = false
+	_s2d_drag_kind = .None
+	scene_2d_stop_previews()
 	gfx.rt_destroy(scene_2d_rt)
 	scene_2d_rt = nil
 	delete(_s2d_ruler_pinned)
@@ -208,8 +237,10 @@ _s2d_restore_canvas_btn_physics :: proc() {
 			if _, rt := engine.transform_get_comp(entry.tH, engine.RectTransform); rt != nil {
 				rt.anchored_position = entry.orig_pos
 			}
-			if _, cr := engine.transform_get_comp(entry.tH, engine.CanvasRenderer); cr != nil {
-				cr.tinted = false
+			tint_h := entry.target_tH != {} ? entry.target_tH : entry.tH
+			if _, cr := engine.transform_get_comp(tint_h, engine.CanvasRenderer); cr != nil {
+				cr.tinted = entry.orig_tinted
+				cr.tint   = entry.orig_tint
 			}
 		}
 	}
@@ -344,10 +375,22 @@ _s2d_resolve_capture_camera :: proc() -> (cam_h: engine.Transform_Handle, cam: ^
 	return {}, nil
 }
 
+@(private = "file")
+_s2d_make_ref_local :: proc(h: engine.Transform_Handle) -> engine.Ref_Local {
+	if h == {} do return {}
+	lid: engine.Local_ID = 0
+	if w := engine.ctx_world(); w != nil {
+		if t := engine.pool_get(&w.transforms, engine.Handle(h)); t != nil {
+			lid = t.local_id
+		}
+	}
+	return engine.Ref_Local{local_id = lid, handle = engine.Handle(h)}
+}
+
 // One-click generator: creates an Orthographic 2D Scene Capture Camera (`Camera2D_Capture`)
 // sized to match the reference 2D canvas at 100 PPU and hooks it to `Scene 2D` and `Canvas.render_camera`.
 @(private = "file")
-_s2d_create_capture_camera_2d :: proc() -> engine.Transform_Handle {
+_s2d_create_capture_camera_2d :: proc(spawn_pos: [2]f32 = {}, has_spawn_pos: bool = false) -> engine.Transform_Handle {
 	scene := engine.sm_scene_get_active()
 	w := engine.ctx_world()
 	if scene == nil || w == nil do return {}
@@ -358,17 +401,16 @@ _s2d_create_capture_camera_2d :: proc() -> engine.Transform_Handle {
 	undo.record_selection_snapshot()
 
 	cam_h := engine.transform_new("Camera2D_Capture", root_h)
-	undo.record_create(cam_h, root_h)
 	engine.transform_ensure_unique_name(cam_h)
 
-	spawn_w := _s2d_canvas_to_world(_s2d_pan)
+	spawn_w := spawn_pos if has_spawn_pos else _s2d_canvas_to_world(_s2d_pan)
 	if t := engine.pool_get(&w.transforms, engine.Handle(cam_h)); t != nil {
 		t.position = {spawn_w.x, spawn_w.y, 10.0}
 		t.rotation = engine.QUAT_IDENTITY
 		t.scale    = {1, 1, 1}
 	}
 
-	owned, ptr := engine.transform_add_comp(cam_h, .Camera)
+	_, ptr := engine.transform_add_comp(cam_h, .Camera)
 	if cam := cast(^engine.Camera)ptr; cam != nil {
 		ref := _s2d_ref_size()
 		cam.projection        = .Orthographic
@@ -377,17 +419,17 @@ _s2d_create_capture_camera_2d :: proc() -> engine.Transform_Handle {
 		cam.far_clip          = 1000.0
 		cam.clear_color       = {0.10, 0.12, 0.16, 1.0}
 	}
-	if t_curr := engine.pool_get(&w.transforms, engine.Handle(cam_h)); t_curr != nil {
-		undo.record_add_component(cam_h, owned.handle, len(t_curr.components) - 1)
-	}
+	undo.record_create(cam_h, root_h)
 
 	_s2d_capture_cam_h = cam_h
 	_s2d_show_capture_cam_gizmo = true
 
-	// Also hook to active Canvas if present
+	// Also hook to active Canvas if present (undoable inside the same group)
 	if canvas_h := _s2d_active_canvas(); canvas_h != {} {
-		if _, cv := engine.transform_get_comp(canvas_h, engine.Canvas); cv != nil {
-			cv.render_camera = engine.Ref_Local{handle = engine.Handle(cam_h)}
+		if owned_cv, cv := engine.transform_get_comp(canvas_h, engine.Canvas); cv != nil {
+			e := undo.edit_begin(owned_cv.handle, &cv.render_camera, typeid_of(engine.Ref_Local), "Assign Render Camera")
+			cv.render_camera = _s2d_make_ref_local(cam_h)
+			undo.edit_end(&e)
 		}
 	}
 
@@ -399,27 +441,28 @@ _s2d_create_capture_camera_2d :: proc() -> engine.Transform_Handle {
 
 @(private = "file")
 _s2d_default_square_sprite_guid :: proc() -> engine.Asset_GUID {
-	if g, err := uuid.read(_S2D_SQUARE_SPRITE_GUID_STR); err == nil {
-		if _, ok := engine.texture_load(engine.Asset_GUID(g)); ok {
-			return engine.Asset_GUID(g)
-		}
-	}
-	return mhgui.white_texture_guid()
+	return haati_ui.white_texture_guid()
 }
 
 @(private = "file")
 _s2d_default_circle_sprite_guid :: proc() -> engine.Asset_GUID {
-	if g, err := uuid.read(_S2D_CIRCLE_SPRITE_GUID_STR); err == nil {
-		if _, ok := engine.texture_load(engine.Asset_GUID(g)); ok {
-			return engine.Asset_GUID(g)
-		}
-	}
-	return _s2d_default_square_sprite_guid()
+	return haati_ui.white_texture_guid()
 }
 
-// Create a UI widget under `parent_h` (or active scene root) as an undoable step.
+// Create a UI widget under `parent_h` (or active scene root). When `record_undo` is true,
+// records a single undoable create step AFTER all component fields are populated; composite
+// builders pass `record_undo = false` so they can style the subtree and record ONE subtree create.
 @(private = "file")
-_s2d_create_widget :: proc(name: string, parent_h: engine.Transform_Handle, comp_keys: []engine.TypeKey, size_delta: [2]f32, default_text: string = "", anchored_pos: [2]f32 = {0, 0}) -> engine.Transform_Handle {
+_s2d_create_widget :: proc(
+	name: string,
+	parent_h: engine.Transform_Handle,
+	comp_keys: []engine.TypeKey,
+	size_delta: [2]f32,
+	default_text: string = "",
+	anchored_pos: [2]f32 = {0, 0},
+	bg_color: [4]f32 = {},
+	record_undo: bool = true,
+) -> engine.Transform_Handle {
 	scene := engine.sm_scene_get_active()
 	if scene == nil do return {}
 	w := engine.ctx_world()
@@ -430,16 +473,18 @@ _s2d_create_widget :: proc(name: string, parent_h: engine.Transform_Handle, comp
 		actual_parent = engine.Transform_Handle(scene.root.handle)
 	}
 
-	g := undo.group_begin(fmt.tprintf("Create 2D UI %s", name))
-	defer undo.group_end(&g)
-	undo.record_selection_snapshot()
+	g: undo.Group_Scope
+	if record_undo {
+		g = undo.group_begin(fmt.tprintf("Create 2D UI %s", name))
+		undo.record_selection_snapshot()
+	}
+	defer if record_undo do undo.group_end(&g)
 
 	newH := engine.transform_new(name, actual_parent)
-	undo.record_create(newH, actual_parent)
 	engine.transform_ensure_unique_name(newH)
 
 	for key in comp_keys {
-		owned, ptr := engine.transform_add_comp(newH, key)
+		_, ptr := engine.transform_add_comp(newH, key)
 		if ptr != nil {
 			if key == .RectTransform {
 				if rt := cast(^engine.RectTransform)ptr; rt != nil {
@@ -457,17 +502,20 @@ _s2d_create_widget :: proc(name: string, parent_h: engine.Transform_Handle, comp
 					txt.font = text_pkg.default_font_guid()
 					txt.material = text_pkg.default_material_guid()
 				}
+			} else if key == .Image && bg_color.a > 0 {
+				if img := cast(^haati_ui.Image)ptr; img != nil {
+					img.color = bg_color
+				}
 			}
-		}
-		t_curr := engine.pool_get(&w.transforms, engine.Handle(newH))
-		if t_curr != nil {
-			undo.record_add_component(newH, owned.handle, len(t_curr.components) - 1)
 		}
 	}
 
-	scene.dirty = true
-	undo.group_commit(&g)
-	engine.inspector_request_select(newH)
+	if record_undo {
+		undo.record_create(newH, actual_parent)
+		scene.dirty = true
+		undo.group_commit(&g)
+		engine.inspector_request_select(newH)
+	}
 	return newH
 }
 
@@ -482,7 +530,13 @@ _S2D_Node2D_Preset :: enum u8 {
 }
 
 @(private = "file")
-_s2d_create_game_node_2d :: proc(preset: _S2D_Node2D_Preset, world_pos: [2]f32 = {0, 0}) -> engine.Transform_Handle {
+_s2d_create_game_node_2d :: proc(
+	preset: _S2D_Node2D_Preset,
+	world_pos: [2]f32 = {0, 0},
+	override_scale: [3]f32 = {},
+	rot_z_deg: f32 = 0,
+	record_group: bool = true,
+) -> engine.Transform_Handle {
 	scene := engine.sm_scene_get_active()
 	if scene == nil do return {}
 	w := engine.ctx_world()
@@ -514,34 +568,35 @@ _s2d_create_game_node_2d :: proc(preset: _S2D_Node2D_Preset, world_pos: [2]f32 =
 		scale = {0.8, 1.6, 1.0}
 		color = {0.28, 0.88, 0.58, 1.0}
 	}
+	if override_scale != {} do scale = override_scale
 
-	g := undo.group_begin(fmt.tprintf("Create 2D Node %s", name))
-	defer undo.group_end(&g)
-	undo.record_selection_snapshot()
+	g: undo.Group_Scope
+	if record_group {
+		g = undo.group_begin(fmt.tprintf("Create 2D Node %s", name))
+		undo.record_selection_snapshot()
+	}
+	defer if record_group do undo.group_end(&g)
 
 	newH := engine.transform_new(name, root_h)
-	undo.record_create(newH, root_h)
 	engine.transform_ensure_unique_name(newH)
 
 	if t := engine.pool_get(&w.transforms, engine.Handle(newH)); t != nil {
 		t.position = {world_pos.x, world_pos.y, 0}
 		t.scale = scale
-	}
-
-	add_comp :: proc(w: ^engine.World, tH: engine.Transform_Handle, key: engine.TypeKey) -> rawptr {
-		owned, ptr := engine.transform_add_comp(tH, key)
-		if t_curr := engine.pool_get(&w.transforms, engine.Handle(tH)); t_curr != nil {
-			undo.record_add_component(tH, owned.handle, len(t_curr.components) - 1)
+		if rot_z_deg != 0 {
+			t.rotation = engine.quat_from_euler_xyz(0, 0, rot_z_deg)
 		}
-		return ptr
 	}
 
-	if sr := cast(^sprites.SpriteRenderer)add_comp(w, newH, .SpriteRenderer); sr != nil {
+	is_1px_white := false
+	if _, ptr := engine.transform_add_comp(newH, .SpriteRenderer); ptr != nil {
+		sr := cast(^sprites.SpriteRenderer)ptr
 		sr.sprite.guid = use_circle_tex ? _s2d_default_circle_sprite_guid() : _s2d_default_square_sprite_guid()
 		sr.sprite.local_id = 0
 		sr.color = color
 		// If fallback texture is 1x1 white.png (100 PPU), scale up so 1m = 100px
-		if sr.sprite.guid == mhgui.white_texture_guid() {
+		if sr.sprite.guid == haati_ui.white_texture_guid() {
+			is_1px_white = true
 			if t := engine.pool_get(&w.transforms, engine.Handle(newH)); t != nil {
 				t.scale.x *= 100.0
 				t.scale.y *= 100.0
@@ -549,89 +604,114 @@ _s2d_create_game_node_2d :: proc(preset: _S2D_Node2D_Preset, world_pos: [2]f32 =
 		}
 	}
 
+	// Physics2D multiplies collider dimensions by `abs(tw.scale.xy)`, so when the 1x1
+	// white fallback sprite scales `t.scale` by 100x, divide collider local extents by 100x
+	// so the resulting world collider matches the visual sprite 1:1 in meters.
+	coll_div := is_1px_white ? f32(100.0) : f32(1.0)
 	switch preset {
 	case .Sprite2D:
 	case .RigidBody2D_Box:
-		if rb := cast(^physics2d.Rigidbody2D)add_comp(w, newH, .Rigidbody2D); rb != nil {
+		if _, ptr := engine.transform_add_comp(newH, .Rigidbody2D); ptr != nil {
+			rb := cast(^physics2d.Rigidbody2D)ptr
 			rb.body_type = .Dynamic
 			rb.gravity_scale = 1.0
 		}
-		if bc := cast(^physics2d.BoxCollider2D)add_comp(w, newH, .BoxCollider2D); bc != nil {
-			bc.size = {1, 1}
+		if _, ptr := engine.transform_add_comp(newH, .BoxCollider2D); ptr != nil {
+			bc := cast(^physics2d.BoxCollider2D)ptr
+			bc.size = {1.0 / coll_div, 1.0 / coll_div}
 			bc.density = 1.0
 			bc.friction = 0.6
 		}
 	case .RigidBody2D_Circle:
-		if rb := cast(^physics2d.Rigidbody2D)add_comp(w, newH, .Rigidbody2D); rb != nil {
+		if _, ptr := engine.transform_add_comp(newH, .Rigidbody2D); ptr != nil {
+			rb := cast(^physics2d.Rigidbody2D)ptr
 			rb.body_type = .Dynamic
 			rb.gravity_scale = 1.0
 		}
-		if cc := cast(^physics2d.CircleCollider2D)add_comp(w, newH, .CircleCollider2D); cc != nil {
-			cc.radius = 0.5
+		if _, ptr := engine.transform_add_comp(newH, .CircleCollider2D); ptr != nil {
+			cc := cast(^physics2d.CircleCollider2D)ptr
+			cc.radius = 0.5 / coll_div
 			cc.density = 1.0
 			cc.friction = 0.5
 			cc.bounciness = 0.45
 		}
 	case .StaticBody2D_Platform:
-		if bc := cast(^physics2d.BoxCollider2D)add_comp(w, newH, .BoxCollider2D); bc != nil {
-			bc.size = {1, 1}
+		if _, ptr := engine.transform_add_comp(newH, .BoxCollider2D); ptr != nil {
+			bc := cast(^physics2d.BoxCollider2D)ptr
+			bc.size = {1.0 / coll_div, 1.0 / coll_div}
 			bc.density = 1.0
 			bc.friction = 0.7
 		}
 	case .Character2D_Capsule:
-		if rb := cast(^physics2d.Rigidbody2D)add_comp(w, newH, .Rigidbody2D); rb != nil {
+		if _, ptr := engine.transform_add_comp(newH, .Rigidbody2D); ptr != nil {
+			rb := cast(^physics2d.Rigidbody2D)ptr
 			rb.body_type = .Dynamic
 			rb.gravity_scale = 1.0
 			rb.fixed_rotation = true
 		}
-		if cap := cast(^physics2d.CapsuleCollider2D)add_comp(w, newH, .CapsuleCollider2D); cap != nil {
-			cap.size = {1, 1}
+		if _, ptr := engine.transform_add_comp(newH, .CapsuleCollider2D); ptr != nil {
+			cap := cast(^physics2d.CapsuleCollider2D)ptr
+			cap.size = {1.0 / coll_div, 1.0 / coll_div}
 			cap.direction = .Vertical
 			cap.density = 1.0
 			cap.friction = 0.2
 		}
 	}
 
+	// Snapshot create AFTER final transform scale/position/rotation AND all component fields are populated.
+	undo.record_create(newH, root_h)
 	scene.dirty = true
-	undo.group_commit(&g)
-	engine.inspector_request_select(newH)
+	if record_group {
+		undo.group_commit(&g)
+		engine.inspector_request_select(newH)
+	}
 	return newH
 }
 
-// One-click generator: build a playable 2D Physics Arena (Ground, Ramp, Boxes, Balls)
+// One-click generator: build a playable 2D Physics Arena (Ground, Ramp, Boxes, Balls) as ONE undoable step.
 @(private = "file")
 _s2d_build_physics_arena_template :: proc() {
-	_s2d_create_game_node_2d(.StaticBody2D_Platform, {0, -3.6})
-	ramp_h := _s2d_create_game_node_2d(.StaticBody2D_Platform, {-2.2, -0.8})
-	if w := engine.ctx_world(); w != nil && ramp_h != {} {
-		if t := engine.pool_get(&w.transforms, engine.Handle(ramp_h)); t != nil {
-			t.scale = {4.5, 0.35, 1.0}
-			t.rotation = engine.quat_from_euler_xyz(0, 0, -16.0)
-		}
-	}
-	_s2d_create_game_node_2d(.RigidBody2D_Box, {-2.8, 2.4})
-	_s2d_create_game_node_2d(.RigidBody2D_Box, {-2.1, 3.8})
-	_s2d_create_game_node_2d(.RigidBody2D_Circle, {-3.2, 4.5})
-	_s2d_create_game_node_2d(.Character2D_Capsule, {2.4, -1.5})
+	g := undo.group_begin("Build 2D Physics Arena")
+	defer undo.group_end(&g)
+	undo.record_selection_snapshot()
+
+	_s2d_create_game_node_2d(.StaticBody2D_Platform, {0, -3.6}, record_group = false)
+	_s2d_create_game_node_2d(.StaticBody2D_Platform, {-2.2, -0.8}, override_scale = {4.5, 0.35, 1.0}, rot_z_deg = -16.0, record_group = false)
+	_s2d_create_game_node_2d(.RigidBody2D_Box, {-2.8, 2.4}, record_group = false)
+	_s2d_create_game_node_2d(.RigidBody2D_Box, {-2.1, 3.8}, record_group = false)
+	_s2d_create_game_node_2d(.RigidBody2D_Circle, {-3.2, 4.5}, record_group = false)
+	last_h := _s2d_create_game_node_2d(.Character2D_Capsule, {2.4, -1.5}, record_group = false)
+
+	undo.group_commit(&g)
+	if last_h != {} do engine.inspector_request_select(last_h)
 }
 
-// Helper to create a styled UI Button with label inside a Menu Canvas
+// Helper to create a styled UI Button with label inside a Menu Canvas as ONE undoable subtree.
 @(private = "file")
 _s2d_create_styled_button :: proc(name, label: string, parent_h: engine.Transform_Handle, pos, size: [2]f32, bg_col: [4]f32, z_idx: i32 = 2) -> engine.Transform_Handle {
-	btn_h := _s2d_create_widget(name, parent_h, {.RectTransform, .CanvasRenderer, .Image, .Button}, size, "", pos)
+	scene := engine.sm_scene_get_active()
+	w := engine.ctx_world()
+	if scene == nil || w == nil do return {}
+	actual_parent := parent_h
+	if actual_parent == {} || !engine.pool_valid(&w.transforms, engine.Handle(actual_parent)) {
+		actual_parent = engine.Transform_Handle(scene.root.handle)
+	}
+
+	g := undo.group_begin(fmt.tprintf("Create 2D UI %s", name))
+	defer undo.group_end(&g)
+	undo.record_selection_snapshot()
+
+	btn_h := _s2d_create_widget(name, actual_parent, {.RectTransform, .CanvasRenderer, .Image, .Button}, size, "", pos, bg_col, record_undo = false)
 	if btn_h == {} do return {}
 	if _, rt := engine.transform_get_comp(btn_h, engine.RectTransform); rt != nil {
 		rt.z_index = z_idx
 	}
-	if _, img := engine.transform_get_comp(btn_h, mhgui.Image); img != nil {
-		img.color = bg_col
-	}
-	if _, btn := engine.transform_get_comp(btn_h, mhgui.Button); btn != nil {
+	if _, btn := engine.transform_get_comp(btn_h, haati_ui.Button); btn != nil {
 		btn.colors.normal = {1, 1, 1, 1}
 		btn.colors.highlighted = {1.18, 1.22, 1.28, 1}
 		btn.colors.pressed = {0.72, 0.82, 0.95, 1}
 	}
-	lbl_h := _s2d_create_widget("Label", btn_h, {.RectTransform, .CanvasRenderer, .Text}, {0, 0}, label)
+	lbl_h := _s2d_create_widget("Label", btn_h, {.RectTransform, .CanvasRenderer, .Text}, {0, 0}, label, record_undo = false)
 	if lbl_h != {} {
 		if _, lrt := engine.transform_get_comp(lbl_h, engine.RectTransform); lrt != nil {
 			lrt.anchor_min = {0, 0}
@@ -646,74 +726,32 @@ _s2d_create_styled_button :: proc(name, label: string, parent_h: engine.Transfor
 			ltxt.color = {0.92, 0.96, 1.0, 1.0}
 		}
 	}
+	undo.record_create(btn_h, actual_parent)
+	scene.dirty = true
+	undo.group_commit(&g)
+	engine.inspector_request_select(btn_h)
 	return btn_h
-}
-
-// One-click generator: build an inspectable Godot-style QuickMenu & Settings Canvas hierarchy
-// directly inside the active scene so the user can edit or customize it as a Scene 2D Menu!
-@(private = "file")
-_s2d_build_quickmenu_canvas_template :: proc(view_size: im.Vec2) {
-	canvas_h := _s2d_active_canvas()
-	if canvas_h == {} {
-		canvas_h = _s2d_create_widget("QuickMenu_Canvas", {}, {.Canvas, .CanvasScaler, .GraphicRaycaster}, _s2d_ref_size())
-		_s2d_fit_canvas(view_size)
-	}
-	if canvas_h == {} do return
-
-	// 1. Left Sidebar Panel
-	sidebar_h := _s2d_create_widget("Sidebar_Panel", canvas_h, {.RectTransform, .CanvasRenderer, .Image}, {340, 680}, "", {-580, 0})
-	if sidebar_h != {} {
-		if _, rt := engine.transform_get_comp(sidebar_h, engine.RectTransform); rt != nil do rt.z_index = 1
-		if _, img := engine.transform_get_comp(sidebar_h, mhgui.Image); img != nil {
-			img.color = {0.06, 0.08, 0.12, 0.94}
-		}
-		hdr_h := _s2d_create_widget("Menu_Title", sidebar_h, {.RectTransform, .CanvasRenderer, .Text}, {300, 44}, "HAATI // QUICK MENU", {0, 290})
-		if _, txt := engine.transform_get_comp(hdr_h, text_pkg.Text); txt != nil {
-			txt.font_size = 24
-			txt.horizontal_alignment = .Center
-			txt.color = {0.22, 0.86, 1.0, 1.0}
-		}
-		_s2d_create_styled_button("Btn_Resume", "RESUME GAME", sidebar_h, {0, 210}, {290, 46}, {0.12, 0.20, 0.30, 0.96}, 2)
-		_s2d_create_styled_button("Btn_Settings", "SETTINGS", sidebar_h, {0, 150}, {290, 46}, {0.15, 0.32, 0.46, 0.96}, 2)
-		_s2d_create_styled_button("Btn_DebugCam", "DEBUG FREE CAM", sidebar_h, {0, 90}, {290, 46}, {0.12, 0.24, 0.34, 0.96}, 2)
-		_s2d_create_styled_button("Btn_Console", "DEV CONSOLE (~)", sidebar_h, {0, 30}, {290, 46}, {0.12, 0.20, 0.30, 0.96}, 2)
-		_s2d_create_styled_button("Btn_SpawnDummy", "SPAWN RAGDOLL BUTTON", sidebar_h, {0, -30}, {290, 46}, {0.16, 0.22, 0.32, 0.96}, 2)
-		_s2d_create_styled_button("Btn_Quit", "QUIT TO DESKTOP", sidebar_h, {0, -260}, {290, 46}, {0.38, 0.12, 0.14, 0.96}, 2)
-	}
-
-	// 2. Right Settings Content Panel
-	content_h := _s2d_create_widget("Settings_Panel", canvas_h, {.RectTransform, .CanvasRenderer, .Image}, {780, 680}, "", {180, 0})
-	if content_h != {} {
-		if _, rt := engine.transform_get_comp(content_h, engine.RectTransform); rt != nil do rt.z_index = 1
-		if _, img := engine.transform_get_comp(content_h, mhgui.Image); img != nil {
-			img.color = {0.07, 0.09, 0.14, 0.94}
-		}
-		sub_h := _s2d_create_widget("Settings_Header", content_h, {.RectTransform, .CanvasRenderer, .Text}, {720, 40}, "CAMERA, DISPLAY & CONSOLE SETTINGS", {0, 290})
-		if _, txt := engine.transform_get_comp(sub_h, text_pkg.Text); txt != nil {
-			txt.font_size = 22
-			txt.horizontal_alignment = .Center
-			txt.color = {0.22, 0.86, 1.0, 1.0}
-		}
-		_s2d_create_slider_row_widget(content_h, "Row_CameraFOV", "Camera Field of View (deg)", "103.0", {0, 215}, 0.65)
-		_s2d_create_slider_row_widget(content_h, "Row_MouseSens", "Master Mouse Multiplier", "1.00x", {0, 155}, 0.50)
-		_s2d_create_slider_row_widget(content_h, "Row_MouseYawMult", "Mouse Yaw Mult (Horizontal)", "1.00x", {0, 95}, 0.50)
-		_s2d_create_slider_row_widget(content_h, "Row_MousePitchMult", "Mouse Pitch Mult (Vertical)", "0.85x", {0, 35}, 0.42)
-		_s2d_create_slider_row_widget(content_h, "Row_FlySpeed", "Debug Free-Cam Speed (m/s)", "12.0", {0, -25}, 0.35)
-		_s2d_create_toggle_row_widget(content_h, "Row_EnableConsole", "Enable Developer Console (~ / Backtick)", {0, -85}, true)
-		_s2d_create_toggle_row_widget(content_h, "Row_DebugCamActive", "Activate 6DOF Debug Free-Cam", {0, -145}, false)
-		_s2d_create_styled_button("Btn_ApplyGraphics", "APPLY GRAPHICS", content_h, {220, -270}, {240, 44}, {0.14, 0.48, 0.36, 0.98}, 3)
-	}
-	engine.inspector_request_select(canvas_h)
 }
 
 @(private = "file")
 _s2d_create_slider_row_widget :: proc(parent_h: engine.Transform_Handle, name, label, val_str: string, pos: [2]f32, fill_frac: f32) -> engine.Transform_Handle {
-	row_h := _s2d_create_widget(name, parent_h, {.RectTransform, .CanvasRenderer, .Image}, {700, 52}, "", pos)
+	scene := engine.sm_scene_get_active()
+	w := engine.ctx_world()
+	if scene == nil || w == nil do return {}
+	actual_parent := parent_h
+	if actual_parent == {} || !engine.pool_valid(&w.transforms, engine.Handle(actual_parent)) {
+		actual_parent = engine.Transform_Handle(scene.root.handle)
+	}
+
+	g := undo.group_begin(fmt.tprintf("Create 2D UI %s", name))
+	defer undo.group_end(&g)
+	undo.record_selection_snapshot()
+
+	row_h := _s2d_create_widget(name, actual_parent, {.RectTransform, .CanvasRenderer, .Image}, {700, 52}, "", pos, {0.10, 0.13, 0.19, 0.92}, record_undo = false)
 	if row_h == {} do return {}
 	if _, rt := engine.transform_get_comp(row_h, engine.RectTransform); rt != nil do rt.z_index = 2
-	if _, img := engine.transform_get_comp(row_h, mhgui.Image); img != nil do img.color = {0.10, 0.13, 0.19, 0.92}
 
-	lbl_h := _s2d_create_widget("Label", row_h, {.RectTransform, .CanvasRenderer, .Text}, {340, 40}, label, {-160, 0})
+	lbl_h := _s2d_create_widget("Label", row_h, {.RectTransform, .CanvasRenderer, .Text}, {340, 40}, label, {-160, 0}, record_undo = false)
 	if _, rt := engine.transform_get_comp(lbl_h, engine.RectTransform); rt != nil do rt.z_index = 3
 	if _, txt := engine.transform_get_comp(lbl_h, text_pkg.Text); txt != nil {
 		txt.font_size = 18
@@ -721,16 +759,14 @@ _s2d_create_slider_row_widget :: proc(parent_h: engine.Transform_Handle, name, l
 	}
 
 	track_w :: f32(220.0)
-	track_h := _s2d_create_widget("SliderTrack", row_h, {.RectTransform, .CanvasRenderer, .Image}, {track_w, 14}, "", {140, 0})
+	track_h := _s2d_create_widget("SliderTrack", row_h, {.RectTransform, .CanvasRenderer, .Image}, {track_w, 14}, "", {140, 0}, {0.04, 0.06, 0.09, 1.0}, record_undo = false)
 	if _, rt := engine.transform_get_comp(track_h, engine.RectTransform); rt != nil do rt.z_index = 3
-	if _, img := engine.transform_get_comp(track_h, mhgui.Image); img != nil do img.color = {0.04, 0.06, 0.09, 1.0}
 
 	fw := clamp(fill_frac, 0.05, 1.0) * track_w
-	fill_h := _s2d_create_widget("SliderFill", track_h, {.RectTransform, .CanvasRenderer, .Image}, {fw, 14}, "", {(fw - track_w) * 0.5, 0})
+	fill_h := _s2d_create_widget("SliderFill", track_h, {.RectTransform, .CanvasRenderer, .Image}, {fw, 14}, "", {(fw - track_w) * 0.5, 0}, {0.20, 0.78, 0.98, 1.0}, record_undo = false)
 	if _, rt := engine.transform_get_comp(fill_h, engine.RectTransform); rt != nil do rt.z_index = 4
-	if _, img := engine.transform_get_comp(fill_h, mhgui.Image); img != nil do img.color = {0.20, 0.78, 0.98, 1.0}
 
-	val_h := _s2d_create_widget("ValueText", row_h, {.RectTransform, .CanvasRenderer, .Text}, {70, 40}, val_str, {295, 0})
+	val_h := _s2d_create_widget("ValueText", row_h, {.RectTransform, .CanvasRenderer, .Text}, {70, 40}, val_str, {295, 0}, record_undo = false)
 	if _, rt := engine.transform_get_comp(val_h, engine.RectTransform); rt != nil do rt.z_index = 3
 	if _, txt := engine.transform_get_comp(val_h, text_pkg.Text); txt != nil {
 		txt.font_size = 18
@@ -738,28 +774,46 @@ _s2d_create_slider_row_widget :: proc(parent_h: engine.Transform_Handle, name, l
 		txt.vertical_alignment = .Middle
 		txt.color = {0.22, 0.88, 1.0, 1.0}
 	}
+	undo.record_create(row_h, actual_parent)
+	scene.dirty = true
+	undo.group_commit(&g)
+	engine.inspector_request_select(row_h)
 	return row_h
 }
 
 @(private = "file")
 _s2d_create_toggle_row_widget :: proc(parent_h: engine.Transform_Handle, name, label: string, pos: [2]f32, checked: bool) -> engine.Transform_Handle {
-	row_h := _s2d_create_widget(name, parent_h, {.RectTransform, .CanvasRenderer, .Image, .Button}, {700, 52}, "", pos)
+	scene := engine.sm_scene_get_active()
+	w := engine.ctx_world()
+	if scene == nil || w == nil do return {}
+	actual_parent := parent_h
+	if actual_parent == {} || !engine.pool_valid(&w.transforms, engine.Handle(actual_parent)) {
+		actual_parent = engine.Transform_Handle(scene.root.handle)
+	}
+
+	g := undo.group_begin(fmt.tprintf("Create 2D UI %s", name))
+	defer undo.group_end(&g)
+	undo.record_selection_snapshot()
+
+	row_h := _s2d_create_widget(name, actual_parent, {.RectTransform, .CanvasRenderer, .Image, .Button}, {700, 52}, "", pos, {0.10, 0.13, 0.19, 0.92}, record_undo = false)
 	if row_h == {} do return {}
 	if _, rt := engine.transform_get_comp(row_h, engine.RectTransform); rt != nil do rt.z_index = 2
-	if _, img := engine.transform_get_comp(row_h, mhgui.Image); img != nil do img.color = {0.10, 0.13, 0.19, 0.92}
 
-	lbl_h := _s2d_create_widget("Label", row_h, {.RectTransform, .CanvasRenderer, .Text}, {460, 40}, label, {-100, 0})
+	lbl_h := _s2d_create_widget("Label", row_h, {.RectTransform, .CanvasRenderer, .Text}, {460, 40}, label, {-100, 0}, record_undo = false)
 	if _, rt := engine.transform_get_comp(lbl_h, engine.RectTransform); rt != nil do rt.z_index = 3
 	if _, txt := engine.transform_get_comp(lbl_h, text_pkg.Text); txt != nil {
 		txt.font_size = 18
 		txt.vertical_alignment = .Middle
 	}
 
-	box_h := _s2d_create_widget("CheckBox", row_h, {.RectTransform, .CanvasRenderer, .Image}, {28, 28}, "", {290, 0})
+	box_col := checked ? [4]f32{0.18, 0.78, 0.52, 1.0} : [4]f32{0.18, 0.22, 0.28, 1.0}
+	box_h := _s2d_create_widget("CheckBox", row_h, {.RectTransform, .CanvasRenderer, .Image}, {28, 28}, "", {290, 0}, box_col, record_undo = false)
 	if _, rt := engine.transform_get_comp(box_h, engine.RectTransform); rt != nil do rt.z_index = 3
-	if _, img := engine.transform_get_comp(box_h, mhgui.Image); img != nil {
-		img.color = checked ? {0.18, 0.78, 0.52, 1.0} : {0.18, 0.22, 0.28, 1.0}
-	}
+
+	undo.record_create(row_h, actual_parent)
+	scene.dirty = true
+	undo.group_commit(&g)
+	engine.inspector_request_select(row_h)
 	return row_h
 }
 
@@ -876,7 +930,13 @@ _s2d_apply_preset :: proc(tH: engine.Transform_Handle, preset: engine.UI_Anchor_
 	parent_rect, ok := _s2d_parent_rect(tH)
 	if !ok do return
 
-	sess := undo.edit_session_begin({undo.edit_target_whole(owned.handle)}, "Set 2D Anchor Preset")
+	sess := undo.edit_session_begin({
+		undo.edit_target_pooled(owned.handle, &rt.anchor_min, typeid_of([2]f32)),
+		undo.edit_target_pooled(owned.handle, &rt.anchor_max, typeid_of([2]f32)),
+		undo.edit_target_pooled(owned.handle, &rt.pivot, typeid_of([2]f32)),
+		undo.edit_target_pooled(owned.handle, &rt.anchored_position, typeid_of([3]f32)),
+		undo.edit_target_pooled(owned.handle, &rt.size_delta, typeid_of([2]f32)),
+	}, "Set 2D Anchor Preset")
 	engine.rect_transform_apply_preset(rt, parent_rect, preset, keep_rect = !snap_to_anchors)
 	undo.edit_session_end(&sess)
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -936,9 +996,9 @@ _s2d_render_offscreen :: proc(ref_w, ref_h: i32) {
 		engine.render_execute(rv_world, world_cmds[:])
 	}
 
-	// Execute Pass 2 (2D UI Canvases in [0..rw] x [0..rh]; skipped in World_2D_Only or Void_QuickMenu_Only preview)
+	// Execute Pass 2 (2D UI Canvases in [0..rw] x [0..rh]; skipped in World_2D_Only or QuickMenu_Only preview)
 	draw_canvas_pass := _s2d_render_mode != .World_2D_Only &&
-	                    (!_s2d_live_menu_preview || _s2d_test_menu_source != .Void_QuickMenu_Only)
+	                    (!_s2d_live_menu_preview || _s2d_test_menu_source != .QuickMenu_Only)
 	if draw_canvas_pass {
 		target_canvas := _s2d_isolate_selected_canvas ? _s2d_active_canvas() : {}
 		engine.canvas_set_scene_2d_viewport({rw, rh}, true, target_canvas)
@@ -982,7 +1042,10 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 		}
 		kind_label: cstring = is_2d_scene ? "Scene2D" : "Scene3D"
 		if im.Button(fmt.ctprintf("%s %s##s2d_kind", icons.ICON_MD_LAYERS, kind_label)) {
+			tgts := [?]undo.Edit_Target{undo.edit_target_scene(scene, &scene.scene_kind, typeid_of(engine.Scene_Kind))}
+			sess := undo.edit_session_begin(tgts[:], "Toggle Scene Kind")
 			scene.scene_kind = is_2d_scene ? .Scene3D : .Scene2D
+			undo.edit_session_end(&sess)
 			scene.dirty = true
 		}
 		im.PopStyleColor()
@@ -1038,8 +1101,11 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 				if im.Selectable(fmt.ctprintf("Hook Camera: %s [%s]##cap_%d", cname, proj_tag, ch.index), ch == cap_h) {
 					_s2d_capture_cam_h = ch
 					if canvas_h != {} {
-						if _, cv := engine.transform_get_comp(canvas_h, engine.Canvas); cv != nil {
-							cv.render_camera = engine.Ref_Local{handle = engine.Handle(ch)}
+						if cv_h, cv := engine.transform_get_comp(canvas_h, engine.Canvas); cv != nil {
+							e := undo.edit_begin(cv_h.handle, &cv.render_camera, typeid_of(engine.Ref_Local), "Assign Render Camera")
+							cv.render_camera = _s2d_make_ref_local(ch)
+							undo.edit_end(&e)
+							if scene != nil do scene.dirty = true
 						}
 					}
 				}
@@ -1076,7 +1142,7 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 		im.PopStyleColor(2)
 		widgets.tooltip("Create a new 2D Canvas root node in the active scene")
 	} else if w != nil {
-		_, c_comp := engine.transform_get_comp(canvas_h, engine.Canvas)
+		cv_h, c_comp := engine.transform_get_comp(canvas_h, engine.Canvas)
 		c_name := "Canvas"
 		if ct := engine.pool_get(&w.transforms, engine.Handle(canvas_h)); ct != nil {
 			c_name = ct.name
@@ -1118,26 +1184,32 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 			}
 			im.SetNextItemWidth(112)
 			if im.BeginCombo("##s2d_canvas_mode", mode_str, {}) {
-				if im.Selectable("ViewportHUD (Screen Overlay)", c_comp.render_mode == .ScreenSpaceOverlay) {
-					c_comp.render_mode = .ScreenSpaceOverlay
-					if scene != nil do scene.dirty = true
-				}
-				if im.Selectable("CameraSpace (Scene Capture Cam)", c_comp.render_mode == .ScreenSpaceCamera) {
-					c_comp.render_mode = .ScreenSpaceCamera
-					if c_comp.render_camera.handle == {} {
+				_set_canvas_mode :: proc(cv_h: engine.Handle, c_comp: ^engine.Canvas, mode: engine.Canvas_Render_Mode, scene: ^engine.Scene, auto_cam: bool = false) {
+					tgts := [?]undo.Edit_Target{
+						undo.edit_target_pooled(cv_h, &c_comp.render_mode, typeid_of(engine.Canvas_Render_Mode)),
+						undo.edit_target_pooled(cv_h, &c_comp.render_camera, typeid_of(engine.Ref_Local)),
+					}
+					sess := undo.edit_session_begin(tgts[:], "Change Canvas Render Mode")
+					c_comp.render_mode = mode
+					if auto_cam && c_comp.render_camera.handle == {} {
 						if cap_h, _ := _s2d_resolve_capture_camera(); cap_h != {} {
-							c_comp.render_camera = engine.Ref_Local{handle = engine.Handle(cap_h)}
+							c_comp.render_camera = _s2d_make_ref_local(cap_h)
 						}
 					}
+					undo.edit_session_end(&sess)
 					if scene != nil do scene.dirty = true
+				}
+				if im.Selectable("ViewportHUD (Screen Overlay)", c_comp.render_mode == .ScreenSpaceOverlay) {
+					_set_canvas_mode(cv_h.handle, c_comp, .ScreenSpaceOverlay, scene)
+				}
+				if im.Selectable("CameraSpace (Scene Capture Cam)", c_comp.render_mode == .ScreenSpaceCamera) {
+					_set_canvas_mode(cv_h.handle, c_comp, .ScreenSpaceCamera, scene, auto_cam = true)
 				}
 				if im.Selectable("ScreenSpace3DTracked", c_comp.render_mode == .ScreenSpace3DTracked) {
-					c_comp.render_mode = .ScreenSpace3DTracked
-					if scene != nil do scene.dirty = true
+					_set_canvas_mode(cv_h.handle, c_comp, .ScreenSpace3DTracked, scene)
 				}
 				if im.Selectable("WorldSpace (3D Plane)", c_comp.render_mode == .WorldSpace) {
-					c_comp.render_mode = .WorldSpace
-					if scene != nil do scene.dirty = true
+					_set_canvas_mode(cv_h.handle, c_comp, .WorldSpace, scene)
 				}
 				im.EndCombo()
 			}
@@ -1164,25 +1236,31 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 	}
 
 	if im.Button(fmt.ctprintf("%s +Panel", icons.ICON_MD_CROP_FREE)) {
+		grp := undo.group_begin("Create 2D UI Panel")
+		defer undo.group_end(&grp)
 		p := ensure_parent(target_parent, canvas_h, view_size)
-		panel_h := _s2d_create_widget("Panel", p, {.RectTransform, .CanvasRenderer, .Image}, {420, 280})
-		if _, img := engine.transform_get_comp(panel_h, mhgui.Image); img != nil {
-			img.color = {0.10, 0.13, 0.19, 0.92}
-		}
+		_s2d_create_widget("Panel", p, {.RectTransform, .CanvasRenderer, .Image}, {420, 280}, "", {0, 0}, {0.10, 0.13, 0.19, 0.92})
+		undo.group_commit(&grp)
 	}
 	widgets.tooltip("Add a 2D UI Panel container (RectTransform + CanvasRenderer + Image)")
 
 	im.SameLine(0, 3)
 	if im.Button(fmt.ctprintf("%s +Button", icons.ICON_MD_WIDGETS)) {
+		grp := undo.group_begin("Create 2D UI Button")
+		defer undo.group_end(&grp)
 		p := ensure_parent(target_parent, canvas_h, view_size)
 		_s2d_create_styled_button("Button", "Button", p, {0, 0}, {180, 48}, {0.18, 0.28, 0.40, 1.0}, 1)
+		undo.group_commit(&grp)
 	}
 	widgets.tooltip("Add an interactive 2D UI Button with hover/press color transitions and a centered Text label")
 
 	im.SameLine(0, 3)
 	if im.Button(fmt.ctprintf("%s +Text", icons.ICON_MD_DESCRIPTION)) {
+		grp := undo.group_begin("Create 2D UI Text")
+		defer undo.group_end(&grp)
 		p := ensure_parent(target_parent, canvas_h, view_size)
 		_s2d_create_widget("Text", p, {.RectTransform, .CanvasRenderer, .Text}, {240, 48}, "New Text")
+		undo.group_commit(&grp)
 	}
 	widgets.tooltip("Add a 2D UI Text label (RectTransform + CanvasRenderer + Text)")
 
@@ -1198,30 +1276,41 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 
 	im.SetNextWindowPos(menu_tpl_popup_pos, .Appearing)
 	if im.BeginPopup("##s2d_menu_builder_popup") {
-		im.SeparatorText("Menu Engine Templates & Widgets")
-		if im.MenuItem(fmt.ctprintf("%s  Build Full Godot QuickMenu & Settings Canvas", icons.ICON_MD_SETTINGS)) {
-			_s2d_build_quickmenu_canvas_template(view_size)
-		}
-		im.Separator()
-		if im.MenuItem(fmt.ctprintf("%s  +Sci-Fi Menu Button (Hover/Press Styled)", icons.ICON_MD_WIDGETS)) {
+		im.SeparatorText("UI Widgets")
+		if im.MenuItem(fmt.ctprintf("%s  +Styled Button (Hover/Press)", icons.ICON_MD_WIDGETS)) {
+			grp := undo.group_begin("Create Styled Button")
+			defer undo.group_end(&grp)
 			p := ensure_parent(target_parent, canvas_h, view_size)
 			_s2d_create_styled_button("SciFi_Button", "SCI-FI ACTION", p, {0, 0}, {260, 46}, {0.12, 0.22, 0.34, 0.96}, 2)
+			undo.group_commit(&grp)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  +Settings Slider Row (Label + Track + Fill + Value)", icons.ICON_MD_TUNE)) {
+			grp := undo.group_begin("Create Slider Row")
+			defer undo.group_end(&grp)
 			p := ensure_parent(target_parent, canvas_h, view_size)
 			_s2d_create_slider_row_widget(p, "Slider_Row", "Setting Parameter", "75%", {0, 0}, 0.75)
+			undo.group_commit(&grp)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  +Settings Toggle Checkbox Row", icons.ICON_MD_CHECK)) {
+			grp := undo.group_begin("Create Toggle Row")
+			defer undo.group_end(&grp)
 			p := ensure_parent(target_parent, canvas_h, view_size)
 			_s2d_create_toggle_row_widget(p, "Toggle_Row", "Enable Feature Option", {0, 0}, true)
+			undo.group_commit(&grp)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  +UI Image / Icon Widget", icons.ICON_MD_IMAGE)) {
+			grp := undo.group_begin("Create UI Image")
+			defer undo.group_end(&grp)
 			p := ensure_parent(target_parent, canvas_h, view_size)
 			_s2d_create_widget("Image", p, {.RectTransform, .CanvasRenderer, .Image}, {140, 140})
+			undo.group_commit(&grp)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  +UI LayoutGroup (Horizontal / Vertical / Grid)", icons.ICON_MD_ACCOUNT_TREE)) {
+			grp := undo.group_begin("Create UI LayoutGroup")
+			defer undo.group_end(&grp)
 			p := ensure_parent(target_parent, canvas_h, view_size)
 			_s2d_create_widget("LayoutGroup", p, {.RectTransform, .LayoutGroup}, {360, 240})
+			undo.group_commit(&grp)
 		}
 		im.EndPopup()
 	}
@@ -1295,7 +1384,7 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 		}
 	}
 	im.PopStyleColor()
-	widgets.tooltip("Interactive Menu Preview Mode: Test Scene Canvas Buttons (with Raked-Leaf button+text physics) and/or the Void QuickMenu & Developer Console (~) inside Scene 2D")
+	widgets.tooltip("Interactive Menu Preview Mode: Test Scene Canvas Buttons (with Raked-Leaf button+text physics) and/or the QuickMenu & Developer Console (~) inside Scene 2D")
 
 	im.SameLine(0, 2)
 	@(static) test_menu_src_popup_pos: im.Vec2
@@ -1303,12 +1392,12 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 		test_menu_src_popup_pos = {im.GetItemRectMin().x, im.GetItemRectMax().y + 2}
 		im.OpenPopup("##s2d_test_menu_src_popup")
 	}
-	widgets.tooltip("Select WHICH Menu to test when 'Test Menu' is active (Scene Canvas UI, Void QuickMenu Overlay, or Both)")
+	widgets.tooltip("Select WHICH Menu to test when 'Test Menu' is active (Scene Canvas UI, QuickMenu Overlay, or Both)")
 
 	im.SetNextWindowPos(test_menu_src_popup_pos, .Appearing)
 	if im.BeginPopup("##s2d_test_menu_src_popup") {
 		im.SeparatorText("Select Active Menu for [Test Menu]")
-		if im.Selectable("Both: Scene Canvas UI + Void QuickMenu Overlay", _s2d_test_menu_source == .Both_Canvas_And_QuickMenu) {
+		if im.Selectable("Both: Scene Canvas UI + QuickMenu Overlay", _s2d_test_menu_source == .Both_Canvas_And_QuickMenu) {
 			_s2d_test_menu_source = .Both_Canvas_And_QuickMenu
 			_s2d_live_menu_preview = true
 		}
@@ -1316,11 +1405,19 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 			_s2d_test_menu_source = .Scene_Canvas_Only
 			_s2d_live_menu_preview = true
 		}
-		if im.Selectable("Void QuickMenu & Dev Console (~) Overlay Only", _s2d_test_menu_source == .Void_QuickMenu_Only) {
-			_s2d_test_menu_source = .Void_QuickMenu_Only
+		if im.Selectable("QuickMenu & Dev Console (~) Overlay Only", _s2d_test_menu_source == .QuickMenu_Only) {
+			_s2d_restore_canvas_btn_physics()
+			_s2d_test_menu_source = .QuickMenu_Only
 			_s2d_live_menu_preview = true
 		}
 		im.EndPopup()
+	}
+
+	// Flush any finished inline 2D toolbar edit session (Z-index drag or color picker) as ONE undo step.
+	if _s2d_inline_sess.active && !im.IsAnyItemActive() && !im.IsPopupOpen("", im.PopupFlags_AnyPopup) {
+		undo.edit_session_end(&_s2d_inline_sess)
+		_s2d_inline_kind = 0
+		_s2d_inline_handle = {}
 	}
 
 	// 5. UMG Anchor Presets, Z-Index, and Inline Quick-Styling (Color + Text) for Selected Node
@@ -1357,24 +1454,37 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 			im.SetNextItemWidth(52)
 			z_val := rt.z_index
 			if im.DragInt("##s2d_z_index", &z_val, 1.0, -32768, 32767) {
-				targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_rt.handle, &rt.z_index, typeid_of(i32))}
-				sess := undo.edit_session_begin(targets[:], "Set UI Z Index")
+				if !_s2d_inline_sess.active || _s2d_inline_kind != 1 || _s2d_inline_handle != owned_rt.handle {
+					if _s2d_inline_sess.active do undo.edit_session_end(&_s2d_inline_sess)
+					targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_rt.handle, &rt.z_index, typeid_of(i32))}
+					_s2d_inline_sess = undo.edit_session_begin(targets[:], "Set UI Z Index")
+					_s2d_inline_kind = 1
+					_s2d_inline_handle = owned_rt.handle
+				}
 				rt.z_index = z_val
-				undo.edit_session_end(&sess)
 				if scene != nil do scene.dirty = true
+			}
+			if im.IsItemDeactivatedAfterEdit() && _s2d_inline_sess.active && _s2d_inline_kind == 1 {
+				undo.edit_session_end(&_s2d_inline_sess)
+				_s2d_inline_kind = 0
+				_s2d_inline_handle = {}
 			}
 			widgets.tooltip("Explicit integer Z-Index for 2D draw and hit-test sorting (higher renders on top)")
 		}
 
-		// Inline Color Swatch for `mhgui.Image` or `sprites.SpriteRenderer`
-		if owned_img, img := engine.transform_get_comp(active_h, mhgui.Image); img != nil {
+		// Inline Color Swatch for `haati_ui.Image` or `sprites.SpriteRenderer`
+		if owned_img, img := engine.transform_get_comp(active_h, haati_ui.Image); img != nil {
 			im.SameLine(0, 4)
 			col := img.color
 			if im.ColorEdit4("##s2d_img_col", &col, {.NoInputs, .AlphaBar}) {
-				targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_img.handle, &img.color, typeid_of([4]f32))}
-				sess := undo.edit_session_begin(targets[:], "Set UI Image Color")
+				if !_s2d_inline_sess.active || _s2d_inline_kind != 2 || _s2d_inline_handle != owned_img.handle {
+					if _s2d_inline_sess.active do undo.edit_session_end(&_s2d_inline_sess)
+					targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_img.handle, &img.color, typeid_of([4]f32))}
+					_s2d_inline_sess = undo.edit_session_begin(targets[:], "Set UI Image Color")
+					_s2d_inline_kind = 2
+					_s2d_inline_handle = owned_img.handle
+				}
 				img.color = col
-				undo.edit_session_end(&sess)
 				if scene != nil do scene.dirty = true
 			}
 			widgets.tooltip("Quick-Edit UI Image Color / Tint")
@@ -1382,10 +1492,14 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 			im.SameLine(0, 4)
 			col := sr.color
 			if im.ColorEdit4("##s2d_sr_col", &col, {.NoInputs, .AlphaBar}) {
-				targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_sr.handle, &sr.color, typeid_of([4]f32))}
-				sess := undo.edit_session_begin(targets[:], "Set Sprite2D Color")
+				if !_s2d_inline_sess.active || _s2d_inline_kind != 3 || _s2d_inline_handle != owned_sr.handle {
+					if _s2d_inline_sess.active do undo.edit_session_end(&_s2d_inline_sess)
+					targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_sr.handle, &sr.color, typeid_of([4]f32))}
+					_s2d_inline_sess = undo.edit_session_begin(targets[:], "Set Sprite2D Color")
+					_s2d_inline_kind = 3
+					_s2d_inline_handle = owned_sr.handle
+				}
 				sr.color = col
-				undo.edit_session_end(&sess)
 				if scene != nil do scene.dirty = true
 			}
 			widgets.tooltip("Quick-Edit Sprite2D Color / Tint")
@@ -1407,7 +1521,15 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 			}
 		}
 		if txt_comp != nil {
+			txt_owned, _ := engine.transform_get_comp(txt_tH, text_pkg.Text)
+			cur_buf_str := string(cstring(&_s2d_inline_text_buf[0]))
 			if _s2d_inline_text_last_tH != txt_tH {
+				if _s2d_inline_text_sess.active {
+					undo.edit_end(&_s2d_inline_text_sess)
+				}
+				_s2d_inline_text_active = false
+			}
+			if _s2d_inline_text_last_tH != txt_tH || (!_s2d_inline_text_active && cur_buf_str != txt_comp.text) {
 				_s2d_inline_text_last_tH = txt_tH
 				mem.zero(&_s2d_inline_text_buf, size_of(_s2d_inline_text_buf))
 				n := min(len(txt_comp.text), len(_s2d_inline_text_buf) - 1)
@@ -1415,7 +1537,11 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 			}
 			im.SameLine(0, 4)
 			im.SetNextItemWidth(120)
-			if im.InputTextWithHint("##s2d_inline_txt", "Label text...", cstring(&_s2d_inline_text_buf[0]), len(_s2d_inline_text_buf), {}) {
+			changed_inline := im.InputTextWithHint("##s2d_inline_txt", "Label text...", cstring(&_s2d_inline_text_buf[0]), len(_s2d_inline_text_buf), {})
+			if im.IsItemActivated() && !_s2d_inline_text_sess.active && txt_owned.handle != {} {
+				_s2d_inline_text_sess = undo.edit_begin(txt_owned.handle, &txt_comp.text, typeid_of(string), "Edit Text")
+			}
+			if changed_inline {
 				new_str := string(cstring(&_s2d_inline_text_buf[0]))
 				if new_str != txt_comp.text {
 					delete(txt_comp.text)
@@ -1423,8 +1549,20 @@ _draw_scene_2d_toolbar :: proc(view_size: im.Vec2) {
 					if scene != nil do scene.dirty = true
 				}
 			}
+			_s2d_inline_text_active = im.IsItemActive()
+			if im.IsItemDeactivatedAfterEdit() {
+				undo.edit_end(&_s2d_inline_text_sess)
+			} else if im.IsItemDeactivated() {
+				undo.edit_cancel(&_s2d_inline_text_sess)
+			}
 			widgets.tooltip("Quick-Edit Text / Button Label string")
+		} else if _s2d_inline_text_sess.active || _s2d_inline_text_active {
+			if _s2d_inline_text_sess.active do undo.edit_end(&_s2d_inline_text_sess)
+			_s2d_inline_text_active = false
 		}
+	} else if _s2d_inline_text_sess.active || _s2d_inline_text_active {
+		if _s2d_inline_text_sess.active do undo.edit_end(&_s2d_inline_text_sess)
+		_s2d_inline_text_active = false
 	}
 
 	im.SameLine(0, 6)
@@ -1701,7 +1839,10 @@ _draw_and_interact_scene_2d_world_nodes :: proc(dl: ^im.DrawList, view_min, view
 					_s2d_drag_start_mouse = mp
 					_s2d_drag_sides = cam_signs[k]
 					owned_cam, _ := engine.transform_get_comp(cap_h, engine.Camera)
-					targets := [?]undo.Edit_Target{undo.edit_target_pooled(owned_cam.handle, &cap_cam.orthographic_size, typeid_of(f32))}
+					targets := [?]undo.Edit_Target{
+						undo.edit_target_pooled(owned_cam.handle, &cap_cam.projection, typeid_of(type_of(cap_cam.projection))),
+						undo.edit_target_pooled(owned_cam.handle, &cap_cam.orthographic_size, typeid_of(f32)),
+					}
 					_s2d_drag_sess = undo.edit_session_begin(targets[:], "Resize Capture Camera Ortho Size")
 					consumed_click = true
 				}
@@ -1827,7 +1968,7 @@ _draw_and_interact_scene_2d_world_nodes :: proc(dl: ^im.DrawList, view_min, view
 
 		tw := engine.transform_world(tH)
 		size_m := [2]f32{abs(tw.scale.x), abs(tw.scale.y)}
-		if sr != nil && sr.sprite.guid == mhgui.white_texture_guid() {
+		if sr != nil && sr.sprite.guid == haati_ui.white_texture_guid() {
 			size_m /= 100.0
 		} else if cc != nil && sr == nil {
 			d := cc.radius * 2.0 * max(abs(tw.scale.x), abs(tw.scale.y))
@@ -1902,8 +2043,12 @@ _draw_and_interact_scene_2d_world_nodes :: proc(dl: ^im.DrawList, view_min, view
 					_s2d_drag_start_pos.z,
 				}
 			} else {
-				sx := max(_s2d_drag_start_scale.x + f32(_s2d_drag_sides.x) * delta_world.x * 2.0, 0.05)
-				sy := max(_s2d_drag_start_scale.y + f32(_s2d_drag_sides.y) * delta_world.y * 2.0, 0.05)
+				scale_mul := f32(1.0)
+				if _, drag_sr := engine.transform_get_comp(_s2d_drag_tH, sprites.SpriteRenderer); drag_sr != nil && drag_sr.sprite.guid == haati_ui.white_texture_guid() {
+					scale_mul = 100.0
+				}
+				sx := max(_s2d_drag_start_scale.x + f32(_s2d_drag_sides.x) * delta_world.x * 2.0 * scale_mul, 0.05 * scale_mul)
+				sy := max(_s2d_drag_start_scale.y + f32(_s2d_drag_sides.y) * delta_world.y * 2.0 * scale_mul, 0.05 * scale_mul)
 				t.scale = {sx, sy, _s2d_drag_start_scale.z}
 			}
 			if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -1966,9 +2111,9 @@ _draw_and_interact_scene_2d_widgets :: proc(dl: ^im.DrawList, view_min, view_max
 	dt := clamp(io.DeltaTime, 0.0, 0.05)
 
 	// Interactive Menu Preview Mode: highlight, press & apply Raked-Leaf Hover Physics
-	// to `mhgui.Button` nodes (rotating BOTH the button quad AND its child Text label together!).
+	// to `haati_ui.Button` nodes (rotating BOTH the button quad AND its child Text label together!).
 	if _s2d_live_menu_preview {
-		if _s2d_test_menu_source == .Void_QuickMenu_Only {
+		if _s2d_test_menu_source == .QuickMenu_Only {
 			return
 		}
 		c_pt := _s2d_screen_to_canvas(mp, view_min, view_size)
@@ -1977,7 +2122,7 @@ _draw_and_interact_scene_2d_widgets :: proc(dl: ^im.DrawList, view_min, view_max
 		if view_hovered {
 			for i := len(nodes) - 1; i >= 1; i -= 1 {
 				n := nodes[i]
-				if _, btn := engine.transform_get_comp(n.tH, mhgui.Button); btn != nil && btn.enabled && btn.interactable {
+				if _, btn := engine.transform_get_comp(n.tH, haati_ui.Button); btn != nil && btn.enabled && btn.interactable {
 					if c_pt.x >= n.rect.pos.x && c_pt.x <= n.rect.pos.x + n.rect.size.x &&
 					   c_pt.y >= n.rect.pos.y && c_pt.y <= n.rect.pos.y + n.rect.size.y {
 						if hovered_btn == {} || n.z_index >= best_z {
@@ -1992,11 +2137,35 @@ _draw_and_interact_scene_2d_widgets :: proc(dl: ^im.DrawList, view_min, view_max
 		m_vel_len := math.sqrt(io.MouseDelta.x * io.MouseDelta.x + io.MouseDelta.y * io.MouseDelta.y)
 
 		for n in nodes {
-			if _, btn := engine.transform_get_comp(n.tH, mhgui.Button); btn != nil && btn.enabled {
+			if _, btn := engine.transform_get_comp(n.tH, haati_ui.Button); btn != nil && btn.enabled {
 				target_tH := engine.Transform_Handle(btn.target_graphic.handle)
 				if target_tH == {} do target_tH = n.tH
 				is_hov := (n.tH == hovered_btn)
-				if _, cr := engine.transform_get_comp(target_tH, engine.CanvasRenderer); cr != nil {
+
+				// Register Raked-Leaf physics & original tint snapshot BEFORE mutating tint/transform!
+				t := engine.pool_get(&w.transforms, engine.Handle(n.tH))
+				_, rt := engine.transform_get_comp(n.tH, engine.RectTransform)
+				_, cr := engine.transform_get_comp(target_tH, engine.CanvasRenderer)
+				p_idx := -1
+				for entry, idx in _s2d_canvas_btn_phys {
+					if entry.tH == n.tH {
+						p_idx = idx
+						break
+					}
+				}
+				if p_idx < 0 && (t != nil || cr != nil) {
+					p_idx = len(_s2d_canvas_btn_phys)
+					append(&_s2d_canvas_btn_phys, _S2D_Canvas_Btn_Physics{
+						tH          = n.tH,
+						target_tH   = target_tH,
+						orig_rot    = t != nil ? t.rotation : [4]f32{0, 0, 0, 1},
+						orig_pos    = rt != nil ? rt.anchored_position : [3]f32{},
+						orig_tinted = cr != nil ? cr.tinted : false,
+						orig_tint   = cr != nil ? cr.tint : [4]f32{1, 1, 1, 1},
+					})
+				}
+
+				if cr != nil {
 					cr.tinted = true
 					if is_hov {
 						cr.tint = (im.IsMouseDown(.Left) ? btn.colors.pressed : btn.colors.highlighted) * btn.colors.color_multiplier
@@ -2005,25 +2174,7 @@ _draw_and_interact_scene_2d_widgets :: proc(dl: ^im.DrawList, view_min, view_max
 					}
 				}
 
-				// Find or register Raked-Leaf physics state for this Canvas Button
-				t := engine.pool_get(&w.transforms, engine.Handle(n.tH))
-				_, rt := engine.transform_get_comp(n.tH, engine.RectTransform)
-				if t != nil && rt != nil {
-					p_idx := -1
-					for entry, idx in _s2d_canvas_btn_phys {
-						if entry.tH == n.tH {
-							p_idx = idx
-							break
-						}
-					}
-					if p_idx < 0 {
-						p_idx = len(_s2d_canvas_btn_phys)
-						append(&_s2d_canvas_btn_phys, _S2D_Canvas_Btn_Physics{
-							tH       = n.tH,
-							orig_rot = t.rotation,
-							orig_pos = rt.anchored_position,
-						})
-					}
+				if t != nil && rt != nil && p_idx >= 0 {
 					bp := &_s2d_canvas_btn_phys[p_idx]
 
 					if is_hov && (!bp.was_hovered || m_vel_len > 6.0) {
@@ -2225,9 +2376,9 @@ _draw_and_interact_scene_2d_widgets :: proc(dl: ^im.DrawList, view_min, view_max
 
 			#partial switch _s2d_drag_kind {
 			case .Move_Body:
-				mhgui.rect_drag_move(rt, delta_canvas)
+				haati_ui.rect_drag_move(rt, delta_canvas)
 			case .Resize_Edge:
-				mhgui.rect_drag_edges(rt, _s2d_drag_sides, delta_canvas)
+				haati_ui.rect_drag_edges(rt, _s2d_drag_sides, delta_canvas)
 			case .Move_Anchor_All:
 				pr := _s2d_drag_parent_rect
 				before := engine.rect_resolve(pr, rt)
@@ -2313,7 +2464,7 @@ _draw_and_interact_scene_2d_widgets :: proc(dl: ^im.DrawList, view_min, view_max
 			if ht := engine.pool_get(&w.transforms, engine.Handle(best_tH)); ht != nil {
 				parent_tH := engine.Transform_Handle(ht.parent.handle)
 				if parent_tH != {} && parent_tH != canvas_h {
-					if _, btn := engine.transform_get_comp(parent_tH, mhgui.Button); btn != nil {
+					if _, btn := engine.transform_get_comp(parent_tH, haati_ui.Button); btn != nil {
 						if active_h != parent_tH && active_h != best_tH {
 							best_tH = parent_tH
 						}
@@ -2398,30 +2549,30 @@ _draw_scene_2d_context_menu :: proc(view_size: im.Vec2) {
 
 		im.SeparatorText("Scene 2D — Create Menu / UI Widget Here")
 		if im.MenuItem(fmt.ctprintf("%s  Create UI Panel Here", icons.ICON_MD_CROP_FREE)) {
+			grp := undo.group_begin("Create UI Panel Here")
+			defer undo.group_end(&grp)
 			if canvas_h == {} do canvas_h = _s2d_create_widget("Canvas", {}, {.Canvas, .CanvasScaler, .GraphicRaycaster}, ref)
-			panel_h := _s2d_create_widget("Panel", canvas_h, {.RectTransform, .CanvasRenderer, .Image}, {420, 280}, "", rel_pos)
-			if _, img := engine.transform_get_comp(panel_h, mhgui.Image); img != nil do img.color = {0.10, 0.13, 0.19, 0.92}
+			_s2d_create_widget("Panel", canvas_h, {.RectTransform, .CanvasRenderer, .Image}, {420, 280}, "", rel_pos, {0.10, 0.13, 0.19, 0.92})
+			undo.group_commit(&grp)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  Create UI Button Here", icons.ICON_MD_WIDGETS)) {
+			grp := undo.group_begin("Create UI Button Here")
+			defer undo.group_end(&grp)
 			if canvas_h == {} do canvas_h = _s2d_create_widget("Canvas", {}, {.Canvas, .CanvasScaler, .GraphicRaycaster}, ref)
 			_s2d_create_styled_button("Button", "Button", canvas_h, rel_pos, {190, 48}, {0.18, 0.28, 0.40, 1.0}, 2)
+			undo.group_commit(&grp)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  Create Text Label Here", icons.ICON_MD_DESCRIPTION)) {
+			grp := undo.group_begin("Create Text Label Here")
+			defer undo.group_end(&grp)
 			if canvas_h == {} do canvas_h = _s2d_create_widget("Canvas", {}, {.Canvas, .CanvasScaler, .GraphicRaycaster}, ref)
 			_s2d_create_widget("Text", canvas_h, {.RectTransform, .CanvasRenderer, .Text}, {240, 48}, "New Text", rel_pos)
-		}
-		if im.MenuItem(fmt.ctprintf("%s  Build Full QuickMenu & Settings Canvas", icons.ICON_MD_SETTINGS)) {
-			_s2d_build_quickmenu_canvas_template(view_size)
+			undo.group_commit(&grp)
 		}
 
 		im.SeparatorText("Scene 2D — Create 2D Game Node / Capture Camera Here")
 		if im.MenuItem(fmt.ctprintf("%s  Create & Hook Scene Capture Camera 2D Here", icons.ICON_MD_VIDEOCAM)) {
-			cam_h := _s2d_create_capture_camera_2d()
-			if cam_h != {} && w != nil {
-				if ct := engine.pool_get(&w.transforms, engine.Handle(cam_h)); ct != nil {
-					ct.position = {world_pt.x, world_pt.y, 10.0}
-				}
-			}
+			_s2d_create_capture_camera_2d(world_pt, has_spawn_pos = true)
 		}
 		if im.MenuItem(fmt.ctprintf("%s  Create Sprite2D Here", icons.ICON_MD_IMAGE)) {
 			_s2d_create_game_node_2d(.Sprite2D, world_pt)
@@ -2440,10 +2591,26 @@ _draw_scene_2d_context_menu :: proc(view_size: im.Vec2) {
 			im.SeparatorText("Selected Node Actions")
 			if _, rt := engine.transform_get_comp(active_h, engine.RectTransform); rt != nil {
 				if im.MenuItem(fmt.ctprintf("%s  Bring to Front (+Z)", icons.ICON_MD_EXPAND_LESS)) {
-					rt.z_index += 1
+					if rt_h, rt_ptr := engine.transform_get_comp(active_h, engine.RectTransform); rt_ptr != nil {
+						tgts := [?]undo.Edit_Target{undo.edit_target_pooled(rt_h.handle, &rt_ptr.z_index, typeid_of(i32))}
+						sess := undo.edit_session_begin(tgts[:], "Bring to Front")
+						rt_ptr.z_index += 1
+						undo.edit_session_end(&sess)
+						if t := engine.pool_get(&w.transforms, engine.Handle(active_h)); t != nil && t.scene != nil {
+							t.scene.dirty = true
+						}
+					}
 				}
 				if im.MenuItem(fmt.ctprintf("%s  Send to Back (-Z)", icons.ICON_MD_EXPAND_MORE)) {
-					rt.z_index -= 1
+					if rt_h, rt_ptr := engine.transform_get_comp(active_h, engine.RectTransform); rt_ptr != nil {
+						tgts := [?]undo.Edit_Target{undo.edit_target_pooled(rt_h.handle, &rt_ptr.z_index, typeid_of(i32))}
+						sess := undo.edit_session_begin(tgts[:], "Send to Back")
+						rt_ptr.z_index -= 1
+						undo.edit_session_end(&sess)
+						if t := engine.pool_get(&w.transforms, engine.Handle(active_h)); t != nil && t.scene != nil {
+							t.scene.dirty = true
+						}
+					}
 				}
 				if im.MenuItem(fmt.ctprintf("%s  Center in Parent", icons.ICON_MD_CENTER_FOCUS)) {
 					_s2d_apply_preset(active_h, .Center, true)
@@ -2468,9 +2635,15 @@ draw_scene_2d_view :: proc() {
 	open := wnd.begin(icons.TITLE_SCENE_2D, &menu.show_scene_2d, {.NoCollapse, .NoScrollbar, .NoScrollWithMouse})
 	im.PopStyleVar()
 	scene_2d_hovered = false
+	if !menu.show_scene_2d || !open {
+		scene_2d_stop_previews()
+	}
 
 	if open {
 		wnd.decorate_floating_window(icons.TITLE_SCENE_2D, &menu.show_scene_2d)
+		if !menu.show_scene_2d {
+			scene_2d_stop_previews()
+		}
 		scene_2d_hovered = im.IsWindowHovered(im.HoveredFlags_RootAndChildWindows)
 		scene_2d_hover_frame = gfx.frame_index + 1
 		content_min := im.GetCursorScreenPos()
@@ -2486,8 +2659,8 @@ draw_scene_2d_view :: proc() {
 			_s2d_fit_canvas(view_size)
 		}
 
-		// Step in-viewport 2D Physics Simulation if running
-		if _s2d_sim_running {
+		// Step in-viewport 2D Physics Simulation if running (never double-step during Play Mode)
+		if _s2d_sim_running && !sim_is_active() {
 			dt := clamp(im.GetIO().DeltaTime, 0.0, 0.05)
 			_s2d_sim_accum += dt
 			fixed_dt :: f32(1.0 / 60.0)
@@ -2526,17 +2699,38 @@ draw_scene_2d_view :: proc() {
 						active_h := engine.inspector_active_selection()
 						if canvas_h != {} && (active_h == canvas_h || engine.canvas_of(active_h) == canvas_h) {
 							rel := drop_c - ref * 0.5
+							grp := undo.group_begin("Drop Image 2D")
 							img_h := _s2d_create_widget(filepath.stem(path), canvas_h, {.RectTransform, .CanvasRenderer, .Image}, {180, 180}, "", rel)
-							if _, img := engine.transform_get_comp(img_h, mhgui.Image); img != nil {
+							if img_ch, img := engine.transform_get_comp(img_h, haati_ui.Image); img != nil {
+								tgts := [?]undo.Edit_Target{undo.edit_target_pooled(img_ch.handle, &img.sprite, typeid_of(engine.PPtr))}
+								sess := undo.edit_session_begin(tgts[:], "Assign Sprite")
 								img.sprite.guid = engine.Asset_GUID(guid)
+								undo.edit_session_end(&sess)
 							}
+							undo.group_commit(&grp)
+							undo.group_end(&grp)
 						} else {
 							w_pt := _s2d_canvas_to_world(drop_c)
+							grp := undo.group_begin("Drop Sprite 2D")
 							sp_h := _s2d_create_game_node_2d(.Sprite2D, w_pt)
-							if _, sr := engine.transform_get_comp(sp_h, sprites.SpriteRenderer); sr != nil {
+							if sr_ch, sr := engine.transform_get_comp(sp_h, sprites.SpriteRenderer); sr != nil {
+								sp_t := engine.ctx_world() != nil ? engine.pool_get(&engine.ctx_world().transforms, engine.Handle(sp_h)) : nil
+								tgts := make([dynamic]undo.Edit_Target, 0, 3, context.temp_allocator)
+								append(&tgts, undo.edit_target_pooled(sr_ch.handle, &sr.sprite, typeid_of(engine.PPtr)))
+								append(&tgts, undo.edit_target_pooled(sr_ch.handle, &sr.color, typeid_of([4]f32)))
+								if sp_t != nil {
+									append(&tgts, undo.edit_target_pooled(engine.Handle(sp_h), &sp_t.scale, typeid_of([3]f32)))
+								}
+								sess := undo.edit_session_begin(tgts[:], "Assign Sprite")
 								sr.sprite.guid = engine.Asset_GUID(guid)
 								sr.color = {1, 1, 1, 1}
+								if sp_t != nil {
+									sp_t.scale = {1, 1, 1}
+								}
+								undo.edit_session_end(&sess)
 							}
+							undo.group_commit(&grp)
+							undo.group_end(&grp)
 						}
 					}
 				} else if scene := engine.sm_scene_get_active(); scene != nil {
@@ -2571,7 +2765,7 @@ draw_scene_2d_view :: proc() {
 				im.SameLine(0, 6)
 				is_both := _s2d_test_menu_source == .Both_Canvas_And_QuickMenu
 				is_cnv  := _s2d_test_menu_source == .Scene_Canvas_Only
-				is_void := _s2d_test_menu_source == .Void_QuickMenu_Only
+				is_qm   := _s2d_test_menu_source == .QuickMenu_Only
 				if is_both do im.PushStyleColorImVec4(.Button, {0.14, 0.45, 0.30, 0.98})
 				if im.SmallButton("Both (Canvas + QuickMenu)##s2d_mb_both") {
 					_s2d_test_menu_source = .Both_Canvas_And_QuickMenu
@@ -2585,12 +2779,12 @@ draw_scene_2d_view :: proc() {
 				}
 				if is_cnv do im.PopStyleColor()
 				im.SameLine(0, 4)
-				if is_void do im.PushStyleColorImVec4(.Button, {0.55, 0.32, 0.12, 0.98})
-				if im.SmallButton("Void QuickMenu Only##s2d_mb_void") {
+				if is_qm do im.PushStyleColorImVec4(.Button, {0.55, 0.32, 0.12, 0.98})
+				if im.SmallButton("QuickMenu Only##s2d_mb_qm") {
 					_s2d_restore_canvas_btn_physics()
-					_s2d_test_menu_source = .Void_QuickMenu_Only
+					_s2d_test_menu_source = .QuickMenu_Only
 				}
-				if is_void do im.PopStyleColor()
+				if is_qm do im.PopStyleColor()
 			}
 			im.EndChild()
 			im.PopStyleVar()
@@ -2670,15 +2864,25 @@ draw_scene_2d_view :: proc() {
 					if im.IsKeyPressed(.UpArrow, true)    do nudge_dir.y += 1
 					if nudge_dir != {0, 0} {
 						mult: f32 = io.KeyShift ? 10.0 : 1.0
-						if _, rt := engine.transform_get_comp(active_h, engine.RectTransform); rt != nil {
+						if rt_h, rt := engine.transform_get_comp(active_h, engine.RectTransform); rt != nil {
+							tgts := [?]undo.Edit_Target{undo.edit_target_pooled(rt_h.handle, &rt.anchored_position, typeid_of([3]f32))}
+							sess := undo.edit_session_begin(tgts[:], "Nudge 2D")
 							rt.anchored_position.x += nudge_dir.x * mult
 							rt.anchored_position.y += nudge_dir.y * mult
+							undo.edit_session_end(&sess)
 							if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
 						} else if w := engine.ctx_world(); w != nil {
 							if t := engine.pool_get(&w.transforms, engine.Handle(active_h)); t != nil {
+								tgts := [?]undo.Edit_Target{undo.edit_target_pooled(engine.Handle(active_h), &t.position, typeid_of([3]f32))}
+								sess := undo.edit_session_begin(tgts[:], "Nudge 2D")
 								t.position.x += nudge_dir.x * 0.05 * mult
 								t.position.y += nudge_dir.y * 0.05 * mult
-								if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
+								undo.edit_session_end(&sess)
+								if t.scene != nil {
+									t.scene.dirty = true
+								} else if s := engine.sm_scene_get_active(); s != nil {
+									s.dirty = true
+								}
 							}
 						}
 					}

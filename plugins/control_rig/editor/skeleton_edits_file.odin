@@ -1,6 +1,8 @@
 package control_rig_editor
 
+import "base:runtime"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:os"
 import "core:slice"
@@ -79,10 +81,20 @@ _unpack_fixed_name :: proc(src_buf: ^[63]u8, n: u8) -> string {
 	return string(src_buf[:clamped])
 }
 
-// Ensures the assets/skeleton_edits directory exists.
+@(private = "file")
+_skeleton_edits_dir :: proc(allocator := context.temp_allocator) -> string {
+	if proj := engine.active_project_root(context.temp_allocator); proj != "" {
+		return strings.concatenate({strings.trim_right(proj, "/\\"), "/", SKELETON_EDITS_DIR}, allocator)
+	}
+	return strings.clone(SKELETON_EDITS_DIR, allocator)
+}
+
+// Ensures the project's assets/skeleton_edits directory exists.
 ensure_skeleton_edits_dir :: proc() -> bool {
-	if !os.is_dir(SKELETON_EDITS_DIR) {
-		if err := os.make_directory(SKELETON_EDITS_DIR); err != nil {
+	dir := _skeleton_edits_dir(context.temp_allocator)
+	if !engine.path_is_writable_in_active_project(dir) do return false
+	if !os.is_dir(dir) {
+		if err := os.make_directory_all(dir); err != nil {
 			return false
 		}
 	}
@@ -92,9 +104,10 @@ ensure_skeleton_edits_dir :: proc() -> bool {
 // Returns a list of all saved .mhskel file basenames in assets/skeleton_edits.
 skeleton_edits_list_files :: proc(allocator := context.temp_allocator) -> [dynamic]string {
 	res := make([dynamic]string, allocator)
-	if !os.is_dir(SKELETON_EDITS_DIR) do return res
+	dir := _skeleton_edits_dir(context.temp_allocator)
+	if !os.is_dir(dir) do return res
 
-	handle, err := os.open(SKELETON_EDITS_DIR)
+	handle, err := os.open(dir)
 	if err != nil do return res
 	defer os.close(handle)
 
@@ -111,6 +124,32 @@ skeleton_edits_list_files :: proc(allocator := context.temp_allocator) -> [dynam
 	return res
 }
 
+@(private = "file")
+_skel_is_safe_preset_name :: proc(name: string) -> bool {
+	if len(name) == 0 || name == "." || name == ".." do return false
+	if strings.contains(name, "..") do return false
+	for i in 0 ..< len(name) {
+		c := name[i]
+		if c == '/' || c == '\\' || c == ':' || c == 0 do return false
+	}
+	return true
+}
+
+@(private = "file")
+_skel_f32_finite :: proc(v: f32) -> bool {
+	return !math.is_nan(v) && !math.is_inf(v, 0)
+}
+
+@(private = "file")
+_skel_vec3_finite :: proc(v: [3]f32) -> bool {
+	return _skel_f32_finite(v.x) && _skel_f32_finite(v.y) && _skel_f32_finite(v.z)
+}
+
+@(private = "file")
+_skel_vec4_finite :: proc(v: [4]f32) -> bool {
+	return _skel_f32_finite(v.x) && _skel_f32_finite(v.y) && _skel_f32_finite(v.z) && _skel_f32_finite(v.w)
+}
+
 // Saves all current bone transforms, custom bones, and skin weights to assets/skeleton_edits/<preset_name>.mhskel
 skeleton_edits_save_to_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_name: string) -> (path: string, count: int, ok: bool) {
 	if adm == nil do return "", 0, false
@@ -118,7 +157,7 @@ skeleton_edits_save_to_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_name
 	if w == nil do return "", 0, false
 
 	cleaned := strings.trim_space(preset_name)
-	if len(cleaned) == 0 do return "", 0, false
+	if !_skel_is_safe_preset_name(cleaned) do return "", 0, false
 
 	ensure_skeleton_edits_dir()
 
@@ -189,10 +228,10 @@ skeleton_edits_save_to_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_name
 	}
 
 	// 3. Record Custom Weights (if any)
-	mesh_guid := adm.mesh
-	if !engine.asset_guid_is_empty(mesh_guid) {
-		mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
-		if mok && mesh != nil && len(adm.custom_skin) == len(mesh.bind_vertices) {
+	mesh_guid, mesh_part, has_ref := crig.armature_resolve_mesh_ref(adm)
+	if has_ref {
+		mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
+		if mok && mesh != nil && len(adm.custom_skin) == len(mesh.bind_vertices) && len(mesh.skin) >= len(adm.custom_skin) {
 			for i in 0 ..< len(adm.custom_skin) {
 				c_sv := adm.custom_skin[i]
 				m_sv := mesh.skin[i]
@@ -229,8 +268,12 @@ skeleton_edits_save_to_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_name
 	copy(buf[offset:], bt_bytes);  offset += len(bt_bytes)
 	copy(buf[offset:], sv_bytes)
 
-	out_path := fmt.tprintf("%s/%s%s", SKELETON_EDITS_DIR, cleaned, SKEL_EDITS_EXT)
-	if werr := os.write_entire_file(out_path, buf); werr != nil {
+	dir := _skeleton_edits_dir(context.temp_allocator)
+	out_path := fmt.tprintf("%s/%s%s", dir, cleaned, SKEL_EDITS_EXT)
+	if !engine.path_is_writable_in_active_project(out_path) {
+		return "", 0, false
+	}
+	if !engine.os_write_file_atomic(out_path, buf) {
 		return "", 0, false
 	}
 
@@ -244,9 +287,10 @@ skeleton_edits_load_from_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_na
 	if w == nil do return 0, 0, false
 
 	cleaned := strings.trim_space(preset_name)
-	if len(cleaned) == 0 do return 0, 0, false
+	if !_skel_is_safe_preset_name(cleaned) do return 0, 0, false
 
-	in_path := fmt.tprintf("%s/%s%s", SKELETON_EDITS_DIR, cleaned, SKEL_EDITS_EXT)
+	dir := _skeleton_edits_dir(context.temp_allocator)
+	in_path := fmt.tprintf("%s/%s%s", dir, cleaned, SKEL_EDITS_EXT)
 	data, rerr := os.read_entire_file(in_path, context.temp_allocator)
 	if rerr != nil || len(data) < size_of(Skeleton_Edits_Bin_Header) {
 		return 0, 0, false
@@ -257,13 +301,17 @@ skeleton_edits_load_from_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_na
 		return 0, 0, false
 	}
 
-	cb_size := int(hdr.custom_bone_count) * size_of(Skeleton_Custom_Bone_Bin)
-	bt_size := int(hdr.bone_transform_count) * size_of(Skeleton_Bone_Transform_Bin)
-	sv_size := int(hdr.skin_vertex_count) * size_of(Skeleton_Skin_Vertex_Bin)
-	expected_size := size_of(Skeleton_Edits_Bin_Header) + cb_size + bt_size + sv_size
-	if len(data) < expected_size {
+	cb_u64 := u64(hdr.custom_bone_count) * u64(size_of(Skeleton_Custom_Bone_Bin))
+	bt_u64 := u64(hdr.bone_transform_count) * u64(size_of(Skeleton_Bone_Transform_Bin))
+	sv_u64 := u64(hdr.skin_vertex_count) * u64(size_of(Skeleton_Skin_Vertex_Bin))
+	hdr_u64 := u64(size_of(Skeleton_Edits_Bin_Header))
+	data_u64 := u64(len(data))
+	if cb_u64 > data_u64 || bt_u64 > data_u64 - cb_u64 || sv_u64 > data_u64 - cb_u64 - bt_u64 ||
+	   hdr_u64 + cb_u64 + bt_u64 + sv_u64 > data_u64 {
 		return 0, 0, false
 	}
+	cb_size := int(cb_u64)
+	bt_size := int(bt_u64)
 
 	offset := size_of(Skeleton_Edits_Bin_Header)
 	custom_bones := slice.from_ptr((^Skeleton_Custom_Bone_Bin)(raw_data(data[offset:])), int(hdr.custom_bone_count)) if hdr.custom_bone_count > 0 else nil
@@ -297,9 +345,9 @@ skeleton_edits_load_from_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_na
 		if bone_h != {} && engine.pool_valid(&w.transforms, engine.Handle(bone_h)) {
 			bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
 			if bt != nil {
-				bt.position = cbd.local_pos
-				bt.rotation = cbd.local_rot
-				bt.scale    = cbd.local_scale
+				if _skel_vec3_finite(cbd.local_pos) do bt.position = cbd.local_pos
+				bt.rotation = crig.safe_quat(cbd.local_rot)
+				if _skel_vec3_finite(cbd.local_scale) do bt.scale = cbd.local_scale
 			}
 			if cbd.has_spring_bone != 0 {
 				_, sb := engine.transform_get_comp(bone_h, crig.SpringBone)
@@ -308,13 +356,13 @@ skeleton_edits_load_from_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_na
 					sb = cast(^crig.SpringBone)raw
 				}
 				if sb != nil {
-					sb.stiffness     = cbd.spring_stiffness
-					sb.damping       = cbd.spring_damping
-					sb.gravity       = cbd.spring_gravity
-					sb.drag          = cbd.spring_drag
-					sb.max_angle_deg = cbd.spring_max_angle
-					sb.bone_length   = cbd.spring_bone_len
-					sb.forward_axis  = cbd.spring_axis
+					if _skel_f32_finite(cbd.spring_stiffness) do sb.stiffness     = clamp(cbd.spring_stiffness, 0, 10000)
+					if _skel_f32_finite(cbd.spring_damping)   do sb.damping       = clamp(cbd.spring_damping, 0, 1000)
+					if _skel_vec3_finite(cbd.spring_gravity)  do sb.gravity       = cbd.spring_gravity
+					if _skel_f32_finite(cbd.spring_drag)      do sb.drag          = clamp(cbd.spring_drag, 0, 1000)
+					if _skel_f32_finite(cbd.spring_max_angle) do sb.max_angle_deg = clamp(cbd.spring_max_angle, 5, 85)
+					if _skel_f32_finite(cbd.spring_bone_len) && cbd.spring_bone_len > 1e-4 do sb.bone_length = cbd.spring_bone_len
+					if _skel_vec3_finite(cbd.spring_axis)     do sb.forward_axis  = crig.safe_normalize(cbd.spring_axis, {0, 0, 1})
 				}
 			}
 		}
@@ -328,37 +376,52 @@ skeleton_edits_load_from_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_na
 		if found && bone_h != {} && engine.pool_valid(&w.transforms, engine.Handle(bone_h)) {
 			bt := engine.pool_get(&w.transforms, engine.Handle(bone_h))
 			if bt != nil {
-				bt.position = btd.local_pos
-				bt.rotation = btd.local_rot
-				bt.scale    = btd.local_scale
+				if _skel_vec3_finite(btd.local_pos) do bt.position = btd.local_pos
+				bt.rotation = crig.safe_quat(btd.local_rot)
+				if _skel_vec3_finite(btd.local_scale) do bt.scale = btd.local_scale
 				loaded_bones += 1
 			}
 		}
 	}
 
-	// 3. Restore Custom Weights
-	mesh_guid := adm.mesh
-	if len(custom_weights) > 0 && !engine.asset_guid_is_empty(mesh_guid) {
-		mesh, mok := engine.mesh_load(mesh_guid, adm.bound_part)
+	// 3. Restore Custom Weights (resolving both explicit `adm.mesh` and `MeshFilter` fallback).
+	//    Always reset prior `custom_skin` state back to the bind mesh skin before applying sparse overrides
+	//    so switching presets or loading a clean preset never leaks stale edits from earlier presets!
+	mesh_guid, mesh_part, has_ref := crig.armature_resolve_mesh_ref(adm)
+	if len(custom_weights) == 0 {
+		clear(&adm.custom_skin)
+	} else if has_ref {
+		mesh, mok := engine.mesh_load(mesh_guid, mesh_part)
 		if mok && mesh != nil {
-			if len(adm.custom_skin) != len(mesh.bind_vertices) {
-				if adm.custom_skin == nil do adm.custom_skin = make([dynamic]engine.Mesh_Skin_Vertex)
-				resize(&adm.custom_skin, len(mesh.bind_vertices))
-				copy(adm.custom_skin[:], mesh.skin)
-			}
+			if adm.custom_skin == nil do adm.custom_skin = make([dynamic]engine.Mesh_Skin_Vertex, runtime.default_allocator())
+			resize(&adm.custom_skin, len(mesh.bind_vertices))
+			copy_n := min(len(adm.custom_skin), len(mesh.skin))
+			if copy_n > 0 do copy(adm.custom_skin[:copy_n], mesh.skin[:copy_n])
+			for ci in copy_n ..< len(adm.custom_skin) do adm.custom_skin[ci] = {}
+			max_joints := max(len(adm.joints), len(mesh.joint_names) + len(adm.custom_joint_names))
 			for &wd in custom_weights {
 				idx := int(wd.idx)
-				if idx >= 0 && idx < len(adm.custom_skin) {
-					adm.custom_skin[idx].joints  = wd.joints
-					adm.custom_skin[idx].weights = wd.weights
+				if idx < 0 || idx >= len(adm.custom_skin) do continue
+				if !_skel_vec4_finite(wd.weights) do continue
+				joints_ok := max_joints > 0
+				if joints_ok {
+					for j in wd.joints {
+						if int(j) >= max_joints {
+							joints_ok = false
+							break
+						}
+					}
 				}
+				if !joints_ok do continue
+				adm.custom_skin[idx].joints  = wd.joints
+				adm.custom_skin[idx].weights = wd.weights
 			}
 		}
 	}
 
 	// 4. Update rest poses for all custom bones so no polygon jumping occurs!
 	crig.armature_set_all_custom_bones_rest_pose(adm)
-	adm.posed_frame = 0
+	crig.armature_mark_skin_dirty(adm)
 	if sc := engine.sm_scene_get_active(); sc != nil do sc.dirty = true
 
 	return loaded_bones, loaded_custom, true
@@ -367,12 +430,14 @@ skeleton_edits_load_from_file :: proc(adm: ^crig.ArmatureDeformedMesh, preset_na
 // Deletes a save file from assets/skeleton_edits/<preset_name>.mhskel
 skeleton_edits_delete_file :: proc(preset_name: string) -> bool {
 	cleaned := strings.trim_space(preset_name)
-	if len(cleaned) == 0 do return false
+	if !_skel_is_safe_preset_name(cleaned) do return false
 
-	path := fmt.tprintf("%s/%s%s", SKELETON_EDITS_DIR, cleaned, SKEL_EDITS_EXT)
+	dir := _skeleton_edits_dir(context.temp_allocator)
+	path := fmt.tprintf("%s/%s%s", dir, cleaned, SKEL_EDITS_EXT)
+	if !engine.path_is_writable_in_active_project(path) do return false
 	if !os.exists(path) do return false
 
-	_ = os.remove(path)
+	if os.remove(path) != nil do return false
 	meta := fmt.tprintf("%s.meta", path)
 	if os.exists(meta) do _ = os.remove(meta)
 	return true

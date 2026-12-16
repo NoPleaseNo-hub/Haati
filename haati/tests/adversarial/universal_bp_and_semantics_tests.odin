@@ -20,16 +20,14 @@ package adversarial_tests
 //      roundtrip equality and leak-free `vg_destroy_graph`.
 
 import "base:runtime"
-import "core:fmt"
 import "core:mem"
-import "core:os"
-import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 
 import vs "haati:editor/visual_script"
 import widgets "haati:editor/widgets"
 import engine "haati:engine"
+import common "haati:tests/common"
 
 @(test)
 test_field_semantic_compound_curveballs :: proc(t: ^testing.T) {
@@ -163,34 +161,8 @@ test_universal_call_proc_v2_clean_transpile_real_odin_check :: proc(t: ^testing.
 	testing.expectf(t, strings.contains(clean_src, "self: hot.Hot_Entity") && strings.contains(clean_src, ".Pressed"), "on_init must receive `self: hot.Hot_Entity` and `.Pressed` must emit cleanly!\n%s", clean_src)
 
 	// Compile-verify the generated file with the real bundled Odin compiler (`-vet-unused`!)
-	eng_r := engine.engine_root(context.temp_allocator)
-	tmp_dir, _ := filepath.join({eng_r, "builds", "test_universal_bp_tmp"}, context.temp_allocator)
-	os.make_directory(tmp_dir)
-	defer {
-		if f_p, err := filepath.join({tmp_dir, "adv_universal_bp.odin"}, context.temp_allocator); err == nil do os.remove(f_p)
-		if l_p, err := filepath.join({tmp_dir, "chk.log"}, context.temp_allocator); err == nil do os.remove(l_p)
-		os.remove(tmp_dir)
-	}
-
-	out_file, _ := filepath.join({tmp_dir, "adv_universal_bp.odin"}, context.temp_allocator)
-	w_err := os.write_entire_file(out_file, transmute([]u8)clean_src)
-	testing.expect(t, w_err == nil, "must write temporary transpiled .odin file")
-
-	odin_bin, _ := filepath.join({eng_r, "tools", "odin", "odin.exe"}, context.temp_allocator)
-	haati_dir, _ := filepath.join({eng_r, "haati"}, context.temp_allocator)
-	chk_log, _ := filepath.join({tmp_dir, "chk.log"}, context.temp_allocator)
-	haati_flag := fmt.tprintf("-collection:haati=%s", haati_dir)
-
-	bp, started := engine.bg_process_start_to_file(
-		eng_r,
-		{odin_bin, "check", tmp_dir, haati_flag, "-no-entry-point", "-ignore-unknown-attributes", "-vet-unused"},
-		nil,
-		chk_log,
-	)
-	testing.expect(t, started, "bundled odin.exe check must launch")
-	exited, code := engine.bg_process_wait(&bp, 60000)
-	log_raw, _ := os.read_entire_file(chk_log, context.temp_allocator)
-	testing.expectf(t, exited && code == 0, "real bundled `odin.exe check -vet-unused` failed (exit=%d):\n%s\n\nGenerated source:\n%s", code, string(log_raw), clean_src)
+	ok_chk, code, log_txt := common.run_odin_check_source("adv_universal_bp", clean_src)
+	testing.expectf(t, ok_chk, "real bundled `odin check -vet-unused` failed (exit=%d):\n%s\n\nGenerated source:\n%s", code, log_txt, clean_src)
 }
 
 @(test)
@@ -216,12 +188,12 @@ test_bodin_v2_call_proc_roundtrip_zero_leaks :: proc(t: ^testing.T) {
 	n_orig := engine.vg_find_node(&g, uid)
 	testing.expect(t, n_orig != nil && n_orig.kind == .Call_Proc && n_orig.call_import_path == "haati:engine/hot_api", "vg_add_call_proc_node must populate Call_Proc metadata")
 
-	b2_txt := engine.vg_serialize_bodin_v2(&g, {10, 20}, 1.25, 1, context.temp_allocator)
-	testing.expect(t, strings.contains(b2_txt, "call_imp ") && strings.contains(b2_txt, "pin_enum "), "serialized .bodin v2 must emit `call_imp` and `pin_enum`")
+	b3_bin := engine.vg_serialize_bodin_v3(&g, {10, 20}, 1.25, 1, context.temp_allocator)
+	testing.expect(t, engine.vg_is_bodin_v3_bytes(b3_bin), "serialized .bodin v3 must emit HTBDN003 binary")
 
 	g_rt: engine.Visual_Graph
-	_, _, _, ok_p := engine.vg_parse_bodin_v2(&g_rt, b2_txt)
-	testing.expect(t, ok_p && engine.vg_graphs_equal(&g, &g_rt), ".bodin v2 Call_Proc roundtrip must equal original graph")
+	_, _, _, ok_p := engine.vg_parse_bodin_v3(&g_rt, b3_bin)
+	testing.expect(t, ok_p && engine.vg_graphs_equal(&g, &g_rt), ".bodin v3 Call_Proc roundtrip must equal original graph")
 
 	engine.vg_destroy_graph(&g)
 	engine.vg_destroy_graph(&g_rt)

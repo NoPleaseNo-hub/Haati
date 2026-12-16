@@ -29,8 +29,11 @@ os_move_to_trash :: proc(path: string) -> bool {
 	abs, abs_err := filepath.abs(path, context.temp_allocator)
 	if abs_err != nil do return false
 	ns_path := NS.String_initWithOdinString(NS.String_alloc(), abs)
+	if ns_path == nil do return false
+	defer msgSend(nil, ns_path, "release")
 	url := NS.URL_initFileURLWithPath(NS.URL_alloc(), ns_path)
 	if url == nil do return false
+	defer msgSend(nil, url, "release")
 	return bool(msgSend(NS.BOOL, fm, "trashItemAtURL:resultingItemURL:error:", url, rawptr(nil), rawptr(nil)))
 }
 
@@ -41,6 +44,8 @@ os_open_in_os :: proc(path: string) -> bool {
 	abs, abs_err := filepath.abs(path, context.temp_allocator)
 	if abs_err != nil do return false
 	ns_path := NS.String_initWithOdinString(NS.String_alloc(), abs)
+	if ns_path == nil do return false
+	defer msgSend(nil, ns_path, "release")
 	return bool(msgSend(NS.BOOL, ws, "openFile:", ns_path))
 }
 
@@ -51,6 +56,12 @@ os_reveal_in_os :: proc(path: string) -> bool {
 	abs, abs_err := filepath.abs(path, context.temp_allocator)
 	if abs_err != nil do return false
 	ns_path := NS.String_initWithOdinString(NS.String_alloc(), abs)
+	if ns_path == nil do return false
+	defer msgSend(nil, ns_path, "release")
 	empty := NS.String_initWithOdinString(NS.String_alloc(), "")
+	if empty == nil do return false
+	defer msgSend(nil, empty, "release")
 	return bool(msgSend(NS.BOOL, ws, "selectFile:inFileViewerRootedAtPath:", ns_path, empty))
 }
+
+os_shift_key_held :: proc() -> bool { return false }

@@ -292,6 +292,7 @@ test_v2_wolfguard_probation_auto_rollback_and_state_restore :: proc(t: ^testing.
 	}
 	_, raw_r := engine.transform_add_comp(ent, .VisualScriptRunner)
 	runner := cast(^engine.VisualScriptRunner)raw_r
+	testing.expect(t, runner != nil, "VisualScriptRunner component must be created")
 	if runner == nil do return
 	if runner.compiled_proc_name != "" do delete(runner.compiled_proc_name)
 	runner.compiled_proc_name = strings.clone("v2_test_probation_turret")
@@ -336,7 +337,7 @@ test_v2_wolfguard_probation_auto_rollback_and_state_restore :: proc(t: ^testing.
 	testing.expect(t, st_final != nil && st_final.ticks == 13, "V1 after canary rollback must advance ticks 12 -> 13")
 }
 
-// 4. Dirty Micro-Unit detection, partial vs full cartridge merge semantics, and `@(hot_script)` / `@(hot_reload)` codegen.
+// 4. Partial vs full static cartridge patch merge semantics.
 @(test)
 test_v2_dirty_micro_unit_detection_partial_patch_and_hot_script_shims :: proc(t: ^testing.T) {
 	defer {
@@ -345,23 +346,7 @@ test_v2_dirty_micro_unit_detection_partial_patch_and_hot_script_shims :: proc(t:
 		engine.hot_cartridge_clear_status()
 	}
 
-	// A. Dirty file hash comparison
-	prev_h := make(map[string]u64, 4, context.temp_allocator)
-	cur_h  := make(map[string]u64, 4, context.temp_allocator)
-	prev_h["core:hot_scripts/enemy_ai.odin"]   = 0x1111
-	prev_h["core:hot_scripts/player_dash.odin"] = 0x2222
-	cur_h["core:hot_scripts/enemy_ai.odin"]    = 0x1111
-	cur_h["core:hot_scripts/player_dash.odin"]  = 0x9999
-
-	dirty_one, del_zero := engine.hot_cartridge_detect_dirty_files(prev_h, cur_h, context.temp_allocator)
-	testing.expect(t, del_zero == 0 && len(dirty_one) == 1 && dirty_one[0] == "core:hot_scripts/player_dash.odin",
-		"editing 1 script must isolate exact single dirty micro-unit key")
-
-	delete_key(&cur_h, "core:hot_scripts/enemy_ai.odin")
-	_, del_one := engine.hot_cartridge_detect_dirty_files(prev_h, cur_h, context.temp_allocator)
-	testing.expect(t, del_one == 1, "deleting a script file must report deleted_count=1 so full package rebuild runs")
-
-	// B. Partial Micro-Unit patch (`is_partial = true`) preserves untouched sibling hot procedures!
+	// Partial Micro-Unit patch (`is_partial = true`) preserves untouched sibling hot procedures!
 	engine.hot_proc_register_static("v2_unit_alpha", _v2_unit_proc_static, "alpha.odin")
 	engine.hot_proc_register_static("v2_unit_beta",  _v2_unit_proc_static, "beta.odin")
 
@@ -401,86 +386,29 @@ test_v2_dirty_micro_unit_detection_partial_patch_and_hot_script_shims :: proc(t:
 	fa2: hot.Hot_Call_Frame
 	testing.expect(t, engine.hot_proc_invoke("v2_unit_alpha", {}, 0.0, &fa2) && fa2.outputs[0].val_int == 10,
 		"full non-partial cartridge omitting `v2_unit_alpha` must revert it cleanly to static (`10`)")
-
-	// C. `@(hot_state)` / `@(hot_reload)` / `@(hot_script)` scanner & C-ABI shim emitter
-	sample_src :: `package hot_scripts
-
-import hot "haati:engine/hot_api"
-
-@(hot_state)
-Dash_State :: struct {
-	cooldown: f32 ` + "`default:\"0.25\"`" + `,
-	charges:  i32 ` + "`hot_default:\"2\"`" + `,
 }
 
-@(hot_reload)
-on_dash_reload :: proc(st: ^Dash_State, was_migrated: bool) {
-	if was_migrated {
-		st.cooldown = max(st.cooldown, 0.05)
-	}
-}
-
-@(hot_script)
-player_dash :: proc(
-	st: ^Dash_State,
-	self: hot.Hot_Entity,
-	dt: f32,
-) {
-	st.cooldown = max(st.cooldown - dt, 0.0)
-}
-`
-	h_procs, scripts, bp_h, self_ok := engine.hot_cartridge_scan_v2_source(sample_src, "player_dash.odin", "unit_pkg", context.temp_allocator)
-	testing.expect(t, len(h_procs) == 0 && bp_h == 0, "pure @(hot_script) file should have 0 legacy @(hot_proc) / @(bp_node) hashes")
-	testing.expect(t, self_ok, "script whose @(hot_state) struct lives in the same file must be marked self_contained=true")
-	testing.expect(t, len(scripts) == 1, "scanner must extract 1 @(hot_script) declaration")
-	if len(scripts) == 1 {
-		sc := scripts[0]
-		testing.expect(t, sc.proc_name == "player_dash" && sc.state_type == "Dash_State", "scanner must extract proc_name & state_type")
-		testing.expect(t, sc.param_kind == .State_Self_Dt, "3-arg `(st, self, dt)` must classify as .State_Self_Dt")
-		testing.expect(t, sc.reload_proc == "on_dash_reload" && sc.reload_has_migrated_flag, "scanner must link matching @(hot_reload) hook")
-	}
-
-	wrapper_odin := engine.hot_cartridge_build_wrapper_source(
-		"hot_unit_dll",
-		[]engine.Hot_Cartridge_Import{{alias = "unit_pkg", import_path = "../unit_pkg"}},
-		nil,
-		scripts,
-		0x84232a3124071181,
-		7,
-		true,
-		context.temp_allocator,
-	)
-	testing.expect(t, strings.contains(wrapper_odin, "_hotscript_shim_player_dash :: proc \"c\""), "wrapper must emit C-ABI shim proc")
-	testing.expect(t, strings.contains(wrapper_odin, "hot.state_v2_api(api, self, unit_pkg.Dash_State, \"Dash_State\", 7)"), "shim must invoke state_v2_api with target generation")
-	testing.expect(t, strings.contains(wrapper_odin, "unit_pkg.on_dash_reload(st, sres.was_migrated)"), "shim must invoke @(hot_reload) hook on gen_advanced")
-	testing.expect(t, strings.contains(wrapper_odin, "{\"player_dash\", _hotscript_shim_player_dash}"), "_ENTRIES table must export shim under original proc name")
-	testing.expect(t, strings.contains(wrapper_odin, "mh_hot_cartridge_partial :: proc \"c\" () -> bool {\n\treturn true"), "micro-unit wrapper must export mh_hot_cartridge_partial -> true")
-}
-
-// End-to-end `.bodin` DIY Separate BodyPawn + CameraPawn test:
-//   - Authors two independent `.bodin` graphs (BodyPawn with CharacterController3D, CameraPawn with Camera)
+// End-to-end `.bodin` DIY Separate BodyPawn + CameraPawn test (zero DLLs!):
+//   - Authors two independent `.bodin` graphs (BodyPawn with Rigidbody, CameraPawn with Camera)
 //   - Verifies `.bodin` V2 save/parse, clean V2 `.odin` transpile + `odin check -vet-unused`, and AST lift
-//   - Compiles REAL Gen 1 & Gen 2 DLLs (`odin build -build-mode:dll`), runs `hot_cartridge_load_dll` (with preflight!)
-//   - Invokes live procs on separate entities and hot-swaps Gen 2 onto the SAME live entities!
+//   - Executes Gen 1 & mutated Gen 2 live via the zero-DLL Register Bytecode VM on the SAME live entities!
 @(test)
 test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 
-	tc := new(TestCtx)
-	defer free(tc)
-	setup(tc, "")
+	tc := test_ctx_begin("")
 	context.user_ptr = &tc.uc
-	defer teardown(tc)
+	defer test_ctx_end(tc)
 
 	root := engine.Transform_Handle(tc.scene.root.handle)
 	body_pawn := engine.transform_new("BodyPawn", root)
 	cam_pawn  := engine.transform_new("CameraPawn", root)
 	testing.expect(t, body_pawn != {} && cam_pawn != {}, "BodyPawn and CameraPawn must spawn")
-	_, cc_ptr := engine.transform_add_comp(body_pawn, .CharacterController3D)
+	_, rb_ptr := engine.transform_add_comp(body_pawn, .Rigidbody)
 	_, cam_ptr := engine.transform_add_comp(cam_pawn, .Camera)
-	testing.expect(t, cc_ptr != nil && cam_ptr != nil, "BodyPawn needs CharacterController3D; CameraPawn needs Camera")
+	testing.expect(t, rb_ptr != nil && cam_ptr != nil, "BodyPawn needs Rigidbody; CameraPawn needs Camera")
 
-	// 1. Build DIY BodyPawn graph (Set_Transform_Euler -> Character_Move + Character_Get_State -> Branch_If -> Character_Jump)
+	// 1. Build DIY BodyPawn graph (Set_Transform_Euler -> Get_Transform_Axes -> Vec3_Scale_Add -> Physics_Add_Impulse)
 	g_body: engine.Visual_Graph
 	g_body.name = strings.clone("diy_body_pawn")
 	defer engine.vg_destroy_graph(&g_body)
@@ -504,25 +432,16 @@ test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testi
 	if vn := engine.vg_find_node(&g_body, b_vel); vn != nil && len(vn.inputs) > 0 {
 		vn.inputs[0].default_vec3 = {0, 0, 0}
 	}
-	b_move  := engine.vg_add_node(&g_body, .Character_Move,      {900, 80})
-	b_gst   := engine.vg_add_node(&g_body, .Character_Get_State, {900, 260})
-	b_br    := engine.vg_add_node(&g_body, .Branch_If,           {1140, 80})
-	b_jump  := engine.vg_add_node(&g_body, .Character_Jump,      {1360, 80})
-	if jn := engine.vg_find_node(&g_body, b_jump); jn != nil && len(jn.inputs) > 2 {
-		jn.inputs[2].default_f32 = 7.5
-	}
+	b_imp   := engine.vg_add_node(&g_body, .Physics_Add_Impulse, {900, 80})
 
 	append(&g_body.wires,
 		engine.VG_Wire{from_uid = b_tick,  from_pin = 0, to_uid = b_euler, to_pin = 0},
 		engine.VG_Wire{from_uid = b_gyaw,  from_pin = 0, to_uid = b_add,   to_pin = 0},
 		engine.VG_Wire{from_uid = b_add,   from_pin = 0, to_uid = b_euler, to_pin = 3},
-		engine.VG_Wire{from_uid = b_euler, from_pin = 0, to_uid = b_move,  to_pin = 0},
+		engine.VG_Wire{from_uid = b_euler, from_pin = 0, to_uid = b_imp,   to_pin = 0},
 		engine.VG_Wire{from_uid = b_axes,  from_pin = 0, to_uid = b_vel,   to_pin = 1},
 		engine.VG_Wire{from_uid = b_gspd,  from_pin = 0, to_uid = b_vel,   to_pin = 2},
-		engine.VG_Wire{from_uid = b_vel,   from_pin = 0, to_uid = b_move,  to_pin = 2},
-		engine.VG_Wire{from_uid = b_move,  from_pin = 0, to_uid = b_br,    to_pin = 0},
-		engine.VG_Wire{from_uid = b_gst,   from_pin = 0, to_uid = b_br,    to_pin = 1},
-		engine.VG_Wire{from_uid = b_br,    from_pin = 0, to_uid = b_jump,  to_pin = 0},
+		engine.VG_Wire{from_uid = b_vel,   from_pin = 0, to_uid = b_imp,   to_pin = 2},
 	)
 
 	// 2. Build completely separate DIY CameraPawn graph
@@ -548,18 +467,9 @@ test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testi
 
 	tmp_root, _ := filepath.join({repo_root, "builds", "_test_bodin_hot"}, context.temp_allocator)
 	clean_dir, _ := filepath.join({tmp_root, "clean_pkg"}, context.temp_allocator)
-	abi_g1_dir, _ := filepath.join({tmp_root, "abi_g1"}, context.temp_allocator)
-	wrap_g1_dir, _ := filepath.join({tmp_root, "wrap_g1"}, context.temp_allocator)
-	abi_g2_dir, _ := filepath.join({tmp_root, "abi_g2"}, context.temp_allocator)
-	wrap_g2_dir, _ := filepath.join({tmp_root, "wrap_g2"}, context.temp_allocator)
 	_remove_tree(tmp_root)
 	_ = os.make_directory_all(clean_dir)
-	_ = os.make_directory_all(abi_g1_dir)
-	_ = os.make_directory_all(wrap_g1_dir)
-	_ = os.make_directory_all(abi_g2_dir)
-	_ = os.make_directory_all(wrap_g2_dir)
 
-	// CRITICAL on Windows: unload all cartridge DLLs BEFORE deleting temp DLL files!
 	b_bodin_p := ""
 	c_bodin_p := ""
 	defer {
@@ -575,7 +485,8 @@ test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testi
 	testing.expect(t, strings.contains(clean_body, "self: hot.Hot_Entity"), "clean BodyPawn proc must declare `self: hot.Hot_Entity`")
 	testing.expect(t, strings.contains(clean_body, "hot.set_local_euler(self,"), "clean BodyPawn proc must emit `hot.set_local_euler(self, ...)`")
 	testing.expect(t, strings.contains(clean_body, "hot.get_forward(self)"), "clean BodyPawn proc must emit `hot.get_forward(self)`")
-	testing.expect(t, strings.contains(clean_body, "hot.character_move(self,"), "clean BodyPawn proc must emit `hot.character_move(self, ...)`")
+	testing.expect(t, strings.contains(clean_body, "phys.add_impulse(self,"), "clean BodyPawn proc must emit `phys.add_impulse(self, ...)`")
+	testing.expect(t, strings.contains(clean_body, `import "haati:engine/phys"`), "clean BodyPawn must auto-import `haati:engine/phys`")
 	testing.expect(t, strings.contains(clean_cam,  "self: hot.Hot_Entity"), "clean CameraPawn proc must declare `self: hot.Hot_Entity`")
 
 	body_base, _ := filepath.join({clean_dir, "diy_body_pawn"}, context.temp_allocator)
@@ -588,14 +499,14 @@ test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testi
 	if raw_b, rerr := os.read_entire_file(b_bodin_p, context.temp_allocator); testing.expect(t, rerr == nil, "must read body .bodin") {
 		rt_b: engine.Visual_Graph
 		defer engine.vg_destroy_graph(&rt_b)
-		_, _, _, pok := engine.vg_parse_bodin_v2(&rt_b, string(raw_b))
-		testing.expect(t, pok && len(rt_b.nodes) == len(g_body.nodes) && len(rt_b.wires) == len(g_body.wires), ".bodin V2 parse round-trip must preserve BodyPawn graph")
+		_, _, _, pok := engine.vg_parse_bodin_v3(&rt_b, raw_b)
+		testing.expect(t, pok && len(rt_b.nodes) == len(g_body.nodes) && len(rt_b.wires) == len(g_body.wires), ".bodin V3 parse round-trip must preserve BodyPawn graph")
 	}
 	if raw_c, rerr := os.read_entire_file(c_bodin_p, context.temp_allocator); testing.expect(t, rerr == nil, "must read cam .bodin") {
 		rt_c: engine.Visual_Graph
 		defer engine.vg_destroy_graph(&rt_c)
-		_, _, _, pok := engine.vg_parse_bodin_v2(&rt_c, string(raw_c))
-		testing.expect(t, pok && len(rt_c.nodes) == len(g_cam.nodes) && len(rt_c.wires) == len(g_cam.wires), ".bodin V2 parse round-trip must preserve CameraPawn graph")
+		_, _, _, pok := engine.vg_parse_bodin_v3(&rt_c, raw_c)
+		testing.expect(t, pok && len(rt_c.nodes) == len(g_cam.nodes) && len(rt_c.wires) == len(g_cam.wires), ".bodin V3 parse round-trip must preserve CameraPawn graph")
 	}
 
 	lifted_g: engine.Visual_Graph
@@ -619,84 +530,14 @@ test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testi
 	chk_ok, chk_out := run_odin_step(odin_bin, repo_root, chk_log, {odin_bin, "check", clean_dir, haati_flag, "-no-entry-point", "-ignore-unknown-attributes", "-vet-unused"})
 	testing.expectf(t, chk_ok, "clean V2 .odin files must pass `odin check -vet-unused`! Output:\n%s", chk_out)
 
-	// Stage B: Hidden C-ABI Gen 1 DLL compile + live `hot_cartridge_load_dll` (with preflight!) + execution
-	build_and_load_bodin_gen :: proc(
-		t: ^testing.T,
-		odin_bin, repo_root, haati_flag, tmp_root, abi_dir, wrap_dir, dll_name: string,
-		g_body, g_cam: ^engine.Visual_Graph,
-		gen: int,
-	) -> (body_proc, cam_proc: string, loaded_ok: bool) {
-		abi_body, b_proc := vs.transpile_graph_to_hidden_abi(g_body, context.temp_allocator)
-		abi_cam,  c_proc := vs.transpile_graph_to_hidden_abi(g_cam,  context.temp_allocator)
-		b_abi_p, _ := filepath.join({abi_dir, "body_abi.odin"}, context.temp_allocator)
-		c_abi_p, _ := filepath.join({abi_dir, "cam_abi.odin"},  context.temp_allocator)
-		w_b := os.write_entire_file(b_abi_p, transmute([]u8)abi_body)
-		w_c := os.write_entire_file(c_abi_p, transmute([]u8)abi_cam)
-		testing.expect(t, w_b == nil && w_c == nil, "must write hidden ABI files")
+	// Stage B: Zero-DLL live Register Bytecode VM execution on Gen 1 BodyPawn + CameraPawn
+	bb_body: engine.VG_Runtime_Blackboard
+	bb_cam:  engine.VG_Runtime_Blackboard
+	defer engine.vg_destroy_blackboard(&bb_body)
+	defer engine.vg_destroy_blackboard(&bb_cam)
 
-		hp_b, _, _, _ := engine.hot_cartridge_scan_v2_source(abi_body, "body_abi.odin", "abi_unit", context.temp_allocator)
-		hp_c, _, _, _ := engine.hot_cartridge_scan_v2_source(abi_cam,  "cam_abi.odin",  "abi_unit", context.temp_allocator)
-		syms := make([dynamic]engine.Hot_Cartridge_Sym, 0, len(hp_b) + len(hp_c), context.temp_allocator)
-		for s in hp_b do append(&syms, engine.Hot_Cartridge_Sym{name = s, pkg_alias = "abi_unit"})
-		for s in hp_c do append(&syms, engine.Hot_Cartridge_Sym{name = s, pkg_alias = "abi_unit"})
-
-		rel_abi := fmt.tprintf("../%s", filepath.base(abi_dir))
-		wrap_src := engine.hot_cartridge_build_wrapper_source(
-			fmt.tprintf("hot_unit_g%d", gen),
-			[]engine.Hot_Cartridge_Import{{alias = "abi_unit", import_path = rel_abi}},
-			syms[:],
-			nil,
-			0,
-			gen,
-			true,
-			context.temp_allocator,
-		)
-		wrap_p, _ := filepath.join({wrap_dir, "cartridge_generated.odin"}, context.temp_allocator)
-		testing.expect(t, os.write_entire_file(wrap_p, transmute([]u8)wrap_src) == nil, "must write wrapper file")
-
-		dll_path, _ := filepath.join({tmp_root, dll_name}, context.temp_allocator)
-		bld_log, _  := filepath.join({tmp_root, fmt.tprintf("build_g%d.log", gen)}, context.temp_allocator)
-		bld_ok, bld_out := run_odin_step(
-			odin_bin, repo_root, bld_log,
-			{odin_bin, "build", wrap_dir, "-build-mode:dll", fmt.tprintf("-out:%s", dll_path), haati_flag, "-ignore-unknown-attributes", "-vet-unused"},
-		)
-		testing.expectf(t, bld_ok, "Gen %d cartridge DLL must compile with `-vet-unused`! Output:\n%s", gen, bld_out)
-		if !bld_ok do return "", "", false
-
-		_ = engine.hot_cartridge_api()
-		swapped, ok := engine.hot_cartridge_load_dll(dll_path)
-		testing.expectf(t, ok && swapped >= 2, "Gen %d hot_cartridge_load_dll must succeed (swapped=%d)", gen, swapped)
-		return b_proc, c_proc, ok
-	}
-
-	b_proc, c_proc, g1_ok := build_and_load_bodin_gen(
-		t, odin_bin, repo_root, haati_flag, tmp_root, abi_g1_dir, wrap_g1_dir, "hot_cartridge_9001.dll",
-		&g_body, &g_cam, 1,
-	)
-	if !g1_ok do return
-
-	// Wire VisualScriptRunner components so Gen 2 Shadow Pre-Flight dry-runs against live entities too!
-	_, br_ptr := engine.transform_add_comp(body_pawn, .VisualScriptRunner)
-	if br_ptr != nil {
-		runner := cast(^engine.VisualScriptRunner)br_ptr
-		runner.enabled = true
-		if runner.graph_path != "" do delete(runner.graph_path)
-		if runner.compiled_proc_name != "" do delete(runner.compiled_proc_name)
-		runner.graph_path = strings.clone(b_bodin_p)
-		runner.compiled_proc_name = strings.clone(b_proc)
-	}
-	_, cr_ptr := engine.transform_add_comp(cam_pawn, .VisualScriptRunner)
-	if cr_ptr != nil {
-		runner := cast(^engine.VisualScriptRunner)cr_ptr
-		runner.enabled = true
-		if runner.graph_path != "" do delete(runner.graph_path)
-		if runner.compiled_proc_name != "" do delete(runner.compiled_proc_name)
-		runner.graph_path = strings.clone(c_bodin_p)
-		runner.compiled_proc_name = strings.clone(c_proc)
-	}
-
-	testing.expect(t, engine.hot_proc_invoke(b_proc, body_pawn, 0.016, nil), "Gen 1 BodyPawn proc must execute")
-	testing.expect(t, engine.hot_proc_invoke(c_proc, cam_pawn,  0.016, nil), "Gen 1 CameraPawn proc must execute")
+	engine.vg_eval_event_live(&g_body, &bb_body, body_pawn, 0.016, .Event_Tick)
+	engine.vg_eval_event_live(&g_cam,  &bb_cam,  cam_pawn,  0.016, .Event_Tick)
 
 	api := engine.hot_cartridge_api()
 	body_e := engine.transform_to_hot_entity(body_pawn)
@@ -708,27 +549,21 @@ test_bodin_diy_separate_pawns_transpile_compile_and_hot_reload :: proc(t: ^testi
 	testing.expectf(t, b_fwd_1.x < -0.98 && math.abs(b_fwd_1.z) < 0.05, "Gen 1 BodyPawn forward expected ~(-1, 0, 0), got %v", b_fwd_1)
 	testing.expectf(t, math.abs(c_euler_1.x - (-25.0)) < 0.5 && math.abs(c_euler_1.y) < 0.5, "Gen 1 CameraPawn pitch expected ~-25 / yaw 0, got %v", c_euler_1)
 
-	// Stage C: Mutate graph logic -> compile Gen 2 DLL -> live hot-swap onto SAME entities (with Shadow Pre-Flight active!)
+	// Stage C: Mutate graph logic -> instant zero-DLL VM recompile -> live tick on SAME entities!
 	if an := engine.vg_find_node(&g_body, b_add); an != nil && len(an.inputs) > 1 {
-		an.inputs[1].default_f32 = 90.0 // 90 (live blackboard var) + 90 (new Gen 2 code!) = 180 deg!
+		an.inputs[1].default_f32 = 90.0 // 90 (live blackboard var) + 90 (new Gen 2 logic!) = 180 deg!
 	}
 	if cn := engine.vg_find_node(&g_cam, c_euler); cn != nil && len(cn.inputs) > 3 {
 		cn.inputs[3].default_f32 = 45.0 // CameraPawn gains yaw = 45 deg in Gen 2!
 	}
 
-	b_proc2, c_proc2, g2_ok := build_and_load_bodin_gen(
-		t, odin_bin, repo_root, haati_flag, tmp_root, abi_g2_dir, wrap_g2_dir, "hot_cartridge_9002.dll",
-		&g_body, &g_cam, 2,
-	)
-	if !g2_ok do return
-
-	testing.expect(t, engine.hot_proc_invoke(b_proc2, body_pawn, 0.016, nil), "Gen 2 BodyPawn proc must execute after hot-swap")
-	testing.expect(t, engine.hot_proc_invoke(c_proc2, cam_pawn,  0.016, nil), "Gen 2 CameraPawn proc must execute after hot-swap")
+	engine.vg_eval_event_live(&g_body, &bb_body, body_pawn, 0.016, .Event_Tick)
+	engine.vg_eval_event_live(&g_cam,  &bb_cam,  cam_pawn,  0.016, .Event_Tick)
 
 	b_euler_2 := api.get_local_euler(body_e)
 	b_fwd_2   := api.get_forward(body_e)
 	c_euler_2 := api.get_local_euler(cam_e)
-	testing.expectf(t, math.abs(math.abs(b_euler_2.y) - 180.0) < 1.0, "Gen 2 BodyPawn yaw expected ~180 after hot-swap, got %v", b_euler_2)
-	testing.expectf(t, b_fwd_2.z > 0.98 && math.abs(b_fwd_2.x) < 0.05, "Gen 2 BodyPawn forward expected ~(0, 0, 1) after hot-swap, got %v", b_fwd_2)
+	testing.expectf(t, math.abs(math.abs(b_euler_2.y) - 180.0) < 1.0, "Gen 2 BodyPawn yaw expected ~180 after live VM update, got %v", b_euler_2)
+	testing.expectf(t, b_fwd_2.z > 0.98 && math.abs(b_fwd_2.x) < 0.05, "Gen 2 BodyPawn forward expected ~(0, 0, 1) after live VM update, got %v", b_fwd_2)
 	testing.expectf(t, math.abs(c_euler_2.x - (-25.0)) < 0.5 && math.abs(c_euler_2.y - 45.0) < 0.5, "Gen 2 CameraPawn expected pitch~-25 & yaw~45, got %v", c_euler_2)
 }

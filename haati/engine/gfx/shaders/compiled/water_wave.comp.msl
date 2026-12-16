@@ -1,0 +1,223 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct WaterWaveUBO
+{
+    float4 time_amp_freq_chop;
+    float4 flow_dir_speed_cnt;
+    float4 ripples[4];
+};
+
+struct RestVerts
+{
+    uint rest[1];
+};
+
+struct OutVerts
+{
+    uint out_v[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
+
+static inline __attribute__((always_inline))
+void add_gerstner_wave(thread const float2& xz, thread const float2& dir, thread const float& amp, thread const float& k, thread const float& speed, thread const float& steep, thread const float& t, thread float3& disp, thread float3& tang_x, thread float3& tang_z, thread float& crest)
+{
+    float phase = (dot(dir, xz) * k) - (speed * t);
+    float c = cos(phase);
+    float s = sin(phase);
+    float qa = steep * amp;
+    float wa = k * amp;
+    disp.x += (dir.x * (qa * c));
+    disp.y += (amp * s);
+    disp.z += (dir.y * (qa * c));
+    tang_x.x -= ((dir.x * dir.x) * ((steep * wa) * s));
+    tang_x.y += (dir.x * (wa * c));
+    tang_x.z -= ((dir.x * dir.y) * ((steep * wa) * s));
+    tang_z.x -= ((dir.x * dir.y) * ((steep * wa) * s));
+    tang_z.y += (dir.y * (wa * c));
+    tang_z.z -= ((dir.y * dir.y) * ((steep * wa) * s));
+    crest += (fast::max(s, 0.0) * steep);
+}
+
+static inline __attribute__((always_inline))
+uint pack_rgba8(thread const float4& c)
+{
+    uint r = uint(fast::clamp((c.x * 255.0) + 0.5, 0.0, 255.0));
+    uint g = uint(fast::clamp((c.y * 255.0) + 0.5, 0.0, 255.0));
+    uint b = uint(fast::clamp((c.z * 255.0) + 0.5, 0.0, 255.0));
+    uint a = uint(fast::clamp((c.w * 255.0) + 0.5, 0.0, 255.0));
+    return ((r | (g << 8u)) | (b << 16u)) | (a << 24u);
+}
+
+kernel void main0(constant WaterWaveUBO& _233 [[buffer(0)]], const device RestVerts& _256 [[buffer(1)]], device OutVerts& _711 [[buffer(2)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint i = gl_GlobalInvocationID.x;
+    uint vertex_count = uint(_233.flow_dir_speed_cnt.w + 0.5);
+    if (i >= vertex_count)
+    {
+        return;
+    }
+    uint vb = i * 9u;
+    float3 p0 = float3(as_type<float>(_256.rest[vb + 0u]), as_type<float>(_256.rest[vb + 1u]), as_type<float>(_256.rest[vb + 2u]));
+    float uv_x = as_type<float>(_256.rest[vb + 6u]);
+    float uv_y = as_type<float>(_256.rest[vb + 7u]);
+    float t = _233.time_amp_freq_chop.x;
+    float amp = fast::max(_233.time_amp_freq_chop.y, 0.0);
+    float freq = fast::max(_233.time_amp_freq_chop.z, 0.0500000007450580596923828125);
+    float chop = fast::clamp(_233.time_amp_freq_chop.w, 0.0, 0.85000002384185791015625);
+    float fspd = fast::max(_233.flow_dir_speed_cnt.z, 0.0500000007450580596923828125);
+    float2 fdir = _233.flow_dir_speed_cnt.xy;
+    float fl2 = dot(fdir, fdir);
+    float2 _322;
+    if (fl2 > 9.9999999747524270787835121154785e-07)
+    {
+        _322 = fdir * rsqrt(fl2);
+    }
+    else
+    {
+        _322 = float2(0.0, -1.0);
+    }
+    fdir = _322;
+    float2 perp = float2(-fdir.y, fdir.x);
+    float2 d0 = normalize((fdir * 0.939999997615814208984375) + (perp * 0.3400000035762786865234375));
+    float2 d1 = normalize((fdir * 0.819999992847442626953125) - (perp * 0.569999992847442626953125));
+    float2 d2 = normalize((fdir * 0.5) + (perp * 0.86000001430511474609375));
+    float2 d3 = normalize(((-fdir) * 0.37999999523162841796875) + (perp * 0.920000016689300537109375));
+    float3 disp = float3(0.0);
+    float3 tang_x = float3(1.0, 0.0, 0.0);
+    float3 tang_z = float3(0.0, 0.0, 1.0);
+    float crest = 0.0;
+    if (amp > 9.9999997473787516355514526367188e-06)
+    {
+        float2 param = p0.xz;
+        float2 param_1 = d0;
+        float param_2 = amp * 0.4799999892711639404296875;
+        float param_3 = freq * 1.0;
+        float param_4 = fspd * 2.2000000476837158203125;
+        float param_5 = chop * 0.64999997615814208984375;
+        float param_6 = t;
+        float3 param_7 = disp;
+        float3 param_8 = tang_x;
+        float3 param_9 = tang_z;
+        float param_10 = crest;
+        add_gerstner_wave(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, param_8, param_9, param_10);
+        disp = param_7;
+        tang_x = param_8;
+        tang_z = param_9;
+        crest = param_10;
+        float2 param_11 = p0.xz;
+        float2 param_12 = d1;
+        float param_13 = amp * 0.2800000011920928955078125;
+        float param_14 = freq * 1.64999997615814208984375;
+        float param_15 = fspd * 2.900000095367431640625;
+        float param_16 = chop * 0.550000011920928955078125;
+        float param_17 = t;
+        float3 param_18 = disp;
+        float3 param_19 = tang_x;
+        float3 param_20 = tang_z;
+        float param_21 = crest;
+        add_gerstner_wave(param_11, param_12, param_13, param_14, param_15, param_16, param_17, param_18, param_19, param_20, param_21);
+        disp = param_18;
+        tang_x = param_19;
+        tang_z = param_20;
+        crest = param_21;
+        float2 param_22 = p0.xz;
+        float2 param_23 = d2;
+        float param_24 = amp * 0.1599999964237213134765625;
+        float param_25 = freq * 2.599999904632568359375;
+        float param_26 = fspd * 3.7000000476837158203125;
+        float param_27 = chop * 0.449999988079071044921875;
+        float param_28 = t;
+        float3 param_29 = disp;
+        float3 param_30 = tang_x;
+        float3 param_31 = tang_z;
+        float param_32 = crest;
+        add_gerstner_wave(param_22, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, param_31, param_32);
+        disp = param_29;
+        tang_x = param_30;
+        tang_z = param_31;
+        crest = param_32;
+        float2 param_33 = p0.xz;
+        float2 param_34 = d3;
+        float param_35 = amp * 0.07999999821186065673828125;
+        float param_36 = freq * 4.099999904632568359375;
+        float param_37 = fspd * 4.80000019073486328125;
+        float param_38 = chop * 0.3499999940395355224609375;
+        float param_39 = t;
+        float3 param_40 = disp;
+        float3 param_41 = tang_x;
+        float3 param_42 = tang_z;
+        float param_43 = crest;
+        add_gerstner_wave(param_33, param_34, param_35, param_36, param_37, param_38, param_39, param_40, param_41, param_42, param_43);
+        disp = param_40;
+        tang_x = param_41;
+        tang_z = param_42;
+        crest = param_43;
+    }
+    float2 _632;
+    for (int ri = 0; ri < 4; ri++)
+    {
+        float age = _233.ripples[ri].z;
+        float str = _233.ripples[ri].w;
+        if ((age < 0.0) || (str <= 9.9999997473787516355514526367188e-05))
+        {
+            continue;
+        }
+        float2 rel = p0.xz - _233.ripples[ri].xy;
+        float dist = length(rel);
+        float wave_r = age * 2.400000095367431640625;
+        float ring_d = dist - wave_r;
+        float env = (exp(((-ring_d) * ring_d) * 2.2000000476837158203125) * exp((-age) * 1.14999997615814208984375)) * (1.0 / (1.0 + (dist * 0.60000002384185791015625)));
+        float ph = ring_d * 9.5;
+        float h = (sin(ph) * str) * env;
+        float dh_dr = (((cos(ph) * 9.5) - (sin(ph) * (ring_d * 4.400000095367431640625))) * str) * env;
+        disp.y += h;
+        if (dist > 9.9999997473787516355514526367188e-05)
+        {
+            _632 = rel / float2(dist);
+        }
+        else
+        {
+            _632 = float2(0.0);
+        }
+        float2 rdir = _632;
+        tang_x.y += (dh_dr * rdir.x);
+        tang_z.y += (dh_dr * rdir.y);
+        crest += (abs(h) * 3.0);
+    }
+    float3 p1 = p0 + disp;
+    float3 n_raw = cross(tang_z, tang_x);
+    float nl2 = dot(n_raw, n_raw);
+    float3 _682;
+    if (nl2 > 9.9999999392252902907785028219223e-09)
+    {
+        _682 = n_raw * rsqrt(nl2);
+    }
+    else
+    {
+        _682 = float3(0.0, 1.0, 0.0);
+    }
+    float3 n1 = _682;
+    if (n1.y < 0.0)
+    {
+        n1 = -n1;
+    }
+    float crest_foam = fast::clamp(crest * 0.64999997615814208984375, 0.0, 1.0);
+    float4 param_44 = float4(1.0, 1.0, 1.0, crest_foam);
+    uint col = pack_rgba8(param_44);
+    _711.out_v[vb + 0u] = as_type<uint>(p1.x);
+    _711.out_v[vb + 1u] = as_type<uint>(p1.y);
+    _711.out_v[vb + 2u] = as_type<uint>(p1.z);
+    _711.out_v[vb + 3u] = as_type<uint>(n1.x);
+    _711.out_v[vb + 4u] = as_type<uint>(n1.y);
+    _711.out_v[vb + 5u] = as_type<uint>(n1.z);
+    _711.out_v[vb + 6u] = as_type<uint>(uv_x);
+    _711.out_v[vb + 7u] = as_type<uint>(uv_y);
+    _711.out_v[vb + 8u] = col;
+}
+

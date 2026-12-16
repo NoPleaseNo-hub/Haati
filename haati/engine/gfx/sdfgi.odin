@@ -18,7 +18,7 @@ SDFGI_ATLAS_COLS   :: 64
 SDFGI_ATLAS_ROWS   :: 64
 SDFGI_TILE         :: 8
 SDFGI_ATLAS_DIM    :: u32(512)
-SDFGI_NEAR_SPACING :: f32(2.0)
+SDFGI_NEAR_SPACING :: f32(1.35)
 SDFGI_FAR_SPACING  :: f32(5.5)
 
 @(private = "file")
@@ -45,6 +45,7 @@ _sdfgi_gpu: struct {
 	meta_tex:         [2]^sdl.GPUTexture,
 	active_idx:       int,
 	initialized:      bool,
+	atlases_cleared:  bool,
 	force_reset:      bool,
 	refresh_slices:   u32,
 	frame_idx:         u32,
@@ -77,12 +78,42 @@ _sdfgi_create_atlas_tex :: proc(dim: u32) -> ^sdl.GPUTexture {
 	return sdl.CreateGPUTexture(_gfx.device, sdl.GPUTextureCreateInfo{
 		type                 = .D2,
 		format               = .R16G16B16A16_FLOAT,
-		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE},
+		usage                = {.SAMPLER, .COMPUTE_STORAGE_WRITE, .COLOR_TARGET},
 		width                = dim,
 		height               = dim,
 		layer_count_or_depth = 1,
 		num_levels           = 1,
 	})
+}
+
+@(private = "file")
+_sdfgi_clear_atlases_once :: proc(cmd: ^sdl.GPUCommandBuffer) -> bool {
+	if _sdfgi_gpu.atlases_cleared do return true
+	if cmd == nil do return false
+	all_ok := true
+	for i in 0 ..< 2 {
+		for tex in ([3]^sdl.GPUTexture{_sdfgi_gpu.rad_atlas[i], _sdfgi_gpu.vis_atlas[i], _sdfgi_gpu.meta_tex[i]}) {
+			if tex == nil {
+				all_ok = false
+				continue
+			}
+			ct := sdl.GPUColorTargetInfo{
+				texture     = tex,
+				clear_color = {0, 0, 0, 0},
+				load_op     = .CLEAR,
+				store_op    = .STORE,
+			}
+			if rp := sdl.BeginGPURenderPass(cmd, &ct, 1, nil); rp != nil {
+				sdl.EndGPURenderPass(rp)
+			} else {
+				all_ok = false
+			}
+		}
+	}
+	if all_ok {
+		_sdfgi_gpu.atlases_cleared = true
+	}
+	return all_ok
 }
 
 @(private)
@@ -94,32 +125,15 @@ _sdfgi_ensure_init :: proc() -> bool {
 @(private)
 _sdfgi_init :: proc() -> bool {
 	if _gfx.device == nil do return false
-
-	formats := sdl.GetGPUShaderFormats(_gfx.device)
-	info := sdl.GPUComputePipelineCreateInfo{
-		num_samplers                   = 9,
-		num_readonly_storage_buffers   = 4,
-		num_readwrite_storage_textures = 3,
-		num_uniform_buffers            = 1,
-		threadcount_x                  = 8,
-		threadcount_y                  = 8,
-		threadcount_z                  = 1,
-	}
-	if .MSL in formats {
-		info.format     = {.MSL}
-		info.entrypoint = "main0"
-		info.code       = raw_data(_SDFGI_UPDATE_COMP_MSL)
-		info.code_size  = len(_SDFGI_UPDATE_COMP_MSL)
-	} else if .SPIRV in formats {
-		info.format     = {.SPIRV}
-		info.entrypoint = "main"
-		info.code       = raw_data(_SDFGI_UPDATE_COMP_SPV)
-		info.code_size  = len(_SDFGI_UPDATE_COMP_SPV)
-	} else {
+	if !sdl.GPUTextureSupportsFormat(_gfx.device, .R16G16B16A16_FLOAT, .D2, {.SAMPLER, .COMPUTE_STORAGE_WRITE, .COLOR_TARGET}) {
 		return false
 	}
 
-	_sdfgi_gpu.update_pipe = sdl.CreateGPUComputePipeline(_gfx.device, info)
+	_sdfgi_gpu.update_pipe = _create_compute_pipeline(
+		_SDFGI_UPDATE_COMP_SPV, _SDFGI_UPDATE_COMP_MSL,
+		num_samplers = 9, num_ro_buffers = 4, num_rw_textures = 3, num_uniform_buffers = 1,
+		threadcount_x = 8, threadcount_y = 8,
+	)
 	for i in 0 ..< 2 {
 		_sdfgi_gpu.rad_atlas[i] = _sdfgi_create_atlas_tex(SDFGI_ATLAS_DIM)
 		_sdfgi_gpu.vis_atlas[i] = _sdfgi_create_atlas_tex(SDFGI_ATLAS_DIM)
@@ -175,6 +189,7 @@ _sdfgi_hash_emitters :: proc(emitters: []Lumen_Emitter, void_mode: bool, sky_top
 _sdfgi_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
 	if cmd == nil do return
 	if !_sdfgi_ensure_init() || _sdfgi_gpu.update_pipe == nil do return
+	if !_sdfgi_clear_atlases_once(cmd) do return
 
 	// Step the shared 3D world-space SDFGI cascades at most once per rendered frame so Scene3D + Game
 	// viewports never ping-pong `origin_cell` or `last_emit_hash` against each other!
@@ -182,7 +197,6 @@ _sdfgi_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
 	if !_sdfgi_gpu.force_reset && _sdfgi_gpu.has_origin && cur_frame != 0 && _sdfgi_gpu.last_step_frame == cur_frame {
 		return
 	}
-	_sdfgi_gpu.last_step_frame = cur_frame
 
 	sdf_near, sdf_far, rad_near, rad_far, norm_near, norm_far, sdf_u := _sdf_gpu_textures_and_uniforms()
 	bm_super, bm_grid, bm_geom, bm_rad, bm_u := _brickmap_gpu_buffers_and_uniforms()
@@ -197,28 +211,29 @@ _sdfgi_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
 		{f32(SDFGI_GX) * spacings[1] * 0.5, f32(SDFGI_GY) * spacings[1] * 0.5, f32(SDFGI_GZ) * spacings[1] * 0.5},
 	}
 
-	// Forward-bias Cascade 0 horizontally along camera look (+4.0m) so crisp near probes cover ~20m ahead
-	// instead of wasting half behind the observer (and without churning vertical cells on camera pitch).
-	c0_anchor := cfg.cam_pos
-	if cfg.has_world_xform {
-		fx := -cfg.inv_view[0, 2]
-		fz := -cfg.inv_view[2, 2]
-		flen := math.sqrt(fx * fx + fz * fz)
-		if flen > 1e-4 {
-			c0_anchor.x += (fx / flen) * 4.0
-			c0_anchor.z += (fz / flen) * 4.0
-		}
-	}
-
+	// Keep both cascades centered on `cam_pos` with a 0.35-cell toroidal hysteresis deadzone so
+	// rotating the camera or micro-strafing NEVER churns `origin_cell` or pops the C0/C1 border.
 	new_origin: [2][3]i32
 	for c in 0 ..< 2 {
 		sp := spacings[c]
-		anchor := (c == 0) ? c0_anchor : cfg.cam_pos
-		new_origin[c] = {
-			i32(math.floor((anchor.x - half_spans[c].x) / sp)),
-			i32(math.floor((anchor.y - half_spans[c].y) / sp)),
-			i32(math.floor((anchor.z - half_spans[c].z) / sp)),
+		desired := [3]i32{
+			i32(math.floor((cfg.cam_pos.x - half_spans[c].x) / sp)),
+			i32(math.floor((cfg.cam_pos.y - half_spans[c].y) / sp)),
+			i32(math.floor((cfg.cam_pos.z - half_spans[c].z) / sp)),
 		}
+		if _sdfgi_gpu.has_origin && !_sdfgi_gpu.force_reset {
+			prev := _sdfgi_gpu.origin_cell[c]
+			cur_center := [3]f32{
+				(f32(prev.x) + f32(SDFGI_GX) * 0.5) * sp,
+				(f32(prev.y) + f32(SDFGI_GY) * 0.5) * sp,
+				(f32(prev.z) + f32(SDFGI_GZ) * 0.5) * sp,
+			}
+			deadzone := sp * 0.85
+			if abs(cfg.cam_pos.x - cur_center.x) < deadzone do desired.x = prev.x
+			if abs(cfg.cam_pos.y - cur_center.y) < deadzone do desired.y = prev.y
+			if abs(cfg.cam_pos.z - cur_center.z) < deadzone do desired.z = prev.z
+		}
+		new_origin[c] = desired
 	}
 
 	n_emit := clamp(cfg.emitter_count, 0, LUMEN_MAX_EMITTERS)
@@ -238,26 +253,23 @@ _sdfgi_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
 	min_stat: u32 = (cfg.lumen_mode == 2) ? 8 : 0
 	if _sdfgi_gpu.stationary_frames >= min_stat && !cold_start && !emit_changed &&
 	   _sdfgi_gpu.refresh_slices == 0 && new_origin == prev_origin && (frame_index & 1) == 1 {
+		// Record frame stamp even on odd-frame skips so secondary viewports (e.g. Game View
+		// after Scene View) never bypass the per-frame guard and thrash `origin_cell`.
+		_sdfgi_gpu.last_step_frame = cur_frame
 		return
 	}
 	reset_mode: f32 = 0.0
+	next_refresh_slices := _sdfgi_gpu.refresh_slices
 	if cold_start {
 		reset_mode = 2.0
-		_sdfgi_gpu.refresh_slices = 0
+		next_refresh_slices = 0
 	} else if emit_changed {
 		reset_mode = 1.0
-		if _sdfgi_gpu.refresh_slices < 4 do _sdfgi_gpu.refresh_slices = 4
-	} else if _sdfgi_gpu.refresh_slices > 0 {
+		if next_refresh_slices < 4 do next_refresh_slices = 4
+	} else if next_refresh_slices > 0 {
 		reset_mode = 0.5
-		_sdfgi_gpu.refresh_slices -= 1
+		next_refresh_slices -= 1
 	}
-
-	_sdfgi_gpu.prev_origin_cell = prev_origin
-	_sdfgi_gpu.origin_cell = new_origin
-	_sdfgi_gpu.has_origin = true
-	_sdfgi_gpu.last_emit_hash = ehash
-	_sdfgi_gpu.has_emit_hash = true
-	_sdfgi_gpu.force_reset = false
 
 	src_idx := _sdfgi_gpu.active_idx
 	dst_idx := 1 - src_idx
@@ -270,17 +282,27 @@ _sdfgi_step :: proc(cmd: ^sdl.GPUCommandBuffer, cfg: Post_FX_Config) {
 	cpass := sdl.BeginGPUComputePass(cmd, &out_rw[0], 3, nil, 0)
 	if cpass == nil do return
 
+	_sdfgi_gpu.last_step_frame = cur_frame
+	_sdfgi_gpu.refresh_slices = next_refresh_slices
+	_sdfgi_gpu.prev_origin_cell = prev_origin
+	_sdfgi_gpu.origin_cell = new_origin
+	_sdfgi_gpu.has_origin = true
+	_sdfgi_gpu.last_emit_hash = ehash
+	_sdfgi_gpu.has_emit_hash = true
+	_sdfgi_gpu.force_reset = false
+
 	sdl.BindGPUComputePipeline(cpass, _sdfgi_gpu.update_pipe)
+	lin_smp := _gfx.sampler_linear_no_aniso != nil ? _gfx.sampler_linear_no_aniso : _gfx.sampler_linear
 	smps := [9]sdl.GPUTextureSamplerBinding{
-		{texture = _sdfgi_gpu.rad_atlas[src_idx], sampler = _gfx.sampler_linear},
-		{texture = _sdfgi_gpu.vis_atlas[src_idx], sampler = _gfx.sampler_linear},
+		{texture = _sdfgi_gpu.rad_atlas[src_idx], sampler = lin_smp},
+		{texture = _sdfgi_gpu.vis_atlas[src_idx], sampler = lin_smp},
 		{texture = _sdfgi_gpu.meta_tex[src_idx],  sampler = _gfx.sampler_nearest},
-		{texture = sdf_near,                      sampler = _gfx.sampler_linear},
-		{texture = sdf_far,                       sampler = _gfx.sampler_linear},
-		{texture = rad_near,                      sampler = _gfx.sampler_linear},
-		{texture = rad_far,                       sampler = _gfx.sampler_linear},
-		{texture = norm_near,                     sampler = _gfx.sampler_linear},
-		{texture = norm_far,                      sampler = _gfx.sampler_linear},
+		{texture = sdf_near,                      sampler = lin_smp},
+		{texture = sdf_far,                       sampler = lin_smp},
+		{texture = rad_near,                      sampler = lin_smp},
+		{texture = rad_far,                       sampler = lin_smp},
+		{texture = norm_near,                     sampler = lin_smp},
+		{texture = norm_far,                      sampler = lin_smp},
 	}
 	sdl.BindGPUComputeSamplers(cpass, 0, &smps[0], 9)
 	bm_ro := [4]^sdl.GPUBuffer{bm_super, bm_grid, bm_geom, bm_rad}

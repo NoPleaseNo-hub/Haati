@@ -21,6 +21,7 @@ void main() {
         ctr.draw_sprite_add          = 0u;
         ctr.draw_sprite_alpha        = 0u;
         ctr.draw_smoke_alpha         = 0u;
+        ctr.draw_liquid              = 0u;
         ctr.ribbon_add_count         = 0u;
         ctr.ribbon_alpha_count       = 0u;
         ctr.sub_spawn_count          = 0u;

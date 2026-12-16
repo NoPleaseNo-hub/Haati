@@ -17,22 +17,77 @@ import thm "haati:editor/theme"
 // reaches it under a second name (ui_help.odin).
 _tooltip :: tooltip
 
-// Draws `glyph` centered inside [rmin, rmax] on the current draw list, in the
-// current text color. Compensates for the `{0, 2}` baseline `GlyphOffset` baked
-// into merged Material/Phosphor icon fonts (`fonts.odin`) so icons sit dead-center
-// inside square and rectangular button frames at any scale.
+// Draws `glyph` optically centered inside [rmin, rmax] on the current draw list,
+// in the current text color. Uses the active baked font's true inked glyph bounds
+// (`im.FontBaked_FindGlyph` X0..X1 / Y0..Y1, which already include scaled `GlyphOffset`)
+// so Material, Phosphor, and ASCII icon glyphs sit dead-center at EVERY UI scale!
 icon_draw_centered :: proc(glyph: cstring, rmin, rmax: im.Vec2, col_override: u32 = 0) {
-	sz := im.CalcTextSize(glyph, nil, false, -1)
-	// Compensates for the `{0, 2}` baseline `GlyphOffset` baked
-	// into merged Material/Phosphor icon fonts (`fonts.odin`) so icons sit dead-center
-	// inside square and rectangular button frames at any scale.
-	y_comp: f32 = -1.0 * (im.GetFontSize() / 15.0)
-	pos := im.Vec2{
-		math.round(rmin.x + (rmax.x - rmin.x - sz.x) * 0.5),
-		math.round(rmin.y + (rmax.y - rmin.y - sz.y) * 0.5 + y_comp),
+	if glyph == nil do return
+	s := string(glyph)
+	if len(s) == 0 do return
+
+	pos: im.Vec2
+	used_ink_box := false
+	if baked := im.GetFontBaked(); baked != nil {
+		x_cursor: f32 = 0
+		min_x := f32(1e9)
+		max_x := f32(-1e9)
+		min_y := f32(1e9)
+		max_y := f32(-1e9)
+		for r in s {
+			g := im.FontBaked_FindGlyph(baked, im.Wchar(r))
+			if g != nil {
+				if g.X1 > g.X0 && g.Y1 > g.Y0 {
+					min_x = min(min_x, x_cursor + g.X0)
+					max_x = max(max_x, x_cursor + g.X1)
+					min_y = min(min_y, g.Y0)
+					max_y = max(max_y, g.Y1)
+				}
+				x_cursor += g.AdvanceX
+			}
+		}
+		if max_x > min_x && max_y > min_y {
+			pos = im.Vec2{
+				math.round((rmin.x + rmax.x - (min_x + max_x)) * 0.5),
+				math.round((rmin.y + rmax.y - (min_y + max_y)) * 0.5),
+			}
+			used_ink_box = true
+		}
+	}
+	if !used_ink_box {
+		sz := im.CalcTextSize(glyph, nil, false, -1)
+		y_comp: f32 = -1.0 * (im.GetFontSize() / 15.0)
+		pos = im.Vec2{
+			math.round(rmin.x + (rmax.x - rmin.x - sz.x) * 0.5),
+			math.round(rmin.y + (rmax.y - rmin.y - sz.y) * 0.5 + y_comp),
+		}
 	}
 	col := col_override != 0 ? col_override : im.GetColorU32(.Text)
 	im.DrawList_AddText(im.GetWindowDrawList(), pos, col, glyph)
+}
+
+// Drop-in optically centered icon button that honors caller-pushed button/text colors
+// (no toggle-style override). `id` must start with "##" or "###".
+// Passing `{0, 0}` for `size` creates a square `{GetFrameHeight(), GetFrameHeight()}` button;
+// passing `{w, 0}` uses `{w, GetFrameHeight()}`.
+icon_button_centered :: proc(
+	glyph: cstring,
+	id: cstring,
+	size: im.Vec2 = {},
+	use_phosphor := false,
+) -> (clicked: bool) {
+	fh := im.GetFrameHeight()
+	eff_sz := im.Vec2{
+		size.x > 0 ? size.x : fh,
+		size.y > 0 ? size.y : fh,
+	}
+	clicked = im.Button(id, eff_sz)
+	rmin := im.GetItemRectMin()
+	rmax := im.GetItemRectMax()
+	if use_phosphor do push_phosphor_font()
+	icon_draw_centered(glyph, rmin, rmax)
+	if use_phosphor do pop_phosphor_font()
+	return
 }
 
 // Rectangular or square centered icon button (`size.x x size.y`). `id` must start with "##".
@@ -177,10 +232,11 @@ phosphor_font: ^im.Font
 mono_font: ^im.Font
 
 // Pushes the Phosphor Regular composite font so `icons.ICON_PH_*` glyphs render cleanly.
-// Always pair with `pop_phosphor_font()`.
+// Passes `0.0` when `size <= 0` so ImGui preserves the active scaled font size (including
+// global UI scale and per-window Ctrl+Wheel zoom). Always pair with `pop_phosphor_font()`.
 push_phosphor_font :: proc(size: f32 = 0) {
 	if phosphor_font != nil {
-		px := size > 0 ? size : im.GetStyle().FontSizeBase
+		px := size > 0 ? size : f32(0.0)
 		im.PushFontFloat(phosphor_font, px)
 	}
 }

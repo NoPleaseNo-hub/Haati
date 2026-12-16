@@ -23,26 +23,6 @@ import "core:thread"
 import "core:time"
 
 @(private = "file")
-_Linux_Sysmon_State :: struct {
-	mu:              sync.Mutex,
-	started:         bool,
-	stop_req:        bool,
-	thr:             ^thread.Thread,
-	target_pid:      u32,
-	target_main_tid: u32,
-	target_wcount:   u32,
-	target_wtids:    [64]u32,
-	want_cpu:        bool,
-	want_threads:    bool,
-	want_gpu:        bool,
-	want_mem:        bool,
-	pub:             Sysmon_Snapshot,
-}
-
-@(private = "file")
-_sm: _Linux_Sysmon_State
-
-@(private = "file")
 _read_proc_text :: proc(path: string) -> (string, bool) {
 	raw, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil || len(raw) == 0 do return "", false
@@ -198,6 +178,42 @@ _parse_fdinfo_u64_prefix :: proc(val: string) -> (u64, bool) {
 }
 
 @(private = "file")
+_parse_fdinfo_bytes :: proc(v: string) -> (u64, bool) {
+	s := strings.trim_space(v)
+	val, ok := _parse_fdinfo_u64_prefix(s)
+	if !ok do return 0, false
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' do i += 1
+	unit := strings.trim_space(s[i:])
+	if sp := strings.index_any(unit, " \t"); sp >= 0 do unit = unit[:sp]
+	if strings.equal_fold(unit, "GiB") || strings.equal_fold(unit, "GB") {
+		return val * 1024 * 1024 * 1024, true
+	}
+	if strings.equal_fold(unit, "MiB") || strings.equal_fold(unit, "MB") {
+		return val * 1024 * 1024, true
+	}
+	if strings.equal_fold(unit, "KiB") || strings.equal_fold(unit, "KB") {
+		return val * 1024, true
+	}
+	// Bare number or explicit "B" -> raw bytes.
+	return val, true
+}
+
+@(private = "file")
+_parse_fdinfo_ns :: proc(s: string) -> (u64, bool) {
+	val, ok := _parse_fdinfo_u64_prefix(s)
+	if !ok do return 0, false
+	fields := strings.fields(s, context.temp_allocator)
+	if len(fields) >= 2 {
+		u := fields[1]
+		if strings.equal_fold(u, "s")  do return val * 1_000_000_000, true
+		if strings.equal_fold(u, "ms") do return val * 1_000_000, true
+		if strings.equal_fold(u, "us") || u == "µs" do return val * 1_000, true
+	}
+	return val, true
+}
+
+@(private = "file")
 _sample_linux_drm_fdinfo :: proc(pid: u32) -> (gfx_ns: u64, compute_ns: u64, vram_mb: f32, gtt_mb: f32, ok: bool) {
 	dir_path := fmt.tprintf("/proc/%d/fdinfo", pid)
 	dh, derr := os.open(dir_path)
@@ -208,8 +224,8 @@ _sample_linux_drm_fdinfo :: proc(pid: u32) -> (gfx_ns: u64, compute_ns: u64, vra
 
 	seen_clients: [16]u64
 	seen_count := 0
-	total_vram_kib := u64(0)
-	total_gtt_kib  := u64(0)
+	total_vram_bytes := u64(0)
+	total_gtt_bytes  := u64(0)
 	found_any := false
 
 	for e in entries {
@@ -237,13 +253,13 @@ _sample_linux_drm_fdinfo :: proc(pid: u32) -> (gfx_ns: u64, compute_ns: u64, vra
 					has_cid   = true
 				}
 			case "drm-engine-gfx", "drm-engine-render":
-				if parsed, pok := _parse_fdinfo_u64_prefix(v); pok do cur_gfx += parsed
+				if parsed, pok := _parse_fdinfo_ns(v); pok do cur_gfx += parsed
 			case "drm-engine-compute":
-				if parsed, pok := _parse_fdinfo_u64_prefix(v); pok do cur_comp += parsed
+				if parsed, pok := _parse_fdinfo_ns(v); pok do cur_comp += parsed
 			case "drm-memory-vram":
-				if parsed, pok := _parse_fdinfo_u64_prefix(v); pok do cur_vram = parsed
+				if parsed, pok := _parse_fdinfo_bytes(v); pok do cur_vram = parsed
 			case "drm-memory-gtt":
-				if parsed, pok := _parse_fdinfo_u64_prefix(v); pok do cur_gtt = parsed
+				if parsed, pok := _parse_fdinfo_bytes(v); pok do cur_gtt = parsed
 			}
 		}
 		if !has_cid do continue
@@ -259,18 +275,18 @@ _sample_linux_drm_fdinfo :: proc(pid: u32) -> (gfx_ns: u64, compute_ns: u64, vra
 			seen_clients[seen_count] = client_id
 			seen_count += 1
 		}
-		gfx_ns         += cur_gfx
-		compute_ns     += cur_comp
-		total_vram_kib += cur_vram
-		total_gtt_kib  += cur_gtt
-		found_any       = true
+		gfx_ns           += cur_gfx
+		compute_ns       += cur_comp
+		total_vram_bytes += cur_vram
+		total_gtt_bytes  += cur_gtt
+		found_any         = true
 	}
 
 	if !found_any do return 0, 0, 0, 0, false
-	return gfx_ns, compute_ns, f32(f64(total_vram_kib) / 1024.0), f32(f64(total_gtt_kib) / 1024.0), true
+	return gfx_ns, compute_ns, f32(f64(total_vram_bytes) / (1024.0 * 1024.0)), f32(f64(total_gtt_bytes) / (1024.0 * 1024.0)), true
 }
 
-@(private = "file")
+@(private = "package")
 _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 	context.allocator = runtime.default_allocator()
 	local: Sysmon_Snapshot
@@ -344,20 +360,26 @@ _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 					have_sys_cpu   = true
 				}
 			}
-			if pid != 0 {
-				if ptxt, pok := _read_proc_text(fmt.tprintf("/proc/%d/stat", pid)); pok {
-					if pticks, _, tok := parse_proc_pid_stat_ticks(ptxt); tok {
-						if have_proc_cpu && pticks >= prev_proc_ticks {
-							dsec := f64(pticks - prev_proc_ticks) / ticks_per_sec
-							cores := f32(dsec / wall_sec)
-							local.engine_cpu_cores_used = max(0.0, cores)
-							local.engine_cpu_pct = clamp(cores / f32(max(local.cpu_logical_cores, u32(1))) * 100.0, 0.0, 100.0)
-						}
-						prev_proc_ticks = pticks
-						have_proc_cpu   = true
+		} else {
+			have_sys_cpu = false
+		}
+
+		// Thread breakdown needs `local.engine_cpu_cores_used` even when the CPU card is collapsed.
+		if (want_cpu || want_threads) && pid != 0 {
+			if ptxt, pok := _read_proc_text(fmt.tprintf("/proc/%d/stat", pid)); pok {
+				if pticks, _, tok := parse_proc_pid_stat_ticks(ptxt); tok {
+					if have_proc_cpu && pticks >= prev_proc_ticks {
+						dsec := f64(pticks - prev_proc_ticks) / ticks_per_sec
+						cores := f32(dsec / wall_sec)
+						local.engine_cpu_cores_used = max(0.0, cores)
+						local.engine_cpu_pct = clamp(cores / f32(max(local.cpu_logical_cores, u32(1))) * 100.0, 0.0, 100.0)
 					}
+					prev_proc_ticks = pticks
+					have_proc_cpu   = true
 				}
 			}
+		} else {
+			have_proc_cpu = false
 		}
 
 		main_cores := f32(0)
@@ -417,6 +439,9 @@ _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 			local.workers_cores_used       = wcores
 			local.workers_avg_pct          = w_active > 0 ? clamp(wsum / f32(w_active), 0.0, 100.0) : 0.0
 			local.other_threads_cores_used = max(0.0, local.engine_cpu_cores_used - main_cores - wcores)
+		} else {
+			have_main_cpu = false
+			have_wtick = {}
 		}
 
 		if want_mem {
@@ -479,95 +504,10 @@ _sysmon_thread_proc :: proc(t: ^thread.Thread) {
 					have_fdinfo_gpu        = true
 				}
 			}
+		} else {
+			have_fdinfo_gpu = false
 		}
 
-		local.hist_engine_cpu[local.hist_head]  = local.engine_cpu_pct
-		local.hist_sys_cpu[local.hist_head]     = local.sys_cpu_pct
-		local.hist_main_thread[local.hist_head] = local.main_thread_pct
-		local.hist_engine_gpu[local.hist_head]  = local.engine_gpu_pct
-		local.hist_sys_gpu[local.hist_head]     = local.sys_gpu_pct
-		local.hist_head = (local.hist_head + 1) % SYSMON_HIST_CAP
-		if local.hist_count < SYSMON_HIST_CAP do local.hist_count += 1
-		local.sample_seq += 1
-		local.valid = true
-
-		sync.mutex_lock(&_sm.mu)
-		_sm.pub = local
-		sync.mutex_unlock(&_sm.mu)
-
-		free_all(context.temp_allocator)
-		for _ in 0 ..< 10 {
-			sync.mutex_lock(&_sm.mu)
-			s_now := _sm.stop_req
-			sync.mutex_unlock(&_sm.mu)
-			if s_now do break
-			time.sleep(50 * time.Millisecond)
-		}
+		_sysmon_publish_and_sleep(&local)
 	}
-}
-
-sysmon_start :: proc(engine_pid: u32) {
-	sync.mutex_lock(&_sm.mu)
-	defer sync.mutex_unlock(&_sm.mu)
-	_sm.target_pid   = engine_pid
-	_sm.want_cpu     = true
-	_sm.want_threads = true
-	_sm.want_gpu     = true
-	_sm.want_mem     = true
-	if _sm.started do return
-	_sm.stop_req = false
-	_sm.started  = true
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_a
-	t := thread.create(_sysmon_thread_proc)
-	if t != nil {
-		thread.start(t)
-		_sm.thr = t
-	}
-}
-
-sysmon_stop :: proc() {
-	sync.mutex_lock(&_sm.mu)
-	if !_sm.started {
-		sync.mutex_unlock(&_sm.mu)
-		return
-	}
-	_sm.stop_req = true
-	th := _sm.thr
-	_sm.thr = nil
-	_sm.started = false
-	sync.mutex_unlock(&_sm.mu)
-	if th != nil {
-		thread.join(th)
-		thread.destroy(th)
-	}
-}
-
-sysmon_update_targets :: proc(
-	engine_pid:   u32,
-	main_tid:     u32,
-	worker_count: u32,
-	worker_tids:  [64]u32,
-	want_cpu:     bool,
-	want_threads: bool,
-	want_gpu:     bool,
-	want_mem:     bool,
-) {
-	sync.mutex_lock(&_sm.mu)
-	_sm.target_pid      = engine_pid
-	_sm.target_main_tid = main_tid
-	_sm.target_wcount   = worker_count
-	_sm.target_wtids    = worker_tids
-	_sm.want_cpu        = want_cpu
-	_sm.want_threads    = want_threads
-	_sm.want_gpu        = want_gpu
-	_sm.want_mem        = want_mem
-	sync.mutex_unlock(&_sm.mu)
-}
-
-sysmon_read_snapshot :: proc() -> Sysmon_Snapshot {
-	sync.mutex_lock(&_sm.mu)
-	defer sync.mutex_unlock(&_sm.mu)
-	return _sm.pub
 }

@@ -14,6 +14,7 @@ package control_rig
 import "core:math"
 import "core:math/linalg"
 import engine "haati:engine"
+import motion "haati:packages/motion"
 
 Control_Shape_Type :: enum {
 	Circle,
@@ -87,7 +88,7 @@ reset_ControlRig :: proc(rig: ^ControlRig) {
 	rig.chest      = {{0.0, 1.35, 0.0}, engine.QUAT_IDENTITY, engine.QUAT_IDENTITY, .Circle, {1.00, 0.85, 0.20, 0.95}, 0.24, 1.0}
 	rig.head       = {{0.0, 1.65, 0.0}, engine.QUAT_IDENTITY, engine.QUAT_IDENTITY, .Sphere, {1.00, 0.90, 0.30, 0.95}, 0.12, 1.0}
 	rig.eye_level_socket = {{0.0, 0.13, 0.14}, engine.QUAT_IDENTITY, engine.QUAT_IDENTITY, .Sphere, {0.20, 0.85, 1.00, 0.95}, 0.08, 1.0}
-	rig.look_at_target = {0.0, 1.65, 2.0}
+	rig.look_at_target = {0.0, 0.0, 0.0}
 
 	rig.left_foot  = {{0.18, 0.0, 0.0}, engine.QUAT_IDENTITY, engine.QUAT_IDENTITY, .Cube, {0.95, 0.25, 0.25, 0.95}, 0.20, 1.0}
 	rig.right_foot = {{-0.18, 0.0, 0.0}, engine.QUAT_IDENTITY, engine.QUAT_IDENTITY, .Cube, {0.20, 0.90, 0.40, 0.95}, 0.20, 1.0}
@@ -145,7 +146,7 @@ control_rig_sync_from_skeleton :: proc(rig: ^ControlRig) {
 
 	if rig.bones.head_rest.valid {
 		rig.head.position = rig.bones.head_rest.pos
-		rig.look_at_target = rig.head.position + {0.0, 0.0, 2.0}
+		rig.look_at_target = {0.0, 0.0, 0.0}
 	}
 	rig.head.rotation = engine.QUAT_IDENTITY
 	rig.head.relative_rotation = engine.QUAT_IDENTITY
@@ -217,7 +218,8 @@ control_rig_sync_from_skeleton :: proc(rig: ^ControlRig) {
 		}
 	}
 	if _, adm := engine.transform_get_comp(rig.owner, ArmatureDeformedMesh); adm != nil {
-		adm.posed_frame = 0
+		adm.posed_frame = max(u64)
+		adm.custom_skin_dirty = true
 	}
 
 	if s := engine.sm_scene_get_active(); s != nil do s.dirty = true
@@ -260,14 +262,19 @@ control_rig_add_impulse :: proc(rig: ^ControlRig, effector: Effector_Id, impulse
 }
 
 control_rig_sanitize_control :: proc(ctrl: ^Rig_Control, def_pos: [3]f32, def_shape: Control_Shape_Type, def_color: [4]f32, def_scale: f32) {
-	// Sanitize position: fallback to default if uninitialized or NaN
-	if (linalg.length2(ctrl.position) < 0.0001 && ctrl.scale < 0.01) || math.is_nan(ctrl.position.x) || math.is_nan(ctrl.position.y) || math.is_nan(ctrl.position.z) {
+	_f32_bad :: #force_inline proc(v: f32) -> bool {
+		return math.is_nan(v) || math.is_inf(v, 0)
+	}
+	// Sanitize position: fallback to default if uninitialized, NaN, or Inf
+	if (linalg.length2(ctrl.position) < 0.0001 && ctrl.scale < 0.01) ||
+	   _f32_bad(ctrl.position.x) || _f32_bad(ctrl.position.y) || _f32_bad(ctrl.position.z) {
 		ctrl.position = def_pos
 	}
 
-	// Sanitize rotation: fallback to QUAT_IDENTITY if zero, unnormalized, or NaN
+	// Sanitize rotation: fallback to QUAT_IDENTITY if zero, unnormalized, NaN, or Inf
 	rot_len2 := ctrl.rotation.x * ctrl.rotation.x + ctrl.rotation.y * ctrl.rotation.y + ctrl.rotation.z * ctrl.rotation.z + ctrl.rotation.w * ctrl.rotation.w
-	if rot_len2 < 0.0001 || math.is_nan(ctrl.rotation.x) || math.is_nan(ctrl.rotation.y) || math.is_nan(ctrl.rotation.z) || math.is_nan(ctrl.rotation.w) {
+	if rot_len2 < 0.0001 || _f32_bad(rot_len2) ||
+	   _f32_bad(ctrl.rotation.x) || _f32_bad(ctrl.rotation.y) || _f32_bad(ctrl.rotation.z) || _f32_bad(ctrl.rotation.w) {
 		ctrl.rotation = engine.QUAT_IDENTITY
 	} else if abs(rot_len2 - 1.0) > 0.001 {
 		inv_len := 1.0 / math.sqrt(rot_len2)
@@ -277,9 +284,10 @@ control_rig_sanitize_control :: proc(ctrl: ^Rig_Control, def_pos: [3]f32, def_sh
 		ctrl.rotation.w *= inv_len
 	}
 
-	// Sanitize relative_rotation: fallback to QUAT_IDENTITY if zero, unnormalized, or NaN
+	// Sanitize relative_rotation: fallback to QUAT_IDENTITY if zero, unnormalized, NaN, or Inf
 	rel_len2 := ctrl.relative_rotation.x * ctrl.relative_rotation.x + ctrl.relative_rotation.y * ctrl.relative_rotation.y + ctrl.relative_rotation.z * ctrl.relative_rotation.z + ctrl.relative_rotation.w * ctrl.relative_rotation.w
-	if rel_len2 < 0.0001 || math.is_nan(ctrl.relative_rotation.x) || math.is_nan(ctrl.relative_rotation.y) || math.is_nan(ctrl.relative_rotation.z) || math.is_nan(ctrl.relative_rotation.w) {
+	if rel_len2 < 0.0001 || _f32_bad(rel_len2) ||
+	   _f32_bad(ctrl.relative_rotation.x) || _f32_bad(ctrl.relative_rotation.y) || _f32_bad(ctrl.relative_rotation.z) || _f32_bad(ctrl.relative_rotation.w) {
 		ctrl.relative_rotation = engine.QUAT_IDENTITY
 	} else if abs(rel_len2 - 1.0) > 0.001 {
 		inv_rel := 1.0 / math.sqrt(rel_len2)
@@ -295,18 +303,20 @@ control_rig_sanitize_control :: proc(ctrl: ^Rig_Control, def_pos: [3]f32, def_sh
 	}
 
 	// Sanitize color
-	if ctrl.color.a < 0.1 || math.is_nan(ctrl.color.a) {
+	if ctrl.color.a < 0.1 || _f32_bad(ctrl.color.r) || _f32_bad(ctrl.color.g) || _f32_bad(ctrl.color.b) || _f32_bad(ctrl.color.a) {
 		ctrl.color = def_color
 	}
 
 	// Sanitize scale
-	if ctrl.scale < 0.02 || math.is_nan(ctrl.scale) {
+	if ctrl.scale < 0.02 || _f32_bad(ctrl.scale) {
 		ctrl.scale = def_scale
 	}
 
-	// Sanitize rotation_weight: initialize uninitialized (0) values to 1.0. User values are in [0.01, 1.0] so user settings are never overwritten!
-	if ctrl.rotation_weight <= 0.001 || math.is_nan(ctrl.rotation_weight) {
+	// Sanitize rotation_weight: preserve intentional 0.0 (disabled rotation matching); only repair NaN/Inf or out-of-range values.
+	if _f32_bad(ctrl.rotation_weight) {
 		ctrl.rotation_weight = 1.0
+	} else {
+		ctrl.rotation_weight = clamp(ctrl.rotation_weight, 0.0, 1.0)
 	}
 }
 
@@ -324,13 +334,20 @@ control_rig_sanitize :: proc(rig: ^ControlRig) {
 	control_rig_sanitize_control(&rig.left_hand,  {0.42, 0.95, 0.0}, .Cube,   {0.95, 0.25, 0.25, 0.95}, 0.12)
 	control_rig_sanitize_control(&rig.right_hand, {-0.42, 0.95, 0.0},.Cube,   {0.20, 0.90, 0.40, 0.95}, 0.12)
 
-	if linalg.length2(rig.look_at_target) < 0.001 || math.is_nan(rig.look_at_target.x) do rig.look_at_target = {0.0, 1.65, 2.0}
+	_vec3_bad :: proc(v: [3]f32) -> bool {
+		len2 := linalg.length2(v)
+		return len2 < 0.001 || math.is_nan(len2) || math.is_inf(len2, 0)
+	}
+	// Preserve `{0,0,0}` disabled sentinel on look_at_target; only scrub NaN/Inf.
+	if la_l2 := linalg.length2(rig.look_at_target); math.is_nan(la_l2) || math.is_inf(la_l2, 0) {
+		rig.look_at_target = {0.0, 0.0, 0.0}
+	}
 
-	if linalg.length2(rig.left_knee_pole) < 0.001 || math.is_nan(rig.left_knee_pole.x) do rig.left_knee_pole = {0.18, 0.5, 0.6}
-	if linalg.length2(rig.right_knee_pole) < 0.001 || math.is_nan(rig.right_knee_pole.x) do rig.right_knee_pole = {-0.18, 0.5, 0.6}
+	if _vec3_bad(rig.left_knee_pole)  do rig.left_knee_pole  = {0.18, 0.5, 0.6}
+	if _vec3_bad(rig.right_knee_pole) do rig.right_knee_pole = {-0.18, 0.5, 0.6}
 
-	if linalg.length2(rig.left_elbow_pole) < 0.001 || math.is_nan(rig.left_elbow_pole.x) do rig.left_elbow_pole = {0.55, 1.15, -0.4}
-	if linalg.length2(rig.right_elbow_pole) < 0.001 || math.is_nan(rig.right_elbow_pole.x) do rig.right_elbow_pole = {-0.55, 1.15, -0.4}
+	if _vec3_bad(rig.left_elbow_pole)  do rig.left_elbow_pole  = {0.55, 1.15, -0.4}
+	if _vec3_bad(rig.right_elbow_pole) do rig.right_elbow_pole = {-0.55, 1.15, -0.4}
 }
 
 // Returns the head's world pivot and face orientation basis (right, up, fwd)
@@ -339,9 +356,9 @@ control_rig_get_head_face_basis :: proc(rig: ^ControlRig) -> (head_pos: [3]f32, 
 	w := engine.ctx_world()
 	owner_h := engine.Transform_Handle(rig.owner)
 	tw := engine.transform_world(owner_h)
-	char_rot := engine.quat_to_native(tw.rotation)
-	char_fwd := linalg.normalize0(linalg.quaternion128_mul_vector3(char_rot, [3]f32{0, 0, 1}))
-	char_up  := linalg.normalize0(linalg.quaternion128_mul_vector3(char_rot, [3]f32{0, 1, 0}))
+	char_rot := safe_quat_native(engine.quat_to_native(tw.rotation))
+	char_fwd := safe_normalize(linalg.quaternion128_mul_vector3(char_rot, [3]f32{0, 0, 1}), {0, 0, 1})
+	char_up  := safe_normalize(linalg.quaternion128_mul_vector3(char_rot, [3]f32{0, 1, 0}), {0, 1, 0})
 
 	// Auto-bind bones if not bound so both Edit Mode and Play Mode share the exact same skeletal pivot
 	if w != nil && (!rig.bones.bound || !skeleton_bones_alive(&rig.bones)) {
@@ -364,18 +381,23 @@ control_rig_get_head_face_basis :: proc(rig: ^ControlRig) -> (head_pos: [3]f32, 
 
 	actor_m := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
 	head_pos = (actor_m * [4]f32{rig.head.position.x, rig.head.position.y, rig.head.position.z, 1}).xyz
-	head_rot_w := linalg.quaternion_normalize(char_rot * engine.quat_to_native(rig.head.rotation))
-	fwd = linalg.normalize0(linalg.quaternion128_mul_vector3(head_rot_w, [3]f32{0, 0, 1}))
-	up  = linalg.normalize0(linalg.quaternion128_mul_vector3(head_rot_w, [3]f32{0, 1, 0}))
-	right = linalg.normalize0(linalg.cross(up, fwd))
+	head_rot_w := safe_quat_native(char_rot * safe_quat_native(engine.quat_to_native(rig.head.rotation)))
+	fwd = safe_normalize(linalg.quaternion128_mul_vector3(head_rot_w, [3]f32{0, 0, 1}), {0, 0, 1})
+	up  = safe_normalize(linalg.quaternion128_mul_vector3(head_rot_w, [3]f32{0, 1, 0}), {0, 1, 0})
+	right = safe_normalize(linalg.cross(up, fwd), {1, 0, 0})
 	return
 }
 
 // Returns the world-space position of the Eye Level Socket / camera pawn mount point.
 // Follows the live animated/posed head bone transform in world space.
 control_rig_get_eye_level_world_position :: proc(rig: ^ControlRig) -> [3]f32 {
+	if rig == nil do return {}
 	head_pos, right, up, fwd := control_rig_get_head_face_basis(rig)
 	off := rig.eye_level_socket.position
+	if rig.owner != {} {
+		ts := engine.transform_world_scale(rig.owner)
+		off = {off.x * abs(ts.x), off.y * abs(ts.y), off.z * abs(ts.z)}
+	}
 	return head_pos + right * off.x + up * off.y + fwd * off.z
 }
 
@@ -386,16 +408,21 @@ control_rig_get_eye_world_position :: proc(rig: ^ControlRig) -> [3]f32 {
 
 // Returns the full world-space transform (position and orientation) of the Eye Level Socket / camera pawn mount point.
 control_rig_get_eye_level_world_transform :: proc(rig: ^ControlRig) -> (pos: [3]f32, rot: quaternion128) {
+	if rig == nil do return {}, quaternion(x = f32(0), y = f32(0), z = f32(0), w = f32(1))
 	head_pos, right, up, fwd := control_rig_get_head_face_basis(rig)
 	off := rig.eye_level_socket.position
+	if rig.owner != {} {
+		ts := engine.transform_world_scale(rig.owner)
+		off = {off.x * abs(ts.x), off.y * abs(ts.y), off.z * abs(ts.z)}
+	}
 	pos = head_pos + right * off.x + up * off.y + fwd * off.z
 	m := matrix[3, 3]f32{
 		right.x, up.x, fwd.x,
 		right.y, up.y, fwd.y,
 		right.z, up.z, fwd.z,
 	}
-	face_rot := linalg.quaternion_from_matrix3(m)
-	rot = linalg.quaternion_normalize(face_rot * engine.quat_to_native(rig.eye_level_socket.rotation))
+	face_rot := safe_quat_native(linalg.quaternion_from_matrix3(m))
+	rot = safe_quat_native(face_rot * safe_quat_native(engine.quat_to_native(rig.eye_level_socket.rotation)))
 	return
 }
 
@@ -404,14 +431,14 @@ control_rig_get_eye_world_transform :: proc(rig: ^ControlRig) -> (pos: [3]f32, r
 	return control_rig_get_eye_level_world_transform(rig)
 }
 
-@(update={order=2})
+@(update={order=3})
 control_rig_tick :: proc(dt: f32) {
 	w := engine.ctx_world()
 	if w == nil do return
 
 	it := engine.pool_iterator(control_rigs(w))
 	for rig, _ in engine.pool_next(&it) {
-		if !rig.active do continue
+		if !rig.enabled || !rig.active || !engine.transform_active_in_hierarchy(rig.owner) do continue
 
 		// Always ensure healthy, non-zero, non-NaN controls
 		control_rig_sanitize(rig)
@@ -421,11 +448,19 @@ control_rig_tick :: proc(dt: f32) {
 			skeleton_bind_humanoid(&rig.bones, rig.owner)
 		}
 
-		// When HumanoidIkSolver is attached, it handles driving the skeleton (order=3).
-		// Only run fallback solving if rig is active AND no HumanoidIkSolver is attached.
+		// When an enabled active HumanoidIkSolver is attached, it handles driving the skeleton.
+		// Otherwise yield to an actively driving MotionPlayer before running fallback solving.
 		_, solver := engine.transform_get_comp(rig.owner, HumanoidIkSolver)
-		if solver == nil && rig.active && rig.bones.bound {
+		solver_handles := solver != nil && solver.enabled && solver.active
+		if !solver_handles && rig.bones.bound {
+			rig_root := _find_character_rig_root(w, rig.owner)
+			if motion.motion_player_is_actively_driving(rig.owner) ||
+			   (rig_root != rig.owner && motion.motion_player_is_actively_driving(rig_root)) {
+				continue
+			}
+			_ensure_character_motion_bone_sync(w, rig.owner)
 			skeleton_apply_controls(&rig.bones, rig.owner, rig)
+			invalidate_character_smr_palettes(w, rig.owner)
 		}
 	}
 }

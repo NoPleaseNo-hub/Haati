@@ -55,9 +55,9 @@ _first_param_pointee :: proc(decl: ^ast.Value_Decl) -> string {
 	pl, is_proc := decl.values[0].derived.(^ast.Proc_Lit)
 	if !is_proc do return ""
 	pt, ok := pl.type.derived.(^ast.Proc_Type)
-	if !ok || pt.params == nil || len(pt.params.list) == 0 do return ""
+	if !ok || pt.params == nil || len(pt.params.list) == 0 || pt.params.list[0].type == nil do return ""
 	ptr_t, is_ptr := pt.params.list[0].type.derived.(^ast.Pointer_Type)
-	if !is_ptr do return ""
+	if !is_ptr || ptr_t.elem == nil do return ""
 	ident, is_ident := ptr_t.elem.derived.(^ast.Ident)
 	if !is_ident do return ""
 	return ident.name
@@ -107,6 +107,11 @@ provide :: proc(w: ^db.World) -> bool {
 		}
 
 		if len(entries) > 0 {
+			if decl.pkg_path == "haati/editor" {
+				fmt.eprintf("inspector_button_gen: %s in haati/editor cannot use @(inspector_button) (would create editor <-> inspector import cycle)\n", decl.name)
+				delete(entries)
+				return false
+			}
 			db.set(_buttons, entity, Button_GenComp{entries = entries})
 		} else {
 			delete(entries)
@@ -148,7 +153,7 @@ generate :: proc(w: ^db.World) -> bool {
 	packages_used: map[string]string
 	defer delete(packages_used)
 	for e in entries {
-		if e.comp_pkg != "" do packages_used[e.comp_pkg] = e.source_path
+		if e.comp_pkg != "" && e.comp_pkg != _PKG_NAME do packages_used[e.comp_pkg] = e.source_path
 	}
 	import_pkgs: [dynamic]string
 	defer delete(import_pkgs)
@@ -157,10 +162,14 @@ generate :: proc(w: ^db.World) -> bool {
 
 	strings.write_string(&b, "package inspector\n\n")
 	for pkg in import_pkgs {
+		p := packages_used[pkg]
 		if pkg == "engine" {
 			fmt.sbprintf(&b, "import \"../../%s\"\n", pkg)
-		} else {
-			fmt.sbprintf(&b, "import %s \"haati:%s\"\n", pkg, strings.trim_prefix(packages_used[pkg], "haati/"))
+		} else if strings.has_prefix(p, "haati/") {
+			fmt.sbprintf(&b, "import %s \"haati:%s\"\n", pkg, strings.trim_prefix(p, "haati/"))
+		} else if p != "" {
+			rel := gen_facts.resolve_import_path("haati/editor/inspector", p)
+			fmt.sbprintf(&b, "import %s %q\n", pkg, rel)
 		}
 	}
 	if len(import_pkgs) > 0 do strings.write_string(&b, "\n")
@@ -177,14 +186,16 @@ generate :: proc(w: ^db.World) -> bool {
 			j += 1
 		}
 		e := entries[i]
-		qual := fmt.tprintf("%s.%s", e.comp_pkg, e.comp_type)
+		is_self := e.comp_pkg == "" || e.comp_pkg == _PKG_NAME
+		qual := is_self ? e.comp_type : fmt.tprintf("%s.%s", e.comp_pkg, e.comp_type)
 		strings.write_string(&b, "\t{\n")
 		fmt.sbprintf(&b, "\t\tbtns := make([]Inspector_Button, %d)\n", j - i)
 		for k in i ..< j {
 			be := entries[k]
+			be_proc := (be.comp_pkg == "" || be.comp_pkg == _PKG_NAME) ? be.proc_name : fmt.tprintf("%s.%s", be.comp_pkg, be.proc_name)
 			fmt.sbprintf(&b,
-				"\t\tbtns[%d] = {{label = \"%s\", row = %d, weight = %v, show_in_array = %v, origin = %q, invoke = proc(comp: rawptr) {{ %s.%s(cast(^%s)comp) }}}}\n",
-				k - i, be.label, be.row, f32(be.weight), be.show_in_array, be.origin, be.comp_pkg, be.proc_name, qual)
+				"\t\tbtns[%d] = {{label = %q, row = %d, weight = %v, show_in_array = %v, origin = %q, invoke = proc(comp: rawptr) {{ %s(cast(^%s)comp) }}}}\n",
+				k - i, be.label, be.row, f32(be.weight), be.show_in_array, be.origin, be_proc, qual)
 		}
 		fmt.sbprintf(&b, "\t\tinspector_buttons[typeid_of(%s)] = btns\n", qual)
 		strings.write_string(&b, "\t}\n")

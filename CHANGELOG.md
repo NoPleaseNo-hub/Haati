@@ -4,7 +4,28 @@ All notable updates to **Haati Engine** are recorded here.
 
 ---
 
-## v0.116.0 — Real-Time GI & Brickmap, Wolf Guard V4, Pure-Odin Physics, Material Studio & Cross-Platform Support
+## v0.1.0-alpha — First Public Alpha Baseline
+
+### Blueprint Studio, Odin Micro-Studio & Hot Reload v2.5
+- **Hybrid In-Place Compound Expand (`+`/`-` & `Shift+Click`)**: Expand helper proc call nodes in-place inside collapsible comment bubbles (or into free-space pockets) with deterministic layout push-out, adaptive `Condition` / `Math_Expr` input sizing with automatic sibling nudging, nested cycle/depth guards, and round-trip `.bodin` V3 (`HTBDN003`) persistence.
+- **Inline Odin Type Autocomplete**: Replaced closed Type/Container dropdowns in **Structs & Fields**, **Self-State Variables**, and **Details** with sleek inline `name : type` fields backed by live Odin autocomplete — supporting GPU `f16`, pointers (`^T`), slices/dynamic/fixed arrays, `bit_set`, `bit_field`, local script structs/enums, and `Proc_Catalog` package types.
+- **Hot Reload v2.5 & Seamless Doppelgänger Relaunch v2**: Added Tier 1 per-package `.obj` live proc-body patching alongside Two-Phase Pre-Warm-Then-Snap SHM Relaunch (restoring open windows, pop-out OS viewports, and focus with zero double scene load), plus slim domain scripting packages (`hot.`, `csg.`, `phys.`, `vfx.`, `audio.`, `anim.`, `move.`).
+- **Odin Micro-Studio Polish**: Added struct byte/padding alignment lens + 1-click Auto-Align, unlocked core engine script editing with clear warning banner, expanded Drum Focus (up to `3.0x`) & Range sliders, Smart Fold / Collapse All, cursor-anchored `Ctrl+Wheel` scroll/grid zoom, true glyph-ink optical icon centering across UI scales, and async workspace file discovery.
+- **Lighting & Skybox Fixes**: Directional light linear RGB color now tints the procedural skybox sun disc & horizon tint, and upward-facing floors use hemispherical diagonal sky-escape rays + 5-tap cone DFAO (eliminating phantom double shadows beneath floating objects while keeping sealed rooms dark).
+- **File Explorer & Inspector Ergonomics**: Added collapsible **PROJECT / ENGINE** Quick Access sections, async thumbnail previews in asset dropdowns, and Material Studio v2 with code-backed shader graphs + live preview meshes.
+
+### Core Modules, Motion, Spatial Audio & Packaging
+- **Core Module Consolidation**: Moved `cad_csg`, `physics3d`, `physics_sdf`, `audio`, `motion`, `input_manager`, `text`, and `sprites` under `core_components/` and retired legacy `plugins/moonhug_animation/`.
+- **Motion & Curve Studio (`core_components/motion`)**: Added Control Rig retargeting (`ArmatureDeformedMesh`), curve editing, and humanoid bone normalization without JSON animation pipelines.
+- **Spatial Audio Mixer (`core_components/audio`)**: Added mixer buses, 3D attenuation, and ray-traced obstacle occlusion/LPF.
+- **Standalone `.pak` Packaging & Privacy Hardening**:
+  - Fixed `--scene` `.pak` closure to always ship `packages/essentials/*` default PBR shaders/materials and multi-scene project graphs.
+  - Added automatic Windows `.rc -> .res` compiler discovery with clean fallback to precompiled `haati/editor/haati.res` when `rc.exe` is unavailable, plus single-build headless import reuse and cached `haati_cli.exe` invocation.
+  - Hardened Overwatch hang stack traces and Wolf Guard recovery metadata (`project_root_hash` + `redact_report_path` / `redact_report_text`) so host `C:\Users\<name>` paths never leak into logs or popups.
+
+---
+
+## v0.116.0 (Pre-Split Internal Milestone) — Real-Time GI & Brickmap, Wolf Guard V4, Pure-Odin Physics, Material Studio & Cross-Platform Support
 
 ### Rendering, Global Illumination & Reflections
 - **3 Switchable Real-Time GI Solvers** backed by a `0.20 m` 3-level `u64` sparse voxel Brickmap and 2-cascade World SDF (`0.18 m` near / `0.80 m` far):
@@ -28,7 +49,7 @@ All notable updates to **Haati Engine** are recorded here.
 ### Physics, Destructible CSG & Spatial AI
 - **Pure-Odin 3D & SDF Physics** (`plugins/physics3d`, `plugins/physics_sdf`): Replaced external `joltc.dll` with native Odin rigidbodies, XPBD/SI SDF solvers, ropes (`PhysicsRope3D`), gravity fields (`GravityField`), particles, and character controllers.
 - **Destructible CSG Upgrades** (`plugins/cad_csg`): Added `64³` voxel SDF wrapping, analytic collider wrapping, and runtime destruction API.
-- **On-Demand 3D NavMesh & Async EQS**: Added `navigation_volume3d.odin`, `NavInvoker`, generic async `EQS_Run_Query` spatial queries, dynamic time-sliced `ReflectionProbe` placement, and architecture docs ([docs/architecture/navmesh_eqs_cubemap_probes.md](docs/architecture/navmesh_eqs_cubemap_probes.md)).
+- **On-Demand 3D NavMesh & Async EQS**: Added `navigation_volume3d.odin`, `NavInvoker`, generic async `EQS_Run_Query` spatial queries, and dynamic time-sliced `ReflectionProbe` placement.
 
 ### Editor, Material Studio, IDE & Hot Cartridge V2
 - **V2 Hot Cartridge (`F7`)**: Field-by-field `hot.state_v2` state migration, Shadow Sandbox Pre-Flight (`dt = 0`), 120-frame Wolf Guard post-swap probation with automatic rollback, and dirty micro-unit partial swaps.

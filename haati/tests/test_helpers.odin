@@ -2,7 +2,6 @@ package tests
 
 import "../engine"
 
-import "core:encoding/json"
 import "core:strings"
 
 // Shared helpers used by multiple test files. Keep procs small and parameterised
@@ -26,28 +25,4 @@ find_nested_named_under_host :: proc(
 		}
 	}
 	return {}
-}
-
-hierarchy_shows_nested_scene_suffix :: proc(w: ^engine.World, tH: engine.Transform_Handle) -> bool {
-	t := engine.pool_get(&w.transforms, engine.Handle(tH))
-	if t == nil || t.scene == nil do return false
-	return engine.scene_hierarchy_transform_is_nested_scene_host(t.scene, tH)
-}
-
-json_f32 :: proc(v: json.Value) -> (f32, bool) {
-	#partial switch n in v {
-	case json.Float:   return f32(n), true
-	case json.Integer: return f32(n), true
-	}
-	return 0, false
-}
-
-override_vec3_matches :: proc(v: json.Value, want: [3]f32) -> bool {
-	arr, ok := v.(json.Array)
-	if !ok || len(arr) < 3 do return false
-	x, x_ok := json_f32(arr[0])
-	y, y_ok := json_f32(arr[1])
-	z, z_ok := json_f32(arr[2])
-	if !x_ok || !y_ok || !z_ok do return false
-	return x == want[0] && y == want[1] && z == want[2]
 }

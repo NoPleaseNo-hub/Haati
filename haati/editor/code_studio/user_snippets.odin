@@ -4,13 +4,13 @@ package code_studio
 // PERSISTENT CUSTOM USER SNIPPETS (`user_snippets.odin`)
 // =============================================================================
 // Replaces the hardcoded 5-item Snippets list with a full persistent user
-// snippet library (`<UserSettings>/odin_snippets.json`) that integrates into:
+// snippet library (`<UserSettings>/odin_snippets.htsnp`, binary `HTSNP001` — zero JSON!) that integrates into:
 //   - The `Snippets v` dropdown in Scoped Popup Micro-IDE, Split Drawer & Full IDE
 //   - "+ Save Custom Snippet..." inline creator (pre-filled from selection/line)
 //   - Live autocomplete triggers (typing a snippet trigger offers the snippet!)
 
 import "base:runtime"
-import "core:encoding/json"
+import "core:encoding/endian"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -30,10 +30,57 @@ User_Odin_Snippet :: struct {
 	is_builtin: bool,
 }
 
+_HTSNP_MAGIC :: "HTSNP001"
+_HTSNP_VER   :: u32(1)
+
 @(private = "file")
-_User_Snippets_File :: struct {
-	version:  int,
-	snippets: []User_Odin_Snippet,
+_htsnp_write_u32 :: proc(buf: ^[dynamic]u8, v: u32) {
+	b: [4]u8
+	endian.put_u32(b[:], .Little, v)
+	append(buf, ..b[:])
+}
+
+@(private = "file")
+_htsnp_write_str :: proc(buf: ^[dynamic]u8, s: string) {
+	_htsnp_write_u32(buf, u32(len(s)))
+	if len(s) > 0 do append(buf, ..transmute([]u8)s)
+}
+
+@(private = "file")
+_htsnp_read_u32 :: proc(data: []u8, off: ^int) -> (u32, bool) {
+	if off^ + 4 > len(data) do return 0, false
+	v, ok := endian.get_u32(data[off^ : off^ + 4], .Little)
+	if !ok do return 0, false
+	off^ += 4
+	return v, true
+}
+
+@(private = "file")
+_htsnp_read_str :: proc(data: []u8, off: ^int) -> (string, bool) {
+	n, ok := _htsnp_read_u32(data, off)
+	if !ok || off^ + int(n) > len(data) do return "", false
+	s := string(data[off^ : off^ + int(n)])
+	off^ += int(n)
+	return s, true
+}
+
+@(private = "file")
+_htsnp_decode :: proc(raw: []u8, allocator := context.temp_allocator) -> ([]User_Odin_Snippet, bool) {
+	if len(raw) < len(_HTSNP_MAGIC) + 8 do return nil, false
+	if string(raw[:len(_HTSNP_MAGIC)]) != _HTSNP_MAGIC do return nil, false
+	off := len(_HTSNP_MAGIC)
+	ver, ok_v := _htsnp_read_u32(raw, &off)
+	cnt, ok_c := _htsnp_read_u32(raw, &off)
+	if !ok_v || !ok_c || ver != _HTSNP_VER || cnt > 4096 do return nil, false
+	out := make([dynamic]User_Odin_Snippet, 0, int(cnt), allocator)
+	for _ in 0 ..< cnt {
+		nm, ok1 := _htsnp_read_str(raw, &off)
+		tr, ok2 := _htsnp_read_str(raw, &off)
+		bd, ok3 := _htsnp_read_str(raw, &off)
+		if !ok1 || !ok2 || !ok3 do return nil, false
+		append(&out, User_Odin_Snippet{name = nm, trigger = tr, body = bd, is_builtin = false})
+	}
+	return out[:], true
 }
 
 @(private = "file")
@@ -55,7 +102,7 @@ _usnip: _User_Snippets_State
 _user_snippets_file_path :: proc(allocator := context.temp_allocator) -> string {
 	dir := engine.engine_settings_dir(context.temp_allocator)
 	if dir == "" do return ""
-	p, err := filepath.join({dir, "odin_snippets.json"}, allocator)
+	p, err := filepath.join({dir, "odin_snippets.htsnp"}, allocator)
 	if err != nil do return ""
 	return p
 }
@@ -63,29 +110,37 @@ _user_snippets_file_path :: proc(allocator := context.temp_allocator) -> string 
 @(private = "file")
 _seed_default_user_snippets_locked :: proc() {
 	defaults := [?]User_Odin_Snippet{
-		{name = "struct (Type Template)",             trigger = "struct",   body = "struct {\n    ${1:field}: ${2:f32},\n}$0", is_builtin = true},
-		{name = "enum (Enum Template)",               trigger = "enum",     body = "enum {\n    ${1:None},\n}$0", is_builtin = true},
-		{name = "union (Union Template)",             trigger = "union",    body = "union {\n    ${1:int},\n}$0", is_builtin = true},
-		{name = "proc (Procedure Template)",          trigger = "proc",     body = "proc(${1:st: ^State}) {\n    $0\n}", is_builtin = true},
-		{name = "switch (Switch Block Template)",     trigger = "switch",   body = "switch ${1:expr} {\ncase ${2:val}:\n    $0\n}", is_builtin = true},
-		{name = "for (Loop Template)",                trigger = "for",      body = "for ${1:i} in ${2:0 ..< len(items)} {\n    $0\n}", is_builtin = true},
+		{name = "struct (Type Template)",             trigger = "struct",   body = "struct {\n\t${1:field}: ${2:f32},\n}$0", is_builtin = true},
+		{name = "enum (Enum Template)",               trigger = "enum",     body = "enum {\n\t${1:None},\n}$0", is_builtin = true},
+		{name = "union (Union Template)",             trigger = "union",    body = "union {\n\t${1:int},\n}$0", is_builtin = true},
+		{name = "proc (Procedure Template)",          trigger = "proc",     body = "proc(${1:st: ^State}) {\n\t$0\n}", is_builtin = true},
+		{name = "switch (Switch Block Template)",     trigger = "switch",   body = "switch ${1:expr} {\ncase ${2:val}:\n\t$0\n}", is_builtin = true},
+		{name = "for (Loop Template)",                trigger = "for",      body = "for ${1:i} in ${2:0 ..< len(items)} {\n\t$0\n}", is_builtin = true},
 		{name = "defer (Scope Cleanup)",              trigger = "defer",    body = "defer ${1:delete(items)}$0", is_builtin = true},
-		{name = "pos_ref^ (Mutate Entity Position)", trigger = "posref",  body = "if p := hot.pos_ref(api, self); p != nil { p.y += dt }\n", is_builtin = true},
-		{name = "bind_action (Input Delegate)",      trigger = "bindact", body = "hot.bind_action(api, self, \"Jump\", \"On_Jump\", .Pressed, 10, false)\n", is_builtin = true},
+		{name = "pos_ref^ (Mutate Entity Position)", trigger = "posref",  body = "if p := hot.pos_ref(self); p != nil { p.y += dt }\n", is_builtin = true},
+		{name = "bind_input (Input Delegate)",       trigger = "bindinp", body = "hot.bind_input(self, \"${1:Jump}\", \"${2:on_jump}\", .Pressed)\n", is_builtin = true},
 		{name = "damp_vec3 (Exponential Smooth)",    trigger = "damp3",   body = "hot.damp_vec3(cur, target, 10.0, dt)", is_builtin = true},
 		{name = "sin wave (Oscillator)",             trigger = "sinw",    body = "math.sin(phase) * amp", is_builtin = true},
-		{name = "set_timescale (Slow-Mo)",           trigger = "slowmo",  body = "hot.set_object_timescale(api, self, 0.25)\n", is_builtin = true},
-		{name = "Pure Blueprint Node Proc",          trigger = "bp_pure", body = "@(pure)\n${1:my_math} :: proc(${2:x, y: f32}) -> ${3:f32} {\n    return ${0:x + y}\n}\n", is_builtin = true},
-		{name = "State Struct Field Block",          trigger = "bp_state", body = "State :: struct {\n    ${1:hp}: ${2:f32} `default:\"100\"`,\n}\n$0", is_builtin = true},
+		{name = "set_timescale (Slow-Mo)",           trigger = "slowmo",  body = "hot.set_object_timescale(self, ${1:0.25})\n", is_builtin = true},
+		{name = "Pure Blueprint Node Proc",          trigger = "bp_pure", body = "@(pure)\n${1:my_math} :: proc(${2:x, y: f32}) -> ${3:f32} {\n\treturn ${0:x + y}\n}\n", is_builtin = true},
+		{name = "@(bp_node) Custom Blueprint Node",  trigger = "bp_node", body = "@(bp_node={title=\"${1:Custom_Node}\", namespace=\"${2:Custom}\"})\n${3:custom_bp_node} :: proc(${4:value: f32 = 1.0}) -> ${5:f32} {\n\treturn ${0:value}\n}\n", is_builtin = true},
+		{name = "State Struct Field Block",          trigger = "bp_state", body = "State :: struct {\n\t${1:hp}: ${2:f32} `default:\"100\"`,\n}\n$0", is_builtin = true},
+		{name = "async_for (IronLane Parallel Loop)", trigger = "async_for", body = "hot.async_for(i32(len(${1:items})), ${2:64}, raw_data(${1:items}), proc \"c\" (start_idx, end_idx: i32, ud: rawptr) {\n\tarr := cast([^]${3:f32})ud\n\tfor i in start_idx ..< end_idx {\n\t\tarr[i] = ${0:arr[i]}\n\t}\n})\n", is_builtin = true},
+		{name = "async_dispatch (Background Job + Event)", trigger = "async_dispatch", body = "hot.async_dispatch(self, ${1:&st.job_ctx}, proc \"c\" (ud: rawptr) {\n\tctx := cast(^${2:Job_Ctx})ud\n\t$0\n}, \"${3:Async.Done}\")\n", is_builtin = true},
+		{name = "async_read (Non-Blocking Raw File Read)", trigger = "async_read", body = "if st.${1:read_h} == 0 {\n\tst.${1:read_h} = hot.async_read_file(\"${2:assets/data.bin}\")\n} else if bytes, done, ok := hot.async_poll_read(st.${1:read_h}); done {\n\tdefer { hot.async_free_read(st.${1:read_h}); st.${1:read_h} = 0 }\n\tif ok && len(bytes) > 0 {\n\t\t$0\n\t}\n}\n", is_builtin = true},
+		{name = "csg_impact (Material-Aware CSG/fmesh Impact)", trigger = "csg_impact", body = "_ = csg.mesh_stamp_impact(${1:hit.entity}, ${2:hit.position}, ${3:hit.normal}, ${4:14.0}, ${5:0.75}, ${6:160})\n$0", is_builtin = true},
+		{name = "bit_field (Packed Integer Bit Field)", trigger = "bit_field", body = "${1:My_Bits} :: bit_field ${2:u8} {\n\t${3:flag_a}: bool | 1,\n\t${4:mode}:   u8   | 3,\n\t$0\n}\n", is_builtin = true},
+		{name = "bit_set (Enum Bit-Set Flags)", trigger = "bit_set", body = "${1:My_Flag} :: enum u8 {\n\t${2:Active},\n\t${3:Dirty},\n}\n${1:My_Flag}s :: bit_set[${1:My_Flag}; u8]\n$0", is_builtin = true},
 	}
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_a
+	alloc := runtime.default_allocator()
+	if _usnip.items == nil {
+		_usnip.items = make([dynamic]User_Odin_Snippet, 0, len(defaults) + 8, alloc)
+	}
 	for d in defaults {
 		append(&_usnip.items, User_Odin_Snippet{
-			name       = strings.clone(d.name),
-			trigger    = strings.clone(d.trigger),
-			body       = strings.clone(d.body),
+			name       = strings.clone(d.name, alloc),
+			trigger    = strings.clone(d.trigger, alloc),
+			body       = strings.clone(d.body, alloc),
 			is_builtin = d.is_builtin,
 		})
 	}
@@ -102,20 +157,18 @@ user_snippets_ensure_loaded :: proc() {
 	if path == "" || !os.exists(path) do return
 	raw, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil || len(raw) == 0 do return
-	parsed: _User_Snippets_File
-	if json.unmarshal(raw, &parsed, allocator = context.temp_allocator) != nil do return
+	decoded, ok_dec := _htsnp_decode(raw, context.temp_allocator)
+	if !ok_dec do return
 
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_a
-	for s in parsed.snippets {
+	alloc := runtime.default_allocator()
+	for s in decoded {
 		if strings.trim_space(s.name) == "" || strings.trim_space(s.body) == "" do continue
 		updated := false
 		for &ex in _usnip.items {
 			if ex.name == s.name {
-				delete(ex.trigger); delete(ex.body)
-				ex.trigger    = strings.clone(s.trigger)
-				ex.body       = strings.clone(s.body)
+				delete(ex.trigger, alloc); delete(ex.body, alloc)
+				ex.trigger    = strings.clone(s.trigger, alloc)
+				ex.body       = strings.clone(s.body, alloc)
 				ex.is_builtin = false
 				updated = true
 				break
@@ -123,9 +176,9 @@ user_snippets_ensure_loaded :: proc() {
 		}
 		if !updated {
 			append(&_usnip.items, User_Odin_Snippet{
-				name       = strings.clone(s.name),
-				trigger    = strings.clone(s.trigger),
-				body       = strings.clone(s.body),
+				name       = strings.clone(s.name, alloc),
+				trigger    = strings.clone(s.trigger, alloc),
+				body       = strings.clone(s.body, alloc),
 				is_builtin = false,
 			})
 		}
@@ -136,12 +189,8 @@ user_snippets_ensure_loaded :: proc() {
 _user_snippets_save_locked :: proc(custom_path: string = "") -> bool {
 	path := custom_path != "" ? custom_path : _user_snippets_file_path(context.temp_allocator)
 	if path == "" do return false
-	{
-		context.allocator = context.temp_allocator
-		dir := filepath.dir(path)
-		if dir != "" && dir != "." {
-			_ = os.make_directory_all(dir)
-		}
+	if dir := filepath.dir(path); dir != "" && dir != "." {
+		_ = os.make_directory_all(dir)
 	}
 	customs := make([dynamic]User_Odin_Snippet, 0, len(_usnip.items), context.temp_allocator)
 	for it in _usnip.items {
@@ -149,10 +198,16 @@ _user_snippets_save_locked :: proc(custom_path: string = "") -> bool {
 			append(&customs, it)
 		}
 	}
-	payload := _User_Snippets_File{version = 1, snippets = customs[:]}
-	data, merr := json.marshal(payload, {pretty = true, use_spaces = true, spaces = 2}, context.temp_allocator)
-	if merr != nil do return false
-	return os.write_entire_file(path, data) == nil
+	buf := make([dynamic]u8, 0, 256 + len(customs) * 96, context.temp_allocator)
+	append(&buf, ..transmute([]u8)string(_HTSNP_MAGIC))
+	_htsnp_write_u32(&buf, _HTSNP_VER)
+	_htsnp_write_u32(&buf, u32(len(customs)))
+	for s in customs {
+		_htsnp_write_str(&buf, s.name)
+		_htsnp_write_str(&buf, s.trigger)
+		_htsnp_write_str(&buf, s.body)
+	}
+	return engine.os_write_file_atomic(path, buf[:])
 }
 
 // Adds or updates a custom user snippet and persists it to disk (`odin_snippets.json` or `override_path`).
@@ -167,16 +222,13 @@ user_snippets_upsert :: proc(name, trigger, body: string, persist := true, overr
 	sync.mutex_lock(&_usnip.mu)
 	defer sync.mutex_unlock(&_usnip.mu)
 
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_a
-
+	alloc := runtime.default_allocator()
 	updated := false
 	for &ex in _usnip.items {
 		if ex.name == nm {
-			delete(ex.trigger); delete(ex.body)
-			ex.trigger    = strings.clone(tr)
-			ex.body       = strings.clone(bd)
+			delete(ex.trigger, alloc); delete(ex.body, alloc)
+			ex.trigger    = strings.clone(tr, alloc)
+			ex.body       = strings.clone(bd, alloc)
 			ex.is_builtin = false
 			updated = true
 			break
@@ -184,9 +236,9 @@ user_snippets_upsert :: proc(name, trigger, body: string, persist := true, overr
 	}
 	if !updated {
 		append(&_usnip.items, User_Odin_Snippet{
-			name       = strings.clone(nm),
-			trigger    = strings.clone(tr),
-			body       = strings.clone(bd),
+			name       = strings.clone(nm, alloc),
+			trigger    = strings.clone(tr, alloc),
+			body       = strings.clone(bd, alloc),
 			is_builtin = false,
 		})
 	}
@@ -201,15 +253,12 @@ user_snippets_delete :: proc(name: string, persist := true, override_path := "")
 	sync.mutex_lock(&_usnip.mu)
 	defer sync.mutex_unlock(&_usnip.mu)
 
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
-	defer context.allocator = prev_a
-
+	alloc := runtime.default_allocator()
 	for i := len(_usnip.items) - 1; i >= 0; i -= 1 {
 		if _usnip.items[i].name == name && !_usnip.items[i].is_builtin {
-			delete(_usnip.items[i].name)
-			delete(_usnip.items[i].trigger)
-			delete(_usnip.items[i].body)
+			delete(_usnip.items[i].name, alloc)
+			delete(_usnip.items[i].trigger, alloc)
+			delete(_usnip.items[i].body, alloc)
 			ordered_remove(&_usnip.items, i)
 			if persist do _ = _user_snippets_save_locked(override_path)
 			return true
@@ -218,14 +267,14 @@ user_snippets_delete :: proc(name: string, persist := true, override_path := "")
 	return false
 }
 
-// Loads custom snippets from a specific JSON path (for tests / custom profiles).
+// Loads custom snippets from a specific binary `HTSNP001` path (for tests / custom profiles).
 user_snippets_load_from_path :: proc(path: string) -> bool {
 	if path == "" || !os.exists(path) do return false
 	raw, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil || len(raw) == 0 do return false
-	parsed: _User_Snippets_File
-	if json.unmarshal(raw, &parsed, allocator = context.temp_allocator) != nil do return false
-	for s in parsed.snippets {
+	decoded, ok_dec := _htsnp_decode(raw, context.temp_allocator)
+	if !ok_dec do return false
+	for s in decoded {
 		_ = user_snippets_upsert(s.name, s.trigger, s.body, persist = false)
 	}
 	return true
@@ -250,18 +299,16 @@ user_snippets_snapshot :: proc(allocator := context.temp_allocator) -> []User_Od
 
 user_snippets_shutdown :: proc() {
 	sync.mutex_lock(&_usnip.mu)
-	prev_a := context.allocator
-	context.allocator = runtime.default_allocator()
+	alloc := runtime.default_allocator()
 	for &it in _usnip.items {
-		delete(it.name)
-		delete(it.trigger)
-		delete(it.body)
+		delete(it.name, alloc)
+		delete(it.trigger, alloc)
+		delete(it.body, alloc)
 	}
 	delete(_usnip.items)
 	_usnip.items = nil
 	_usnip.loaded = false
 	_usnip.creator_open = false
-	context.allocator = prev_a
 	sync.mutex_unlock(&_usnip.mu)
 }
 
@@ -425,8 +472,8 @@ insert_odin_import_at_top :: proc(src, imp_spec_or_line: string, allocator := co
 	q1 := strings.index_byte(imp_line, '"')
 	q2 := strings.last_index_byte(imp_line, '"')
 	if q1 >= 0 && q2 > q1 {
-		pkg_quoted := imp_line[q1 : q2 + 1]
-		if strings.contains(src, pkg_quoted) {
+		pkg_inner := imp_line[q1 + 1 : q2]
+		if _, already := resolve_existing_import_alias(src, pkg_inner, "", context.temp_allocator); already {
 			return src, 0, false
 		}
 	}
@@ -434,11 +481,15 @@ insert_odin_import_at_top :: proc(src, imp_spec_or_line: string, allocator := co
 	ins_at := 0
 	after_pkg := -1
 	last_imp_end := -1
+	in_block_comment := 0
+	in_raw_string    := false
+	clean_buf: [512]u8
 	pos := 0
 	for pos < len(src) {
 		nl := strings.index_byte(src[pos:], '\n')
 		end := nl >= 0 ? pos + nl + 1 : len(src)
-		ln := strings.trim_space(strings.trim_suffix(strings.trim_suffix(src[pos:end], "\n"), "\r"))
+		raw := strings.trim_suffix(strings.trim_suffix(src[pos:end], "\n"), "\r")
+		ln := strings.trim_space(_strip_odin_line_comments_and_raw_strings(raw, &in_block_comment, &in_raw_string, clean_buf[:]))
 		work := ln
 		for strings.has_prefix(work, "@(") {
 			rp := strings.index_byte(work, ')')
@@ -449,22 +500,25 @@ insert_odin_import_at_top :: proc(src, imp_spec_or_line: string, allocator := co
 			after_pkg = end
 		} else if strings.has_prefix(work, "import ") || strings.has_prefix(work, "import\t") {
 			last_imp_end = end
-		} else if last_imp_end >= 0 && ln != "" && !strings.has_prefix(ln, "//") {
+		} else if last_imp_end >= 0 && ln != "" {
 			break
 		}
 		pos = end
 	}
 
+	eol := strings.contains(src, "\r\n") ? "\r\n" : "\n"
 	ins_str := ""
 	if last_imp_end >= 0 {
 		ins_at = last_imp_end
-		ins_str = fmt.tprintf("%s\n", imp_line)
+		need_lead_nl := ins_at > 0 && src[ins_at - 1] != '\n'
+		ins_str = need_lead_nl ? fmt.tprintf("%s%s%s", eol, imp_line, eol) : fmt.tprintf("%s%s", imp_line, eol)
 	} else if after_pkg >= 0 {
 		ins_at = after_pkg
-		ins_str = fmt.tprintf("\n%s\n", imp_line)
+		need_lead_nl := ins_at > 0 && src[ins_at - 1] != '\n'
+		ins_str = need_lead_nl ? fmt.tprintf("%s%s%s%s", eol, eol, imp_line, eol) : fmt.tprintf("%s%s%s", eol, imp_line, eol)
 	} else {
 		ins_at = 0
-		ins_str = fmt.tprintf("%s\n", imp_line)
+		ins_str = fmt.tprintf("%s%s", imp_line, eol)
 	}
 	res := strings.concatenate({src[:ins_at], ins_str, src[ins_at:]}, allocator)
 	return res, len(ins_str), true

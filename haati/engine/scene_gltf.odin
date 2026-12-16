@@ -50,7 +50,7 @@ gltf_mesh_materials :: proc(mesh: ^cgltf.mesh, alloc := context.temp_allocator) 
 // animation package's Animation component this way). The scene is built in
 // a TEMPORARY active scene and torn down after saving — the caller's active
 // scene and selection are untouched.
-scene_from_gltf :: proc(data: ^cgltf.data, name: string, mesh_guid: Asset_GUID, material_guids: []Asset_GUID, out_path: string, decorate_root: proc(root: Transform_Handle, user: rawptr) = nil, user: rawptr = nil) -> bool {
+scene_from_gltf :: proc(data: ^cgltf.data, name: string, mesh_guid: Asset_GUID, material_guids: []Asset_GUID, out_path: string, decorate_root: proc(root: Transform_Handle, user: rawptr) = nil, user: rawptr = nil, import_scale: f32 = 1.0) -> bool {
 	prev := sm_scene_get_active()
 	s := scene_new()
 	sm_scene_set_active(s)
@@ -63,7 +63,7 @@ scene_from_gltf :: proc(data: ^cgltf.data, name: string, mesh_guid: Asset_GUID, 
 
 	if decorate_root != nil do decorate_root(root, user)
 
-	scene_gltf_populate(data, root, mesh_guid, material_guids)
+	scene_gltf_populate(data, root, mesh_guid, material_guids, import_scale)
 	return scene_save(s, out_path)
 }
 
@@ -72,9 +72,10 @@ scene_from_gltf :: proc(data: ^cgltf.data, name: string, mesh_guid: Asset_GUID, 
 // model's parts. The write-to-file path above and the editor's clip previews
 // and thumbnails (a posed model needs its skeleton) both build from this.
 // `material_guids` may be nil: slots stay empty and the default material draws.
-scene_gltf_populate :: proc(data: ^cgltf.data, parent: Transform_Handle, mesh_guid: Asset_GUID, material_guids: []Asset_GUID) {
+scene_gltf_populate :: proc(data: ^cgltf.data, parent: Transform_Handle, mesh_guid: Asset_GUID, material_guids: []Asset_GUID, import_scale: f32 = 1.0) {
+	eff_scale := import_scale > 0 ? import_scale : f32(1.0)
 	for &node in data.nodes {
-		if node.parent == nil do _scene_gltf_add_node(data, &node, parent, mesh_guid, material_guids)
+		if node.parent == nil do _scene_gltf_add_node(data, &node, parent, mesh_guid, material_guids, eff_scale)
 	}
 }
 
@@ -84,11 +85,11 @@ scene_gltf_populate :: proc(data: ^cgltf.data, parent: Transform_Handle, mesh_gu
 // authoring tools overwhelmingly export TRS. Mesh nodes get
 // MeshFilter{part = mesh index + 1} + MeshRenderer{materials in the mesh's
 // own submesh order}.
-_scene_gltf_add_node :: proc(data: ^cgltf.data, node: ^cgltf.node, parent: Transform_Handle, mesh_guid: Asset_GUID, material_guids: []Asset_GUID) {
+_scene_gltf_add_node :: proc(data: ^cgltf.data, node: ^cgltf.node, parent: Transform_Handle, mesh_guid: Asset_GUID, material_guids: []Asset_GUID, import_scale: f32 = 1.0) {
 	tH := transform_new(gltf_node_name(data, node), parent)
 	w := ctx_world()
 	t := pool_get(&w.transforms, Handle(tH))
-	if node.has_translation do t.position = node.translation
+	if node.has_translation do t.position = node.translation * import_scale
 	if node.has_rotation do t.rotation = node.rotation
 	if node.has_scale do t.scale = node.scale
 
@@ -129,6 +130,6 @@ _scene_gltf_add_node :: proc(data: ^cgltf.data, node: ^cgltf.node, parent: Trans
 	}
 
 	for child in node.children {
-		_scene_gltf_add_node(data, child, tH, mesh_guid, material_guids)
+		_scene_gltf_add_node(data, child, tH, mesh_guid, material_guids, import_scale)
 	}
 }

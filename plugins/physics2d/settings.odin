@@ -27,8 +27,9 @@ _settings_sync :: proc() {
 		_settings.loaded = true
 		engine.project_settings_load("Physics 2D", &physics2d_settings)
 		_settings.applied = physics2d_settings.gravity
-		if _state.gravity == {} && physics2d_settings.gravity != {} {
+		if !_state.gravity_initialized {
 			_state.gravity = physics2d_settings.gravity
+			_state.gravity_initialized = true
 		}
 		return
 	}

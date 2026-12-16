@@ -179,12 +179,21 @@ fragment main0_out main0(main0_in in [[stage_in]], constant GtaoUBO& v_35 [[buff
         out.out_bent_norm = float4(0.0, 0.0, 1.0, 1.0);
         return out;
     }
-    float2 inv_res = v_35.params.xy;
     float radius = fast::clamp(v_35.params.z, 0.25, 4.0);
     float2 param_2 = center_px;
     float3 param_3 = P;
     float3 N = reconstruct_view_normal(param_2, param_3, v_35, u_depth, u_depthSmplr);
-    float3 V = normalize(-P);
+    float p_l2 = dot(P, P);
+    float3 _394;
+    if (p_l2 > 9.9999999600419720025001879548654e-13)
+    {
+        _394 = (-P) * rsqrt(p_l2);
+    }
+    else
+    {
+        _394 = float3(0.0, 0.0, 1.0);
+    }
+    float3 V = _394;
     float view_dist = fast::max(-P.z, 0.1500000059604644775390625);
     float proj_scale_y = 0.5 / fast::max(abs(v_35.u_inv_proj[1].y), 9.9999997473787516355514526367188e-05);
     float px_radius = fast::clamp(((radius / view_dist) * proj_scale_y) * v_35.full_size.y, 3.0, 48.0);
@@ -192,148 +201,211 @@ fragment main0_out main0(main0_in in [[stage_in]], constant GtaoUBO& v_35 [[buff
     float noise_a = ign(param_4) * 3.1415927410125732421875;
     float2 param_5 = gl_FragCoord.xy + float2(17.0, 31.0);
     float jitter_s = ign(param_5);
-    float occ_sum = 0.0;
+    float vis_sum = 0.0;
+    float w_sum = 0.0;
     float3 bent_acc = float3(0.0);
-    float2 _511;
+    float2 _594;
     float param_7;
+    float _712;
+    float _726;
     for (int d = 0; d < 6; d++)
     {
         float ang = noise_a + (float(d) * 0.52359879016876220703125);
-        float2 dir_px = float2(cos(ang), sin(ang)) * (v_35.full_size.zw * (px_radius * 2.0));
-        float max_sin_p = 0.0;
-        float max_sin_n = 0.0;
-        float3 best_dir_p = float3(0.0);
-        float3 best_dir_n = float3(0.0);
-        for (int s = 1; s <= 4; s++)
+        float2 slice_2d = float2(cos(ang), sin(ang));
+        float2 dir_px = slice_2d * (v_35.full_size.zw * px_radius);
+        float3 slice_dir_vs = float3(slice_2d.x, -slice_2d.y, 0.0);
+        float3 ortho_dir = slice_dir_vs - (V * dot(slice_dir_vs, V));
+        float od_len = length(ortho_dir);
+        if (od_len <= 9.9999997473787516355514526367188e-06)
         {
-            float frac = ((float(s) - 0.5) + (0.5 * jitter_s)) / 4.0;
+            continue;
+        }
+        float3 slice_t = ortho_dir / float3(od_len);
+        float3 slice_n = cross(V, slice_t);
+        float3 N_proj = N - (slice_n * dot(N, slice_n));
+        float n_proj_len = length(N_proj);
+        if (n_proj_len <= 9.9999997473787516355514526367188e-06)
+        {
+            continue;
+        }
+        float3 N_proj_n = N_proj / float3(n_proj_len);
+        float cos_n = fast::clamp(dot(N_proj_n, V), -1.0, 1.0);
+        float n_angle = sign(dot(N_proj_n, slice_t)) * acos(cos_n);
+        float h1 = n_angle - 1.57079637050628662109375;
+        float h2 = n_angle + 1.57079637050628662109375;
+        float c_neg = -1.0;
+        float c_pos = -1.0;
+        for (int s = 1; s <= 6; s++)
+        {
+            float frac = ((float(s) - 0.5) + (0.5 * jitter_s)) / 6.0;
             float2 off = dir_px * (frac * frac);
             for (int sign_i = 0; sign_i < 2; sign_i++)
             {
                 if (sign_i == 0)
                 {
-                    _511 = off;
+                    _594 = off;
                 }
                 else
                 {
-                    _511 = -off;
+                    _594 = -off;
                 }
-                float2 suv = center_uv + _511;
-                bool _523 = suv.x <= 0.0005000000237487256526947021484375;
-                bool _531;
-                if (!_523)
+                float2 suv = center_uv + _594;
+                bool _606 = suv.x <= 0.0005000000237487256526947021484375;
+                bool _614;
+                if (!_606)
                 {
-                    _531 = suv.x >= 0.999499976634979248046875;
+                    _614 = suv.x >= 0.999499976634979248046875;
                 }
                 else
                 {
-                    _531 = _523;
+                    _614 = _606;
                 }
-                bool _538;
-                if (!_531)
+                bool _621;
+                if (!_614)
                 {
-                    _538 = suv.y <= 0.0005000000237487256526947021484375;
+                    _621 = suv.y <= 0.0005000000237487256526947021484375;
                 }
                 else
                 {
-                    _538 = _531;
+                    _621 = _614;
                 }
-                bool _545;
-                if (!_538)
+                bool _628;
+                if (!_621)
                 {
-                    _545 = suv.y >= 0.999499976634979248046875;
+                    _628 = suv.y >= 0.999499976634979248046875;
                 }
                 else
                 {
-                    _545 = _538;
+                    _628 = _621;
                 }
-                if (_545)
+                if (_628)
                 {
                     continue;
                 }
                 float2 param_6 = suv;
-                float3 _554 = view_pos_at(param_6, param_7, v_35, u_depth, u_depthSmplr);
+                float3 _637 = view_pos_at(param_6, param_7, v_35, u_depth, u_depthSmplr);
                 float sd = param_7;
-                float3 S = _554;
+                float3 S = _637;
                 if (sd >= 0.99989998340606689453125)
                 {
                     continue;
                 }
                 float3 diff = S - P;
                 float dist2 = dot(diff, diff);
-                bool _571 = dist2 < 0.001599999959580600261688232421875;
-                bool _582;
-                if (!_571)
+                bool _654 = dist2 < 0.001599999959580600261688232421875;
+                bool _665;
+                if (!_654)
                 {
-                    _582 = dist2 > ((radius * radius) * 2.25);
+                    _665 = dist2 > ((radius * radius) * 2.25);
                 }
                 else
                 {
-                    _582 = _571;
+                    _665 = _654;
                 }
-                if (_582)
+                if (_665)
                 {
                     continue;
                 }
                 float dist = sqrt(dist2);
                 float3 step_dir = diff / float3(dist);
                 float falloff = fast::clamp(1.0 - (dist / (radius * 1.5)), 0.0, 1.0);
-                float sin_h = fast::clamp((dot(step_dir, N) - 0.20000000298023223876953125) * falloff, 0.0, 1.0);
+                float h_cos = mix(-1.0, fast::clamp(dot(step_dir, V), -1.0, 1.0), falloff * falloff);
                 if (sign_i == 0)
                 {
-                    if (sin_h > max_sin_p)
-                    {
-                        max_sin_p = sin_h;
-                        best_dir_p = step_dir;
-                    }
+                    c_pos = fast::max(c_pos, h_cos);
                 }
                 else
                 {
-                    if (sin_h > max_sin_n)
-                    {
-                        max_sin_n = sin_h;
-                        best_dir_n = step_dir;
-                    }
+                    c_neg = fast::max(c_neg, h_cos);
                 }
             }
         }
-        occ_sum += (0.5 * (max_sin_p + max_sin_n));
-        float slice_vis = fast::clamp(1.0 - (0.5 * (max_sin_p + max_sin_n)), 0.07999999821186065673828125, 1.0);
-        float3 tp = best_dir_p - (N * dot(best_dir_p, N));
-        float3 tn = best_dir_n - (N * dot(best_dir_n, N));
-        float tp2 = dot(tp, tp);
-        float tn2 = dot(tn, tn);
-        float3 tilt = float3(0.0);
-        if (tp2 > 9.9999999747524270787835121154785e-07)
+        if (c_neg > (-0.999000012874603271484375))
         {
-            tilt -= ((tp * rsqrt(tp2)) * (max_sin_p * 0.4799999892711639404296875));
+            _712 = -acos(fast::clamp(c_neg, -1.0, 1.0));
         }
-        if (tn2 > 9.9999999747524270787835121154785e-07)
+        else
         {
-            tilt -= ((tn * rsqrt(tn2)) * (max_sin_n * 0.4799999892711639404296875));
+            _712 = n_angle - 1.57079637050628662109375;
         }
-        bent_acc += ((N * slice_vis) + tilt);
+        float theta_neg = _712;
+        if (c_pos > (-0.999000012874603271484375))
+        {
+            _726 = acos(fast::clamp(c_pos, -1.0, 1.0));
+        }
+        else
+        {
+            _726 = n_angle + 1.57079637050628662109375;
+        }
+        float theta_pos = _726;
+        h1 = fast::clamp(theta_neg, n_angle - 1.57079637050628662109375, n_angle + 1.57079637050628662109375);
+        h2 = fast::clamp(theta_pos, n_angle - 1.57079637050628662109375, n_angle + 1.57079637050628662109375);
+        if (h1 > h2)
+        {
+            float mid_h = 0.5 * (h1 + h2);
+            h1 = mid_h;
+            h2 = mid_h;
+        }
+        float sin_n = sin(n_angle);
+        float vis1 = 0.25 * (((-cos((2.0 * h1) - n_angle)) + cos_n) + ((2.0 * h1) * sin_n));
+        float vis2 = 0.25 * (((-cos((2.0 * h2) - n_angle)) + cos_n) + ((2.0 * h2) * sin_n));
+        float slice_vis = fast::max(vis1 + vis2, 0.0);
+        vis_sum += (n_proj_len * slice_vis);
+        w_sum += 1.0;
+        float b_ang = 0.5 * (h1 + h2);
+        float3 slice_bent = (V * cos(b_ang)) + (slice_t * sin(b_ang));
+        bent_acc += (slice_bent * (n_proj_len * fast::max(fast::min(slice_vis, 1.0), 0.07999999821186065673828125)));
     }
-    float ao = fast::clamp(1.0 - ((occ_sum / 6.0) * 1.10000002384185791015625), 0.119999997317790985107421875, 1.0);
-    float bl2 = dot(bent_acc, bent_acc);
-    float3 _724;
-    if (bl2 > 9.9999999747524270787835121154785e-07)
+    float _835;
+    if (w_sum > 0.5)
     {
-        _724 = bent_acc * rsqrt(bl2);
+        _835 = vis_sum / w_sum;
     }
     else
     {
-        _724 = N;
+        _835 = 1.0;
     }
-    float3 bent_n = _724;
+    float ao = fast::clamp(_835, 0.07999999821186065673828125, 1.0);
+    float bl2 = dot(bent_acc, bent_acc);
+    float3 _851;
+    if (bl2 > 9.9999999747524270787835121154785e-07)
+    {
+        _851 = bent_acc * rsqrt(bl2);
+    }
+    else
+    {
+        _851 = N;
+    }
+    float3 bent_n = _851;
     if (dot(bent_n, N) < 0.0500000007450580596923828125)
     {
-        bent_n = normalize(mix(N, bent_n, float3(0.5)));
+        float3 m = mix(N, bent_n, float3(0.5));
+        float ml2 = dot(m, m);
+        float3 _879;
+        if (ml2 > 9.9999999747524270787835121154785e-07)
+        {
+            _879 = m * rsqrt(ml2);
+        }
+        else
+        {
+            _879 = N;
+        }
+        bent_n = _879;
     }
     float contact_shadow = 1.0;
     if (v_35.light_dir_sscs.w > 0.5)
     {
-        float3 L_vs = normalize(v_35.light_dir_sscs.xyz);
+        float l_l2 = dot(v_35.light_dir_sscs.xyz, v_35.light_dir_sscs.xyz);
+        float3 _908;
+        if (l_l2 > 1.0000000133514319600180897396058e-10)
+        {
+            _908 = v_35.light_dir_sscs.xyz * rsqrt(l_l2);
+        }
+        else
+        {
+            _908 = float3(0.0, 1.0, 0.0);
+        }
+        float3 L_vs = _908;
         if (dot(N, L_vs) > 0.0199999995529651641845703125)
         {
             float max_trace = fast::clamp(0.449999988079071044921875 + (view_dist * 0.014999999664723873138427734375), 0.3499999940395355224609375, 0.85000002384185791015625);
@@ -350,42 +422,42 @@ fragment main0_out main0(main0_in in [[stage_in]], constant GtaoUBO& v_35 [[buff
                     continue;
                 }
                 float2 suv_1 = float2(((clip.x / clip.w) * 0.5) + 0.5, 0.5 - ((clip.y / clip.w) * 0.5));
-                bool _840 = suv_1.x <= 0.0005000000237487256526947021484375;
-                bool _847;
-                if (!_840)
+                bool _1002 = suv_1.x <= 0.0005000000237487256526947021484375;
+                bool _1009;
+                if (!_1002)
                 {
-                    _847 = suv_1.x >= 0.999499976634979248046875;
+                    _1009 = suv_1.x >= 0.999499976634979248046875;
                 }
                 else
                 {
-                    _847 = _840;
+                    _1009 = _1002;
                 }
-                bool _854;
-                if (!_847)
+                bool _1016;
+                if (!_1009)
                 {
-                    _854 = suv_1.y <= 0.0005000000237487256526947021484375;
+                    _1016 = suv_1.y <= 0.0005000000237487256526947021484375;
                 }
                 else
                 {
-                    _854 = _847;
+                    _1016 = _1009;
                 }
-                bool _861;
-                if (!_854)
+                bool _1023;
+                if (!_1016)
                 {
-                    _861 = suv_1.y >= 0.999499976634979248046875;
+                    _1023 = suv_1.y >= 0.999499976634979248046875;
                 }
                 else
                 {
-                    _861 = _854;
+                    _1023 = _1016;
                 }
-                if (_861)
+                if (_1023)
                 {
                     break;
                 }
                 float2 param_8 = suv_1;
-                float3 _870 = view_pos_at(param_8, param_9, v_35, u_depth, u_depthSmplr);
+                float3 _1032 = view_pos_at(param_8, param_9, v_35, u_depth, u_depthSmplr);
                 float sd_1 = param_9;
-                float3 surf_p = _870;
+                float3 surf_p = _1032;
                 if (sd_1 >= 0.99989998340606689453125)
                 {
                     continue;

@@ -7,7 +7,6 @@ package engine
 
 import "base:runtime"
 import "core:encoding/endian"
-import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -446,48 +445,15 @@ savegame_decode :: proc(data: []u8, allocator := context.allocator) -> (sg: Save
 	return out, true
 }
 
+// Shared atomic file writer (canonical implementation in `haati/engine/catalog`).
+os_write_file_atomic :: catalog.write_file_atomic
+
 savegame_write_atomic :: proc(path: string, sg: ^Save_Game, allocator := context.allocator) -> bool {
 	if path == "" || sg == nil do return false
-
-	norm, was_alloc := strings.replace_all(path, "\\", "/", allocator)
-	defer if was_alloc do delete(norm, allocator)
-	catalog.ensure_parent_dirs(norm)
-
 	blob, eok := savegame_encode(sg, allocator)
 	if !eok do return false
 	defer delete(blob, allocator)
-
-	tmp_path := fmt.aprintf("%s.%d.tmp", path, os.get_pid(), allocator = allocator)
-	defer delete(tmp_path, allocator)
-
-	f, cerr := os.create(tmp_path)
-	if cerr != nil do return false
-
-	written := 0
-	write_ok := true
-	for written < len(blob) {
-		n, werr := os.write(f, blob[written:])
-		if werr != nil || n <= 0 {
-			write_ok = false
-			break
-		}
-		written += n
-	}
-	if write_ok {
-		_ = os.sync(f)
-	}
-	if cl_err := os.close(f); cl_err != nil {
-		write_ok = false
-	}
-	if !write_ok {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	if rerr := os.rename(tmp_path, path); rerr != nil {
-		_ = os.remove(tmp_path)
-		return false
-	}
-	return true
+	return os_write_file_atomic(path, blob, allocator)
 }
 
 savegame_read_file :: proc(path: string, allocator := context.allocator) -> (sg: Save_Game, ok: bool) {

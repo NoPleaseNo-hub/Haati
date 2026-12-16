@@ -72,10 +72,10 @@ script_provide :: proc(w: ^db.World) -> bool {
 		exit_name := strings.concatenate({"exit_", decl.name}, context.temp_allocator)
 		cleanup_name := strings.concatenate({"cleanup_", decl.name}, context.temp_allocator)
 		db.set(scripts, entity, Script_GenComp{
-			has_enter   = gen_core.FileHasProc(decl.file, enter_name),
-			has_tick    = gen_core.FileHasProc(decl.file, tick_name),
-			has_exit    = gen_core.FileHasProc(decl.file, exit_name),
-			has_cleanup = gen_core.FileHasProc(decl.file, cleanup_name),
+			has_enter   = gen_core.PkgHasProc(decl.pkg, decl.file, enter_name),
+			has_tick    = gen_core.PkgHasProc(decl.pkg, decl.file, tick_name),
+			has_exit    = gen_core.PkgHasProc(decl.pkg, decl.file, exit_name),
+			has_cleanup = gen_core.PkgHasProc(decl.pkg, decl.file, cleanup_name),
 		})
 	}
 	return true

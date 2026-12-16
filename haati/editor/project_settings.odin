@@ -10,6 +10,7 @@ package editor
 // (project_settings_gen emits settings_add_tab calls) plus custom tabs like Plugins.
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:reflect"
 import "core:slice"
@@ -39,12 +40,14 @@ _Settings_Nav_Group :: enum {
 
 @(private = "file")
 _Settings_Tab :: struct {
-	name:      string,
-	ptr:       rawptr,
-	tid:       typeid,
-	last_json: []byte, // last persisted state, so saves happen only on change
-	draw:      proc(), // custom self-drawn tab (e.g. Plugins)
-	origin:    string,
+	name:         string,
+	ptr:          rawptr,
+	tid:          typeid,
+	last_json:    []byte, // last persisted binary snapshot, so saves happen only on change
+	cached_snap:  []byte, // binary snapshot matching cached_json
+	cached_json:  []byte, // lazily marshaled human-readable JSON for field diffing against defaults
+	draw:         proc(), // custom self-drawn tab (e.g. Plugins)
+	origin:       string,
 }
 
 @(private = "file")
@@ -79,9 +82,10 @@ _settings_extract_decor_header :: proc(tag: reflect.Struct_Tag) -> string {
 
 // Registers one tab.
 settings_add_tab :: proc(name: string, ptr: rawptr, tid: typeid, origin := "") {
+	def_alloc := runtime.default_allocator()
 	append(&_settings_tabs, _Settings_Tab{
 		name = name, ptr = ptr, tid = tid, origin = origin,
-		last_json = undo.capture_json(ptr, tid),
+		last_json = undo.capture_json(ptr, tid, def_alloc),
 	})
 	slice.sort_by(_settings_tabs[:], proc(a, b: _Settings_Tab) -> bool {
 		return a.name < b.name
@@ -103,12 +107,38 @@ settings_save_all :: proc() {
 }
 
 settings_shutdown :: proc() {
+	def_alloc := runtime.default_allocator()
 	for &tab in _settings_tabs {
-		delete(tab.last_json)
+		delete(tab.last_json, def_alloc)
+		delete(tab.cached_snap, def_alloc)
+		delete(tab.cached_json, def_alloc)
 	}
 	delete(_settings_tabs)
 	_settings_tabs = nil
 	engine.project_settings_shutdown()
+}
+
+@(private = "file")
+_settings_tab_json :: proc(tab: ^_Settings_Tab) -> []byte {
+	if tab == nil || tab.draw != nil || tab.ptr == nil || tab.tid == nil do return nil
+	cur_snap := undo.capture_json(tab.ptr, tab.tid, context.temp_allocator)
+	if tab.cached_json != nil && cur_snap != nil && slice.equal(cur_snap, tab.cached_snap) {
+		return tab.cached_json
+	}
+	def_alloc := runtime.default_allocator()
+	opts := json.Marshal_Options{spec = .JSON, sort_maps_by_key = true}
+	raw, merr := json.marshal(any{tab.ptr, tab.tid}, opts, def_alloc)
+	if merr != nil do return tab.cached_json
+	delete(tab.cached_json, def_alloc)
+	tab.cached_json = raw
+	delete(tab.cached_snap, def_alloc)
+	if cur_snap != nil {
+		tab.cached_snap = make([]byte, len(cur_snap), def_alloc)
+		copy(tab.cached_snap, cur_snap)
+	} else {
+		tab.cached_snap = nil
+	}
+	return tab.cached_json
 }
 
 @(private = "file")
@@ -127,8 +157,9 @@ _settings_sync_after_write :: proc(tab_name: string) {
 @(private = "file")
 _settings_force_save_and_sync :: proc(tab: ^_Settings_Tab) {
 	if tab == nil || tab.draw != nil do return
-	if cur := undo.capture_json(tab.ptr, tab.tid); cur != nil {
-		delete(tab.last_json)
+	def_alloc := runtime.default_allocator()
+	if cur := undo.capture_json(tab.ptr, tab.tid, def_alloc); cur != nil {
+		delete(tab.last_json, def_alloc)
 		tab.last_json = cur
 	}
 	_settings_sync_after_write(tab.name)
@@ -137,14 +168,15 @@ _settings_force_save_and_sync :: proc(tab: ^_Settings_Tab) {
 @(private = "file")
 _settings_persist :: proc(tab: ^_Settings_Tab) {
 	if tab.draw != nil do return
-	cur := undo.capture_json(tab.ptr, tab.tid)
+	def_alloc := runtime.default_allocator()
+	cur := undo.capture_json(tab.ptr, tab.tid, def_alloc)
 	if cur == nil do return
 	if slice.equal(cur, tab.last_json) {
-		delete(cur)
+		delete(cur, def_alloc)
 		return
 	}
 	engine.project_settings_save(tab.name, tab.ptr, tab.tid)
-	delete(tab.last_json)
+	delete(tab.last_json, def_alloc)
 	tab.last_json = cur
 	_settings_sync_after_write(tab.name)
 }
@@ -238,9 +270,8 @@ _settings_tab_visible :: proc(tab: ^_Settings_Tab, filter: []string, view: Setti
 
 	cur_json: []byte
 	if view == .Modified {
-		cur_json = undo.capture_json(tab.ptr, tab.tid)
+		cur_json = _settings_tab_json(tab)
 	}
-	defer if cur_json != nil do delete(cur_json)
 
 	names := reflect.struct_field_names(tab.tid)
 	types := reflect.struct_field_types(tab.tid)
@@ -283,24 +314,10 @@ _draw_mcp_bridge_card :: proc() {
 	im.Separator()
 
 	active, port := mcp_bridge_status()
-	has_proj := engine.has_active_project()
-	is_ovr   := has_proj && engine.project_settings_has_field_override("MCP", "enabled")
 	is_mod   := !engine.mcp_settings.enabled
 
 	im.PushIDInt(901234)
 	defer im.PopID()
-
-	if has_proj {
-		ovr_col := is_ovr ? p.accent : im.Vec4{0.25, 0.28, 0.34, 0.70}
-		if widgets.small_toggle_button("P##mcp_p", is_ovr, ovr_col, !is_ovr) {
-			_ = engine.project_settings_set_field_override("MCP", "enabled", !is_ovr, &engine.mcp_settings, typeid_of(type_of(engine.mcp_settings)))
-			_settings_force_save_and_sync(mcp_tab)
-		}
-		widgets.tooltip(is_ovr \
-			? "Project Override ACTIVE for MCP setting. Click [P] to inherit Engine Settings." \
-			: "Shared Engine Setting. Click [P] to override MCP for this project only.")
-		im.SameLine(0, 4)
-	}
 
 	im.BeginDisabled(!is_mod)
 	if im.SmallButton(fmt.ctprintf("%s##mcp_rst", icons.ICON_MD_REFRESH)) {
@@ -388,7 +405,7 @@ _draw_settings_tab_fields :: proc(
 ) -> (drawn_fields: int) {
 	if tab == nil do return 0
 	p := thm.palette()
-	has_proj := engine.has_active_project()
+	allow_proj_override := engine.has_active_project() && !engine.project_settings_is_editor_only_tab(tab.name)
 
 	if show_tab_card_header {
 		_, icon := _settings_tab_group_and_icon(tab)
@@ -410,8 +427,7 @@ _draw_settings_tab_fields :: proc(
 		return 1
 	}
 
-	cur_json := undo.capture_json(tab.ptr, tab.tid)
-	defer if cur_json != nil do delete(cur_json)
+	cur_json := _settings_tab_json(tab)
 
 	undo.push_raw_owner(tab.ptr, tab.tid)
 	defer undo.pop_owner()
@@ -454,7 +470,7 @@ _draw_settings_tab_fields :: proc(
 		drawn_fields += 1
 		im.PushIDInt(i32(i))
 
-		if has_proj {
+		if allow_proj_override {
 			ovr_col := is_ovr ? p.accent : im.Vec4{0.25, 0.28, 0.34, 0.70}
 			if widgets.small_toggle_button("P", is_ovr, ovr_col, !is_ovr) {
 				if engine.project_settings_set_field_override(tab.name, fname, !is_ovr, tab.ptr, tab.tid) {
@@ -574,13 +590,13 @@ project_settings_window_draw :: proc() {
 
 	// Draggable pane split.
 	avail := im.GetContentRegionAvail()
-	split_total := avail.x - widgets.SPLITTER_SIZE
+	split_total := max(avail.x - widgets.SPLITTER_SIZE, f32(2.0))
 	MIN_LEFT :: f32(185)
 	MIN_RIGHT :: f32(260)
-	left_w := split_total * _settings_split_ratio
-	if left_w < MIN_LEFT do left_w = MIN_LEFT
-	if left_w > split_total - MIN_RIGHT do left_w = split_total - MIN_RIGHT
-	right_w := split_total - left_w
+	eff_left := min(MIN_LEFT, split_total * 0.45)
+	eff_right := min(MIN_RIGHT, split_total - eff_left)
+	left_w := clamp(split_total * _settings_split_ratio, eff_left, max(eff_left, split_total - eff_right))
+	right_w := max(split_total - left_w, eff_right)
 
 	im.BeginChild("##ps_sections", im.Vec2{left_w, 0}, {.Borders}, {})
 	selected := _settings_selected_tab()
@@ -640,8 +656,8 @@ project_settings_window_draw :: proc() {
 	im.EndChild()
 
 	im.SameLine(0, 0)
-	if widgets.splitter("##ps_split", true, &left_w, &right_w, MIN_LEFT, MIN_RIGHT) {
-		_settings_split_ratio = left_w / split_total
+	if widgets.splitter("##ps_split", true, &left_w, &right_w, eff_left, eff_right) && split_total > 1.0 {
+		_settings_split_ratio = clamp(left_w / split_total, 0.05, 0.95)
 	}
 	im.SameLine(0, 0)
 
@@ -669,7 +685,9 @@ project_settings_window_draw :: proc() {
 			ovr_count := engine.project_settings_tab_override_count(selected.name)
 			im.SeparatorText(fmt.ctprintf("%s %s", icon, selected.name))
 
-			if ovr_count > 0 {
+			if engine.project_settings_is_editor_only_tab(selected.name) {
+				im.TextDisabled("Per-user Editor setting (saved in UserSettings/EngineSettings/, never written to ProjectSettings/)")
+			} else if ovr_count > 0 {
 				widgets.text_coloredf(p.accent, "%s %d Project Override(s) active", icons.ICON_MD_TUNE, ovr_count)
 			} else if engine.has_active_project() {
 				im.TextDisabled("All fields inherited from shared Engine Settings")

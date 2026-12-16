@@ -3,19 +3,25 @@ package inspector
 // A plugin's manifest in the package inspector (docs/Plugins.md, "Plugin
 // manifest"): its description, the plugins it needs and whether each is
 // installed, and the installed plugins that use it. Read from
-// packages/<name>/mh_plugin.json when a package is selected.
+// packages/<name>/haati.plugin when a package is selected.
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import engine "haati:engine"
+import catalog "haati:engine/catalog"
 
 @(private = "file")
-_PACKAGES_DIR :: "packages"
+_MANIFEST :: "haati.plugin"
 
 @(private = "file")
-_MANIFEST :: "mh_plugin.json"
+_packages_dir :: proc() -> string {
+	dir := engine.engine_packages_dir(context.temp_allocator)
+	if dir == "" do return "packages"
+	norm, _ := strings.replace_all(dir, "\\", "/", context.temp_allocator)
+	return norm
+}
 
 Plugin_Dependency :: struct {
 	name:      string,
@@ -68,12 +74,13 @@ plugin_manifest_load :: proc(name: string) -> (v: Plugin_Manifest_View) {
 	if !ok do return
 	v.guid = strings.clone(m.guid)
 	v.description = strings.clone(m.description)
+	pkgs_dir := _packages_dir()
 	deps := make([dynamic]Plugin_Dependency)
 	for d in m.dependencies {
 		compile, tests, content := plugin_dep_kind(name, d)
 		append(&deps, Plugin_Dependency{
 			name      = strings.clone(d),
-			installed = os.exists(strings.join({_PACKAGES_DIR, d}, "/", context.temp_allocator)),
+			installed = os.exists(strings.join({pkgs_dir, d}, "/", context.temp_allocator)),
 			compile   = compile,
 			tests     = tests,
 			content   = content,
@@ -82,7 +89,7 @@ plugin_manifest_load :: proc(name: string) -> (v: Plugin_Manifest_View) {
 	v.dependencies = deps[:]
 
 	needed := make([dynamic]Plugin_Dependency)
-	if handle, err := os.open(_PACKAGES_DIR); err == nil {
+	if handle, err := os.open(pkgs_dir); err == nil {
 		defer os.close(handle)
 		if entries, rerr := os.read_dir(handle, -1, context.temp_allocator); rerr == nil {
 			for e in entries {
@@ -132,9 +139,17 @@ plugin_manifest_free :: proc(v: ^Plugin_Manifest_View) {
 
 @(private = "file")
 _read :: proc(name: string) -> (m: _Manifest, found: bool, ok: bool) {
-	path := strings.join({_PACKAGES_DIR, name, _MANIFEST}, "/", context.temp_allocator)
+	pkgs_dir := _packages_dir()
+	path := strings.join({pkgs_dir, name, _MANIFEST}, "/", context.temp_allocator)
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != nil do return {}, false, false
-	if json.unmarshal(data, &m, allocator = context.temp_allocator) != nil do return {}, true, false
+	kv, pok := catalog.kv_parse_flat(string(data), context.temp_allocator)
+	if !pok do return {}, true, false
+	m = _Manifest{
+		name         = kv["name"] or_else "",
+		guid         = kv["guid"] or_else "",
+		description  = kv["description"] or_else "",
+		dependencies = catalog.kv_split_list(kv["dependencies"] or_else "", context.temp_allocator),
+	}
 	return m, true, true
 }

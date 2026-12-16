@@ -9,15 +9,14 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler3D u_sdf_near;
 layout(set = 0, binding = 1) uniform sampler3D u_sdf_far;
-layout(set = 0, binding = 2) uniform sampler3D u_rad_near;
-layout(set = 0, binding = 3) uniform sampler3D u_rad_far;
 
-layout(std430, set = 0, binding = 4) readonly buffer AliveInBuf   { uint alive_in[]; };
-layout(std430, set = 0, binding = 5) readonly buffer EmittersBuf  { GpuVfxEmitter emitters[]; };
-layout(std430, set = 0, binding = 6) readonly buffer HashCntBuf   { uint hash_counts[]; };
-layout(std430, set = 0, binding = 7) readonly buffer HashSlotsBuf { uint hash_slots[]; };
+layout(std430, set = 0, binding = 2) readonly buffer AliveInBuf     { uint alive_in[]; };
+layout(std430, set = 0, binding = 3) readonly buffer EmittersBuf    { GpuVfxEmitter emitters[]; };
+layout(std430, set = 0, binding = 4) readonly buffer HashCntBuf     { uint hash_counts[]; };
+layout(std430, set = 0, binding = 5) readonly buffer HashSlotsBuf   { uint hash_slots[]; };
+layout(std430, set = 0, binding = 6) readonly buffer ParticlesInBuf { GpuParticle particles_in[]; };
 
-layout(std430, set = 1, binding = 0) buffer ParticlesBuf { GpuParticle particles[]; };
+layout(std430, set = 1, binding = 0) buffer ParticlesOutBuf { GpuParticle particles_out[]; };
 layout(std430, set = 1, binding = 1) buffer CountersBuf  { GpuVfxCounters ctr; };
 layout(std430, set = 1, binding = 2) buffer AliveOutBuf  { uint alive_out[]; };
 layout(std430, set = 1, binding = 3) buffer DeadStackBuf { uint dead_stack[]; };
@@ -40,6 +39,7 @@ shared uint wg_alive;
 shared uint wg_s_add;
 shared uint wg_s_alpha;
 shared uint wg_smoke;
+shared uint wg_liquid;
 shared uint wg_p2p;
 shared uint wg_coll;
 
@@ -47,9 +47,18 @@ shared uint base_alive;
 shared uint base_s_add;
 shared uint base_s_alpha;
 shared uint base_smoke;
+shared uint base_liquid;
 
-void kill_particle(uint p_idx) {
-    particles[p_idx].pos_age.w = -1.0;
+void kill_particle(uint p_idx, uint meta, uint rot_slot) {
+    if (vfx_meta_render_mode(meta) == VFX_RENDER_RIBBON) {
+        uint r_slot = rot_slot;
+        if (r_slot < VFX_MAX_RIBBONS) {
+            if (atomicCompSwap(ctr.ribbon_owner[r_slot], p_idx, 0xFFFFFFFFu) == p_idx) {
+                ctr.ribbon_len[r_slot] = 0u;
+            }
+        }
+    }
+    particles_out[p_idx].pos_age.w = -1.0;
     int top = atomicAdd(ctr.dead_count, 1);
     if (top >= 0 && uint(top) < uint(dt_time.w)) {
         dead_stack[uint(top)] = p_idx;
@@ -62,6 +71,7 @@ void main() {
         wg_s_add   = 0u;
         wg_s_alpha = 0u;
         wg_smoke   = 0u;
+        wg_liquid  = 0u;
         wg_p2p     = 0u;
         wg_coll    = 0u;
     }
@@ -82,25 +92,25 @@ void main() {
         p_idx = alive_in[thread_i];
         if (p_idx >= max_p) break;
 
-        GpuParticle p = particles[p_idx];
+        GpuParticle p = particles_in[p_idx];
         float age = p.pos_age.w;
         float max_life = p.vel_life.w;
         if (age < 0.0 || max_life <= 0.0) break;
 
+        uint meta = p.meta;
         float dt = clamp(dt_time.x, 0.0, 0.05);
         age += dt;
         if (age >= max_life) {
-            kill_particle(p_idx);
+            kill_particle(p_idx, meta, p.rot_slot);
             break;
         }
 
-        uint meta = floatBitsToUint(p.aux.w);
         uint e_idx = min(vfx_meta_emitter(meta), VFX_MAX_EMITTERS - 1u);
         GpuVfxEmitter em = emitters[e_idx];
 
         vec3 pos = p.pos_age.xyz;
         vec3 vel = p.vel_life.xyz;
-        float heat = p.aux.z;
+        float heat = p.heat;
         float life_frac = clamp(age / max_life, 0.0, 1.0);
 
         // 1. Gravity, Wind, Curl Noise Turbulence & Attractor
@@ -136,12 +146,17 @@ void main() {
 
             uint nbr_count = 0u;
             uint pair_checks = 0u;
-            vec3 scaled = pos * dt_time.z - 0.5;
-            ivec3 base_c = ivec3(floor(scaled));
+            // Exact coverage: 2x2x2 shifted lookup guarantees 100% coverage for `nbr_r <= 0.5 * cell_size`;
+            // 3x3x3 centered lookup guarantees 100% coverage up to `nbr_r <= cell_size` (1.15m covers all presets).
+            bool use_3x3x3 = (nbr_r * dt_time.z) > 0.5;
+            ivec3 base_c = use_3x3x3
+                ? (ivec3(floor(pos * dt_time.z)) - ivec3(1))
+                : ivec3(floor(pos * dt_time.z - 0.5));
+            int n_span = use_3x3x3 ? 2 : 1;
 
-            for (int dz = 0; dz <= 1 && nbr_count < max_nbr; ++dz) {
-                for (int dy = 0; dy <= 1 && nbr_count < max_nbr; ++dy) {
-                    for (int dx = 0; dx <= 1 && nbr_count < max_nbr; ++dx) {
+            for (int dz = 0; dz <= n_span && nbr_count < max_nbr; ++dz) {
+                for (int dy = 0; dy <= n_span && nbr_count < max_nbr; ++dy) {
+                    for (int dx = 0; dx <= n_span && nbr_count < max_nbr; ++dx) {
                         uint bucket = vfx_spatial_cell_hash(base_c + ivec3(dx, dy, dz));
                         uint cnt = hash_counts[bucket];
                         if (cnt == 0u) continue;
@@ -149,11 +164,11 @@ void main() {
                         uint base_slot = bucket * VFX_HASH_SLOTS;
                         for (uint s = 0u; s < cnt && nbr_count < max_nbr; ++s) {
                             uint j = hash_slots[base_slot + s];
-                            if (j == p_idx) continue;
+                            if (j == p_idx || j >= max_p) continue;
                             pair_checks++;
 
-                            // Narrow fetch: position first (skips reading vel/col/aux for distant slots)
-                            vec3 q_pos = particles[j].pos_age.xyz;
+                            // Read-only ping-pong `particles_in`: zero read/write data race across workgroups!
+                            vec3 q_pos = particles_in[j].pos_age.xyz;
                             vec3 diff = pos - q_pos;
                             float d2 = dot(diff, diff);
                             if (d2 >= nbr_r2 || d2 < 1e-6) continue;
@@ -163,22 +178,23 @@ void main() {
                             nbr_count++;
 
                             if (p2p_mode == VFX_P2P_BOIDS) {
-                                vec3 q_vel = particles[j].vel_life.xyz;
+                                vec3 q_vel = particles_in[j].vel_life.xyz;
                                 sep_sum += (diff / d) * w;
                                 align_sum += q_vel;
                                 coh_sum += q_pos;
                             } else if (p2p_mode == VFX_P2P_FLUID) {
-                                vec3 q_vel = particles[j].vel_life.xyz;
+                                vec3 q_vel = particles_in[j].vel_life.xyz;
                                 fluid_f += (diff / d) * (w * w);
                                 align_sum += (q_vel - vel) * w;
+                                coh_sum += q_pos;
                             } else if (p2p_mode == VFX_P2P_HEAT_SMOKE) {
-                                float q_heat = particles[j].aux.z;
+                                float q_heat = particles_in[j].heat;
                                 if (q_heat > heat) {
                                     heat_in += (q_heat - heat) * w;
                                 }
                                 fluid_f += (diff / d) * (w * 0.25);
                             } else if (p2p_mode == VFX_P2P_CHAIN) {
-                                float score = particles[j].aux.z + w;
+                                float score = particles_in[j].heat + w;
                                 if (score > best_chain_score && d > 0.05) {
                                     best_chain_score = score;
                                     best_chain = (q_pos - pos) / d;
@@ -201,7 +217,8 @@ void main() {
                                + ((coh_sum * inv_n) - pos) * em.p2p_extra.x;
                     vel += steer * dt;
                 } else if (p2p_mode == VFX_P2P_FLUID) {
-                    vel += (fluid_f * em.p2p_params.z + align_sum * em.p2p_params.w) * dt;
+                    vec3 coh_f = ((coh_sum * inv_n) - pos) * em.p2p_extra.x;
+                    vel += (fluid_f * em.p2p_params.z + align_sum * em.p2p_params.w + coh_f) * dt;
                 } else if (p2p_mode == VFX_P2P_HEAT_SMOKE) {
                     heat = clamp(heat + heat_in * em.p2p_params.w * dt, 0.0, 5.0);
                     vel.y += heat * em.p2p_extra.x * dt;
@@ -246,7 +263,8 @@ void main() {
                     uint c_idx = atomicAdd(ctr.contact_count, 1u);
                     if (c_idx < min(flags.y, VFX_MAX_CONTACTS)) {
                         contacts[c_idx].pos_speed   = vec4(next_pos, impact_speed);
-                        contacts[c_idx].normal_meta = vec4(n, uintBitsToFloat(e_idx));
+                        contacts[c_idx].normal      = n;
+                        contacts[c_idx].emitter_idx = e_idx;
                     }
                 }
 
@@ -257,7 +275,8 @@ void main() {
                     if (s_idx < min(flags.z, VFX_MAX_SPAWN_REQS)) {
                         vec3 refl = reflect(vel / max(impact_speed, 1e-4), n);
                         sub_reqs[s_idx].pos_speed    = vec4(next_pos + n * 0.03, impact_speed * 0.55);
-                        sub_reqs[s_idx].dir_count    = vec4(normalize(mix(n, refl, 0.65)), uintBitsToFloat(min(sub_cnt, 64u)));
+                        sub_reqs[s_idx].dir          = normalize(mix(n, refl, 0.65));
+                        sub_reqs[s_idx].count        = min(sub_cnt, 64u);
                         sub_reqs[s_idx].col_override = vec4(0.0, 0.0, 0.0, -1.0);
                         sub_reqs[s_idx].meta         = uvec4(uint(sub_idx), p_idx ^ flags.x, floatBitsToUint(heat * 0.8), 1u);
                     }
@@ -266,30 +285,35 @@ void main() {
                 meta = vfx_meta_with_bounces(meta, min(bounces + 1u, 250u));
 
                 if (sdf_mode == VFX_SDF_KILL) {
-                    kill_particle(p_idx);
+                    kill_particle(p_idx, meta, p.rot_slot);
                     killed_by_sdf = true;
                 } else if (sdf_mode == VFX_SDF_STICK) {
                     vel = vec3(0.0);
                 } else if (sdf_mode == VFX_SDF_SLIDE) {
                     float vn = dot(vel, n);
                     if (vn < 0.0) vel -= n * vn;
-                    vel *= max(1.0 - em.physics.w, 0.0);
+                    // Frame-rate-independent continuous surface sliding friction
+                    vel *= exp(-max(em.physics.w, 0.0) * 12.0 * dt);
                 } else {
                     float vn = dot(vel, n);
                     if (vn < 0.0) {
                         vec3 vt = vel - n * vn;
-                        vel = vt * max(1.0 - em.physics.w, 0.0) - n * (vn * clamp(em.physics.z, 0.0, 1.2));
+                        vel = vt * max(1.0 - em.physics.w, 0.0) - n * (vn * clamp(em.physics.z, 0.0, 1.0));
                     }
                 }
             }
         }
         if (killed_by_sdf) break;
 
-        // 4. Visual interpolation & write back
+        // 4. Visual interpolation & write back to ping-pong `particles_out`
+        uint render_mode = vfx_meta_render_mode(meta);
+        uint blend_mode  = vfx_meta_blend_mode(meta);
         float cur_size = mix(em.size_rot.x, em.size_rot.y, life_frac);
-        float cur_rot  = p.aux.y + em.size_rot.w * dt;
+        uint cur_rot_slot = (render_mode == VFX_RENDER_RIBBON)
+            ? p.rot_slot
+            : floatBitsToUint(uintBitsToFloat(p.rot_slot) + em.size_rot.w * dt);
         vec4 cur_col   = mix(em.color_start, em.color_end, life_frac);
-        if (heat > 0.15) {
+        if (heat > 0.15 && render_mode != VFX_RENDER_DROPLET && render_mode != VFX_RENDER_FLAME) {
             vec3 fire_glow = vec3(2.8, 0.95, 0.25) * clamp((heat - 0.15) * 0.8, 0.0, 1.5);
             cur_col.rgb = mix(cur_col.rgb, cur_col.rgb + fire_glow, 0.65);
         }
@@ -297,39 +321,44 @@ void main() {
         p.pos_age  = vec4(next_pos, age);
         p.vel_life = vec4(vel, max_life);
         p.col      = cur_col;
-        p.aux      = vec4(cur_size, cur_rot, heat, uintBitsToFloat(meta));
-        particles[p_idx] = p;
+        p.size     = cur_size;
+        p.rot_slot = cur_rot_slot;
+        p.heat     = heat;
+        p.meta     = meta;
+        particles_out[p_idx] = p;
 
         survived = true;
         local_alive_off = atomicAdd(wg_alive, 1u);
 
-        uint render_mode = vfx_meta_render_mode(meta);
-        uint blend_mode  = vfx_meta_blend_mode(meta);
-
         if (render_mode == VFX_RENDER_RIBBON) {
-            uint r_slot = p_idx % VFX_MAX_RIBBONS;
-            uint prev_len = ctr.ribbon_len[r_slot];
-            uint head = (prev_len == 0u) ? 0u : ((ctr.ribbon_head[r_slot] + 1u) % VFX_RIBBON_HISTORY);
-            ctr.ribbon_head[r_slot] = head;
-            GpuVfxRibbonNode node;
-            node.pos_width = vec4(next_pos, max(cur_size * 0.5, 0.02));
-            node.col_age   = vec4(cur_col.rgb * cur_col.a, dt_time.y);
-            ribbon_nodes[r_slot * VFX_RIBBON_HISTORY + head] = node;
+            uint r_slot = cur_rot_slot;
+            if (r_slot < VFX_MAX_RIBBONS && ctr.ribbon_owner[r_slot] == p_idx) {
+                uint prev_len = ctr.ribbon_len[r_slot];
+                uint head = (prev_len == 0u) ? 0u : ((ctr.ribbon_head[r_slot] + 1u) % VFX_RIBBON_HISTORY);
+                ctr.ribbon_head[r_slot] = head;
+                GpuVfxRibbonNode node;
+                node.pos_width = vec4(next_pos, max(cur_size * 0.5, 0.02));
+                node.col_age   = vec4(cur_col.rgb, clamp(cur_col.a, 0.0, 1.0));
+                ribbon_nodes[r_slot * VFX_RIBBON_HISTORY + head] = node;
 
-            if (prev_len < VFX_RIBBON_HISTORY) {
-                ctr.ribbon_len[r_slot] = prev_len + 1u;
+                if (prev_len < VFX_RIBBON_HISTORY) {
+                    ctr.ribbon_len[r_slot] = prev_len + 1u;
+                }
+                if (blend_mode == VFX_BLEND_ALPHA) {
+                    uint ri = atomicAdd(ctr.ribbon_alpha_count, 1u);
+                    if (ri < VFX_MAX_RIBBONS) ctr.ribbon_alpha_list[ri] = r_slot;
+                } else {
+                    uint ri = atomicAdd(ctr.ribbon_add_count, 1u);
+                    if (ri < VFX_MAX_RIBBONS) ctr.ribbon_add_list[ri] = r_slot;
+                }
             }
-            if (blend_mode == VFX_BLEND_ALPHA) {
-                uint ri = atomicAdd(ctr.ribbon_alpha_count, 1u);
-                if (ri < VFX_MAX_RIBBONS) ctr.ribbon_alpha_list[ri] = r_slot;
-            } else {
-                uint ri = atomicAdd(ctr.ribbon_add_count, 1u);
-                if (ri < VFX_MAX_RIBBONS) ctr.ribbon_add_list[ri] = r_slot;
-            }
-        } else if (render_mode == VFX_RENDER_SMOKE) {
+        } else if (render_mode == VFX_RENDER_LIQUID) {
+            draw_kind = 4u;
+            local_draw_off = atomicAdd(wg_liquid, 1u);
+        } else if (render_mode == VFX_RENDER_SMOKE || render_mode == VFX_RENDER_FLAME) {
             draw_kind = 3u;
             local_draw_off = atomicAdd(wg_smoke, 1u);
-        } else if (blend_mode == VFX_BLEND_ALPHA) {
+        } else if (render_mode == VFX_RENDER_DROPLET || blend_mode == VFX_BLEND_ALPHA) {
             draw_kind = 2u;
             local_draw_off = atomicAdd(wg_s_alpha, 1u);
         } else {
@@ -345,6 +374,7 @@ void main() {
         base_s_add   = wg_s_add   > 0u ? atomicAdd(ctr.draw_sprite_add, wg_s_add)  : 0u;
         base_s_alpha = wg_s_alpha > 0u ? atomicAdd(ctr.draw_sprite_alpha, wg_s_alpha) : 0u;
         base_smoke   = wg_smoke   > 0u ? atomicAdd(ctr.draw_smoke_alpha, wg_smoke) : 0u;
+        base_liquid  = wg_liquid  > 0u ? atomicAdd(ctr.draw_liquid, wg_liquid) : 0u;
         if (wg_p2p  > 0u) atomicAdd(ctr.telemetry_p2p_pairs, wg_p2p);
         if (wg_coll > 0u) atomicAdd(ctr.telemetry_collisions, wg_coll);
     }
@@ -364,6 +394,9 @@ void main() {
         } else if (draw_kind == 3u) {
             uint d = base_smoke + local_draw_off;
             if (d < max_p) draw_lists[2u * max_p + d] = p_idx;
+        } else if (draw_kind == 4u) {
+            uint d = base_liquid + local_draw_off;
+            if (d < max_p) draw_lists[3u * max_p + d] = p_idx;
         }
     }
 }

@@ -1,6 +1,5 @@
 package engine
 
-import "core:encoding/json"
 import "core:math/rand"
 
 // A component record whose "__type" guid has no registered component in this
@@ -8,9 +7,9 @@ import "core:math/rand"
 // — Unity's missing-script behavior; a binary
 // with the package installed reads the record back intact.
 Unknown_Component :: struct {
-	owner_lid: Local_ID,   // serialized transform that carried the record
-	local_id:  Local_ID,   // the record's own base.local_id
-	value:     json.Value, // cloned record, re-emitted on save
+	owner_lid: Local_ID,  // serialized transform that carried the record
+	local_id:  Local_ID,  // the record's own base.local_id
+	tlv:       Scene_TLV, // cloned binary TLV record, re-emitted verbatim on save
 }
 
 // Scene domain classification: separates 3D world scenes (Scene3D) from
@@ -89,27 +88,35 @@ scene_is_2d :: proc(s: ^Scene) -> bool {
 
 scene_destroy :: proc(s: ^Scene) {
 	if s == nil do return
-	if s.root.handle != {} {
-		transform_destroy(Transform_Handle(s.root.handle))
+	// Always destroy transforms in `s.world` (falling back to ctx_world), never in an
+	// unrelated active world (e.g. destroying a preview/thumbnail scene while live world is bound).
+	uc := ctx_get()
+	prev_world := uc != nil ? uc.world : nil
+	target_world := s.world != nil ? s.world : prev_world
+	if uc != nil && target_world != nil && uc.world != target_world {
+		uc.world = target_world
 	}
-	// Ownership sweep: destroy every transform still tagged with this scene.
-	// The root destroy covers the normal case — stragglers exist when the
-	// root Ref was cleared or content got detached, and leaving them puts
-	// live objects in the world under a soon-dangling scene pointer: they
-	// keep rendering while no hierarchy lists them, and the next scene
-	// reusing this allocation adopts them (a reopened scene showed twice).
-	w := ctx_world()
-	strays := make([dynamic]Handle, context.temp_allocator)
-	it := pool_iterator(&w.transforms)
-	for t, h in pool_next(&it) {
-		if t.scene != s do continue
-		h := h
-		h.type_key = .Transform
-		append(&strays, h)
+	defer if uc != nil {
+		uc.world = prev_world
 	}
-	for h in strays {
-		// A parent's destroy recurses into children — validate per entry.
-		if pool_valid(&w.transforms, h) do transform_destroy(Transform_Handle(h))
+
+	if target_world != nil {
+		if s.root.handle != {} && pool_valid(&target_world.transforms, s.root.handle) {
+			transform_destroy(Transform_Handle(s.root.handle))
+		}
+		// Ownership sweep: destroy every transform still tagged with this scene.
+		strays := make([dynamic]Handle, context.temp_allocator)
+		it := pool_iterator(&target_world.transforms)
+		for t, h in pool_next(&it) {
+			if t.scene != s do continue
+			h := h
+			h.type_key = .Transform
+			append(&strays, h)
+		}
+		for h in strays {
+			// A parent's destroy recurses into children — validate per entry.
+			if pool_valid(&target_world.transforms, h) do transform_destroy(Transform_Handle(h))
+		}
 	}
 	delete(s.path)
 	for &ns in s.nested_scenes {
@@ -118,7 +125,7 @@ scene_destroy :: proc(s: ^Scene) {
 	}
 	delete(s.nested_scenes)
 	for &uc in s.unknown_components {
-		json.destroy_value(uc.value)
+		delete(uc.tlv)
 	}
 	delete(s.unknown_components)
 	node_clear_locks_for_scene(s)
@@ -140,7 +147,7 @@ transform_remove_unknown_comp :: proc(tH: Transform_Handle, comp_local_id: Local
 	found := false
 	for &uc, i in s.unknown_components {
 		if uc.owner_lid != t.local_id || uc.local_id != comp_local_id do continue
-		json.destroy_value(uc.value)
+		delete(uc.tlv)
 		ordered_remove(&s.unknown_components, i)
 		found = true
 		break
@@ -158,16 +165,17 @@ transform_remove_unknown_comp :: proc(tH: Transform_Handle, comp_local_id: Local
 }
 
 // Undo of transform_remove_unknown_comp: re-stashes the record (cloning
-// `value` — caller keeps ownership) and re-inserts the components entry at
-// its old list index (append when out of range).
-transform_restore_unknown_comp :: proc(tH: Transform_Handle, comp_local_id: Local_ID, value: json.Value, list_index: int) {
+// `payload` — caller keeps ownership; accepts binary TLV or legacy JSON) and
+// re-inserts the components entry at its old list index (append when out of range).
+transform_restore_unknown_comp :: proc(tH: Transform_Handle, comp_local_id: Local_ID, payload: []u8, list_index: int) {
 	w := ctx_world()
 	t := pool_get(&w.transforms, Handle(tH))
-	if t == nil || t.scene == nil do return
+	if t == nil || t.scene == nil || !tlv_validate_full(payload) do return
+	cloned := tlv_clone(payload)
 	append(&t.scene.unknown_components, Unknown_Component{
 		owner_lid = t.local_id,
 		local_id  = comp_local_id,
-		value     = json.clone_value(value),
+		tlv       = cloned,
 	})
 	idx := list_index
 	if idx < 0 || idx > len(t.components) do idx = len(t.components)

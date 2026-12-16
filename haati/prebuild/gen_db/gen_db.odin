@@ -42,12 +42,15 @@ package gen_db
 // `get_comps(w, Foo_GenComp)` in the generator (or in ANY other module's
 // generator). No private store, no setup proc, no capacity - a map just grows.
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:time"
 import "core:slice"
 import "core:strings"
+import "core:sys/info"
+import "core:thread"
 import "core:odin/ast"
 import "../gen_core"
 
@@ -57,8 +60,8 @@ Entity :: distinct int
 
 // Comps(T) is a component store. `rows` holds the components densely (in entity
 // order) for whole-collection walks; `of` maps an Entity to its row so a component
-// can be looked up or tested for presence. Adding never fails and never
-// relocates existing rows, so a provider may add to entities it is iterating.
+// can be looked up or tested for presence. Note: `rows` is a standard `[dynamic]T`,
+// so calling `add_component` can reallocate `rows` and invalidate prior `^T` pointers.
 Comps :: struct($T: typeid) {
 	rows: [dynamic]T,
 	ents: [dynamic]Entity, // ents[i] is the Entity owning rows[i]
@@ -92,6 +95,12 @@ DeclInfo :: struct {
 GeneratedFile :: struct {
 	path:     string,
 	contents: string,
+}
+
+// StaleFile marks a generated file path for removal in PostProcess if no
+// generator emitted fresh output for that path in the same run.
+StaleFile :: struct {
+	path: string,
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -294,6 +303,7 @@ matched :: proc(w: ^World, m: ^Matcher) -> []Entity {
 
 	smallest := 0
 	for c, i in m.all {
+		if c.data == nil do return m.result[:]
 		if c.len(c.data) < m.all[smallest].len(m.all[smallest].data) {
 			smallest = i
 		}
@@ -307,12 +317,12 @@ matched :: proc(w: ^World, m: ^Matcher) -> []Entity {
 			if !c.has(c.data, e) do continue outer
 		}
 		for c in m.none {
-			if c.has(c.data, e) do continue outer
+			if c.data != nil && c.has(c.data, e) do continue outer
 		}
 		if len(m.any) > 0 {
 			found := false
 			for c in m.any {
-				if c.has(c.data, e) { found = true; break }
+				if c.data != nil && c.has(c.data, e) { found = true; break }
 			}
 			if !found do continue outer
 		}
@@ -342,15 +352,19 @@ System :: struct {
 }
 
 // Systems are registered from module @(init) procs, which must be contextless.
-// A fixed-capacity backing array keeps registration allocation-free. Modules no
-// longer need a setup proc: a component store is created lazily by the first
-// gen_db.get_or_create_comps(w, T) call, so there is nothing to initialize up front.
-@(private) _MAX :: 64
+// A generous fixed-capacity backing array keeps registration allocation-free,
+// while tracking overflow so `run_all` fails loudly instead of panicking or corrupting memory.
+@(private) _MAX :: 256
 @(private) _systems: [_MAX]System
 @(private) _system_count: int
+@(private) _system_overflow: int
 @(private) _packages: []string
 
 register :: proc "contextless" (sys: System) {
+	if _system_count >= _MAX {
+		_system_overflow += 1
+		return
+	}
 	_systems[_system_count] = sys
 	_system_count += 1
 }
@@ -370,15 +384,48 @@ post_processor :: proc "contextless" (name: string, run: Runner, order := 0) { r
 @(private) _world: ^World
 get_comps_DeclInfo :: proc() -> ^Comps(DeclInfo) { return get_comps(_world, DeclInfo) }
 
-// emit records an output file for the PostProcess writer. `contents` is cloned
-// so callers may safely destroy their string builder after emitting. The
-// GeneratedFile comps is just another registry component.
-emit :: proc(w: ^World, path: string, contents: string) -> bool {
+// scanned_packages returns the list of package directories passed to run_all.
+scanned_packages :: proc() -> []string { return _packages }
+
+// remove_stale marks `path` for removal during PostProcess unless emitted in this run.
+remove_stale :: proc(w: ^World, path: string) {
+	stale := get_or_create_comps(w, StaleFile)
+	for &existing in stale.rows[:comps_len(stale)] {
+		if existing.path == path do return
+	}
 	e := Entity(w.entity_count)
 	w.entity_count += 1
-	f, _ := add_component(get_or_create_comps(w, GeneratedFile), e)
-	f^ = GeneratedFile{path = path, contents = strings.clone(contents)}
+	s, _ := add_component(stale, e)
+	s^ = StaleFile{path = strings.clone(path)}
+}
+
+// emit records an output file for the PostProcess writer. Both `path` and
+// `contents` are cloned so callers may safely free/reset temp strings and
+// string builders after emitting. Duplicate paths in the same run warn and
+// overwrite the previous entry instead of emitting duplicate file records.
+emit :: proc(w: ^World, path: string, contents: string) -> bool {
+	files := get_or_create_comps(w, GeneratedFile)
+	for &existing in files.rows[:comps_len(files)] {
+		if existing.path == path {
+			fmt.eprintfln("gen_db: warning: duplicate generated file emitted for %q (replacing earlier output)", path)
+			delete(existing.contents)
+			existing.contents = strings.clone(contents)
+			return true
+		}
+	}
+	e := Entity(w.entity_count)
+	w.entity_count += 1
+	f, _ := add_component(files, e)
+	f^ = GeneratedFile{path = strings.clone(path), contents = strings.clone(contents)}
 	return true
+}
+
+@(private = "file")
+_has_system :: proc(name: string) -> bool {
+	for i in 0 ..< _system_count {
+		if _systems[i].name == name do return true
+	}
+	return false
 }
 
 // run_all executes the full pipeline over `packages`:
@@ -394,11 +441,21 @@ run_all :: proc(packages: []string) -> bool {
 	_packages = packages
 	defer _world = nil
 
-	// Always-present built-in systems, registered like any module's. The scan
-	// runs at the LAST PreProcess tier (order +1) so any real pre-processor runs
-	// before declarations exist.
-	pre_processor("gen_db/scan", _scan, order = +1)
-	post_processor("gen_db/write", _write_generated_files)
+	// Always-present built-in systems, registered once even if run_all is called
+	// multiple times in the same process (e.g. from tests). The scan runs at the
+	// LAST PreProcess tier (order +1) so any real pre-processor runs before
+	// declarations exist.
+	if !_has_system("gen_db/scan") {
+		pre_processor("gen_db/scan", _scan, order = +1)
+	}
+	if !_has_system("gen_db/write") {
+		post_processor("gen_db/write", _write_generated_files)
+	}
+
+	if _system_overflow > 0 {
+		fmt.eprintfln("gen_db: registered %d systems exceeding _MAX=%d; raise _MAX in gen_db.odin", _system_count + _system_overflow, _MAX)
+		return false
+	}
 
 	systems := _systems[:_system_count]
 	slice.sort_by(systems, proc(a, b: System) -> bool {
@@ -447,17 +504,91 @@ _run_stage :: proc(w: ^World, systems: []System, stage: Stage) -> bool {
 	return true
 }
 
-// _scan parses every package once and creates one DeclInfo entity per top-level
+@(private = "file")
+_Scan_Result :: struct {
+	pkg: ^ast.Package,
+	ok:  bool,
+}
+
+@(private = "file")
+_Scan_Pool_Ctx :: struct {
+	packages:  []string,
+	results:   []_Scan_Result,
+	next_idx:  int,
+	allocator: runtime.Allocator,
+}
+
+@(private = "file")
+_scan_worker :: proc(ctx: ^_Scan_Pool_Ctx) {
+	context.allocator = ctx.allocator
+	for {
+		idx := intrinsics.atomic_add(&ctx.next_idx, 1)
+		if idx >= len(ctx.packages) do break
+		pkg, ok := gen_core.ParsePackage(ctx.packages[idx])
+		ctx.results[idx] = _Scan_Result{pkg = pkg, ok = ok}
+	}
+}
+
+// _scan parses every package once (in parallel across CPU cores when using the
+// thread-safe default heap allocator) and creates one DeclInfo entity per top-level
 // declaration. Files are walked in sorted path order so entity creation order -
 // and thus every generator's tie-breaking - is reproducible.
 @(private)
 _scan :: proc(w: ^World) -> bool {
-	for pkg_path in _packages {
-		pkg, ok := gen_core.ParsePackage(pkg_path)
-		if !ok do return false
+	if len(_packages) == 0 do return true
 
-		file_paths: [dynamic]string
-		defer delete(file_paths)
+	parsed := make([]_Scan_Result, len(_packages))
+	defer delete(parsed)
+
+	// Only fan out across OS threads when running with the thread-safe default heap
+	// allocator (tests may install single-threaded scratch/arena allocators).
+	use_parallel := len(_packages) >= 4 && context.allocator.procedure == runtime.default_allocator().procedure
+	if use_parallel {
+		_, logical, ok_cpu := info.cpu_core_count()
+		n_workers := clamp(logical if (ok_cpu && logical > 0) else 4, 1, min(len(_packages), 8))
+		if n_workers > 1 {
+			pool_ctx := _Scan_Pool_Ctx{
+				packages  = _packages,
+				results   = parsed,
+				next_idx  = 0,
+				allocator = context.allocator,
+			}
+			threads := make([]^thread.Thread, n_workers)
+			defer delete(threads)
+			started := 0
+			for _ in 0 ..< n_workers {
+				t := thread.create_and_start_with_poly_data(&pool_ctx, _scan_worker)
+				if t != nil {
+					threads[started] = t
+					started += 1
+				}
+			}
+			// Main thread helps drain remaining work while workers run.
+			_scan_worker(&pool_ctx)
+			for i in 0 ..< started {
+				thread.join(threads[i])
+				thread.destroy(threads[i])
+			}
+		} else {
+			use_parallel = false
+		}
+	}
+	if !use_parallel {
+		for pkg_path, idx in _packages {
+			pkg, ok := gen_core.ParsePackage(pkg_path)
+			parsed[idx] = _Scan_Result{pkg = pkg, ok = ok}
+		}
+	}
+
+	decls_store := get_or_create_comps(w, DeclInfo)
+	file_paths := make([dynamic]string, 0, 32)
+	defer delete(file_paths)
+	for pkg_path, idx in _packages {
+		res := parsed[idx]
+		if !res.ok || res.pkg == nil do return false
+		pkg := res.pkg
+
+		clear(&file_paths)
 		for file_path in pkg.files do append(&file_paths, file_path)
 		slice.sort(file_paths[:])
 
@@ -476,8 +607,8 @@ _scan :: proc(w: ^World) -> bool {
 
 				e := Entity(w.entity_count)
 				w.entity_count += 1
-				info, _ := add_component(get_or_create_comps(w, DeclInfo), e)
-				info^ = DeclInfo{
+				info_comp, _ := add_component(decls_store, e)
+				info_comp^ = DeclInfo{
 					name      = name,
 					file_path = file_path,
 					pkg_path  = pkg_path,
@@ -494,9 +625,23 @@ _scan :: proc(w: ^World) -> bool {
 @(private)
 _write_generated_files :: proc(w: ^World) -> bool {
 	files := get_comps(w, GeneratedFile)
-	if files == nil do return true
-	for &f in files.rows[:comps_len(files)] {
-		if !gen_core.WriteGeneratedFile(f.path, f.contents) do return false
+	if files != nil {
+		for &f in files.rows[:comps_len(files)] {
+			if !gen_core.WriteGeneratedFile(f.path, f.contents) do return false
+		}
+	}
+	if stale := get_comps(w, StaleFile); stale != nil {
+		for &s in stale.rows[:comps_len(stale)] {
+			emitted := false
+			if files != nil {
+				for &f in files.rows[:comps_len(files)] {
+					if f.path == s.path { emitted = true; break }
+				}
+			}
+			if !emitted {
+				gen_core.RemoveStaleFile(s.path)
+			}
+		}
 	}
 	return true
 }

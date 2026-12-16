@@ -23,6 +23,12 @@ foreign user32 {
 
 @(private = "file")
 _dark_bg_brush: win.HBRUSH
+@(private = "file")
+_dark_bg_hwnd: win.HWND
+@(private = "file")
+_prev_bg_brush: uintptr
+@(private = "file")
+_has_prev_bg_brush: bool
 
 _apply_native_dark_window_chrome :: proc(w: ^sdl.Window) {
 	if w == nil do return
@@ -44,13 +50,24 @@ _apply_native_dark_window_chrome :: proc(w: ^sdl.Window) {
 		_dark_bg_brush = win.CreateSolidBrush(0x001A1614)
 	}
 	if _dark_bg_brush != nil {
-		_ = SetClassLongPtrW(hwnd, -10, uintptr(_dark_bg_brush))
+		prev := SetClassLongPtrW(hwnd, -10, uintptr(_dark_bg_brush))
+		if !_has_prev_bg_brush {
+			_prev_bg_brush = prev
+			_has_prev_bg_brush = true
+		}
+		_dark_bg_hwnd = hwnd
 	}
 }
 
 _cleanup_native_dark_window_chrome :: proc() {
 	if _dark_bg_brush != nil {
+		if _has_prev_bg_brush && _dark_bg_hwnd != nil && win.IsWindow(_dark_bg_hwnd) {
+			_ = SetClassLongPtrW(_dark_bg_hwnd, -10, _prev_bg_brush)
+		}
 		_ = win.DeleteObject(win.HGDIOBJ(_dark_bg_brush))
 		_dark_bg_brush = nil
+		_dark_bg_hwnd = nil
+		_prev_bg_brush = 0
+		_has_prev_bg_brush = false
 	}
 }

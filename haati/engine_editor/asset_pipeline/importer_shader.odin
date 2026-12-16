@@ -14,6 +14,7 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "haati:engine"
 import "haati:engine/log"
 
@@ -61,6 +62,7 @@ _write_fallback_shader_artifact :: proc(source_path: string, artifact_path: stri
 		block_size          = 0,
 		property_count      = 0,
 		texture_count       = 0,
+		flags               = engine.SHADER_ARTIFACT_FLAG_WRITES_ALBEDO,
 	}
 	copy(header.magic[:], engine.SHADER_ARTIFACT_MAGIC)
 
@@ -70,7 +72,7 @@ _write_fallback_shader_artifact :: proc(source_path: string, artifact_path: stri
 	append(&blob, ..spv)
 	append(&blob, ..msl)
 
-	if write_err := os.write_entire_file(artifact_path, blob[:]); write_err != nil {
+	if !engine.os_write_file_atomic(artifact_path, blob[:]) {
 		log.errorf("[Pipeline] Failed to write fallback shader artifact: %s", artifact_path)
 		return false
 	}
@@ -94,9 +96,11 @@ _import_shader :: proc(source_path: string, artifact_path: string, settings: raw
 		return _write_fallback_shader_artifact(source_path, artifact_path)
 	}
 
-	tmp_spv := strings.concatenate({artifact_path, ".spv.tmp"}, context.temp_allocator)
-	tmp_msl := strings.concatenate({artifact_path, ".msl.tmp"}, context.temp_allocator)
-	tmp_json := strings.concatenate({artifact_path, ".json.tmp"}, context.temp_allocator)
+	seq := sync.atomic_add(&_shader_tool_seq, 1)
+	pid := os.get_pid()
+	tmp_spv  := fmt.tprintf("%s.%d.%d.spv.tmp", artifact_path, pid, seq)
+	tmp_msl  := fmt.tprintf("%s.%d.%d.msl.tmp", artifact_path, pid, seq)
+	tmp_json := fmt.tprintf("%s.%d.%d.json.tmp", artifact_path, pid, seq)
 	defer os.remove(tmp_spv)
 	defer os.remove(tmp_msl)
 	defer os.remove(tmp_json)
@@ -110,7 +114,19 @@ _import_shader :: proc(source_path: string, artifact_path: string, settings: raw
     glslc_bin, _ := _resolve_shader_tool("glslc")
     spirv_bin, _ := _resolve_shader_tool("spirv-cross")
     shaders_dir := _resolve_shader_include_dir()
-    if !_run_tool({glslc_bin, "-fshader-stage=frag", "-I", shaders_dir, source_path, "-o", tmp_spv}, source_path) do return false
+    mat_lib_dir, _ := filepath.join({shaders_dir, "mat_lib"}, context.temp_allocator)
+    glslc_args := make([dynamic]string, 0, 12, context.temp_allocator)
+    append(&glslc_args, glslc_bin, "-fshader-stage=frag", "-I", shaders_dir, "-I", mat_lib_dir)
+    if engine.asset_db.root_path != "" {
+        if adb_lib, jerr := filepath.join({engine.asset_db.root_path, "shaders", "lib"}, context.temp_allocator); jerr == nil && os.is_dir(adb_lib) {
+            append(&glslc_args, "-I", adb_lib)
+        }
+    }
+    if os.is_dir("assets/shaders/lib") {
+        append(&glslc_args, "-I", "assets/shaders/lib")
+    }
+    append(&glslc_args, source_path, "-o", tmp_spv)
+    if !_run_tool(glslc_args[:], source_path) do return false
     if !_run_tool({spirv_bin, tmp_spv, "--msl", "--msl-decoration-binding", "--output", tmp_msl}, source_path) do return false
     if !_run_tool({spirv_bin, tmp_spv, "--reflect", "--output", tmp_json}, source_path) do return false
 
@@ -142,6 +158,7 @@ _import_shader :: proc(source_path: string, artifact_path: string, settings: raw
         block_size          = reflect.block_size,
         property_count      = u32(len(reflect.properties)),
         texture_count       = u32(len(reflect.textures)),
+        flags               = reflect.writes_albedo ? engine.SHADER_ARTIFACT_FLAG_WRITES_ALBEDO : 0,
     }
     copy(header.magic[:], engine.SHADER_ARTIFACT_MAGIC)
 
@@ -162,7 +179,7 @@ _import_shader :: proc(source_path: string, artifact_path: string, settings: raw
         append(&blob, ..transmute([]u8)tex.name)
     }
 
-    if write_err := os.write_entire_file(artifact_path, blob[:]); write_err != nil {
+    if !engine.os_write_file_atomic(artifact_path, blob[:]) {
         log.errorf("[Pipeline] Failed to write shader artifact: %s", artifact_path)
         return false
     }
@@ -179,7 +196,7 @@ _blob_append_u32 :: proc(blob: ^[dynamic]u8, v: u32) {
 }
 
 _resolve_shader_include_dir :: proc(alloc := context.temp_allocator) -> string {
-    if hd := engine.engine_haati_dir(alloc); hd != "" {
+    if hd := engine.engine_haati_dir(context.temp_allocator); hd != "" {
         inc, jerr := filepath.join({hd, "engine", "gfx", "shaders"}, alloc)
         if jerr == nil && os.is_dir(inc) do return inc
     }
@@ -204,8 +221,7 @@ _run_tool :: proc(command: []string, source_path: string) -> bool {
     if len(command) == 0 do return false
     tmp_dir, derr := os.temp_dir(context.temp_allocator)
     if derr != nil do tmp_dir = "."
-    seq := _shader_tool_seq
-    _shader_tool_seq = seq + 1
+    seq := sync.atomic_add(&_shader_tool_seq, 1)
     fname := fmt.tprintf("mh_shader_%d_%d.log", os.get_pid(), seq)
     tmp_log, jerr := filepath.join({tmp_dir, fname}, context.temp_allocator)
     if jerr != nil do tmp_log = fname
@@ -221,6 +237,9 @@ _run_tool :: proc(command: []string, source_path: string) -> bool {
         return false
     }
     exited, exit_code := engine.bg_process_wait(&bp, 30000)
+    if !exited {
+        engine.bg_process_kill(&bp)
+    }
     out_bytes, rerr := os.read_entire_file(tmp_log, context.temp_allocator)
     err_text := rerr == nil ? string(out_bytes) : ""
     if !exited || exit_code != 0 {
@@ -230,10 +249,17 @@ _run_tool :: proc(command: []string, source_path: string) -> bool {
     return true
 }
 
+Shader_Reflect_Info :: _Shader_Reflect
+
+shader_parse_reflect_json :: proc(data: []u8) -> (Shader_Reflect_Info, bool) {
+    return _shader_reflect(data)
+}
+
 _Shader_Reflect :: struct {
     num_samplers:        u32,
     num_uniform_buffers: u32,
     block_size:          u32,
+    writes_albedo:       bool,
     properties:          [dynamic]engine.Shader_Property, // temp-allocated names
     textures:            [dynamic]engine.Shader_Texture,  // temp-allocated names
 }
@@ -247,6 +273,17 @@ _shader_reflect :: proc(data: []u8) -> (result: _Shader_Reflect, ok: bool) {
     if err != nil do return
     root, is_obj := value.(json.Object)
     if !is_obj do return
+
+    if outputs, has := root["outputs"].(json.Array); has {
+        for entry in outputs {
+            out_obj, o_ok := entry.(json.Object)
+            if !o_ok do continue
+            if loc, l_ok := out_obj["location"].(json.Float); l_ok && u32(loc) == 1 {
+                result.writes_albedo = true
+                break
+            }
+        }
+    }
 
     result.textures = make([dynamic]engine.Shader_Texture, context.temp_allocator)
     if textures, has := root["textures"].(json.Array); has {

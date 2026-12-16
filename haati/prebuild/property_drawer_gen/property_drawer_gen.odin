@@ -18,17 +18,9 @@ import db "../gen_db"
 import "../gen_facts"
 
 // PropertyDrawer_GenComp marks a DeclInfo entity as a property_drawer proc and
-// carries the facts the generator needs.
+// carries all @(property_drawer) attributes attached to it.
 PropertyDrawer_GenComp :: struct {
-	type_name:  string, // type expression for typeid_of(...), e.g. "f32" or "pkg.MyType"
-	priority:   int,    // lower first, higher later
-	proc_name:   string,
-	source_pkg:  string, // package where the procedure is defined; empty or same as output => use bare proc_name
-	source_path: string, // that package's scan path, for the import
-	// Where the drawer was declared, rendered by gen_facts.attr_origin. A
-	// drawer draws a whole field row, so debug tooltips show this on every row of
-	// the drawn type.
-	origin:      string,
+	entries: [dynamic]_PropertyDrawerRow,
 }
 
 
@@ -50,18 +42,25 @@ provide :: proc(w: ^db.World) -> bool {
 		decl := db.get(decls, entity)
 		if decl.name == "" do continue
 		attr_set := db.get(attrs, entity)
-		args, found := gen_facts.attr_find(attr_set, "property_drawer")
-		if !found do continue
-		type_name := args.fields["type"]
-		if type_name == "" do continue
-		db.set(_property_drawers, entity, PropertyDrawer_GenComp{
-			type_name  = type_name,
-			priority   = gen_facts.attr_int(args, "priority"),
-			proc_name   = decl.name,
-			source_pkg  = decl.pkg.name,
-			source_path = decl.pkg_path,
-			origin      = gen_facts.attr_origin(args, gen_facts.decl_rel_path(decl), decl.decl.pos.line, decl.name),
-		})
+		rows: [dynamic]_PropertyDrawerRow
+		for args in attr_set.attrs {
+			if args.key != "property_drawer" do continue
+			type_name := args.fields["type"]
+			if type_name == "" do continue
+			append(&rows, _PropertyDrawerRow{
+				type_name   = type_name,
+				priority    = gen_facts.attr_int(args, "priority"),
+				proc_name   = decl.name,
+				source_pkg  = decl.pkg.name,
+				source_path = decl.pkg_path,
+				origin      = gen_facts.attr_origin(args, gen_facts.decl_rel_path(decl), decl.decl.pos.line, decl.name),
+			})
+		}
+		if len(rows) > 0 {
+			db.set(_property_drawers, entity, PropertyDrawer_GenComp{entries = rows})
+		} else {
+			delete(rows)
+		}
 	}
 	return true
 }
@@ -88,14 +87,9 @@ generate :: proc(w: ^db.World) -> bool {
 	m := db.all_of(db.r(decls), db.r(_property_drawers)); defer db.matcher_destroy(&m)
 	for entity in db.matched(w, &m) {
 		drawer := db.get(_property_drawers, entity)
-		append(&entries, _PropertyDrawerRow{
-			type_name   = drawer.type_name,
-			priority    = drawer.priority,
-			proc_name   = drawer.proc_name,
-			source_pkg  = drawer.source_pkg,
-			source_path = drawer.source_path,
-			origin      = drawer.origin,
-		})
+		for row in drawer.entries {
+			append(&entries, row)
+		}
 	}
 
 	// Preserve previous collect_finalize ordering: sort by priority (lower first, higher later).

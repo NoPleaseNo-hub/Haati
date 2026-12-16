@@ -30,6 +30,63 @@ import im "haati:external/odin-imgui"
 @(private = "file")
 _bp_insp_new_name: [64]byte
 
+@(private = "file")
+_bp_edit_sess: undo.Edit_Session
+
+@(private = "file")
+_bp_insp_bb_cache: struct {
+	bb:        engine.VG_Runtime_Blackboard,
+	graph_ptr: ^engine.Visual_Graph,
+	var_count: int,
+	next_uid:  int,
+	owner:     engine.Transform_Handle,
+	overrides: string,
+}
+
+visual_script_runner_inspector_shutdown :: proc() {
+	if _bp_edit_sess.active {
+		undo.edit_session_abort(&_bp_edit_sess)
+	}
+	if _bp_insp_bb_cache.bb.initialized {
+		engine.vg_destroy_blackboard(&_bp_insp_bb_cache.bb)
+	}
+	if _bp_insp_bb_cache.overrides != "" {
+		delete(_bp_insp_bb_cache.overrides, runtime.default_allocator())
+	}
+	_bp_insp_bb_cache = {}
+}
+
+@(private = "file")
+_bp_insp_get_cached_bb :: proc(r: ^engine.VisualScriptRunner, g: ^engine.Visual_Graph) -> ^engine.VG_Runtime_Blackboard {
+	if !_bp_insp_bb_cache.bb.initialized ||
+	   _bp_insp_bb_cache.graph_ptr != g ||
+	   _bp_insp_bb_cache.var_count != len(g.variables) ||
+	   _bp_insp_bb_cache.next_uid != g.next_uid ||
+	   _bp_insp_bb_cache.owner != r.owner ||
+	   _bp_insp_bb_cache.overrides != r.instance_overrides {
+		if _bp_insp_bb_cache.bb.initialized {
+			engine.vg_destroy_blackboard(&_bp_insp_bb_cache.bb)
+		}
+		if _bp_insp_bb_cache.overrides != "" {
+			delete(_bp_insp_bb_cache.overrides, runtime.default_allocator())
+			_bp_insp_bb_cache.overrides = ""
+		}
+		prev_a := context.allocator
+		context.allocator = runtime.default_allocator()
+		engine.vg_sync_blackboard(g, &_bp_insp_bb_cache.bb)
+		if r.instance_overrides != "" {
+			engine.vg_apply_instance_overrides(g, &_bp_insp_bb_cache.bb, r.instance_overrides)
+			_bp_insp_bb_cache.overrides = strings.clone(r.instance_overrides, runtime.default_allocator())
+		}
+		context.allocator = prev_a
+		_bp_insp_bb_cache.graph_ptr = g
+		_bp_insp_bb_cache.var_count = len(g.variables)
+		_bp_insp_bb_cache.next_uid  = g.next_uid
+		_bp_insp_bb_cache.owner     = r.owner
+	}
+	return &_bp_insp_bb_cache.bb
+}
+
 @(phase={key=engine.Phase.EditorInit, order=2, mode=Editor})
 visual_script_runner_inspector_install :: proc() {
 	inspector.add_component_wrapper(typeid_of(engine.VisualScriptRunner), _visual_script_runner_inspector)
@@ -59,67 +116,39 @@ _has_override_key :: proc(overrides_str: string, key: string) -> bool {
 
 @(private = "file")
 _push_runner_override_with_undo :: proc(
-	ctx:         ^inspector.Component_Ctx,
-	r:           ^engine.VisualScriptRunner,
-	key:         string,
-	new_val_str: string,
+	ctx:           ^inspector.Component_Ctx,
+	r:             ^engine.VisualScriptRunner,
+	runner_handle: engine.Handle,
+	runner_ok:     bool,
+	key:           string,
+	new_val_str:   string,
+	is_dragging:   bool,
 ) {
 	if ctx == nil || r == nil || key == "" do return
 	if strings.has_prefix(key, "_") do return
 
-	before_json := undo.capture_json(&r.instance_overrides, typeid_of(string), context.temp_allocator)
+	if runner_ok {
+		if !_bp_edit_sess.active {
+			_bp_edit_sess = undo.edit_session_begin(
+				{undo.edit_target_pooled(runner_handle, &r.instance_overrides, typeid_of(string))},
+				"Blueprint Variable",
+			)
+		}
+	}
+
 	updated := engine.vg_set_instance_override_value(r.instance_overrides, key, new_val_str, context.temp_allocator)
 	if r.instance_overrides != "" do delete(r.instance_overrides)
 	r.instance_overrides = strings.clone(updated)
 
-	inspector.field_edit_begin(
-		&r.instance_overrides,
-		typeid_of(string),
-		offset_of(engine.VisualScriptRunner, instance_overrides),
-		"Blueprint Variable",
-		before_json,
-	)
-	inspector.field_edit_end()
-	inspector.record_nested_override(ctx.ptr, ctx.tid, "instance_overrides", true)
+	if runner_ok && !is_dragging {
+		undo.edit_session_end(&_bp_edit_sess)
+	}
 	inspector.mark_inspector_changed()
 }
 
 @(private = "file")
 _read_struct_field_slot :: proc(blob: []u8, f: engine.VG_Struct_Field_Layout) -> (slot: hot.Hot_Slot, init_str: string) {
-	slot = hot.Hot_Slot{pin_type = f.pin_type, pass_mode = .Copy_Value}
-	if f.offset < 0 || f.offset + f.size > len(blob) do return slot, ""
-	src := rawptr(&blob[f.offset])
-	#partial switch f.pin_type {
-	case .Bool:         slot.val_bool = (cast(^bool)src)^
-	case .Float:        slot.val_f32  = (cast(^f32)src)^
-	case .F64:          slot.val_f64  = (cast(^f64)src)^
-	case .Int:          slot.val_int  = (cast(^i32)src)^
-	case .Int64:        slot.val_i64  = (cast(^i64)src)^
-	case .U8, .Enum_U8, .BitSet_U8:
-		slot.val_u8  = (cast(^u8)src)^
-		slot.val_u64 = u64(slot.val_u8)
-		slot.val_int = i32(slot.val_u8)
-	case .I8:           slot.val_i8   = (cast(^i8)src)^;   slot.val_int = i32(slot.val_i8)
-	case .U16:          slot.val_u16  = (cast(^u16)src)^;  slot.val_u64 = u64(slot.val_u16); slot.val_int = i32(slot.val_u16)
-	case .I16:          slot.val_i16  = (cast(^i16)src)^;  slot.val_int = i32(slot.val_i16)
-	case .U32, .Gameplay_Tag:
-		slot.val_u32 = (cast(^u32)src)^
-		slot.val_u64 = u64(slot.val_u32)
-	case .U64:          slot.val_u64  = (cast(^u64)src)^
-	case .Vec2:         slot.val_vec2 = (cast(^[2]f32)src)^
-	case .Vec3:         slot.val_vec3 = (cast(^[3]f32)src)^
-	case .Vec4:         slot.val_vec4 = (cast(^[4]f32)src)^
-	case .Quat:         slot.val_quat = (cast(^[4]f32)src)^; slot.val_vec4 = slot.val_quat
-	case .String, .Asset:
-		if f.size == 16 {
-			s := (cast(^string)src)^
-			init_str = s
-		} else if f.size == 8 {
-			cs := (cast(^cstring)src)^
-			if cs != nil do init_str = string(cs)
-		}
-	}
-	return slot, init_str
+	return engine.vg_read_struct_field_slot(blob, f)
 }
 
 @(private = "file")
@@ -130,11 +159,10 @@ _sync_runner_scalar_to_live_bb :: proc(r: ^engine.VisualScriptRunner, g: ^engine
 		return
 	}
 	if ptr := engine.visual_script_get_entity_var_ptr(r.owner, vi); ptr != nil {
-		tmp_bb: engine.VG_Runtime_Blackboard
-		defer engine.vg_destroy_blackboard(&tmp_bb)
-		engine.vg_sync_blackboard(g, &tmp_bb)
-		engine.vg_apply_instance_overrides(g, &tmp_bb, r.instance_overrides)
-		engine.vg_write_slot_to_var_ptr(ptr, pin_type, &tmp_bb.slots[vi])
+		bb := _bp_insp_get_cached_bb(r, g)
+		if bb != nil && vi >= 0 && vi < len(bb.slots) {
+			engine.vg_write_slot_to_var_ptr(ptr, pin_type, &bb.slots[vi])
+		}
 	}
 }
 
@@ -142,12 +170,11 @@ _sync_runner_scalar_to_live_bb :: proc(r: ^engine.VisualScriptRunner, g: ^engine
 _sync_runner_struct_to_live_bb :: proc(r: ^engine.VisualScriptRunner, g: ^engine.Visual_Graph, var_name: string, sz: int) {
 	if r == nil || g == nil || sz <= 0 do return
 	if live_blob := engine.visual_script_get_entity_var_blob_ptr(r.owner, var_name, sz); live_blob != nil {
-		tmp_bb: engine.VG_Runtime_Blackboard
-		defer engine.vg_destroy_blackboard(&tmp_bb)
-		engine.vg_sync_blackboard(g, &tmp_bb)
-		engine.vg_apply_instance_overrides(g, &tmp_bb, r.instance_overrides)
-		if updated_blob, has_b := tmp_bb.var_blobs[var_name]; has_b && len(updated_blob) >= sz {
-			runtime.mem_copy(live_blob, &updated_blob[0], sz)
+		bb := _bp_insp_get_cached_bb(r, g)
+		if bb != nil {
+			if updated_blob, has_b := bb.var_blobs[var_name]; has_b && len(updated_blob) >= sz {
+				runtime.mem_copy(live_blob, &updated_blob[0], sz)
+			}
 		}
 	}
 }
@@ -268,7 +295,7 @@ _draw_bp_trailing_buttons :: proc(
 		im.PushStyleColorImVec4(.ButtonHovered, p.accent_soft)
 		im.PushStyleColorImVec4(.Text, p.accent)
 		if im.Button(fmt.ctprintf("%s##BpRes_%x", icons.ICON_MD_REFRESH, col_id), sz) {
-			_push_runner_override_with_undo(ctx, r, key, "")
+			_push_runner_override_with_undo(ctx, r, runner_handle, runner_ok, key, "", false)
 			if field_name != "" {
 				_sync_runner_struct_to_live_bb(r, g, var_name, struct_sz)
 			} else {
@@ -421,6 +448,11 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 	runner_handle := owner_info.handle
 	runner_ok := owner_ok && owner_info.kind == .Pooled
 
+	// Close any continuous drag session once the mouse/item is released (1 undo step per drag!).
+	if _bp_edit_sess.active && !im.IsAnyItemActive() && !im.IsMouseDown(.Left) {
+		undo.edit_session_end(&_bp_edit_sess)
+	}
+
 	// 1. Blueprint Asset Selector + `[ + New ]` + `[ Open Studio ]`
 	if !inspector.filter_is_active() {
 		im.TextColored(p.accent, icons.ICON_MD_ACCOUNT_TREE + " Blueprint Script Asset (.bodin)")
@@ -431,19 +463,27 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 			assets := vs.list_blueprint_assets_cached(context.temp_allocator, force_refresh = im.IsWindowAppearing())
 			for rel in assets {
 				if im.Selectable(fmt.ctprintf("%s##bp_%s", rel, rel), r.graph_path == rel) {
+					sess: undo.Edit_Session
+					if runner_ok {
+						sess = undo.edit_session_begin({
+							undo.edit_target_pooled(runner_handle, &r.graph_path, typeid_of(string)),
+							undo.edit_target_pooled(runner_handle, &r.compiled_proc_name, typeid_of(string)),
+						}, "Assign Blueprint")
+					}
 					if r.graph_path != "" do delete(r.graph_path)
 					r.graph_path = strings.clone(rel)
-					base_no_ext := strings.trim_suffix(strings.trim_suffix(filepath.base(rel), ".bodin"), ".mhgraph")
+					base_no_ext := strings.trim_suffix(filepath.base(rel), ".bodin")
 					proc_sym := fmt.tprintf("mhgraph_%s", vs.sanitize_odin_ident(base_no_ext, context.temp_allocator))
 					if r.compiled_proc_name != "" do delete(r.compiled_proc_name)
 					r.compiled_proc_name = strings.clone(proc_sym)
 					r.init_fired = false
+					if runner_ok do undo.edit_session_end(&sess)
 					inspector.mark_inspector_changed()
 				}
 			}
 			im.EndCombo()
 		}
-		widgets.tooltip("Select which `.bodin` (Blueprint Odin) or `.mhgraph` script drives this entity")
+		widgets.tooltip("Select which `.bodin` (Blueprint Odin) script drives this entity")
 
 		im.SameLine()
 		if im.Button("+ New##vsr_new_bp", {66, 0}) {
@@ -458,12 +498,20 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 			if im.Button("Create, Attach & Open Studio", {-1, 0}) {
 				nm := strings.trim_space(string(cstring(raw_data(_bp_insp_new_name[:]))))
 				if nm != "" {
-					if rel_p, proc_nm, ok := vs.create_new_blueprint_asset(nm); ok {
+					if rel_p, proc_nm, ok := vs.create_new_blueprint_asset(nm, switch_in_studio = false); ok {
+						sess: undo.Edit_Session
+						if runner_ok {
+							sess = undo.edit_session_begin({
+								undo.edit_target_pooled(runner_handle, &r.graph_path, typeid_of(string)),
+								undo.edit_target_pooled(runner_handle, &r.compiled_proc_name, typeid_of(string)),
+							}, "Create & Attach Blueprint")
+						}
 						if r.graph_path != ""         do delete(r.graph_path)
 						if r.compiled_proc_name != "" do delete(r.compiled_proc_name)
 						r.graph_path         = strings.clone(rel_p)
 						r.compiled_proc_name = strings.clone(proc_nm)
 						r.init_fired         = false
+						if runner_ok do undo.edit_session_end(&sess)
 						_bp_insp_new_name[0] = 0
 						open_in_blueprint_studio(rel_p)
 						inspector.mark_inspector_changed()
@@ -492,12 +540,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 			vs.draw_runner_perf_and_fuse_status(g, engine.visual_script_get_entity_bb(r.owner), r.owner, inline = false, reset_btn_id = "Reset Loop Fuse##vsr_fuse")
 		}
 
-		bb: engine.VG_Runtime_Blackboard
-		defer engine.vg_destroy_blackboard(&bb)
-		engine.vg_sync_blackboard(g, &bb)
-		if r.instance_overrides != "" {
-			engine.vg_apply_instance_overrides(g, &bb, r.instance_overrides)
-		}
+		bb := _bp_insp_get_cached_bb(r, g)
 
 		// Collect unique categories in order of appearance among visible variables.
 		categories := make([dynamic]string, 0, 8, context.temp_allocator)
@@ -572,7 +615,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 						if is_ov {
 							im.SameLine()
 							if im.SmallButton(fmt.ctprintf("%s##BpArrRes_%d", icons.ICON_MD_REFRESH, vi)) {
-								_push_runner_override_with_undo(ctx, r, v.name, "")
+								_push_runner_override_with_undo(ctx, r, runner_handle, runner_ok, v.name, "", false)
 							}
 							widgets.tooltip("Reset array to Blueprint default")
 						}
@@ -586,7 +629,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 							im.Indent(10)
 							if vs.draw_f32_list_editor(fmt.tprintf("vsr_f32s_%d", vi), &edit_seq, 0, 0, use_temp_alloc = true) {
 								new_list_str := vs.format_f32_list_override(edit_seq[:], context.temp_allocator)
-								_push_runner_override_with_undo(ctx, r, v.name, new_list_str)
+								_push_runner_override_with_undo(ctx, r, runner_handle, runner_ok, v.name, new_list_str, im.IsAnyItemActive())
 								engine.visual_script_sync_entity_var_f32_seq(r.owner, v.name, raw_data(edit_seq[:]), i32(len(edit_seq)), -1)
 							}
 							im.Unindent(10)
@@ -601,7 +644,9 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 						any_field_match := parent_match
 						if !any_field_match {
 							for fl in flds {
+								if fl.container_kind != .Single do continue
 								if strings.has_prefix(fl.name, "_") || _is_struct_field_hidden(g, v.custom_type_name, fl.name) do continue
+								if fl.pin_type in (bit_set[hot.Hot_Pin_Type]{.Exec, .Delegate, .Struct_Val}) do continue
 								dkey := fmt.tprintf("%s.%s", v.name, fl.name)
 								fov := _has_override_key(r.instance_overrides, dkey)
 								fhum := widgets.humanize_label(fl.name, context.temp_allocator)
@@ -626,6 +671,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 							}
 							blob_slice := bb.var_blobs[v.name]
 							for fl, fi in flds {
+								if fl.container_kind != .Single do continue
 								if strings.has_prefix(fl.name, "_") || _is_struct_field_hidden(g, v.custom_type_name, fl.name) do continue
 								if fl.pin_type in (bit_set[hot.Hot_Pin_Type]{.Exec, .Delegate, .Struct_Val}) do continue
 								dotted_key := fmt.tprintf("%s.%s", v.name, fl.name)
@@ -647,7 +693,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 									new_fv := (fl.pin_type == .String || fl.pin_type == .Asset) \
 										? f_ed_s \
 										: vs.format_slot_override_value(fl.pin_type, &f_slot, "", context.temp_allocator)
-									_push_runner_override_with_undo(ctx, r, dotted_key, new_fv)
+									_push_runner_override_with_undo(ctx, r, runner_handle, runner_ok, dotted_key, new_fv, im.IsAnyItemActive())
 									_sync_runner_struct_to_live_bb(r, g, v.name, sz)
 								}
 								im.PopID()
@@ -663,7 +709,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 						continue
 					}
 
-					init_str := bb.slots[vi].val_cstr != nil ? string(bb.slots[vi].val_cstr) : ""
+					init_str := hot.slot_read_string(&bb.slots[vi])
 					id_tag   := fmt.tprintf("vsr_var_%d", vi)
 					changed, edited_str := _draw_bp_unified_field_row(
 						ctx, r, g, runner_handle, runner_ok, id_tag,
@@ -675,7 +721,7 @@ _visual_script_runner_inspector :: proc(ctx: ^inspector.Component_Ctx) {
 						new_val_str := (v.pin_type == .String || v.pin_type == .Asset) \
 							? edited_str \
 							: vs.format_slot_override_value(v.pin_type, &bb.slots[vi], "", context.temp_allocator)
-						_push_runner_override_with_undo(ctx, r, v.name, new_val_str)
+						_push_runner_override_with_undo(ctx, r, runner_handle, runner_ok, v.name, new_val_str, im.IsAnyItemActive())
 						_sync_runner_scalar_to_live_bb(r, g, vi, v.pin_type, new_val_str)
 					}
 					im.PopID()

@@ -29,14 +29,15 @@ void main() {
     gl_Position = view_proj * world;
     frag_uv     = in_uv;
     frag_color  = in_color * tint;
-    // Cofactor normal matrix (adj(M)^T = det(M) * inverse(M)^T) via 3 cross
-    // products — preserves normal perpendicularity under non-uniform scale
-    // without determinant division (fragment shader normalizes frag_normal).
+    // Signed cofactor normal matrix (sign(det(M)) * adj(M)^T = |det(M)| * inverse(M)^T):
+    // preserves normal perpendicularity under non-uniform scale AND outward orientation on mirrored negative-scale meshes.
     vec3 m0 = model[0].xyz;
     vec3 m1 = model[1].xyz;
     vec3 m2 = model[2].xyz;
-    mat3 normal_mat = mat3(cross(m1, m2), cross(m2, m0), cross(m0, m1));
-    frag_normal = normal_mat * in_normal;
+    vec3 c0 = cross(m1, m2);
+    float det_sign = (dot(m0, c0) < 0.0) ? -1.0 : 1.0;
+    mat3 normal_mat = mat3(c0, cross(m2, m0), cross(m0, m1));
+    frag_normal = (normal_mat * in_normal) * det_sign;
     // World-space position for view-dependent shading (specular, fresnel) —
     // fragment shaders that don't declare the input simply ignore it.
     frag_world_pos = world.xyz;

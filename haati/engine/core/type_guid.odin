@@ -119,6 +119,11 @@ register_type_key :: proc($T: typeid, key: TypeKey) {
     typeid_to_type_key_map[T]        = key
 }
 
+register_type_with_key :: proc($T: typeid, guid: uuid.Identifier, key: TypeKey) {
+    register_type(T, guid)
+    register_type_key(T, key)
+}
+
 // True once register_type_guids ran. The SerializationInit dispatch asserts
 // it: subscribers look type keys up (tween.register_node).
 type_keys_registered :: proc() -> bool {

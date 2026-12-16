@@ -29,7 +29,6 @@ _tag_reg: _Gameplay_Tag_Registry
 @(private = "file")
 _ensure_tag_reg_locked :: proc() {
 	if _tag_reg.initialized do return
-	context.allocator = runtime.default_allocator()
 	_tag_reg.initialized = true
 	_tag_reg.names = make([dynamic]string, runtime.default_allocator())
 	_tag_reg.parents = make([dynamic]Gameplay_Tag, runtime.default_allocator())
@@ -44,7 +43,6 @@ _intern_tag_segment_locked :: proc(full_name: string, parent: Gameplay_Tag) -> G
 	if id, ok := _tag_reg.by_name[full_name]; ok {
 		return id
 	}
-	context.allocator = runtime.default_allocator()
 	id := Gameplay_Tag(len(_tag_reg.names))
 	owned := strings.clone(full_name, runtime.default_allocator())
 	append(&_tag_reg.names, owned)
@@ -77,20 +75,56 @@ gameplay_tag_make :: proc(raw_name: string) -> Gameplay_Tag {
 		return existing
 	}
 
-	// Build hierarchical chain one segment at a time.
+	// Build canonical normalized hierarchical chain one non-empty segment at a time (collapsing `"A..B"` -> `"A.B"`).
 	parent := GAMEPLAY_TAG_NONE
 	start := 0
+	canon := strings.builder_make(0, len(trimmed), context.temp_allocator)
 	for i := 0; i <= len(trimmed); i += 1 {
 		if i == len(trimmed) || trimmed[i] == '.' {
-			seg := trimmed[start:i]
+			seg := strings.trim_space(trimmed[start:i])
 			if len(seg) > 0 {
-				prefix := trimmed[:i]
-				parent = _intern_tag_segment_locked(prefix, parent)
+				if strings.builder_len(canon) > 0 do strings.write_byte(&canon, '.')
+				strings.write_string(&canon, seg)
+				parent = _intern_tag_segment_locked(strings.to_string(canon), parent)
 			}
 			start = i + 1
 		}
 	}
 	return parent
+}
+
+// Read-only lookup: resolves a dot-delimited tag string ONLY if it has already been
+// interned. Never mutates `_tag_reg` or leaks unknown query strings.
+gameplay_tag_find :: proc(raw_name: string) -> (Gameplay_Tag, bool) {
+	trimmed := strings.trim(raw_name, " \t\r\n.")
+	if len(trimmed) == 0 do return GAMEPLAY_TAG_NONE, false
+
+	sync.rw_mutex_shared_lock(&_tag_reg.mu)
+	defer sync.rw_mutex_shared_unlock(&_tag_reg.mu)
+	if !_tag_reg.initialized do return GAMEPLAY_TAG_NONE, false
+	if existing, ok := _tag_reg.by_name[trimmed]; ok {
+		return existing, true
+	}
+
+	// Normalize `"A..B"` / whitespace around dots on temp allocator without interning.
+	canon := strings.builder_make(0, len(trimmed), context.temp_allocator)
+	start := 0
+	for i := 0; i <= len(trimmed); i += 1 {
+		if i == len(trimmed) || trimmed[i] == '.' {
+			seg := strings.trim_space(trimmed[start:i])
+			if len(seg) > 0 {
+				if strings.builder_len(canon) > 0 do strings.write_byte(&canon, '.')
+				strings.write_string(&canon, seg)
+			}
+			start = i + 1
+		}
+	}
+	norm := strings.to_string(canon)
+	if norm == "" || norm == trimmed do return GAMEPLAY_TAG_NONE, false
+	if existing, ok := _tag_reg.by_name[norm]; ok {
+		return existing, true
+	}
+	return GAMEPLAY_TAG_NONE, false
 }
 
 gameplay_tag_valid :: proc(tag: Gameplay_Tag) -> bool {
@@ -213,4 +247,137 @@ gameplay_tags_destroy :: proc(c: ^Gameplay_Tag_Container) {
 	if c == nil do return
 	delete(c.tags)
 	c.tags = nil
+}
+
+// =============================================================================
+// Zero-Alloc Inline Entity Gameplay Tag Set (Stored directly on `Transform`)
+// =============================================================================
+
+TRANSFORM_MAX_TAGS :: 8
+
+Gameplay_Tag_Set :: struct {
+	tags:  [TRANSFORM_MAX_TAGS]Gameplay_Tag,
+	count: u8,
+}
+
+tag_set_add :: proc(s: ^Gameplay_Tag_Set, tag: Gameplay_Tag) -> bool {
+	if s == nil || tag == GAMEPLAY_TAG_NONE do return false
+	n := int(min(s.count, TRANSFORM_MAX_TAGS))
+	for i in 0 ..< n {
+		if s.tags[i] == tag do return true
+	}
+	if n >= TRANSFORM_MAX_TAGS do return false
+	s.tags[n] = tag
+	s.count = u8(n + 1)
+	return true
+}
+
+tag_set_remove :: proc(s: ^Gameplay_Tag_Set, tag: Gameplay_Tag) -> bool {
+	if s == nil || tag == GAMEPLAY_TAG_NONE do return false
+	n := int(min(s.count, TRANSFORM_MAX_TAGS))
+	for i in 0 ..< n {
+		if s.tags[i] == tag {
+			s.tags[i] = s.tags[n - 1]
+			s.tags[n - 1] = GAMEPLAY_TAG_NONE
+			s.count = u8(n - 1)
+			return true
+		}
+	}
+	return false
+}
+
+tag_set_has :: proc(s: ^Gameplay_Tag_Set, query_tag: Gameplay_Tag) -> bool {
+	if s == nil || query_tag == GAMEPLAY_TAG_NONE do return false
+	n := int(min(s.count, TRANSFORM_MAX_TAGS))
+	for i in 0 ..< n {
+		if gameplay_tag_matches(s.tags[i], query_tag) do return true
+	}
+	return false
+}
+
+tag_set_has_exact :: proc(s: ^Gameplay_Tag_Set, tag: Gameplay_Tag) -> bool {
+	if s == nil || tag == GAMEPLAY_TAG_NONE do return false
+	n := int(min(s.count, TRANSFORM_MAX_TAGS))
+	for i in 0 ..< n {
+		if s.tags[i] == tag do return true
+	}
+	return false
+}
+
+transform_add_tag :: proc(tH: Transform_Handle, tag: Gameplay_Tag) -> bool {
+	w := ctx_world()
+	if w == nil || tag == GAMEPLAY_TAG_NONE do return false
+	t := pool_get(&w.transforms, Handle(tH))
+	if t == nil do return false
+	if tag_set_add(&t.tags, tag) {
+		wg_mark_transform_dirty(Handle(tH))
+		return true
+	}
+	return false
+}
+
+transform_add_tag_name :: proc(tH: Transform_Handle, tag_name: string) -> Gameplay_Tag {
+	tag := gameplay_tag_make(tag_name)
+	if tag == GAMEPLAY_TAG_NONE do return GAMEPLAY_TAG_NONE
+	_ = transform_add_tag(tH, tag)
+	return tag
+}
+
+transform_remove_tag :: proc(tH: Transform_Handle, tag: Gameplay_Tag) -> bool {
+	w := ctx_world()
+	if w == nil || tag == GAMEPLAY_TAG_NONE do return false
+	t := pool_get(&w.transforms, Handle(tH))
+	if t == nil do return false
+	if tag_set_remove(&t.tags, tag) {
+		wg_mark_transform_dirty(Handle(tH))
+		return true
+	}
+	return false
+}
+
+transform_remove_tag_name :: proc(tH: Transform_Handle, tag_name: string) -> bool {
+	tag, ok := gameplay_tag_find(tag_name)
+	if !ok do return false
+	return transform_remove_tag(tH, tag)
+}
+
+transform_has_tag :: proc(tH: Transform_Handle, query_tag: Gameplay_Tag) -> bool {
+	w := ctx_world()
+	if w == nil || query_tag == GAMEPLAY_TAG_NONE do return false
+	t := pool_get(&w.transforms, Handle(tH))
+	if t == nil do return false
+	return tag_set_has(&t.tags, query_tag)
+}
+
+transform_has_tag_name :: proc(tH: Transform_Handle, tag_name: string) -> bool {
+	if tag_name == "" do return false
+	tag, ok := gameplay_tag_find(tag_name)
+	if !ok do return false
+	return transform_has_tag(tH, tag)
+}
+
+// Zero-allocation query returning up to `len(out)` active entities matching `query_tag` (including hierarchical children).
+world_find_entities_by_tag :: proc(query_tag: Gameplay_Tag, out: []Transform_Handle) -> int {
+	w := ctx_world()
+	if w == nil || query_tag == GAMEPLAY_TAG_NONE || len(out) == 0 do return 0
+	n := 0
+	it := pool_iterator(&w.transforms)
+	for t, h in pool_next(&it) {
+		if !t.is_active || t.destroy do continue
+		if tag_set_has(&t.tags, query_tag) {
+			tH := Transform_Handle(h)
+			tH.type_key = .Transform
+			out[n] = tH
+			n += 1
+			if n >= len(out) do break
+		}
+	}
+	return n
+}
+
+world_find_entities_by_tag_name :: proc(tag_name: string, out: []Transform_Handle) -> int {
+	if tag_name == "" || len(out) == 0 do return 0
+	tag, ok := gameplay_tag_find(tag_name)
+	if !ok do return 0
+	return world_find_entities_by_tag(tag, out)
 }

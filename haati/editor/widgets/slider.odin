@@ -10,6 +10,7 @@ package widgets
 
 import "core:math"
 import im "haati:external/odin-imgui"
+import thm "haati:editor/theme"
 
 // Track thickness and handle radius, in pixels at the default font size.
 SLIDER_TRACK_H :: f32(3)
@@ -30,8 +31,11 @@ slider_float :: proc(id: cstring, v: ^f32, min, max: f32, format: cstring = "%.2
 	defer im.PopID()
 
 	style := im.GetStyle()
+	track_h := max_f32(thm.px(SLIDER_TRACK_H), 2.0)
+	grab_r  := max_f32(thm.px(SLIDER_GRAB_R), 4.0)
+	input_w := thm.px(SLIDER_INPUT_W)
 	total := width > 0 ? width : im.GetContentRegionAvail().x
-	track_w := max_f32(total - SLIDER_INPUT_W - style.ItemSpacing.x, SLIDER_GRAB_R * 4)
+	track_w := max_f32(total - input_w - style.ItemSpacing.x, grab_r * 4)
 
 	// The track's own item: full height so the row lines up with the field,
 	// with the line drawn centered inside it.
@@ -46,7 +50,7 @@ slider_float :: proc(id: cstring, v: ^f32, min, max: f32, format: cstring = "%.2
 	// jumps to the pointer, which is how Unity's slider behaves.
 	if active {
 		mx := im.GetMousePos().x
-		t := (mx - (origin.x + SLIDER_GRAB_R)) / max_f32(track_w - SLIDER_GRAB_R * 2, 1)
+		t := (mx - (origin.x + grab_r)) / max_f32(track_w - grab_r * 2, 1)
 		nv := min + clamp_f32(t, 0, 1) * (max - min)
 		if nv != v^ {
 			v^ = nv
@@ -60,33 +64,33 @@ slider_float :: proc(id: cstring, v: ^f32, min, max: f32, format: cstring = "%.2
 
 	frac := clamp_f32((v^ - min) / (max - min), 0, 1)
 	cy := origin.y + h * 0.5
-	x0 := origin.x + SLIDER_GRAB_R
-	x1 := origin.x + track_w - SLIDER_GRAB_R
+	x0 := origin.x + grab_r
+	x1 := origin.x + track_w - grab_r
 	gx := x0 + frac * (x1 - x0)
 
 	dl := im.GetWindowDrawList()
 	// Track: the unfilled part in the frame color, the filled part in the
 	// slider color, so the value reads at a glance.
 	im.DrawList_AddRectFilled(dl,
-		im.Vec2{x0, cy - SLIDER_TRACK_H * 0.5}, im.Vec2{x1, cy + SLIDER_TRACK_H * 0.5},
-		im.GetColorU32(.FrameBg), SLIDER_TRACK_H * 0.5)
+		im.Vec2{x0, cy - track_h * 0.5}, im.Vec2{x1, cy + track_h * 0.5},
+		im.GetColorU32(.FrameBg), track_h * 0.5)
 	if gx > x0 {
 		im.DrawList_AddRectFilled(dl,
-			im.Vec2{x0, cy - SLIDER_TRACK_H * 0.5}, im.Vec2{gx, cy + SLIDER_TRACK_H * 0.5},
-			im.GetColorU32(.SliderGrab), SLIDER_TRACK_H * 0.5)
+			im.Vec2{x0, cy - track_h * 0.5}, im.Vec2{gx, cy + track_h * 0.5},
+			im.GetColorU32(.SliderGrab), track_h * 0.5)
 	}
 	// Handle: a filled circle with a darker edge, so it reads on any track.
 	grab_col: im.Col = active ? .SliderGrabActive : .SliderGrab
-	im.DrawList_AddCircleFilled(dl, im.Vec2{gx, cy}, SLIDER_GRAB_R, im.GetColorU32(grab_col))
+	im.DrawList_AddCircleFilled(dl, im.Vec2{gx, cy}, grab_r, im.GetColorU32(grab_col))
 	if hovered || active {
-		im.DrawList_AddCircle(dl, im.Vec2{gx, cy}, SLIDER_GRAB_R, im.GetColorU32(.Text), 0, 1)
+		im.DrawList_AddCircle(dl, im.Vec2{gx, cy}, grab_r, im.GetColorU32(.Text), 0, 1)
 	} else {
-		im.DrawList_AddCircle(dl, im.Vec2{gx, cy}, SLIDER_GRAB_R, im.GetColorU32(.Border), 0, 1)
+		im.DrawList_AddCircle(dl, im.Vec2{gx, cy}, grab_r, im.GetColorU32(.Border), 0, 1)
 	}
 
 	// The number field: types an exact value, and clamps to the range.
 	im.SameLine(0, style.ItemSpacing.x)
-	im.SetNextItemWidth(SLIDER_INPUT_W)
+	im.SetNextItemWidth(input_w)
 	typed := v^
 	if im.InputFloat("##value", &typed, 0, 0, format, {.EnterReturnsTrue}) {
 		nv := clamp_f32(typed, min, max)
@@ -110,5 +114,5 @@ max_f32 :: proc(a, b: f32) -> f32 {
 
 // The width a slider_float occupies for a given track width.
 slider_width_for_track :: proc(track_w: f32) -> f32 {
-	return track_w + im.GetStyle().ItemSpacing.x + SLIDER_INPUT_W
+	return track_w + im.GetStyle().ItemSpacing.x + thm.px(SLIDER_INPUT_W)
 }

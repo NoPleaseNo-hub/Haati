@@ -158,11 +158,12 @@ wg_firewall_scrub_world :: proc(w: ^World = nil) -> int {
 			_is_non_finite_u32(scl[0]) | _is_non_finite_u32(scl[1]) | _is_non_finite_u32(scl[2])
 
 		len2 := rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2] + rot[3] * rot[3]
+		len2_bad := math.is_nan(len2) || math.is_inf(len2) || len2 < 1e-8
 		exploded :=
 			abs(pos[0]) > WG_FIREWALL_MAX_POS || abs(pos[1]) > WG_FIREWALL_MAX_POS || abs(pos[2]) > WG_FIREWALL_MAX_POS ||
 			abs(scl[0]) > WG_FIREWALL_MAX_SCALE || abs(scl[1]) > WG_FIREWALL_MAX_SCALE || abs(scl[2]) > WG_FIREWALL_MAX_SCALE
 
-		if non_finite == 0 && len2 >= 1e-8 && !exploded {
+		if non_finite == 0 && !len2_bad && !exploded {
 			continue
 		}
 
@@ -189,7 +190,7 @@ wg_firewall_scrub_world :: proc(w: ^World = nil) -> int {
 				break
 			}
 		}
-		if rot_bad || len2 < 1e-8 {
+		if rot_bad || len2_bad {
 			rot = QUAT_IDENTITY
 			was_non_finite = true
 		}

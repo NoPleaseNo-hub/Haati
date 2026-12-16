@@ -158,7 +158,8 @@ _ray_hit_box_collider :: proc(ray: engine.Ray, bone_h: engine.Transform_Handle, 
 @(private = "file")
 _ray_hit_sphere_collider :: proc(ray: engine.Ray, bone_h: engine.Transform_Handle, sph: ^physics3d.SphereCollider) -> (hit_t: f32, hit: bool) {
 	tw := engine.transform_world(bone_h)
-	rad, center := physics3d.sphere_scaled(sph, tw.scale)
+	abs_scale := [3]f32{abs(tw.scale.x), abs(tw.scale.y), abs(tw.scale.z)}
+	rad, center := physics3d.sphere_scaled(sph, abs_scale)
 	m := engine.trs_matrix(tw.position, tw.rotation, [3]f32{1, 1, 1})
 	center_w := (m * [4]f32{center.x, center.y, center.z, 1}).xyz
 	return _ray_hit_sphere(ray, center_w, rad)
@@ -195,7 +196,7 @@ _adm_pick_click :: proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engin
 
 				// A. Test attached CapsuleCollider
 				_, cap := engine.transform_get_comp(j, physics3d.CapsuleCollider)
-				if cap != nil {
+				if cap != nil && cap.enabled {
 					if hit_t, hit := _ray_hit_capsule_collider(ray, j, cap); hit {
 						if hit_t < best_t {
 							best_t = hit_t
@@ -206,7 +207,7 @@ _adm_pick_click :: proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engin
 
 				// B. Test attached BoxCollider
 				_, box := engine.transform_get_comp(j, physics3d.BoxCollider)
-				if box != nil {
+				if box != nil && box.enabled {
 					if hit_t, hit := _ray_hit_box_collider(ray, j, box); hit {
 						if hit_t < best_t {
 							best_t = hit_t
@@ -217,7 +218,7 @@ _adm_pick_click :: proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engin
 
 				// C. Test attached SphereCollider
 				_, sph := engine.transform_get_comp(j, physics3d.SphereCollider)
-				if sph != nil {
+				if sph != nil && sph.enabled {
 					if hit_t, hit := _ray_hit_sphere_collider(ray, j, sph); hit {
 						if hit_t < best_t {
 							best_t = hit_t
@@ -294,7 +295,9 @@ _adm_pick_click :: proc(view: engine.Render_View, ray: engine.Ray) -> (tH: engin
 		if !mok || mesh == nil do continue
 
 		tw := engine.transform_world(owner_h)
-		inv := linalg.inverse(engine.trs_matrix(tw.position, tw.rotation, tw.scale))
+		m := engine.trs_matrix(tw.position, tw.rotation, tw.scale)
+		if abs(linalg.determinant(m)) <= 1e-12 do continue
+		inv := linalg.inverse(m)
 		local_o := inv * [4]f32{ray.origin.x, ray.origin.y, ray.origin.z, 1}
 		local_d := inv * [4]f32{ray.direction.x, ray.direction.y, ray.direction.z, 0}
 		local_ray := engine.Ray{origin = local_o.xyz, direction = local_d.xyz}

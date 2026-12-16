@@ -38,12 +38,15 @@ Host :: struct {
 // persisted host name live in the root, which this package cannot import. An
 // unset hook makes its step a no-op.
 Hooks :: struct {
-    selection_ids:     proc() -> []engine.Local_ID, // ids to restore after Stop
-    selection_clear:   proc(),
-    selection_add_id:  proc(s: ^engine.Scene, id: engine.Local_ID),
-    phase:             proc(p: Phase),
-    host_name_load:    proc() -> string,
-    host_name_store:   proc(name: string),
+    selection_ids:       proc() -> []engine.Local_ID, // ids to restore after Stop
+    selection_clear:     proc(),
+    selection_add_id:    proc(s: ^engine.Scene, id: engine.Local_ID),
+    phase:               proc(p: Phase),
+    host_name_load:      proc() -> string,
+    host_name_store:     proc(name: string),
+    pause_changed:       proc(paused: bool),
+    editor_update:       proc(dt: f32),       // editor_only plugin @(update) hooks (e.g. haati_demos)
+    editor_fixed_update: proc(fixed_dt: f32), // editor_only plugin @(fixed_update) hooks
 }
 
 // Play-mode transitions (Unity's PlayModeStateChange). The root maps these onto
@@ -66,13 +69,18 @@ _host: int
 _snapshot: []byte
 _scene_id: u32
 _scene_path: string
+_scene_guid: engine.Asset_GUID
+_active_scene_dirty: bool
+_any_scene_dirty: bool
 
 // The scene set at Start: Stop unloads what the run loaded on top and reloads
-// from disk what the run unloaded, so the editor sees the same scenes again.
+// from their pre-Play snapshots what the run unloaded, so the editor sees the
+// exact same scenes (including unsaved edits) again.
 _Loaded_Scene :: struct {
     id:       u32, // engine.Scene.session_id
     path:     string,
     guid:     engine.Asset_GUID,
+    dirty:    bool,
     snapshot: []byte,
 }
 _loaded_at_start: [dynamic]_Loaded_Scene
@@ -89,6 +97,17 @@ _step_pending: bool
 _has_play_fault:  bool
 _last_play_fault: crash_journal.Sandbox_Fault_Info
 
+// Returns true when Play/Simulate is active AND the scene(s) had unsaved edits
+// before Play started (so Quit Guard never drops pre-Play scene changes).
+had_dirty_scene_at_start :: proc() -> bool {
+    if _state == .Stopped do return false
+    if _active_scene_dirty || _any_scene_dirty do return true
+    for entry in _loaded_at_start {
+        if entry.dirty do return true
+    }
+    return false
+}
+
 // Returns and clears the most recent runtime fault caught inside Play/Simulate.
 take_last_play_fault :: proc() -> (crash_journal.Sandbox_Fault_Info, bool) {
     if !_has_play_fault do return {}, false
@@ -98,10 +117,25 @@ take_last_play_fault :: proc() -> (crash_journal.Sandbox_Fault_Info, bool) {
     return f, true
 }
 
+// Deferred stop state so scripts calling `scene.quit_game()` inside `tick()`
+// never tear down and restore the Edit-Mode scene mid-iteration on the stack.
+@(private = "file") _in_tick: bool
+@(private = "file") _stop_requested: bool
+
+request_stop :: proc() {
+    if _state == .Stopped do return
+    if _in_tick {
+        _stop_requested = true
+    } else {
+        stop()
+    }
+}
+
 install :: proc(hooks: Hooks, hosts: []Host) {
     _hooks = hooks
     _hosts = hosts
     _host = 0
+    engine.register_quit_game_editor_hook(request_stop)
     if _hooks.host_name_load == nil do return
     want := _hooks.host_name_load()
     if want == "" do return
@@ -153,10 +187,15 @@ is_ticking :: proc() -> bool {
 //
 // Callers use this instead of start(); start() stays the immediate form for
 // tests and anything that has already quiesced.
-request_start :: proc(paused := false) {
+request_start :: proc(paused := false, step_first := false) {
     if _state != .Stopped do return
+    if !_pending_start {
+        _fire(.ExitingEditMode)
+        _exiting_edit_fired = true
+    }
     _pending_start = true
     _pending_paused = paused
+    _pending_step = step_first
 }
 
 // Whether a start is queued for the next tick_pending call.
@@ -168,30 +207,52 @@ start_pending :: proc() -> bool {
 tick_pending :: proc() {
     if !_pending_start do return
     _pending_start = false
-    start(_pending_paused)
+    want_step := _pending_step
+    _pending_step = false
+    if start(_pending_paused) && want_step {
+        _step_pending = true
+    }
 }
 
 @(private) _pending_start: bool
 @(private) _pending_paused: bool
+@(private) _pending_step: bool
+@(private) _exiting_edit_fired: bool
 @(private = "file") _saved_time_scale: f32 = 1.0
 
 // Capture the open scene, then start ticking it. `paused` starts on frame zero
 // without advancing, so the transition phases fire in the state callers observe.
 start :: proc(paused := false) -> bool {
     if _state != .Stopped do return false
+    _abort_exiting_edit :: proc() {
+        if _exiting_edit_fired {
+            _exiting_edit_fired = false
+            _fire(.EnteredEditMode)
+        }
+    }
     if !available() {
+        _abort_exiting_edit()
         log.error("Simulate: no sim host")
         return false
     }
 
     scene := engine.sm_scene_get_active()
     if scene == nil {
+        _abort_exiting_edit()
         log.error("Simulate: no active scene")
         return false
     }
 
+    // Stop transient Edit-Mode viewport previews (e.g. Scene 2D physics/menu preview)
+    // BEFORE snapshotting the pre-Play scene so preview displacements never bake into Stop restore.
+    if !_exiting_edit_fired {
+        _fire(.ExitingEditMode)
+        _exiting_edit_fired = true
+    }
+
     snapshot, ok := engine.scene_serialize(scene)
     if !ok {
+        _abort_exiting_edit()
         log.error("Simulate: failed to capture scene snapshot")
         return false
     }
@@ -209,6 +270,17 @@ start :: proc(paused := false) -> bool {
     delete(snapshot)
     _scene_id = scene.session_id
     _scene_path = strings.clone(scene.path, runtime.default_allocator())
+    _scene_guid = scene.asset_guid
+    _active_scene_dirty = scene.dirty
+    _any_scene_dirty = scene.dirty
+    if sm := engine.ctx_scene_manager(); sm != nil {
+        for sc in sm.loaded[:sm.count] {
+            if sc != nil && sc.dirty {
+                _any_scene_dirty = true
+                break
+            }
+        }
+    }
     _record_loaded_scenes()
 
     {
@@ -230,20 +302,33 @@ start :: proc(paused := false) -> bool {
         _saved_time_scale = 1.0
     }
 
-    _fire(.ExitingEditMode)
+    if !_exiting_edit_fired {
+        _fire(.ExitingEditMode)
+    }
+    _exiting_edit_fired = false
     // From here undo only walks through what the run records (undo.play_begin).
     undo.play_begin(undo.get())
     _state = paused ? .Paused : .Running
     _sync_context()
     engine.fixed_reset()
     _fire(.EnteredPlayMode)
+    if paused && _hooks.pause_changed != nil do _hooks.pause_changed(true)
     return true
 }
 
 // Roll the scene back to its state at Start.
 stop :: proc() {
     _pending_start = false
-    if _state == .Stopped do return
+    _pending_step = false
+    _stop_requested = false
+    if _state == .Stopped {
+        if _exiting_edit_fired {
+            _exiting_edit_fired = false
+            _fire(.EnteredEditMode)
+        }
+        return
+    }
+    _exiting_edit_fired = false
 
     _fire(.ExitingPlayMode)
 
@@ -258,8 +343,19 @@ stop :: proc() {
 
     _restore_scene_set()
     restored := false
-    if target := engine.sm_scene_find_by_session_id(_scene_id); _snapshot != nil && target != nil {
-        restored = _restore(target)
+    if _snapshot != nil {
+        if target := engine.sm_scene_find_by_session_id(_scene_id); target != nil {
+            restored = _restore(target)
+        } else if rebuilt := engine.scene_load_additive_bytes(_snapshot, _scene_guid, _scene_path, _scene_id, _active_scene_dirty); rebuilt != nil {
+            // Active scene was unloaded or replaced during Play: recreate it
+            // directly from the captured pre-Play snapshot and make it active.
+            engine.sm_scene_set_active(rebuilt)
+            if _hooks.selection_add_id != nil {
+                for id in _selection do _hooks.selection_add_id(rebuilt, id)
+            }
+            clear(&_selection)
+            restored = true
+        }
     }
     if !restored && _snapshot != nil {
         log.error("Simulate: snapshot restore failed - the scene was NOT restored; reopen it from Project")
@@ -268,6 +364,9 @@ stop :: proc() {
     delete(_snapshot, runtime.default_allocator())
     _snapshot = nil
     _scene_id = 0
+    _scene_guid = {}
+    _active_scene_dirty = false
+    _any_scene_dirty = false
     if _scene_path != "" {
         delete(_scene_path, runtime.default_allocator())
         _scene_path = ""
@@ -286,8 +385,12 @@ stop :: proc() {
 
 set_paused :: proc(paused: bool) {
     if _state == .Stopped do return
+    was_paused := _state == .Paused
     _state = paused ? .Paused : .Running
     _sync_context()
+    if was_paused != paused && _hooks.pause_changed != nil {
+        _hooks.pause_changed(paused)
+    }
 }
 
 toggle_pause :: proc() {
@@ -307,6 +410,7 @@ step :: proc() {
     case .Running:
         _state = .Paused
         _sync_context()
+        if _hooks.pause_changed != nil do _hooks.pause_changed(true)
     case .Paused:
     }
     _step_pending = true
@@ -327,9 +431,9 @@ tick :: proc(dt: f32) {
     host, ok := active_host()
     if !ok do return
 
-    engine.begin_frame_time(dt)
     g_scale := engine.time_scale()
     step_dt := engine.fixed_dt() * (g_scale if g_scale > 0.0 else 1.0)
+    engine.begin_frame_time(step_dt if step else dt)
     fdt     := step_dt if step else engine.scaled_fixed_dt()
     steps   := 1 if step else engine.fixed_frame_ticks(dt)
 
@@ -347,6 +451,10 @@ tick :: proc(dt: f32) {
     }
 
     t_sim_0 := time.tick_now()
+    _in_tick = true
+    _stop_requested = false
+    use_fixed_burst := steps > 1
+    if use_fixed_burst do engine.job_burst_begin()
     for _ in 0 ..< steps {
         engine.fixed_tick_begin()
         input.fixed_latch()
@@ -354,6 +462,8 @@ tick :: proc(dt: f32) {
             thunk := _Sim_Step_Thunk{parent_ctx = context, fn = host.fixed_update, dt = fdt}
             fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
             if !ok {
+                if use_fixed_burst do engine.job_burst_end()
+                _in_tick = false
                 _last_play_fault = fault
                 _has_play_fault  = true
                 log.errorf("[WolfGuard] Caught fixed_update fault (%s:%d %s): %s — stopping Play and rolling back scene",
@@ -362,27 +472,88 @@ tick :: proc(dt: f32) {
                 stop()
                 return
             }
+            if _stop_requested || _state == .Stopped {
+                if use_fixed_burst do engine.job_burst_end()
+                _in_tick = false
+                if _state != .Stopped do stop()
+                return
+            }
         }
-        engine.wg_firewall_scrub_world()
+        if _hooks.editor_fixed_update != nil {
+            thunk := _Sim_Step_Thunk{parent_ctx = context, fn = _hooks.editor_fixed_update, dt = fdt}
+            fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
+            if !ok {
+                if use_fixed_burst do engine.job_burst_end()
+                _in_tick = false
+                _last_play_fault = fault
+                _has_play_fault  = true
+                log.errorf("[WolfGuard] Caught editor_fixed_update fault (%s:%d %s): %s — stopping Play and rolling back scene",
+                    crash_journal.sandbox_fault_file(&fault), fault.line,
+                    crash_journal.sandbox_fault_proc(&fault), crash_journal.sandbox_fault_reason(&fault))
+                stop()
+                return
+            }
+            if _stop_requested || _state == .Stopped {
+                if use_fixed_burst do engine.job_burst_end()
+                _in_tick = false
+                if _state != .Stopped do stop()
+                return
+            }
+        }
         engine.fixed_tick_advance()
     }
-    if host.update != nil {
+    if use_fixed_burst do engine.job_burst_end()
+    if host.update != nil || _hooks.editor_update != nil {
         engine.sim_update_begin()
         step_update_dt := step_dt if step else engine.scaled_dt(dt)
-        thunk := _Sim_Step_Thunk{parent_ctx = context, fn = host.update, dt = step_update_dt}
-        fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
-        if !ok {
-            engine.sim_update_end()
-            _last_play_fault = fault
-            _has_play_fault  = true
-            log.errorf("[WolfGuard] Caught update fault (%s:%d %s): %s — stopping Play and rolling back scene",
-                crash_journal.sandbox_fault_file(&fault), fault.line,
-                crash_journal.sandbox_fault_proc(&fault), crash_journal.sandbox_fault_reason(&fault))
-            stop()
-            return
+        if host.update != nil {
+            thunk := _Sim_Step_Thunk{parent_ctx = context, fn = host.update, dt = step_update_dt}
+            fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
+            if !ok {
+                engine.sim_update_end()
+                _in_tick = false
+                _last_play_fault = fault
+                _has_play_fault  = true
+                log.errorf("[WolfGuard] Caught update fault (%s:%d %s): %s — stopping Play and rolling back scene",
+                    crash_journal.sandbox_fault_file(&fault), fault.line,
+                    crash_journal.sandbox_fault_proc(&fault), crash_journal.sandbox_fault_reason(&fault))
+                stop()
+                return
+            }
+            if _stop_requested || _state == .Stopped {
+                engine.sim_update_end()
+                _in_tick = false
+                if _state != .Stopped do stop()
+                return
+            }
         }
-        engine.wg_firewall_scrub_world()
+        if _hooks.editor_update != nil {
+            thunk := _Sim_Step_Thunk{parent_ctx = context, fn = _hooks.editor_update, dt = step_update_dt}
+            fault, ok := crash_journal.sandbox_exec_with_timeout(_sim_step_thunk_proc, &thunk, 2000)
+            if !ok {
+                engine.sim_update_end()
+                _in_tick = false
+                _last_play_fault = fault
+                _has_play_fault  = true
+                log.errorf("[WolfGuard] Caught editor_update fault (%s:%d %s): %s — stopping Play and rolling back scene",
+                    crash_journal.sandbox_fault_file(&fault), fault.line,
+                    crash_journal.sandbox_fault_proc(&fault), crash_journal.sandbox_fault_reason(&fault))
+                stop()
+                return
+            }
+            if _stop_requested || _state == .Stopped {
+                engine.sim_update_end()
+                _in_tick = false
+                if _state != .Stopped do stop()
+                return
+            }
+        }
         engine.sim_update_end()
+    }
+    _in_tick = false
+    // Scrub world NaN/bounds once per render frame after fixed-ticks & update (not per substep).
+    if steps > 0 || host.update != nil {
+        engine.wg_firewall_scrub_world()
     }
 
     sim_ms := f32(time.duration_milliseconds(time.tick_since(t_sim_0)))
@@ -391,9 +562,9 @@ tick :: proc(dt: f32) {
     if req, rlen := engine.wg_firewall_take_soft_pause_request(pause_reason_buf[:]); req {
         reason_str := rlen > 0 ? string(pause_reason_buf[:rlen]) : "WolfGuard firewall paused Play Mode"
         _last_play_fault = crash_journal.Sandbox_Fault_Info{
-            occurred   = true,
-            reason_len = copy(_last_play_fault.reason[:], reason_str),
+            occurred = true,
         }
+        _last_play_fault.reason_len = copy(_last_play_fault.reason[:], reason_str)
         _has_play_fault = true
         log.errorf("[WolfGuard Firewall] %s", reason_str)
         stop()
@@ -459,6 +630,7 @@ _record_loaded_scenes :: proc() {
             id       = sc.session_id,
             path     = strings.clone(sc.path),
             guid     = sc.asset_guid,
+            dirty    = sc.dirty,
             snapshot = var_snap,
         })
     }
@@ -480,7 +652,8 @@ _clear_loaded_scenes :: proc() {
 // restored from their snapshots so runtime-spawned objects never leak.
 _restore_scene_set :: proc() {
     sm := engine.ctx_scene_manager()
-    for i := 0; i < sm.count; i += 1 {
+    // Iterate in reverse because `sm_scene_unload` compacts `sm.loaded` in place.
+    for i := sm.count - 1; i >= 0; i -= 1 {
         sc := sm.loaded[i]
         if sc == nil do continue
         known := false
@@ -495,13 +668,23 @@ _restore_scene_set :: proc() {
                 same := ser_ok && bytes.equal(cur_snap, l.snapshot)
                 delete(cur_snap)
                 if !same {
-                    engine.scene_reload_in_place_bytes(existing, l.snapshot, l.guid, l.path)
+                    if reloaded := engine.scene_reload_in_place_bytes(existing, l.snapshot, l.guid, l.path); reloaded != nil {
+                        reloaded.dirty = l.dirty
+                    }
+                } else {
+                    existing.dirty = l.dirty
                 }
             }
             continue
         }
-        if l.path == "" do continue
-        engine.scene_load_additive_path(l.path)
+        if l.snapshot != nil {
+            _ = engine.scene_load_additive_bytes(l.snapshot, l.guid, l.path, l.id, l.dirty)
+        } else if l.path != "" {
+            if reloaded := engine.scene_load_additive_path(l.path); reloaded != nil {
+                reloaded.session_id = l.id
+                reloaded.dirty = l.dirty
+            }
+        }
     }
     _clear_loaded_scenes()
 }
@@ -515,6 +698,8 @@ _restore :: proc(target: ^engine.Scene) -> bool {
     scene := engine.scene_reload_in_place_bytes(
         target, _snapshot, target.asset_guid, _scene_path)
     if scene == nil do return false
+    engine.sm_scene_set_active(scene)
+    scene.dirty = _active_scene_dirty
 
     // Objects the game destroyed are absent from the restored scene too, so they
     // do not resolve and drop out of the selection.

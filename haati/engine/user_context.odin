@@ -4,6 +4,7 @@ import "base:runtime"
 
 UserContext :: struct {
     world         : ^World,
+    preview_world : ^World,
     scene_manager : SceneManager,
     // TRUE IN THE EDITOR BINARY, false in the standalone app. Unity's
     // Application.isEditor: fixed per binary, unaffected by Simulate. Set by each
@@ -101,6 +102,22 @@ ctx_world :: proc() -> ^World {
 ctx_scene_manager :: proc() -> ^SceneManager {
     uc := ctx_get()
     return uc != nil ? &uc.scene_manager : nil
+}
+
+ctx_set_preview_world :: proc(w: ^World) {
+    if uc := ctx_get(); uc != nil {
+        uc.preview_world = w
+    }
+}
+
+// True when `w` (defaulting to `ctx_world()`) is the live simulation/editor world
+// rather than an isolated thumbnail/preview scratch world.
+ctx_is_live_world :: proc(w: ^World = nil) -> bool {
+    uc := ctx_get()
+    target := w != nil ? w : (uc != nil ? uc.world : nil)
+    if target == nil do return false
+    if uc != nil && uc.preview_world != nil && target == uc.preview_world do return false
+    return true
 }
 
 inspector_push_readonly :: proc() {

@@ -50,26 +50,58 @@ SHM_Mapping :: struct {
 	block:  ^Overwatch_SHM_Block,
 }
 
-shm_create :: proc(name: string) -> (m: SHM_Mapping, ok: bool) {
-	if name == "" do return {}, false
+@(private = "file")
+_win_shm_create :: proc(name: string, size_bytes: uint) -> (h: win32.HANDLE, view: rawptr, already_existed: bool, ok: bool) {
+	if name == "" || size_bytes == 0 do return nil, nil, false, false
 	wname := win32.utf8_to_wstring(name, context.temp_allocator)
-	sz := uint(size_of(Overwatch_SHM_Block))
-	h := win32.CreateFileMappingW(
+	h = win32.CreateFileMappingW(
 		win32.INVALID_HANDLE_VALUE,
 		nil,
 		win32.PAGE_READWRITE,
-		win32.DWORD(u64(sz) >> 32),
-		win32.DWORD(u64(sz) & 0xFFFF_FFFF),
+		win32.DWORD(u64(size_bytes) >> 32),
+		win32.DWORD(u64(size_bytes) & 0xFFFF_FFFF),
 		wname,
 	)
-	if h == nil || h == win32.INVALID_HANDLE_VALUE do return {}, false
-
-	already_existed := win32.GetLastError() == win32.ERROR_ALREADY_EXISTS
-	view := win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, sz)
+	if h == nil || h == win32.INVALID_HANDLE_VALUE do return nil, nil, false, false
+	already_existed = win32.GetLastError() == win32.ERROR_ALREADY_EXISTS
+	view = win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, win32.SIZE_T(size_bytes))
 	if view == nil {
 		win32.CloseHandle(h)
-		return {}, false
+		return nil, nil, false, false
 	}
+	return h, view, already_existed, true
+}
+
+@(private = "file")
+_win_shm_open :: proc(name: string, size_bytes: uint) -> (h: win32.HANDLE, view: rawptr, ok: bool) {
+	if name == "" || size_bytes == 0 do return nil, nil, false
+	wname := win32.utf8_to_wstring(name, context.temp_allocator)
+	h = OpenFileMappingW(win32.FILE_MAP_ALL_ACCESS, win32.FALSE, wname)
+	if h == nil || h == win32.INVALID_HANDLE_VALUE do return nil, nil, false
+	view = win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, win32.SIZE_T(size_bytes))
+	if view == nil {
+		win32.CloseHandle(h)
+		return nil, nil, false
+	}
+	return h, view, true
+}
+
+@(private = "file")
+_win_shm_close_raw :: proc(view: ^rawptr, handle: ^win32.HANDLE) {
+	if view != nil && view^ != nil {
+		win32.UnmapViewOfFile(view^)
+		view^ = nil
+	}
+	if handle != nil && handle^ != nil && handle^ != win32.INVALID_HANDLE_VALUE {
+		win32.CloseHandle(handle^)
+		handle^ = nil
+	}
+}
+
+shm_create :: proc(name: string) -> (m: SHM_Mapping, ok: bool) {
+	sz := uint(size_of(Overwatch_SHM_Block))
+	h, view, already_existed, cok := _win_shm_create(name, sz)
+	if !cok do return {}, false
 	blk := cast(^Overwatch_SHM_Block)view
 	if !already_existed {
 		mem.zero(blk, int(sz))
@@ -78,29 +110,16 @@ shm_create :: proc(name: string) -> (m: SHM_Mapping, ok: bool) {
 }
 
 shm_open :: proc(name: string) -> (m: SHM_Mapping, ok: bool) {
-	if name == "" do return {}, false
-	wname := win32.utf8_to_wstring(name, context.temp_allocator)
-	h := OpenFileMappingW(win32.FILE_MAP_ALL_ACCESS, false, wname)
-	if h == nil || h == win32.INVALID_HANDLE_VALUE do return {}, false
-
-	view := win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, uint(size_of(Overwatch_SHM_Block)))
-	if view == nil {
-		win32.CloseHandle(h)
-		return {}, false
-	}
+	h, view, ook := _win_shm_open(name, uint(size_of(Overwatch_SHM_Block)))
+	if !ook do return {}, false
 	return SHM_Mapping{handle = h, block = cast(^Overwatch_SHM_Block)view}, true
 }
 
 shm_close :: proc(m: ^SHM_Mapping) {
 	if m == nil do return
-	if m.block != nil {
-		win32.UnmapViewOfFile(m.block)
-		m.block = nil
-	}
-	if m.handle != nil && m.handle != win32.INVALID_HANDLE_VALUE {
-		win32.CloseHandle(win32.HANDLE(m.handle))
-		m.handle = nil
-	}
+	v := rawptr(m.block)
+	_win_shm_close_raw(&v, &m.handle)
+	m.block = nil
 }
 
 current_working_set_mb :: proc() -> f32 {
@@ -182,55 +201,27 @@ _open_or_create_wake_event :: proc(vault_name: string) -> win32.HANDLE {
 }
 
 vault_shm_create :: proc(name: string) -> (m: Vault_Mapping, ok: bool) {
-	if name == "" do return {}, false
-	wname := win32.utf8_to_wstring(name, context.temp_allocator)
-	sz := uint(WD_VAULT_CAP)
-	h := win32.CreateFileMappingW(
-		win32.INVALID_HANDLE_VALUE,
-		nil,
-		win32.PAGE_READWRITE,
-		win32.DWORD(u64(sz) >> 32),
-		win32.DWORD(u64(sz) & 0xFFFF_FFFF),
-		wname,
-	)
-	if h == nil || h == win32.INVALID_HANDLE_VALUE do return {}, false
-
-	view := win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, win32.SIZE_T(sz))
-	if view == nil {
-		win32.CloseHandle(h)
-		return {}, false
-	}
+	h, view, _, cok := _win_shm_create(name, uint(WD_VAULT_CAP))
+	if !cok do return {}, false
 	mem.zero(view, size_of(Wolf_Guard_Vault_Header))
 	hdr := cast(^Wolf_Guard_Vault_Header)view
 	hdr.magic = WD_VAULT_MAGIC
-
-	ev := _open_or_create_wake_event(name)
 	return Vault_Mapping{
 		handle     = h,
-		wake_event = ev,
+		wake_event = _open_or_create_wake_event(name),
 		view       = view,
 		header     = hdr,
 	}, true
 }
 
 vault_shm_open :: proc(name: string) -> (m: Vault_Mapping, ok: bool) {
-	if name == "" do return {}, false
-	wname := win32.utf8_to_wstring(name, context.temp_allocator)
-	h := OpenFileMappingW(win32.FILE_MAP_ALL_ACCESS, win32.FALSE, wname)
-	if h == nil || h == win32.INVALID_HANDLE_VALUE do return {}, false
-
-	view := win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, win32.SIZE_T(WD_VAULT_CAP))
-	if view == nil {
-		win32.CloseHandle(h)
-		return {}, false
-	}
-	hdr := cast(^Wolf_Guard_Vault_Header)view
-	ev := _open_or_create_wake_event(name)
+	h, view, ook := _win_shm_open(name, uint(WD_VAULT_CAP))
+	if !ook do return {}, false
 	return Vault_Mapping{
 		handle     = h,
-		wake_event = ev,
+		wake_event = _open_or_create_wake_event(name),
 		view       = view,
-		header     = hdr,
+		header     = cast(^Wolf_Guard_Vault_Header)view,
 	}, true
 }
 
@@ -243,67 +234,32 @@ vault_shm_signal_wake :: proc(m: ^Vault_Mapping) {
 
 vault_shm_close :: proc(m: ^Vault_Mapping) {
 	if m == nil do return
-	if m.view != nil {
-		win32.UnmapViewOfFile(m.view)
-		m.view = nil
-		m.header = nil
-	}
+	_win_shm_close_raw(&m.view, &m.handle)
+	m.header = nil
 	if m.wake_event != nil && m.wake_event != win32.INVALID_HANDLE_VALUE {
 		win32.CloseHandle(m.wake_event)
 		m.wake_event = nil
 	}
-	if m.handle != nil && m.handle != win32.INVALID_HANDLE_VALUE {
-		win32.CloseHandle(win32.HANDLE(m.handle))
-		m.handle = nil
-	}
 }
 
 raw_shm_create :: proc(name: string, size_bytes: uint) -> (m: Raw_SHM_Mapping, ok: bool) {
-	if name == "" || size_bytes == 0 do return {}, false
-	wname := win32.utf8_to_wstring(name, context.temp_allocator)
-	h := win32.CreateFileMappingW(
-		win32.INVALID_HANDLE_VALUE,
-		nil,
-		win32.PAGE_READWRITE,
-		win32.DWORD(u64(size_bytes) >> 32),
-		win32.DWORD(u64(size_bytes) & 0xFFFF_FFFF),
-		wname,
-	)
-	if h == nil || h == win32.INVALID_HANDLE_VALUE do return {}, false
-
-	view := win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, win32.SIZE_T(size_bytes))
-	if view == nil {
-		win32.CloseHandle(h)
-		return {}, false
-	}
+	h, view, _, cok := _win_shm_create(name, size_bytes)
+	if !cok do return {}, false
 	return Raw_SHM_Mapping{handle = h, view = view, size = size_bytes, is_owner = true}, true
 }
 
 raw_shm_open :: proc(name: string, size_bytes: uint) -> (m: Raw_SHM_Mapping, ok: bool) {
-	if name == "" || size_bytes == 0 do return {}, false
-	wname := win32.utf8_to_wstring(name, context.temp_allocator)
-	h := OpenFileMappingW(win32.FILE_MAP_ALL_ACCESS, win32.FALSE, wname)
-	if h == nil || h == win32.INVALID_HANDLE_VALUE do return {}, false
-
-	view := win32.MapViewOfFile(h, win32.FILE_MAP_ALL_ACCESS, 0, 0, win32.SIZE_T(size_bytes))
-	if view == nil {
-		win32.CloseHandle(h)
-		return {}, false
-	}
+	h, view, ook := _win_shm_open(name, size_bytes)
+	if !ook do return {}, false
 	return Raw_SHM_Mapping{handle = h, view = view, size = size_bytes}, true
 }
 
 raw_shm_close :: proc(m: ^Raw_SHM_Mapping, unlink_if_owner := false) {
 	_ = unlink_if_owner
 	if m == nil do return
-	if m.view != nil {
-		win32.UnmapViewOfFile(m.view)
-		m.view = nil
-	}
-	if m.handle != nil && m.handle != win32.INVALID_HANDLE_VALUE {
-		win32.CloseHandle(win32.HANDLE(m.handle))
-		m.handle = nil
-	}
+	h := win32.HANDLE(m.handle)
+	_win_shm_close_raw(&m.view, &h)
+	m.handle = nil
 	m.size = 0
 }
 
